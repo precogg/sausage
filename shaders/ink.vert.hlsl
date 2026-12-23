@@ -10,12 +10,12 @@ struct F {
     float4 clip : SV_Position;
 };
 
-F main(Vertex v) {
+F main(Vertex v, Instance i) {
     F o;
-    skin(v);
+    skin(v, i);
     o.uv = v.uv;
-    o.clip = mul(view_proj, mul(model, float4(v.pos, 1)));
-    float2 dir = mul(view_proj, float4(mul((float3x3)model, v.normal), 0)).xy;
+    o.clip = mul(view_proj, float4(place(i, v.pos), 1));
+    float2 dir = mul(view_proj, float4(rotate(i.rot, v.normal), 0)).xy;
     float len = length(dir);
     if (len > 1e-5) {
         float width = WIDTH_PX * clamp(FULL_WIDTH_DISTANCE / o.clip.w, 0.4, 1.0);

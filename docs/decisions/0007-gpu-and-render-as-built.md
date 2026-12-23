@@ -1,0 +1,41 @@
+# ADR 0007: `gpu` and `render` as Built, and the Shader Contract
+
+- **Date:** 2026-12-23
+- **Status:** Accepted
+- **Refines:** [ADR 0003](0003-two-tier-gpu-and-renderer.md), [ADR 0006](0006-native-backends-as-built.md)
+- **Settles:** "Shader Authoring & Binding Convention" in ARCHITECTURE §8
+
+## Context
+After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 900 lines of C inside `sdl3`. A game could not bring a shader without changing that C.
+
+## Decision
+1. **C runs frames; Blood decides what is in them.** `platform.Gpu` creates resources and takes a whole frame in one call: arrays of passes, draws, texture binds, buffer writes, and one block of data words. The C side (`packages/sdl3/csrc/gpu.c`) has no idea of a mesh or a light.
+2. **Two layers of checking, for two readers.** `gpu.Graph` finds mistakes in the author's terms, by pass name, and submits nothing: reading what no pass drew, drawing to what is being read, a pipeline for other targets, a wrong number of textures. The C side repeats only what memory safety needs, and leaves out a bad draw. It takes index values on trust; `render` checks them once, when a mesh loads.
+3. **What a pass keeps follows from later passes.** Authors say what a pass starts with. The graph works out whether its result is stored, and pools the textures that live for one frame.
+4. **`platform.Render` is the high-level contract** that `platform.Gpu` used to be. `render.Live` implements it over any `platform.Gpu`, including `gpu.Probe`, which needs no GPU.
+5. **A game's shader is a surface**, a fragment shader for meshes. It includes `shaders/surface.hlsli`, which fixes everything it can see:
+
+   | Slot | What | From |
+   |---|---|---|
+   | `b0` | camera, sun, ambient, sky | the renderer |
+   | `b1` | `p` (four floats), `flags` | `MaterialDesc` |
+   | `t0` | shadow map | the renderer |
+   | `t1`..`t4` | `tex_0`..`tex_3`, white when unset | `MaterialDesc` |
+   | `Surface` | position, normal, two uvs, `inst` (4 uints), `param` (4 floats) | the mesh, `DrawMesh` |
+
+   A shader may use less. One that asks for more is refused with `shader.interface`.
+6. **Counts come from the compiled code.** `tools/build_shaders.py --cook` stores them in front of the SPIR-V. It counts binding slots, not used resources: shadercross's own reflection says "1" for a shader that reads only slot 4, and SDL_GPU needs 5.
+7. **Colors are sRGB everywhere outside shaders**, `core.Color` included. Shaders work in linear light. A target from `add_target` is an sRGB texture, so a material that samples it gets linear light too.
+
+## Evidence
+- The `native_backends` frame from the C renderer and from this one differ in 5 of 518,400 pixels.
+- A frame of 1,000 boxes, 500 meshes and 2,000 UI quads takes 116 µs of CPU time in a release build, and a steady frame allocates nothing in Blood (`packages/render/src/render_tests.blood`).
+- `examples/render_proof` draws with a game's own shader, reloads it, and shows a rendered texture in the UI.
+
+## Limits
+- **Vulkan and SPIR-V only**, tried on Linux only.
+- **Surfaces are opaque** and cannot move vertices. Transparency, custom vertex shaders and compute come when a game needs them; `gpu` can already do the first two.
+- **Neighbouring draws merge; distant ones do not.** Sort by mesh and material to get fewer draw calls.
+- **The outline darkens `tex_0`**, whatever the surface shows. A surface that ignores `tex_0` gets a grey outline; `MAT_NO_OUTLINE` turns it off.
+- **Meshes, materials and surfaces are never unloaded** before the session closes.
+- **Watching shader files is not here.** `reload_surface` is the seam; `sausage dev` will call it.

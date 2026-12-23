@@ -1,8 +1,8 @@
 #include "sdl3_shim.h"
-#include "renderer.h"
 
 #include <SDL3/SDL.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,18 +58,26 @@ static const struct {
 
 typedef struct SgSdl {
     SDL_Window *window; // NULL when headless
-    SgRenderer *renderer;
+    SgGpu *gpu;
     SDL_Gamepad *pads[SG_SEATS];                 // by seat
     SDL_Joystick *virtual_pads[MAX_VIRTUAL_PADS]; // by slot - 1
 } SgSdl;
 
 static SgSdl *sdl_of(uint64_t ctx) { return (SgSdl *)(uintptr_t)ctx; }
 
-static char g_error[512];
+static char g_error[512], g_printed[512];
 
-uint32_t sg_fail(const char *code, const char *why) {
-    snprintf(g_error, sizeof(g_error), "%s\n%s", code, why);
-    fprintf(stderr, "sausage: %s: %s\n", code, why);
+uint32_t sg_fail(const char *code, const char *fmt, ...) {
+    int n = snprintf(g_error, sizeof(g_error), "%s\n", code);
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(g_error + n, sizeof(g_error) - (size_t)n, fmt, args);
+    va_end(args);
+    // A broken frame fails the same way every frame; once is enough on a terminal.
+    if (strcmp(g_error, g_printed) != 0) {
+        memcpy(g_printed, g_error, sizeof(g_printed));
+        fprintf(stderr, "sausage: %s: %s\n", code, g_error + n);
+    }
     return 0;
 }
 
@@ -82,8 +90,9 @@ uint64_t sausage_sdl_error(uint8_t *out, size_t out_len) {
 
 void sausage_sdl_layout(uint32_t *out, size_t out_count) {
     const uint32_t sizes[] = {
-        sizeof(SgViewport), sizeof(SgDrawBox), sizeof(SgMaterialDesc), sizeof(SgDrawMesh), sizeof(SgJointMatrix),
-        sizeof(SgDebugLine), sizeof(SgUiQuad), sizeof(SgInputFrame), sizeof(SgGpuStats),
+        sizeof(SgInputFrame), sizeof(SgTextureDesc), sizeof(SgBufferDesc), sizeof(SgSamplerDesc), sizeof(SgShaderDesc),
+        sizeof(SgVertexAttr), sizeof(SgPipelineDesc), sizeof(SgBufferWrite), sizeof(SgTextureBind), sizeof(SgPassDesc),
+        sizeof(SgDrawCall), sizeof(SgScreenSize), sizeof(SgGpuStats),
     };
     for (size_t i = 0; i < out_count && i < SDL_arraysize(sizes); ++i) out[i] = sizes[i];
 }
@@ -109,7 +118,7 @@ static void seat_pads(SgSdl *s) {
 uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height, uint32_t headless) {
     if (headless) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     else SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
-    if (!SDL_InitSubSystem(SUBSYSTEMS)) return sg_fail("gpu.no_display", SDL_GetError());
+    if (!SDL_InitSubSystem(SUBSYSTEMS)) return sg_fail("gpu.no_display", "%s", SDL_GetError());
 
     SgSdl *s = calloc(1, sizeof(SgSdl));
     uint64_t ctx = (uint64_t)(uintptr_t)s;
@@ -120,13 +129,13 @@ uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t wid
         name[n] = '\0';
         s->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE);
         if (!s->window) {
-            sg_fail("gpu.no_window", SDL_GetError());
+            sg_fail("gpu.no_window", "%s", SDL_GetError());
             sausage_sdl_destroy(ctx);
             return 0;
         }
     }
-    s->renderer = sg_renderer_create(s->window, width, height);
-    if (!s->renderer) {
+    s->gpu = sg_gpu_create(s->window, width, height);
+    if (!s->gpu) {
         sausage_sdl_destroy(ctx);
         return 0;
     }
@@ -140,7 +149,7 @@ void sausage_sdl_destroy(uint64_t ctx) {
     for (int i = 0; i < SG_SEATS; ++i)
         if (s->pads[i]) SDL_CloseGamepad(s->pads[i]);
     for (uint32_t slot = 1; slot <= MAX_VIRTUAL_PADS; ++slot) sausage_sdl_pad_detach(ctx, slot);
-    sg_renderer_destroy(s->renderer);
+    sg_gpu_destroy(s->gpu);
     if (s->window) SDL_DestroyWindow(s->window);
     free(s);
     SDL_QuitSubSystem(SUBSYSTEMS);
@@ -219,7 +228,7 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
         }
     }
 
-    SgGpuStats stats = sg_renderer_stats(s->renderer);
+    SgGpuStats stats = sg_gpu_stats(s->gpu);
     out->view_w = stats.width;
     out->view_h = stats.height;
     for (int i = 0; i < SG_SEATS; ++i) {
@@ -248,7 +257,7 @@ uint32_t sausage_sdl_pad_attach(uint64_t ctx) {
         desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
         desc.name = "Sausage virtual pad";
         s->virtual_pads[i] = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&desc));
-        if (!s->virtual_pads[i]) return sg_fail("input.no_virtual_pad", SDL_GetError());
+        if (!s->virtual_pads[i]) return sg_fail("input.no_virtual_pad", "%s", SDL_GetError());
         const SgSeatInput rest = { 0 };
         sausage_sdl_pad_set(ctx, i + 1, &rest, 1);
         seat_pads(s); // now, not at the next poll: opening a pad makes SDL forget triggers already held
@@ -277,67 +286,57 @@ void sausage_sdl_pad_detach(uint64_t ctx, uint32_t slot) {
     *pad = NULL;
 }
 
-// --- rendering ---
+// --- platform.Gpu ---
 
-uint32_t sausage_sdl_load_mesh(uint64_t ctx, const uint8_t *data, size_t len) {
-    return sg_renderer_load_mesh(sdl_of(ctx)->renderer, data, len);
+static SgGpu *gpu_of(uint64_t ctx) { return sdl_of(ctx)->gpu; }
+
+uint32_t sausage_sdl_gpu_samples(uint64_t ctx) { return sg_gpu_stats(gpu_of(ctx)).samples; }
+
+uint32_t sausage_sdl_gpu_buffer(uint64_t ctx, const SgBufferDesc *desc, size_t desc_count, const uint8_t *data, size_t len) {
+    return desc_count ? sg_gpu_buffer(gpu_of(ctx), desc, data, len) : 0;
 }
 
-uint32_t sausage_sdl_load_png(uint64_t ctx, const uint8_t *data, size_t len, uint32_t srgb, uint32_t mipmaps) {
-    return sg_renderer_load_png(sdl_of(ctx)->renderer, data, len, srgb != 0, mipmaps != 0);
+uint32_t sausage_sdl_gpu_texture(uint64_t ctx, const SgTextureDesc *desc, size_t desc_count, const uint8_t *data, size_t len) {
+    return desc_count ? sg_gpu_texture(gpu_of(ctx), desc, data, len) : 0;
 }
 
-uint32_t sausage_sdl_load_rgba(uint64_t ctx, const uint8_t *rgba, size_t len, uint32_t width) {
-    return sg_renderer_load_rgba(sdl_of(ctx)->renderer, rgba, len, width);
+uint32_t sausage_sdl_gpu_texture_from_png(uint64_t ctx, const uint8_t *png, size_t len, uint32_t srgb, uint32_t mipmaps) {
+    return sg_gpu_texture_from_png(gpu_of(ctx), png, len, srgb != 0, mipmaps != 0);
 }
 
-uint32_t sausage_sdl_add_material(uint64_t ctx, const SgMaterialDesc *material, size_t count) {
-    return count == 1 ? sg_renderer_add_material(sdl_of(ctx)->renderer, material) : 0;
+uint32_t sausage_sdl_gpu_sampler(uint64_t ctx, const SgSamplerDesc *desc, size_t desc_count) {
+    return desc_count ? sg_gpu_sampler(gpu_of(ctx), desc) : 0;
 }
 
-uint32_t sausage_sdl_render_frame(
+uint32_t sausage_sdl_gpu_shader(uint64_t ctx, const SgShaderDesc *desc, size_t desc_count, const uint8_t *code, size_t len) {
+    return desc_count ? sg_gpu_shader(gpu_of(ctx), desc, code, len) : 0;
+}
+
+uint32_t sausage_sdl_gpu_pipeline(uint64_t ctx, const SgPipelineDesc *desc, size_t desc_count, const SgVertexAttr *attrs, size_t attr_count) {
+    return desc_count ? sg_gpu_pipeline(gpu_of(ctx), desc, attrs, attr_count) : 0;
+}
+
+void sausage_sdl_gpu_release(uint64_t ctx, uint32_t kind, uint32_t id) { sg_gpu_release(gpu_of(ctx), kind, id); }
+
+void sausage_sdl_gpu_begin_screen(uint64_t ctx, SgScreenSize *out, size_t out_len) {
+    if (out_len) *out = sg_gpu_begin_screen(gpu_of(ctx));
+}
+
+uint32_t sausage_sdl_gpu_submit(
     uint64_t ctx,
-    const SgViewport *viewports, size_t viewport_count,
-    const SgDrawBox *boxes, size_t box_count,
-    const SgDrawMesh *meshes, size_t mesh_count,
-    const SgJointMatrix *joints, size_t joint_count,
-    const SgDebugLine *lines, size_t line_count,
-    const SgUiQuad *ui_quads, size_t ui_count) {
-    const SgFrameData f = {
-        viewports, viewport_count, boxes, box_count, meshes, mesh_count,
-        joints, joint_count, lines, line_count, ui_quads, ui_count,
-    };
-    return sg_renderer_draw(sdl_of(ctx)->renderer, &f);
+    const SgPassDesc *passes, size_t pass_count,
+    const SgDrawCall *draws, size_t draw_count,
+    const SgTextureBind *binds, size_t bind_count,
+    const SgBufferWrite *writes, size_t write_count,
+    const uint32_t *data, size_t data_count) {
+    const SgFrame f = { passes, pass_count, draws, draw_count, binds, bind_count, writes, write_count, data, data_count };
+    return sg_gpu_submit(gpu_of(ctx), &f);
 }
 
-uint64_t sausage_sdl_read_pixels(uint64_t ctx, uint8_t *out, size_t out_len) {
-    const SgRenderer *r = sdl_of(ctx)->renderer;
-    const uint8_t *px = sg_renderer_pixels(r);
-    if (!px) return 0;
-    SgGpuStats s = sg_renderer_stats(r);
-    size_t n = SDL_min((size_t)s.width * s.height * 4, out_len);
-    memcpy(out, px, n);
-    return n;
-}
+uint64_t sausage_sdl_gpu_read(uint64_t ctx, uint32_t texture, uint8_t *out, size_t len) { return sg_gpu_read(gpu_of(ctx), texture, out, len); }
 
-uint32_t sausage_sdl_save_png(uint64_t ctx, const uint8_t *path, size_t path_len) {
-    const SgRenderer *r = sdl_of(ctx)->renderer;
-    const uint8_t *px = sg_renderer_pixels(r);
-    if (!px) return sg_fail("gpu.no_capture", "only a headless session keeps its frames");
-    char name[4096];
-    if (path_len >= sizeof(name)) return sg_fail("gpu.capture_failed", "the path is too long");
-    memcpy(name, path, path_len);
-    name[path_len] = '\0';
-    SgGpuStats s = sg_renderer_stats(r);
-    SDL_Surface *image = SDL_CreateSurfaceFrom((int)s.width, (int)s.height, SDL_PIXELFORMAT_RGBA32, (void *)px, (int)s.width * 4);
-    bool ok = image && SDL_SavePNG(image, name);
-    if (!ok) sg_fail("gpu.capture_failed", SDL_GetError());
-    SDL_DestroySurface(image);
-    return ok;
-}
-
-void sausage_sdl_stats(uint64_t ctx, SgGpuStats *out, size_t out_len) {
-    if (out_len) *out = sg_renderer_stats(sdl_of(ctx)->renderer);
+void sausage_sdl_gpu_stats(uint64_t ctx, SgGpuStats *out, size_t out_len) {
+    if (out_len) *out = sg_gpu_stats(gpu_of(ctx));
 }
 
 void sausage_sdl_delay_ms(uint32_t ms) { SDL_Delay(ms); }

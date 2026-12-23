@@ -1,0 +1,102 @@
+#pragma once
+// Runs the frames platform.Gpu describes on SDL_GPU. It has no look of its own: it owns resources, checks that a
+// frame's parts exist and fit together, and submits them.
+//
+// The structs and enums match their namesakes in packages/platform/src/gpu.blood field for field;
+// packages/sdl3/src/session_tests.blood checks the sizes.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if !__has_include(<SDL3/SDL.h>)
+#error "native dependencies are not built: run python3 tools/build_deps.py"
+#endif
+#include <SDL3/SDL.h>
+
+#define SG_SCREEN 0x7fffffffu
+
+enum { SG_FMT_NONE, SG_FMT_RGBA8, SG_FMT_RGBA8_SRGB, SG_FMT_RGBA16F, SG_FMT_DEPTH32, SG_FMT_SCREEN, SG_FMT_COUNT };
+enum { SG_TEX_SAMPLED = 1, SG_TEX_TARGET = 2 };
+enum { SG_BUF_VERTEX = 1, SG_BUF_INDEX = 2, SG_BUF_STORAGE = 4 };
+enum { SG_LOAD_CLEAR, SG_LOAD_LOAD, SG_LOAD_DISCARD };
+enum { SG_BUFFER, SG_TEXTURE, SG_SAMPLER, SG_SHADER, SG_PIPELINE, SG_KIND_COUNT };
+
+typedef struct SgTextureDesc { uint32_t width, height, format, samples, mipmaps, usage; } SgTextureDesc;
+typedef struct SgBufferDesc { uint32_t bytes, usage; } SgBufferDesc;
+typedef struct SgSamplerDesc { uint32_t linear, repeat, compare; } SgSamplerDesc;
+typedef struct SgShaderDesc { uint32_t stage, samplers, storage_buffers, uniform_buffers; } SgShaderDesc;
+typedef struct SgVertexAttr { uint32_t location, buffer, format, offset; } SgVertexAttr;
+typedef struct SgPipelineDesc {
+    uint32_t vertex, fragment;
+    uint32_t color, depth, samples;
+    uint32_t topology, cull, blend;
+    uint32_t depth_test, depth_write;
+    float depth_bias_slope;
+    uint32_t strides[2], per_instance[2];
+} SgPipelineDesc;
+typedef struct SgWords { uint32_t at, count; } SgWords;
+typedef struct SgBufferWrite { uint32_t buffer; SgWords words; } SgBufferWrite;
+typedef struct SgTextureBind { uint32_t texture, sampler; } SgTextureBind;
+typedef struct SgPassDesc {
+    uint32_t color, resolve, depth;
+    uint32_t color_load, depth_load;
+    uint32_t keep_color, keep_depth;
+    float clear_color[4];
+    float clear_depth;
+    float view[4];
+    uint32_t first_draw, draw_count;
+} SgPassDesc;
+typedef struct SgDrawCall {
+    uint32_t pipeline;
+    uint32_t vertices[2];
+    uint32_t indices, storage;
+    uint32_t first_bind, bind_count;
+    SgWords vertex_data[2], fragment_data[2];
+    uint32_t count, instances, first, first_instance;
+    uint32_t clip[4];
+} SgDrawCall;
+typedef struct SgScreenSize { uint32_t width, height, ready; } SgScreenSize;
+
+typedef struct SgGpuStats {
+    uint32_t width, height, samples;
+    uint32_t buffers, textures, samplers, shaders, pipelines; // alive
+    uint32_t frames;
+    // The last frame.
+    uint32_t passes, draws, data_words;
+    uint32_t refused;
+} SgGpuStats;
+
+typedef struct SgFrame {
+    const SgPassDesc *passes;
+    size_t pass_count;
+    const SgDrawCall *draws;
+    size_t draw_count;
+    const SgTextureBind *binds;
+    size_t bind_count;
+    const SgBufferWrite *writes;
+    size_t write_count;
+    const uint32_t *data;
+    size_t data_count;
+} SgFrame;
+
+// Records why something failed, for sausage_sdl_error, and prints it. Returns 0.
+uint32_t sg_fail(const char *code, const char *fmt, ...) SDL_PRINTF_VARARG_FUNC(2);
+
+typedef struct SgGpu SgGpu;
+
+// window == NULL makes the screen a texture that can be read back.
+SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height);
+void sg_gpu_destroy(SgGpu *g);
+SgGpuStats sg_gpu_stats(const SgGpu *g);
+
+uint32_t sg_gpu_buffer(SgGpu *g, const SgBufferDesc *desc, const uint8_t *data, size_t len);
+uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *desc, const uint8_t *data, size_t len);
+uint32_t sg_gpu_texture_from_png(SgGpu *g, const uint8_t *png, size_t len, bool srgb, bool mipmaps);
+uint32_t sg_gpu_sampler(SgGpu *g, const SgSamplerDesc *desc);
+uint32_t sg_gpu_shader(SgGpu *g, const SgShaderDesc *desc, const uint8_t *code, size_t len);
+uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *desc, const SgVertexAttr *attrs, size_t attr_count);
+void sg_gpu_release(SgGpu *g, uint32_t kind, uint32_t id);
+
+SgScreenSize sg_gpu_begin_screen(SgGpu *g);
+bool sg_gpu_submit(SgGpu *g, const SgFrame *f);
+size_t sg_gpu_read(SgGpu *g, uint32_t texture, uint8_t *out, size_t len);

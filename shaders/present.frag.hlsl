@@ -1,5 +1,5 @@
 // HDR scene to display: clamped, not graded. A filmic curve would go here.
-#include "frame.hlsli"
+#include "common.hlsli"
 
 Texture2D scene : register(t0, space2);
 SamplerState scene_smp : register(s0, space2);

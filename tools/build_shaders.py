@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Compile shaders/*.{vert,frag}.hlsl to SPIR-V and embed them, with reflected resource counts, in packages/sdl3/csrc/shaders_gen.h.
+"""Cook HLSL into the files gpu.Device.shader reads: a small header with its resource counts, then SPIR-V.
 
-SDL_GPU wants the exact number of samplers, storage buffers and uniform buffers for every shader, so those come from shadercross's
-reflection instead of being typed by hand. The header is committed: only people editing shaders need shadercross
-(tools/build_deps.py --shadercross).
+    build_shaders.py                                          the engine's shaders/, into packages/render/src/shaders_gen.blood
+    build_shaders.py --cook game/skin.frag.hlsl skin.shader   one shader of a game's own; it can include surface.hlsli
+
+SDL_GPU wants the exact number of samplers, storage buffers and uniform buffers of every shader, so those come from
+the compiled code instead of being typed by hand. The results are committed: only people editing shaders need
+shadercross (tools/build_deps.py --shadercross).
 """
 
+import argparse
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,52 +19,79 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "shaders"
-OUT = ROOT / "packages" / "sdl3" / "csrc" / "shaders_gen.h"
+OUT = ROOT / "packages" / "render" / "src" / "shaders_gen.blood"
 SHADERCROSS = ROOT / "vendor" / "install" / "bin" / "shadercross"
-STAGES = {"vert": ("vertex", "SDL_GPU_SHADERSTAGE_VERTEX"), "frag": ("fragment", "SDL_GPU_SHADERSTAGE_FRAGMENT")}
+STAGES = {"vert": ("vertex", 0), "frag": ("fragment", 1)}
+MAGIC = 0x31534753  # "SGS1", gpu.SHADER_MAGIC
 
 
 def shadercross(src: Path, out: Path, stage: str, fmt: str) -> None:
     cmd = [str(SHADERCROSS), str(src), "-s", "HLSL", "-d", fmt, "-t", stage, "-I", str(SRC), "-o", str(out)]
     done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode != 0 or not out.exists():
-        sys.exit(f"{src.relative_to(ROOT)}: {fmt} failed\n{done.stdout}{done.stderr}")
+        sys.exit(f"{src}: {fmt} failed\n{done.stdout}{done.stderr}")
 
 
-def c_bytes(data: bytes) -> str:
-    rows = (data[i : i + 24] for i in range(0, len(data), 24))
-    return ",\n".join("    " + ",".join(f"0x{b:02x}" for b in row) for row in rows)
+def binding_counts(code: bytes) -> dict[int, int]:
+    """Descriptor set -> highest binding + 1. Reflection counts only what the shader uses, but SDL_GPU numbers slots, so
+    a shader that reads texture 3 alone still needs four."""
+    words = struct.unpack(f"<{len(code) // 4}I", code)
+    sets: dict[int, int] = {}
+    bindings: dict[int, int] = {}
+    at = 5
+    while at < len(words):
+        op, size = words[at] & 0xFFFF, words[at] >> 16
+        if op == 71 and words[at + 2] == 34:  # OpDecorate DescriptorSet
+            sets[words[at + 1]] = words[at + 3]
+        elif op == 71 and words[at + 2] == 33:  # OpDecorate Binding
+            bindings[words[at + 1]] = words[at + 3]
+        at += size
+    counts: dict[int, int] = {}
+    for var, binding in bindings.items():
+        counts[sets[var]] = max(counts.get(sets[var], 0), binding + 1)
+    return counts
+
+
+def cook(src: Path) -> bytes:
+    parts = src.name.split(".")
+    if len(parts) != 3 or parts[1] not in STAGES or parts[2] != "hlsl":
+        sys.exit(f"{src}: expected a name like glow.frag.hlsl or wave.vert.hlsl")
+    stage, number = STAGES[parts[1]]
+    with tempfile.TemporaryDirectory() as tmp:
+        spv, refl = Path(tmp) / "out.spv", Path(tmp) / "out.json"
+        shadercross(src, spv, stage, "SPIRV")
+        shadercross(src, refl, stage, "JSON")
+        info, code = json.loads(refl.read_text()), spv.read_bytes()
+    used = binding_counts(code)
+    if number == 0:  # SDL_GPU's sets: 0 resources, 1 uniforms
+        unsupported = info["storage_textures"] or info["samplers"]
+        counts = [0, used.get(0, 0), used.get(1, 0)]
+    else:  # 2 resources, 3 uniforms
+        unsupported = info["storage_textures"] or info["storage_buffers"]
+        counts = [used.get(2, 0), 0, used.get(3, 0)]
+    if unsupported:
+        sys.exit(f"{src}: a vertex shader can read uniforms and storage buffers, a fragment shader uniforms and textures")
+    print(f"{src.name}: {len(code)} B, samplers={counts[0]} storage_buffers={counts[1]} uniform_buffers={counts[2]}")
+    return struct.pack("<5I", MAGIC, number, *counts) + code
 
 
 def main() -> None:
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--cook", nargs=2, type=Path, metavar=("HLSL", "OUT"))
+    opts = args.parse_args()
     if not SHADERCROSS.exists():
         sys.exit("shadercross is not built: run python3 tools/build_deps.py --shadercross")
-    blobs, table = [], []
-    with tempfile.TemporaryDirectory() as tmp:
-        for src in sorted(SRC.glob("*.hlsl")):
-            name, ext = src.stem.rsplit(".", 1)
-            stage, sdl_stage = STAGES[ext]
-            spv, refl = Path(tmp) / "out.spv", Path(tmp) / "out.json"
-            for old in (spv, refl):
-                old.unlink(missing_ok=True)
-            shadercross(src, spv, stage, "SPIRV")
-            shadercross(src, refl, stage, "JSON")
-            info, code = json.loads(refl.read_text()), spv.read_bytes()
-            if info["storage_textures"]:
-                sys.exit(f"{src.name}: storage textures are not in SgShaderBlob yet")
-            ident = f"SG_{name}_{ext}".upper()
-            blobs.append(f"static const unsigned char {ident}_SPV[] = {{\n{c_bytes(code)}\n}};\n")
-            table.append(
-                f"static const SgShaderBlob {ident} = {{ {ident}_SPV, sizeof({ident}_SPV), {sdl_stage}, "
-                f"{info['samplers']}, {info['storage_buffers']}, {info['uniform_buffers']} }};\n"
-            )
-            print(f"{src.name}: {len(code)} B, samplers={info['samplers']} storage_buffers={info['storage_buffers']} uniform_buffers={info['uniform_buffers']}")
-    OUT.write_text(
-        "#pragma once\n// Generated by tools/build_shaders.py from shaders/. Do not edit.\n"
-        "#include <SDL3/SDL_gpu.h>\n\n"
-        "typedef struct SgShaderBlob {\n    const unsigned char *code;\n    size_t size;\n    SDL_GPUShaderStage stage;\n"
-        "    Uint32 num_samplers;\n    Uint32 num_storage_buffers;\n    Uint32 num_uniform_buffers;\n} SgShaderBlob;\n\n" + "\n".join(blobs) + "\n" + "".join(table)
-    )
+    if opts.cook:
+        src, out = opts.cook
+        out.write_bytes(cook(src))
+        print(f"wrote {out}")
+        return
+    lines = ["namespace render", "", "// Generated by tools/build_shaders.py from shaders/. Do not edit.", ""]
+    for src in sorted(SRC.glob("*.hlsl")):
+        name = "_".join(src.name.split(".")[:2]).upper()
+        data = cook(src)
+        lines.append(f"pub const {name}: [u8; {len(data)}] = b\"{''.join(f'{chr(92)}x{b:02x}' for b in data)}\"")
+    OUT.write_text("\n".join(lines) + "\n")
     print(f"wrote {OUT.relative_to(ROOT)}")
 
 

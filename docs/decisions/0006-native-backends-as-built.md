@@ -9,7 +9,7 @@ The `gamestack` prototype proved SDL3, JoltPhysics and ENet from Blood, with the
 
 ## Decision
 1. **Port the prototype behind the contracts; keep nothing game-specific.** Lettering, helmet finishes and palette rules left the shaders. The built-in mesh shader reads a base texture and a shine value.
-2. **Refuse what is not supported yet.** Material slots that only a game's shader could read are rejected with a diagnostic, because the renderer cannot take game shaders before the `gpu`/`render` split. The per-instance words of `DrawMesh` are passed over without a check.
+2. **Refuse what is not supported yet.** Material slots that only a game's shader could read are rejected with a diagnostic, because the renderer cannot take game shaders before the `gpu`/`render` split ([ADR 0007](0007-gpu-and-render-as-built.md)). The per-instance words of `DrawMesh` are passed over without a check.
 3. **Every backend explains itself.** Each has JSON-ready stats, and failures become `core.Diagnostic`s. Bad input is refused and counted: non-finite numbers never reach Jolt.
 4. **Pin commits, not tags,** and rebuild a dependency when its pin or flags change. The C++ runtime is linked statically, so a game needs only libc and libm.
 5. **Owners are `linear`:** a world, endpoint or session must be closed exactly once.
@@ -30,4 +30,4 @@ The `gamestack` prototype proved SDL3, JoltPhysics and ENet from Blood, with the
 - **Contact impulses are estimates** from the bodies' centre velocities, as in the prototype.
 - **The physics contract cannot remove a body**, and has only boxes. Phase 1 adds both removal and shapes.
 - **`sausage sync` does not stage these packages yet**, so a scaffolded game cannot depend on them. That comes with `sausage build`.
-- **Colors are sRGB** in `DrawBox`, `DebugLine` and `UiQuad`, while `core.Color` calls itself linear. The two need to be reconciled in `render`.
+- **Colors are sRGB** in `DrawBox`, `DebugLine` and `UiQuad`, while `core.Color` calls itself linear. Settled in [ADR 0007](0007-gpu-and-render-as-built.md).

@@ -15,10 +15,6 @@ struct F {
     float4 clip : SV_Position;
 };
 
-float3 rotate(float4 q, float3 v) {
-    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
-}
-
 F main(Box b, uint id : SV_VertexID) {
     static const float2 CORNERS[6] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
     uint face = id / 6;

@@ -1,4 +1,6 @@
-// Pushed once per pass to uniform slot 0 of both stages. Must match SgFrame in packages/sdl3/csrc/renderer.c.
+// Pushed once per pass to uniform slot 0 of both stages. push_view in packages/render/src/view.blood writes it.
+#include "common.hlsli"
+
 #ifdef VERTEX
 #define UNIFORM_SPACE space1
 #else
@@ -15,11 +17,3 @@ cbuffer Frame : register(b0, UNIFORM_SPACE) {
     float4 ambient;      // rgb: linear, times energy
     float4 sky;          // rgb: linear background, faintly reflected by every surface
 };
-
-float3 to_linear(float3 c) {
-    return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4));
-}
-
-float3 to_srgb(float3 c) {
-    return select(c <= 0.0031308, c * 12.92, 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055);
-}

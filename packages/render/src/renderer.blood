@@ -1,0 +1,378 @@
+namespace render
+
+/// What the last frame drew and left out, and what the renderer holds.
+@derive(Copy, Eq, std.Json)
+pub struct Stats {
+    pub frames: u32 = 0u32
+    pub viewports: u32 = 0u32
+    pub boxes: u32 = 0u32
+    pub meshes: u32 = 0u32
+    /// Draw calls per pane for those meshes. Neighbours with the same mesh and material share one.
+    pub mesh_runs: u32 = 0u32
+    pub lines: u32 = 0u32
+    pub ui_quads: u32 = 0u32
+    /// Off screen, empty, or with a camera that looks nowhere.
+    pub skipped_viewports: u32 = 0u32
+    /// An unknown mesh or material, or joints past the end of the list.
+    pub skipped_meshes: u32 = 0u32
+    /// An unknown texture.
+    pub skipped_ui_quads: u32 = 0u32
+    pub loaded_meshes: u32 = 0u32
+    pub loaded_surfaces: u32 = 0u32
+    pub loaded_materials: u32 = 0u32
+}
+
+/// A buffer refilled every frame, grown as needed.
+@derive(Copy)
+priv struct Stream { buffer: platform.BufferId = platform.BufferId {}, bytes: u32 = 0u32 }
+
+/// Neighbouring draws of one mesh with one material.
+@derive(Copy)
+priv struct Run { mesh: u64 = 0, material: u64 = 0, first: u32 = 0u32, count: u32 = 0u32 }
+
+@derive(Copy)
+priv struct Pane { view: [f32; 4], camera: platform.Words, sun: platform.Words }
+
+pub struct Renderer {
+    device: gpu.Device
+    graph: gpu.Graph
+    pipelines: Pipelines = Pipelines {}
+    nearest: platform.SamplerId = platform.SamplerId {}
+    linear: platform.SamplerId = platform.SamplerId {}
+    compare: platform.SamplerId = platform.SamplerId {}
+    white: platform.TextureId = platform.TextureId {}
+    look: Look = Look {}
+    light: Light = Light {}
+    meshes: Vec<Mesh> = []
+    /// The first is the built-in one.
+    surfaces: Vec<platform.PipelineId> = []
+    materials: Vec<platform.MaterialDesc> = []
+    targets: Vec<platform.TextureId> = []
+    /// Boxes, meshes, joints, lines and quads.
+    streams: [Stream; 5] = [Stream {}; 5]
+    runs: Vec<Run> = []
+    panes: Vec<Pane> = []
+    stats: Stats = Stats {}
+    error: Option<core.Diagnostic> = .None
+}
+
+priv fn open_renderer(look: Look) -> Renderer needs { platform.Gpu } fails { core.Diagnostic } {
+    look.validate()?
+    let r = Renderer { device: gpu.Device.open(), graph: gpu.Graph.new(), look, light: light_of(look) }
+    r.pipelines = build_pipelines(mut r.device)?
+    r.surfaces.push(build_surface(mut r.device, LIT_FRAG)?)
+    r.nearest = r.device.sampler(platform.SamplerDesc {})?
+    r.linear = r.device.sampler(platform.SamplerDesc { linear: 1u32 })?
+    r.compare = r.device.sampler(platform.SamplerDesc { linear: 1u32, compare: 1u32 })?
+    r.white = r.device.texture(platform.TextureDesc { format: .Rgba8Srgb }, [255u8, 255u8, 255u8, 255u8])?
+    r
+}
+
+pub fn Renderer.add_rgba(mut r: Renderer, rgba: [u8], width: u32) -> platform.TextureId needs { platform.Gpu } fails { core.Diagnostic } {
+    let row = width.to_u64() * 4
+    if row == 0 || rgba.is_empty() || rgba.len() % row != 0 {
+        fail core.Diagnostic {
+            code: "texture.bad_size", message: "the pixels are not a whole number of rows", expected: "a multiple of ${row} bytes",
+            actual: "${rgba.len()} bytes", fix: "pass width * height * 4 bytes",
+        }
+    }
+    r.device.texture(platform.TextureDesc { width, height: (rgba.len() / row).to_u32(), format: .Rgba8Srgb }, rgba)?
+}
+
+pub fn Renderer.add_target(mut r: Renderer, width: u32, height: u32) -> platform.TextureId needs { platform.Gpu } fails { core.Diagnostic } {
+    let id = r.device.texture(platform.TextureDesc { width, height, format: .Rgba8Srgb, usage: platform.TEX_TARGET | platform.TEX_SAMPLED }, [])?
+    r.targets.push(id)
+    id
+}
+
+pub fn Renderer.reload_surface(mut r: Renderer, surface: platform.SurfaceId, cooked: [u8]) needs { platform.Gpu } fails { core.Diagnostic } {
+    let i = surface.raw.to_u64()
+    if i == 0 || i >= r.surfaces.len() {
+        fail core.Diagnostic {
+            code: "surface.unknown", message: "there is no such surface to reload", expected: "an id from add_surface",
+            actual: "${surface.raw}", fix: "add the surface first",
+        }
+    }
+    let made = build_surface(mut r.device, cooked)?
+    r.device.release_pipeline(r.surfaces[i])
+    r.surfaces[i] = made
+}
+
+pub fn Renderer.add_material(mut r: Renderer, m: platform.MaterialDesc) -> platform.MaterialId fails { core.Diagnostic } {
+    if m.surface.to_u64() >= r.surfaces.len() {
+        fail core.Diagnostic {
+            code: "material.unknown_surface", field: "surface", message: "no such surface", expected: "0, or an id from add_surface",
+            actual: "${m.surface}", fix: "add the surface first, or use 0 for the built-in one",
+        }
+    }
+    let textures = [m.tex_0, m.tex_1, m.tex_2, m.tex_3]
+    let params = [m.p0, m.p1, m.p2, m.p3]
+    for i in 0..4 {
+        if textures[i] != 0u32 && r.device.texture_desc(platform.TextureId { raw: textures[i] }) is .None {
+            fail core.Diagnostic {
+                code: "material.unknown_texture", field: "tex_${i}", message: "tex_${i} is not a loaded texture", expected: "0, or a texture's id",
+                actual: "${textures[i]}", fix: "load the texture first, or use 0 for plain white",
+            }
+        }
+        if !(params[i] >= -3.0e38f32 && params[i] <= 3.0e38f32) {
+            fail core.Diagnostic { code: "material.out_of_range", field: "p${i}", message: "p${i} is not a finite number", expected: "a number", actual: "${params[i]}", fix: "set p${i} to a number" }
+        }
+        if m.surface == 0u32 && i > 0 && (textures[i] != 0u32 || params[i] != 0.0f32) {
+            let field = if textures[i] != 0u32 { "tex_${i}" } else { "p${i}" }
+            fail core.Diagnostic {
+                code: "material.unused_slot", message: "the built-in surface does not read ${field}", expected: "only tex_0 and p0",
+                actual: "${field} is set", fix: "leave it at its default, or bring a surface that reads it", field,
+            }
+        }
+    }
+    if m.surface == 0u32 && !(m.p0 >= 0.0f32 && m.p0 <= 1.0f32) {
+        fail core.Diagnostic { code: "material.out_of_range", field: "p0", message: "p0 is shine", expected: "0 to 1", actual: "${m.p0}", fix: "set p0 between 0 and 1" }
+    }
+    let known = platform.MAT_NEAREST | platform.MAT_NO_OUTLINE
+    let reserved = platform.MAT_GAME - 1u32
+    if (m.flags & reserved & ~known) != 0u32 || (m.surface == 0u32 && m.flags > known) {
+        fail core.Diagnostic {
+            code: "material.unknown_flag", field: "flags", message: "a flag means nothing here", expected: "MAT_NEAREST and MAT_NO_OUTLINE, and with a surface of the game's own, MAT_GAME and up",
+            actual: "${m.flags}", fix: "clear the other bits",
+        }
+    }
+    r.materials.push(m)
+    platform.MaterialId { raw: r.materials.len().to_u32() }
+}
+
+/// Puts this frame's words into one of the streams.
+pub fn Renderer.fill(mut r: Renderer, stream: u64, usage: u32, from: u64) -> platform.BufferId needs { platform.Gpu } fails { core.Diagnostic } {
+    let words = r.graph.since(from)
+    let need = words.count * 4u32
+    if need > r.streams[stream].bytes {
+        let bytes = std.num.max(need, std.num.max(r.streams[stream].bytes * 2u32, 16384u32))
+        let bigger = r.device.buffer(platform.BufferDesc { bytes, usage }, [])?
+        r.device.release_buffer(r.streams[stream].buffer)
+        r.streams[stream] = Stream { buffer: bigger, bytes }
+    }
+    if need > 0u32 { r.graph.write(r.streams[stream].buffer, words) }
+    r.streams[stream].buffer
+}
+
+/// Keeps the draws that refer to things that exist, and groups neighbours that can share a draw call.
+pub fn Renderer.push_meshes(mut r: Renderer, meshes: [platform.DrawMesh], joint_count: u64) {
+    r.runs.clear()
+    for d in meshes {
+        let mesh = d.mesh.to_u64()
+        let material = d.material.to_u64()
+        if mesh == 0 || mesh > r.meshes.len() || material == 0 || material > r.materials.len()
+            || (r.meshes[mesh - 1].joints > 0u32 && d.first_joint.to_u64() + r.meshes[mesh - 1].joints.to_u64() > joint_count) {
+            r.stats.skipped_meshes += 1u32
+            continue
+        }
+        let last = r.runs.len()
+        if last > 0 && r.runs[last - 1].mesh == mesh - 1 && r.runs[last - 1].material == material - 1 { r.runs[last - 1].count += 1u32 }
+        else { r.runs.push(Run { mesh: mesh - 1, material: material - 1, first: r.stats.meshes, count: 1u32 }) }
+        r.stats.meshes += 1u32
+        r.graph.data.push(d.mesh)
+        r.graph.data.push(d.material)
+        for x in [d.pos_x, d.pos_y, d.pos_z, d.rot_x, d.rot_y, d.rot_z, d.rot_w, d.scale] { r.graph.push(x) }
+        for x in [d.first_joint, d.inst_0, d.inst_1, d.inst_2, d.inst_3] { r.graph.data.push(x) }
+        for x in [d.param_0, d.param_1, d.param_2, d.param_3] { r.graph.push(x) }
+    }
+}
+
+pub fn Renderer.texture_or_white(r: Renderer, raw: u32) -> platform.TextureId { if raw == 0u32 { r.white } else { platform.TextureId { raw } } }
+
+/// Draws every mesh with its surface, or as an outline or shadow of its first `outlined` indices.
+pub fn Renderer.draw_meshes(mut r: Renderer, what: MeshPass, view: platform.Words, shadow: platform.TextureId, skinned: [platform.Words; 2]) {
+    for run in r.runs {
+        let mesh = r.meshes[run.mesh]
+        let m = r.materials[run.material]
+        let smooth = if m.flags & platform.MAT_NEAREST != 0u32 { r.nearest } else { r.linear }
+        let draw = platform.DrawCall {
+            vertices: [mesh.vertices, r.streams[MESHES].buffer], indices: mesh.indices, storage: r.streams[JOINTS].buffer,
+            vertex_data: [view, skinned[if mesh.joints > 0u32 { 1 } else { 0 }]],
+            count: mesh.outlined, instances: run.count, first_instance: run.first,
+        }
+        match what {
+            .Shadow => { draw.pipeline = r.pipelines.mesh_shadow }
+            .Ink => {
+                if m.flags & platform.MAT_NO_OUTLINE != 0u32 { continue }
+                draw.pipeline = r.pipelines.ink
+                draw.first_bind = r.graph.bind([platform.TextureBind { texture: r.texture_or_white(m.tex_0), sampler: smooth }])
+                draw.bind_count = 1u32
+            }
+            .Surface => {
+                let at = r.graph.data.len()
+                for x in [m.p0, m.p1, m.p2, m.p3] { r.graph.push(x) }
+                for x in [m.flags, 0u32, 0u32, 0u32] { r.graph.data.push(x) }
+                draw.pipeline = r.surfaces[m.surface.to_u64()]
+                draw.count = mesh.index_count
+                draw.fragment_data = [view, r.graph.since(at)]
+                draw.first_bind = r.graph.bind([
+                    platform.TextureBind { texture: shadow, sampler: r.compare },
+                    platform.TextureBind { texture: r.texture_or_white(m.tex_0), sampler: smooth },
+                    platform.TextureBind { texture: r.texture_or_white(m.tex_1), sampler: smooth },
+                    platform.TextureBind { texture: r.texture_or_white(m.tex_2), sampler: smooth },
+                    platform.TextureBind { texture: r.texture_or_white(m.tex_3), sampler: smooth },
+                ])
+                draw.bind_count = SURFACE.samplers
+            }
+        }
+        if draw.count > 0u32 { r.graph.draw(draw) }
+    }
+}
+
+@derive(Copy, Eq) priv enum MeshPass { Shadow, Surface, Ink }
+
+priv const BOXES: u64 = 0
+priv const MESHES: u64 = 1
+priv const JOINTS: u64 = 2
+priv const LINES: u64 = 3
+priv const QUADS: u64 = 4
+
+/// One draw per run of quads that share a texture, which keeps their order.
+pub fn Renderer.draw_quads(mut r: Renderer, quads: [platform.UiQuad], pipeline: platform.PipelineId, screen: platform.Words) {
+    let start = 0
+    while start < quads.len() {
+        let tex = r.texture_or_white(quads[start].tex)
+        let end = start + 1
+        while end < quads.len() && quads[end].tex == quads[start].tex { end += 1 }
+        let count = (end - start).to_u32()
+        if r.device.texture_desc(tex) is .Some(desc) {
+            let at = r.graph.data.len()
+            for x in [if desc.format == .Rgba8Srgb { 1u32 } else { 0u32 }, 0u32, 0u32, 0u32] { r.graph.data.push(x) }
+            r.graph.draw(platform.DrawCall {
+                pipeline, vertices: [r.streams[QUADS].buffer, platform.BufferId {}], vertex_data: [screen, platform.Words {}],
+                fragment_data: [r.graph.since(at), platform.Words {}],
+                first_bind: r.graph.bind([platform.TextureBind { texture: tex, sampler: r.linear }]), bind_count: 1u32,
+                count: 6u32, instances: count, first_instance: start.to_u32(),
+            })
+            r.stats.ui_quads += count
+        } else { r.stats.skipped_ui_quads += count }
+        start = end
+    }
+}
+
+/// `target` is the screen or one of `targets`.
+pub fn Renderer.render(
+    mut r: Renderer,
+    target: platform.TextureId,
+    viewports: [platform.Viewport],
+    boxes: [platform.DrawBox],
+    meshes: [platform.DrawMesh],
+    joints: [platform.JointMatrix],
+    lines: [platform.DebugLine],
+    quads: [platform.UiQuad],
+) needs { platform.Gpu } fails { core.Diagnostic } {
+    let on_screen = target == platform.SCREEN
+    let width = 0u32
+    let height = 0u32
+    if on_screen {
+        let size = platform.Gpu.begin_screen()
+        if size.ready == 0u32 { return } // minimised: nothing to draw into, not an error
+        width = size.width
+        height = size.height
+    } else {
+        let known = false
+        for t in r.targets { if t == target { known = true } }
+        if !known {
+            fail core.Diagnostic { code: "render.unknown_target", message: "that is not a target", expected: "an id from add_target", actual: "${target.raw}", fix: "add the target first" }
+        }
+        if r.device.texture_desc(target) is .Some(d) {
+            width = d.width
+            height = d.height
+        }
+    }
+    r.stats = Stats { frames: r.stats.frames + 1u32, boxes: boxes.len().to_u32(), lines: lines.len().to_u32() }
+    r.graph.begin()
+
+    let at = r.graph.data.len()
+    for b in boxes { for x in [b.pos_x, b.pos_y, b.pos_z, b.rot_x, b.rot_y, b.rot_z, b.rot_w, b.hx, b.hy, b.hz, b.r, b.g, b.b, b.a] { r.graph.push(x) } }
+    let _ = r.fill(BOXES, platform.BUF_VERTEX, at)?
+    at = r.graph.data.len()
+    r.push_meshes(meshes, joints.len())
+    let _ = r.fill(MESHES, platform.BUF_VERTEX, at)?
+    at = r.graph.data.len()
+    for j in joints { for x in [j.xx, j.xy, j.xz, j.xo, j.yx, j.yy, j.yz, j.yo, j.zx, j.zy, j.zz, j.zo] { r.graph.push(x) } }
+    // The mesh shaders always bind the joints, so the buffer has to exist even when nothing is skinned.
+    if joints.is_empty() { r.graph.push(0.0f32) }
+    let _ = r.fill(JOINTS, platform.BUF_STORAGE, at)?
+    at = r.graph.data.len()
+    for l in lines { for x in [l.ax, l.ay, l.az, l.bx, l.by, l.bz, l.r, l.g, l.b, l.a] { r.graph.push(x) } }
+    let _ = r.fill(LINES, platform.BUF_VERTEX, at)?
+    at = r.graph.data.len()
+    for q in quads {
+        for x in [q.x, q.y, q.w, q.h, q.r, q.g, q.b, q.a, q.br, q.bg, q.bb, q.ba, q.border_px, q.radius] { r.graph.push(x) }
+        r.graph.data.push(q.tex)
+    }
+    let _ = r.fill(QUADS, platform.BUF_VERTEX, at)?
+    at = r.graph.data.len()
+    for x in [0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32] { r.graph.data.push(x) }
+    let skinned = [platform.Words { at: at.to_u32(), count: 4u32 }, platform.Words { at: at.to_u32() + 4u32, count: 4u32 }]
+
+    r.panes.clear()
+    for v in viewports {
+        if !usable(v, width, height) {
+            r.stats.skipped_viewports += 1u32
+            continue
+        }
+        let (camera, sun) = push_view(mut r.graph, v, r.light)
+        r.panes.push(Pane { view: [v.rect.x, v.rect.y, v.rect.w, v.rect.h], camera, sun })
+    }
+    r.stats.viewports = r.panes.len().to_u32()
+    r.stats.mesh_runs = r.runs.len().to_u32()
+
+    let samples = r.device.caps.samples
+    let hdr = platform.TextureId {}
+    if !r.panes.is_empty() {
+        let shadow = r.graph.transient(platform.TextureDesc { width: SHADOW_SIZE, height: SHADOW_SIZE, format: DEPTH })
+        let depth = r.graph.transient(platform.TextureDesc { width, height, format: DEPTH, samples })
+        hdr = r.graph.transient(platform.TextureDesc { width, height, format: HDR })
+        // Panes share one target: the first pass clears it, the last resolves it.
+        let color = if samples > 1u32 { r.graph.transient(platform.TextureDesc { width, height, format: HDR, samples }) } else { hdr }
+        for i in 0..r.panes.len() {
+            let pane = r.panes[i]
+            let cubes = platform.DrawCall { vertices: [r.streams[BOXES].buffer, platform.BufferId {}], count: 36u32, instances: r.stats.boxes }
+            r.graph.pass(gpu.Pass { name: "shadow", depth: shadow })
+            if r.stats.boxes > 0u32 { r.graph.draw(platform.DrawCall { pipeline: r.pipelines.box_shadow, vertex_data: [pane.sun, platform.Words {}], ..cubes }) }
+            r.draw_meshes(.Shadow, pane.sun, shadow, skinned)
+
+            r.graph.pass(gpu.Pass {
+                name: "scene", color, depth, view: pane.view, color_load: if i == 0 { .Clear } else { .Load },
+                resolve: if samples > 1u32 && i + 1 == r.panes.len() { hdr } else { platform.TextureId {} },
+            })
+            r.graph.draw(platform.DrawCall { pipeline: r.pipelines.sky, fragment_data: [pane.camera, platform.Words {}], count: 3u32 })
+            if r.stats.boxes > 0u32 {
+                r.graph.draw(platform.DrawCall {
+                    pipeline: r.pipelines.box, vertex_data: [pane.camera, platform.Words {}], fragment_data: [pane.camera, platform.Words {}],
+                    first_bind: r.graph.bind([platform.TextureBind { texture: shadow, sampler: r.compare }]), bind_count: 1u32, ..cubes
+                })
+            }
+            r.draw_meshes(.Surface, pane.camera, shadow, skinned)
+            r.draw_meshes(.Ink, pane.camera, shadow, skinned)
+            if r.stats.lines > 0u32 {
+                r.graph.draw(platform.DrawCall {
+                    pipeline: r.pipelines.line, vertices: [r.streams[LINES].buffer, platform.BufferId {}], vertex_data: [pane.camera, platform.Words {}],
+                    count: 2u32, instances: r.stats.lines,
+                })
+            }
+        }
+    }
+
+    // A target gets its image in one last copy, so that its own old image can be shown inside it.
+    let image = if on_screen { target } else { r.graph.transient(platform.TextureDesc { width, height, format: .Rgba8 }) }
+    let kind = if on_screen { 0 } else { 1 }
+    r.graph.pass(gpu.Pass { name: "output", color: image })
+    if hdr.valid() {
+        r.graph.draw(platform.DrawCall {
+            pipeline: r.pipelines.present[kind], first_bind: r.graph.bind([platform.TextureBind { texture: hdr, sampler: r.nearest }]), bind_count: 1u32, count: 3u32,
+        })
+    }
+    at = r.graph.data.len()
+    for x in [width.to_f32(), height.to_f32(), 0.0f32, 0.0f32] { r.graph.push(x) }
+    r.draw_quads(quads, r.pipelines.ui[kind], r.graph.since(at))
+    if !on_screen {
+        r.graph.pass(gpu.Pass { name: "copy", color: target })
+        r.graph.draw(platform.DrawCall {
+            pipeline: r.pipelines.copy, first_bind: r.graph.bind([platform.TextureBind { texture: image, sampler: r.nearest }]), bind_count: 1u32, count: 3u32,
+        })
+    }
+    r.graph.submit(mut r.device)?
+}

@@ -1,0 +1,193 @@
+namespace gpu
+
+/// "SGS1", then the stage (0 vertex, 1 fragment), the three counts of `platform.ShaderDesc`, and SPIR-V.
+/// `tools/build_shaders.py` writes these.
+pub const SHADER_MAGIC: u32 = 0x3153_4753u32
+priv const SHADER_HEADER: u64 = 20
+
+/// Reads the header of a cooked shader. The code is everything from byte 20 on.
+pub fn shader_desc(cooked: [u8]) -> platform.ShaderDesc fails { core.Diagnostic } {
+    if cooked.len() < SHADER_HEADER || std.bytes.load_u32_le(cooked, 0) != SHADER_MAGIC || std.bytes.load_u32_le(cooked, 4) > 1u32 {
+        fail core.Diagnostic {
+            code: "shader.bad_format", message: "not a cooked shader", expected: "a file from tools/build_shaders.py",
+            actual: "${cooked.len()} other bytes", fix: "cook the HLSL again with tools/build_shaders.py --cook",
+        }
+    }
+    platform.ShaderDesc {
+        stage: if std.bytes.load_u32_le(cooked, 4) == 0u32 { .Vertex } else { .Fragment },
+        samplers: std.bytes.load_u32_le(cooked, 8),
+        storage_buffers: std.bytes.load_u32_le(cooked, 12),
+        uniform_buffers: std.bytes.load_u32_le(cooked, 16),
+    }
+}
+
+/// Why the last `platform.Gpu` call failed.
+pub fn failure() -> core.Diagnostic needs { platform.Gpu } {
+    let buf = [0u8; 512]
+    let n = platform.Gpu.failure(mut buf)
+    if n == 0 { return core.Diagnostic { code: "gpu.failed", message: "the GPU gave no reason" } }
+    let text = std.text.from_utf8_lossy(buf[0..n])
+    let at = std.text.find_sub_in(text, 0, text.len(), "\n") ?? 0
+    let code = text[0..at].clone()
+    let fix = match code {
+        "gpu.no_capture" => "read an Rgba8 texture, or open the session headless to read the screen",
+        "gpu.out_of_memory" => "release what is no longer used, or make it smaller",
+        "texture.bad_png" => "export the image again as PNG",
+        "texture.bad_size" => "pass width * height * 4 bytes, and at most 16384 pixels each way",
+        "shader.bad_code" => "cook the shader again",
+        _ => "",
+    }
+    core.Diagnostic { code, message: text[at + 1..text.len()].clone(), fix }
+}
+
+priv struct Pipeline { raw: u32 = 0u32, desc: platform.PipelineDesc = platform.PipelineDesc {}, vertex: platform.ShaderDesc = platform.ShaderDesc {}, fragment: platform.ShaderDesc = platform.ShaderDesc {} }
+
+/// Makes resources, and remembers enough about them for `Graph` to check a frame in terms its author knows.
+pub struct Device {
+    pub caps: platform.GpuCaps = platform.GpuCaps {}
+    priv buffers: Vec<u32> = []
+    priv samplers: Vec<u32> = []
+    priv textures: Vec<(u32, platform.TextureDesc)> = []
+    priv shaders: Vec<(u32, platform.ShaderDesc)> = []
+    priv pipelines: Vec<Pipeline> = []
+}
+
+pub fn Device.open() -> Device needs { platform.Gpu } { Device { caps: platform.Gpu.caps() } }
+
+priv fn slot(raw: u32) -> u64 { (raw & 0xffffu32).to_u64() }
+
+/// Notes a live id in the slot its index names.
+priv fn note(mut table: Vec<u32>, raw: u32) {
+    while table.len() <= slot(raw) { table.push(0u32) }
+    table[slot(raw)] = raw
+}
+
+priv fn forget(mut table: Vec<u32>, raw: u32) -> bool {
+    if raw == 0u32 || slot(raw) >= table.len() || table[slot(raw)] != raw { return false }
+    table[slot(raw)] = 0u32
+    true
+}
+
+pub fn Device.buffer(mut d: Device, desc: platform.BufferDesc, data: [u8]) -> platform.BufferId needs { platform.Gpu } fails { core.Diagnostic } {
+    let id = platform.Gpu.create_buffer(desc, data)
+    if !id.valid() { fail failure() }
+    note(mut d.buffers, id.raw)
+    id
+}
+
+pub fn Device.sampler(mut d: Device, desc: platform.SamplerDesc) -> platform.SamplerId needs { platform.Gpu } fails { core.Diagnostic } {
+    let id = platform.Gpu.create_sampler(desc)
+    if !id.valid() { fail failure() }
+    note(mut d.samplers, id.raw)
+    id
+}
+
+priv fn Device.remember(mut d: Device, id: platform.TextureId, desc: platform.TextureDesc) {
+    while d.textures.len() <= slot(id.raw) { d.textures.push((0u32, platform.TextureDesc {})) }
+    d.textures[slot(id.raw)] = (id.raw, desc)
+}
+
+pub fn Device.texture(mut d: Device, desc: platform.TextureDesc, data: [u8]) -> platform.TextureId needs { platform.Gpu } fails { core.Diagnostic } {
+    let id = platform.Gpu.create_texture(desc, data)
+    if !id.valid() { fail failure() }
+    d.remember(id, desc)
+    id
+}
+
+priv fn u32_be(b: [u8], i: u64) -> u32 { (b[i].to_u32() << 24u32) | (b[i + 1].to_u32() << 16u32) | (b[i + 2].to_u32() << 8u32) | b[i + 3].to_u32() }
+
+pub fn Device.texture_from_png(mut d: Device, png: [u8], srgb: bool, mipmaps: bool) -> platform.TextureId needs { platform.Gpu } fails { core.Diagnostic } {
+    let id = platform.Gpu.create_texture_from_png(png, srgb, mipmaps)
+    if !id.valid() { fail failure() }
+    // The PNG header has the size at a fixed place, and it decoded.
+    let sized = png.len() >= 24
+    d.remember(id, platform.TextureDesc {
+        width: if sized { u32_be(png, 16) } else { 0u32 }, height: if sized { u32_be(png, 20) } else { 0u32 },
+        format: if srgb { .Rgba8Srgb } else { .Rgba8 }, mipmaps: if mipmaps { 1u32 } else { 0u32 },
+    })
+    id
+}
+
+/// What a live texture was made as. The screen has no description.
+pub fn Device.texture_desc(d: Device, id: platform.TextureId) -> Option<platform.TextureDesc> {
+    let i = slot(id.raw)
+    if i >= d.textures.len() || !id.valid() { return .None }
+    let (raw, desc) = d.textures[i]
+    if raw == id.raw { .Some(desc) } else { .None }
+}
+
+pub fn Device.shader(mut d: Device, cooked: [u8]) -> platform.ShaderId needs { platform.Gpu } fails { core.Diagnostic } {
+    d.shader_as(shader_desc(cooked)?, cooked)?
+}
+
+/// The same with other counts, for a shader that uses only part of a fixed interface. They may only be larger.
+pub fn Device.shader_as(mut d: Device, desc: platform.ShaderDesc, cooked: [u8]) -> platform.ShaderId needs { platform.Gpu } fails { core.Diagnostic } {
+    let own = shader_desc(cooked)?
+    if own.stage != desc.stage || own.samplers > desc.samplers || own.storage_buffers > desc.storage_buffers || own.uniform_buffers > desc.uniform_buffers {
+        fail core.Diagnostic {
+            code: "shader.interface", message: "the shader uses more than its place offers",
+            expected: "at most ${std.json.encode(desc)}", actual: std.json.encode(own), fix: "drop the extra textures or buffers from the shader",
+        }
+    }
+    let id = platform.Gpu.create_shader(desc, cooked[SHADER_HEADER..cooked.len()])
+    if !id.valid() { fail failure() }
+    while d.shaders.len() <= slot(id.raw) { d.shaders.push((0u32, platform.ShaderDesc {})) }
+    d.shaders[slot(id.raw)] = (id.raw, desc)
+    id
+}
+
+/// The shaders can be released once it exists.
+pub fn Device.pipeline(mut d: Device, desc: platform.PipelineDesc, attrs: [platform.VertexAttr]) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
+    let id = platform.Gpu.create_pipeline(desc, attrs)
+    if !id.valid() { fail failure() }
+    // The backend took them, so both are live and noted.
+    let (_, vertex) = d.shaders[slot(desc.vertex.raw)]
+    let (_, fragment) = d.shaders[slot(desc.fragment.raw)]
+    while d.pipelines.len() <= slot(id.raw) { d.pipelines.push(Pipeline {}) }
+    d.pipelines[slot(id.raw)] = Pipeline { raw: id.raw, desc, vertex, fragment }
+    id
+}
+
+/// Releasing something twice, or something this device did not make, does nothing.
+pub fn Device.release_buffer(mut d: Device, id: platform.BufferId) needs { platform.Gpu } {
+    if forget(mut d.buffers, id.raw) { platform.Gpu.release(.Buffer, id.raw) }
+}
+
+pub fn Device.release_sampler(mut d: Device, id: platform.SamplerId) needs { platform.Gpu } {
+    if forget(mut d.samplers, id.raw) { platform.Gpu.release(.Sampler, id.raw) }
+}
+
+pub fn Device.release_texture(mut d: Device, id: platform.TextureId) needs { platform.Gpu } {
+    if d.texture_desc(id) is .None { return }
+    platform.Gpu.release(.Texture, id.raw)
+    d.textures[slot(id.raw)] = (0u32, platform.TextureDesc {})
+}
+
+pub fn Device.release_shader(mut d: Device, id: platform.ShaderId) needs { platform.Gpu } {
+    if !id.valid() || slot(id.raw) >= d.shaders.len() { return }
+    let (raw, _) = d.shaders[slot(id.raw)]
+    if raw != id.raw { return }
+    platform.Gpu.release(.Shader, id.raw)
+    d.shaders[slot(id.raw)] = (0u32, platform.ShaderDesc {})
+}
+
+pub fn Device.release_pipeline(mut d: Device, id: platform.PipelineId) needs { platform.Gpu } {
+    if !id.valid() || slot(id.raw) >= d.pipelines.len() || d.pipelines[slot(id.raw)].raw != id.raw { return }
+    platform.Gpu.release(.Pipeline, id.raw)
+    d.pipelines[slot(id.raw)] = Pipeline {}
+}
+
+/// Releases everything it made.
+pub fn Device.close(mut d: Device) needs { platform.Gpu } {
+    for i in 0..d.pipelines.len() { d.release_pipeline(platform.PipelineId { raw: d.pipelines[i].raw }) }
+    for i in 0..d.shaders.len() {
+        let (raw, _) = d.shaders[i]
+        d.release_shader(platform.ShaderId { raw })
+    }
+    for i in 0..d.samplers.len() { d.release_sampler(platform.SamplerId { raw: d.samplers[i] }) }
+    for i in 0..d.textures.len() {
+        let (raw, _) = d.textures[i]
+        d.release_texture(platform.TextureId { raw })
+    }
+    for i in 0..d.buffers.len() { d.release_buffer(platform.BufferId { raw: d.buffers[i] }) }
+}

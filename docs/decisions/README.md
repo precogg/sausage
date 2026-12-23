@@ -8,3 +8,4 @@
 | [0004](0004-consumer-dependencies-and-sync.md) | Consumer Dependencies, Static Linking & `sausage sync` *(transitional for Blood sources)* | Accepted |
 | [0005](0005-hot-reload-seam-as-built.md) | The Hot-Reload Seam as Built (`core.HotState` + `packages/host`) | Accepted |
 | [0006](0006-native-backends-as-built.md) | The Native Backends as Built (`jolt`, `sdl3`, `net`) | Accepted |
+| [0007](0007-gpu-and-render-as-built.md) | `gpu` and `render` as Built, and the Shader Contract | Accepted |

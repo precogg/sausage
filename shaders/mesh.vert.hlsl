@@ -1,18 +1,20 @@
 #include "mesh.hlsli"
+#include "mesh_io.hlsli"
 
 struct F {
-    float3 world : TEXCOORD0;
-    float3 normal : TEXCOORD1;
-    float2 uv : TEXCOORD2;
+    Surface s;
     float4 clip : SV_Position;
 };
 
-F main(Vertex v) {
+F main(Vertex v, Instance i) {
     F o;
-    skin(v);
-    o.world = mul(model, float4(v.pos, 1)).xyz;
-    o.normal = mul((float3x3)model, v.normal);
-    o.uv = v.uv;
-    o.clip = mul(view_proj, float4(o.world, 1));
+    skin(v, i);
+    o.s.world = place(i, v.pos);
+    o.s.normal = rotate(i.rot, v.normal);
+    o.s.uv = v.uv;
+    o.s.uv2 = v.uv2;
+    o.s.inst = i.inst;
+    o.s.param = i.param;
+    o.clip = mul(view_proj, float4(o.s.world, 1));
     return o;
 }

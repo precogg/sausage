@@ -103,8 +103,8 @@ sausage/
 │   ├── core/                     # Ring 0: V3, Quat, Transform, Color, Rect, FixedStep, Diagnostics
 │   ├── world/                    # Ring 0: Standardized Handle<T>, Pool<T> (SlotMap), SparseMap<K, V>, TransformGraph
 │   ├── scene/                    # Ring 1: Typed Blueprints (.bp.toml + Blood DSL), variant patching, Scenes (.scene.toml)
-│   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Physics, Input, Audio, Net, Clock, Tape)
-│   ├── gpu/                      # Ring 1/2: Low-level Render-Graph API over SDL_GPU + SDL_shadercross metadata
+│   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Render, Physics, Input, Audio, Net, Clock, Tape)
+│   ├── gpu/                      # Ring 1: Low-level Render-Graph API over `platform.Gpu` + cooked shaders
 │   ├── render/                   # Ring 1: Opinionated stylized Forward+ renderer built ON TOP of `gpu` + debug overlay
 │   ├── jolt/                     # Ring 2: JoltPhysics C++17 static lib + batched rigid/articulated C ABI shim
 │   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend + multi-device input + windowing
@@ -125,6 +125,7 @@ sausage/
 ├── vendor/                       # Pinned native sources/build scripts (SDL3, SDL_shadercross, JoltPhysics, ENet)
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
+    ├── render_proof/             # The renderer with a game's own surface shader and an offscreen target
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
     ├── sandbox_ui_seats/         # 4-seat split-screen + focus + MSDF UI lab
@@ -241,6 +242,8 @@ A clean, explicit, game-agnostic GPU abstraction over `SDL_GPU`:
 - **Shaders & Reflection**: HLSL compiled via `SDL_shadercross` during `sausage cook` into SPIR-V (Vulkan), plus DXIL (Windows) and MSL (macOS) when targeting those platforms. Binding counts and uniform layouts come from shader reflection—never hand-duplicated in C structs.
 - **Render Graph**: A frame is built as a small list of declarative passes (`PassDesc` declaring color/depth attachments, sampled textures, clear/load/store ops, viewport/scissor rects, and draw/compute commands). `sausage_gpu` validates pass edges, manages transitions, executes passes onto `SDL_GPU`, and supports **offscreen texture readback** (for PNG screenshots, contact sheets, and portrait baking).
 
+What exists so far, and the limits, are in [ADR 0007](decisions/0007-gpu-and-render-as-built.md). Compute passes, DXIL and MSL are still to come.
+
 #### Tier 2: `sausage_render` (Opinionated Default Pipeline on Top of `sausage_gpu`)
 Ships with the engine and drives the driver game (keeping that game simple while proving `sausage_gpu` in production):
 - **Standard Frame Graph**:
@@ -255,7 +258,7 @@ Ships with the engine and drives the driver game (keeping that game simple while
   4. **2D UI Pass** (quads, rounded rects, textured sprites/icons/portraits, MSDF text, scissor clipping)
   5. **Optional Debug / Agent Overlay Pass** (3D wireframe colliders, joints, contact normals, vectors, meter grid; 2D UI bounding boxes, node IDs, seat focus indicators)
 - **Multi-Viewport Native**: A frame accepts `1..N` `Viewport` specs (e.g., 1–4 split-screen couch panes, each with its own camera, rect, and UI tree, plus offscreen render targets for player portraits or replay thumbnails).
-- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (fixed-size byte/float/uint slots bound to shader storage buffers). The driver game defines its own `PlayerMaterial` / `JerseyInstanceData` in `game/` and plugs in its HLSL shaders.
+- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures, four floats and flags per material; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its HLSL surface shaders.
 
 ### 6.2 Batched Articulated Physics: `sausage_jolt`
 
@@ -459,6 +462,6 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 ## 8. Open Decisions to Settle Next (First ADRs in `precogg/sausage`)
 
 1. ~~**Consumer Dependency Mechanics in Blood**~~ — **Settled in [ADR 0004](decisions/0004-consumer-dependencies-and-sync.md)**: 100% static linking for ship/console builds + incremental `sausage sync` into gitignored `.sausage/` (explicitly transitional for Blood sources as Blood's package manager matures; permanent cache for per-target static native archives).
-2. **Shader Authoring & Binding Convention**: Finalize the exact HLSL + reflection contract between `sausage_cook`, `sausage_gpu`, and `sausage_render` so custom game shaders (like the driver game's palette/ink/jersey shader) require zero C code changes.
+2. ~~**Shader Authoring & Binding Convention**~~ — **Settled in [ADR 0007](decisions/0007-gpu-and-render-as-built.md)**: a game's shader is a surface that includes `shaders/surface.hlsli`, and needs no C changes.
 3. **Physics Determinism & Precision Envelope**: Define the exact Jolt solver settings, fixed-step policy, and cross-machine tolerance contract for golden physics oracles (especially matching the driver game's 15-bone active-ragdoll baseline).
 4. **Game Tape Schema**: Choose the compact binary + NDJSON envelope for `sausage_tape` so engine channels (physics, UI, audio, net) and arbitrary game-specific event payloads compose cleanly without tight coupling.

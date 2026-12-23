@@ -15,17 +15,20 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/decisions/](docs/deci
 packages/
   core/       Ring 0: Math (V2, V3, Quat, Transform, Color, Rect, Insets), FixedStep, Postel Diagnostics
   world/      Ring 0: Standardized Handle<T>, Pool<T> (SlotMap), SparseMap<K, V>, TransformGraph
-  platform/   Ring 1: Football-free algebraic service contracts (Physics, Gpu, Input, Audio, Net, Tape)
+  platform/   Ring 1: Football-free algebraic service contracts (Physics, Gpu, Render, Input, Audio, Net, Tape)
+  gpu/        Ring 1: Checked resources, cooked shaders and render graphs over `platform.Gpu`
+  render/     Ring 1: The stylised renderer behind `platform.Render`; games add their own surface shaders
   ui/         Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, JSON tree dump
   anim/       Ring 1: Skeletons, packed clips, CPU pose blending
   observe/    Ring 1: Game Tape, tape diffing, visual contact sheets / filmstrips, pixel diff heatmaps, oracles
   jolt/       Ring 2: JoltPhysics behind `platform.Physics`
-  sdl3/       Ring 2: SDL3 window, input and SDL_GPU renderer behind `platform.Input` and `platform.Gpu`
+  sdl3/       Ring 2: SDL3 window, input and SDL_GPU behind `platform.Input` and `platform.Gpu`
   net/        Ring 2: ENet UDP behind `platform.Net`
   host/       Ring 2, dev only: loads, swaps and rolls back game libraries (hot-reload)
   cli/        Ring 1: `sausage` front-door CLI (doctor, check, test, new, guide, --json)
-shaders/      Built-in HLSL, compiled into packages/sdl3/csrc/shaders_gen.h
-examples/     hot_reload (live code swap), native_backends (physics, network and GPU in one binary)
+shaders/      Built-in HLSL, compiled into packages/render/src/shaders_gen.blood; surface.hlsli is for games
+examples/     hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
+              render_proof (a game's own shader, a rendered texture in the UI)
 docs/         Architecture specification and ADRs
 tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, SDL_shadercross)
 ```
@@ -36,10 +39,11 @@ tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics
 # Once: build SDL3, JoltPhysics and ENet into vendor/ (needs cmake, ninja, gcc)
 python3 tools/build_deps.py
 
-# Check & run all engine tests. The sdl3 ones render headless and need a Vulkan driver; Mesa's software one will do.
+# Check & run all engine tests. Those of sdl3 and render_proof render headless and need a Vulkan driver; Mesa's software one will do.
 blood check
 blood test
 blood run examples/native_backends
+blood run examples/render_proof
 
 # Build and run the `sausage` front-door CLI
 blood run packages/cli -- doctor --json
@@ -47,4 +51,4 @@ blood run packages/cli -- guide
 blood run packages/cli -- test --json
 ```
 
-After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_deps.py --shadercross` once, then `tools/build_shaders.py`.
+After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_deps.py --shadercross` once, then `tools/build_shaders.py`. The same script cooks a game's shader: `tools/build_shaders.py --cook glow.frag.hlsl glow.shader`.
