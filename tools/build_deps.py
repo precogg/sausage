@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fetch and build the pinned static C/C++ dependencies, then stage them where the Ring 2 packages link them.
 
-    tools/build_deps.py                 SDL3, JoltPhysics, ENet and the Jolt shim
+    tools/build_deps.py                 SDL3, JoltPhysics, ENet, stb_vorbis and the Jolt shim
     tools/build_deps.py --shim-only     only the Jolt shim, after editing packages/jolt/csrc
     tools/build_deps.py --shadercross   the shader compiler, needed only to edit shaders/
 
@@ -27,6 +27,7 @@ PINS = {
     "SDL": ("https://github.com/libsdl-org/SDL.git", "4efb4a0d95e8187a77f2574d197e6843e483c5bf"),  # release-3.4.22
     "JoltPhysics": ("https://github.com/jrouwe/JoltPhysics.git", "cf16769bb0ede9c45d57d06068ff0689e9702f5c"),  # v5.7.0
     "enet": ("https://github.com/lsalzman/enet.git", "dc48f76192d0bf144f507c26625d2c6f4a106108"),  # v1.3.9
+    "stb": ("https://github.com/nothings/stb.git", "21866938dc8288aec83f31bb02e655a0d3847cd7"),  # stb_vorbis 1.25, public domain or MIT
     # HLSL -> SPIR-V/DXIL/MSL. No tagged releases yet.
     "SDL_shadercross": ("https://github.com/libsdl-org/SDL_shadercross.git", "45ffcfb83004651755c816c196666d0d7456ee63"),
 }
@@ -150,6 +151,15 @@ def build_enet() -> None:
     step.done()
 
 
+def fetch_stb() -> None:
+    """One file, which packages/audio compiles."""
+    step = Step("stb", INSTALL / "include" / "stb_vorbis.c", [])
+    if step.fresh():
+        return
+    shutil.copy2(fetch("stb") / "stb_vorbis.c", step.output)
+    step.done()
+
+
 def build_shadercross() -> None:
     """Opt-in: this compiles DXC, a fork of clang."""
     flags = CMAKE_COMMON + SHADERCROSS_FLAGS
@@ -206,6 +216,11 @@ def stage_jolt() -> None:
     stage("jolt", libs)
 
 
+def stage_audio() -> None:
+    stage("audio", [INSTALL / "lib" / "libSDL3.a"], headers="SDL3")
+    shutil.copy2(INSTALL / "include" / "stb_vorbis.c", PACKAGES / "audio" / "vendor" / "include" / "stb_vorbis.c")
+
+
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     only = args.add_mutually_exclusive_group()
@@ -222,10 +237,12 @@ def main() -> None:
         build_shadercross()
         return
     build_enet()
+    fetch_stb()
     build_with_cmake("JoltPhysics", "libJolt.a", JOLT_FLAGS, subdir="Build")
     build_jolt_shim()
     stage("net", [INSTALL / "lib" / "libenet.a"], headers="enet")
     stage("sdl3", [INSTALL / "lib" / "libSDL3.a"], headers="SDL3")
+    stage_audio()
     stage_jolt()
     print("\nNative dependencies are built and staged.")
 
