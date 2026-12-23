@@ -456,7 +456,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 
 ## 8. Open Decisions to Settle Next (First ADRs in `precogg/sausage`)
 
-1. **Consumer Dependency Mechanics in Blood**: Blood currently restricts local path workspace members to paths inside the workspace (`bloodot` copied runtime packages into `.bloodot/` to avoid requiring `allow_ffi` on Git deps). Verify the cleanest dependency mechanism in current Blood (`path` dep vs. Git dep vs. `sausage sync` vendoring) before initializing `precogg/sausage`.
+1. ~~**Consumer Dependency Mechanics in Blood**~~ — **Settled in [ADR 0004](decisions/0004-consumer-dependencies-and-sync.md)**: 100% static linking for ship/console builds + incremental `sausage sync` into gitignored `.sausage/` (explicitly transitional for Blood sources as Blood's package manager matures; permanent cache for per-target static native archives).
 2. **Shader Authoring & Binding Convention**: Finalize the exact HLSL + reflection contract between `sausage_cook`, `sausage_gpu`, and `sausage_render` so custom game shaders (like the driver game's palette/ink/jersey shader) require zero C code changes.
 3. **Physics Determinism & Precision Envelope**: Define the exact Jolt solver settings, fixed-step policy, and cross-machine tolerance contract for golden physics oracles (especially matching the driver game's 15-bone active-ragdoll baseline).
 4. **Game Tape Schema**: Choose the compact binary + NDJSON envelope for `sausage_tape` so engine channels (physics, UI, audio, net) and arbitrary game-specific event payloads compose cleanly without tight coupling.

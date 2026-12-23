@@ -5,3 +5,4 @@
 | [0001](0001-three-ring-workspace-and-dependencies.md) | Three-Ring Capability Isolation & Standardized `sausage_world` | Accepted |
 | [0002](0002-hot-state-and-checkpoint-spine.md) | Steady-Host 4-Tier Hot-Reload & Unifying Checkpoint Spine | Accepted |
 | [0003](0003-two-tier-gpu-and-renderer.md) | Two-Tier Rendering (`sausage_gpu` + `sausage_render`) & Zero Game-Specific Fields | Accepted |
+| [0004](0004-consumer-dependencies-and-sync.md) | Consumer Dependencies, Static Linking & `sausage sync` *(transitional for Blood sources)* | Accepted |
