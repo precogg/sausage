@@ -62,6 +62,7 @@ A 4-minute stereo track takes 46 MB of memory. Loading it takes 0.16-0.19 s from
 Set `SDL_AUDIO_DRIVER=dummy` for tests. Without it, the test that needs a device's thread does nothing.
 
 ## Limits
+- **A sound file is checked twice:** its frame in `packages/cook`, which may not use C, and the rest by the mixer when it loads.
 - **Nobody has listened to it yet.** All checks are by number, with SDL's dummy device. The delay of a real one was not measured; SDL usually asks for 21 ms at a time.
 - **WAV and OGG Vorbis only.** An MP3 is refused, with the command that converts it.
 - **Sounds are held whole in memory** until the mixer closes. Music is not streamed, and its first load stops the game for a moment.

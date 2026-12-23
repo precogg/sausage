@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make hero.png and hero.mesh of the scaffolded game, in packages/cli/templates/game/assets/.
+"""Make hero.png, hero.mesh, jump.wav and land.wav of the scaffolded game, in packages/cli/templates/game/assets/.
 
 The mesh is a cube of one meter with rounded edges that stands on its origin. Its front, toward +z, shows the right half
 of the picture and the other sides the left half. The format is described in packages/render/src/mesh.blood.
@@ -69,7 +69,22 @@ def mesh() -> bytes:
     return struct.pack("<4sIIII", b"GSM2", len(vertices) // 52, len(indices), len(indices), 0) + vertices + struct.pack(f"<{len(indices)}I", *indices)
 
 
+def tone(first: float, last: float, seconds: float) -> bytes:
+    """A tone that slides from one pitch to another, in Hz, and dies away. 16 bits, mono."""
+    rate = 24000
+    n = int(seconds * rate)
+    turns, data = 0.0, bytearray()
+    for i in range(n):
+        t = i / n
+        turns += (first + (last - first) * t) / rate
+        data += struct.pack("<h", round(math.sin(turns * math.tau) * (1 - t) * 0.4 * 32767))
+    head = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(data), b"WAVE", b"fmt ", 16, 1, 1, rate, rate * 2, 2, 16, b"data", len(data))
+    return head + data
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "hero.png").write_bytes(png(SIZE * 2, SIZE, picture()))
     (OUT / "hero.mesh").write_bytes(mesh())
+    (OUT / "jump.wav").write_bytes(tone(280, 700, 0.18))
+    (OUT / "land.wav").write_bytes(tone(170, 60, 0.12))

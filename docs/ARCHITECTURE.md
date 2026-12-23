@@ -340,7 +340,7 @@ Different genres require different netcode models (host-authoritative + snapshot
 
 ### 6.8 Incremental Asset Cooker: `sausage_cook`
 
-*Built so far: PNG textures, cooked meshes and surface shaders, and where they go in a shipped program. See [ADR 0017](decisions/0017-asset-files.md). The rest of this section is the plan.*
+*Built so far: PNG textures, cooked meshes, surface shaders, and WAV and OGG sounds, and where they go in a shipped program. See [ADR 0017](decisions/0017-asset-files.md). The rest of this section is the plan.*
 
 - Generalizes `gamestack/cook` from hardcoded `players.json` into a clean, **content-hashed incremental pipeline** driven by text manifests (`sausage.toml` + asset manifests):
   - **Meshes & Rigs**: `.glb` → `.mesh` (vertex/index/skinning/bounds), `.anim` (skeleton + clips + gait metadata), `.physrig` (validated physics rig).
@@ -383,7 +383,7 @@ On every file edit (by you or an AI agent), `sausage dev` picks the fastest safe
 
 | Tier | What Changed | Mechanism | State Preserved |
 |---|---|---|---|
-| **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). *Built for textures and meshes.* | **100% live.** |
+| **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). *Built for textures, meshes and sounds.* | **100% live.** |
 | **Tier 1: Shaders** | `.hlsl` files | `SDL_shadercross` → `sausage_gpu` rebuilds affected pipelines; compile error keeps old shader live + shows exact HLSL diagnostic (~50–150 ms). *Built.* | **100% live.** |
 | **Tier 2: Exact-Layout Code Swap** | Gameplay logic, AI, physics tuning, UI layout (same `GameState` schema) | Compile-time **`@derive(core.HotState)` structural layout hash matches** → fast binary handoff via Blood `@derive(bind.Pack)` (<1 ms) across the `cdylib` boundary (zero cross-image allocator or static-string lifetime hazards!), then clean `dlclose(old)`. *(Upgradable to zero-copy in-place swap when `--emit dylib --export-rt` ships.)* | **100% live** (exact frame, camera, physics). |
 | **Tier 3: Migrating Code Swap** | **New feature added fields to `GameState`** (or renamed/removed fields) | Layout hash differs → old image exports `GameState` via `@derive(std.Json)` → new image imports it with **Postel's Law schema migration** (new fields initialize to their declared Blood defaults, removed fields drop cleanly with a log note, type-changed fields reset just that field with a warning) + calls `on_reload()` to load any newly referenced assets. | **~99% live!** Ask an agent for a brand-new feature while playtesting and watch it appear mid-play without closing the window. |

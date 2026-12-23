@@ -8,6 +8,7 @@
 #ifndef SAUSAGE_AUDIO_H
 #define SAUSAGE_AUDIO_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -55,13 +56,18 @@ typedef struct SaVoice { // audio.VoiceView
     float gain, pitch, left, right, at, seconds;
 } SaVoice;
 
-/* A loaded sound: interleaved frames of int16_t, or of float when `is_float`. It never changes and is freed last. */
+/*
+ * A loaded sound: interleaved frames of int16_t, or of float when `is_float`. It never changes. `users` counts the orders and
+ * voices that point to it: the game's thread adds one with each START, the audio thread takes it off when the voice is over,
+ * and a sound that was replaced is freed once there are none.
+ */
 typedef struct Sound {
     void *data;
     uint64_t frames;
     uint32_t channels, rate;
     bool is_float;
     uint64_t hash, source_bytes;
+    atomic_uint users;
 } Sound;
 
 /* Why a file was refused. */

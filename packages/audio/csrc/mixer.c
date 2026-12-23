@@ -27,7 +27,7 @@
 typedef struct Ramp { float now, to, step; uint32_t left; } Ramp;
 
 typedef struct Voice {
-    const Sound *sound; // NULL when silent
+    Sound *sound; // NULL when silent
     uint32_t gen, bus;
     bool loop, stopping;
     uint64_t pos, step;
@@ -41,8 +41,8 @@ typedef struct Order {
     uint32_t slot, gen, bus, frames;
     bool loop;
     float gain, left, right;
-    uint64_t step;
-    const Sound *sound;
+    uint64_t pos, step;
+    Sound *sound;
 } Order;
 
 // --- what the game's thread owns ---
@@ -63,6 +63,8 @@ typedef struct Mixer {
     Sound **sounds;
     uint32_t sound_count, sound_room;
     uint64_t sound_bytes;
+    Sound **old; // replaced, and perhaps still heard
+    uint32_t old_count;
     uint32_t last_id;
     SaListener ears[SA_LISTENERS];
     uint32_t ear_count;
@@ -182,19 +184,31 @@ static void add_voice(Voice *v, float *out, uint32_t frames) {
     }
 }
 
+/* The last thing done with a sound: the game's thread may free it from here on. */
+static void let_go(Sound *s) { atomic_fetch_sub_explicit(&s->users, 1, memory_order_release); }
+
+/* `add_voice` for a voice that sounds. */
+static void add_and_let_go(Voice *v, float *out, uint32_t frames) {
+    Sound *s = v->sound;
+    add_voice(v, out, frames);
+    if (!v->sound) let_go(s);
+}
+
 static void obey(Mixer *m, const Order *o) {
     Voice *v = &m->voices[o->slot];
     if (o->kind == START) {
         if (v->sound) {
-            for (int i = 0; i < SA_VOICES; ++i) {
+            int i = 0;
+            for (; i < SA_VOICES; ++i) {
                 if (m->tails[i].sound) continue;
                 m->tails[i] = *v;
                 m->tails[i].stopping = true;
                 ramp_to(&m->tails[i].gain, 0, RAMP);
                 break;
             }
+            if (i == SA_VOICES) let_go(v->sound);
         }
-        *v = (Voice){ .sound = o->sound, .gen = o->gen, .bus = o->bus, .loop = o->loop, .step = o->step };
+        *v = (Voice){ .sound = o->sound, .gen = o->gen, .bus = o->bus, .loop = o->loop, .pos = o->pos, .step = o->step };
         v->left.now = v->left.to = o->left;
         v->right.now = v->right.to = o->right;
         v->gain.now = v->gain.to = o->gain;
@@ -237,11 +251,11 @@ static void mix_block(Mixer *m, float *out, uint32_t frames) {
     for (int i = 0; i < SA_VOICES; ++i) {
         Voice *v = &m->voices[i];
         if (v->sound) {
-            add_voice(v, m->mixes[v->bus], frames);
+            add_and_let_go(v, m->mixes[v->bus], frames);
             atomic_store_explicit(&m->at[i], v->pos, memory_order_relaxed);
             if (!v->sound) atomic_store_explicit(&m->ended[i], v->gen, memory_order_release);
         }
-        if (m->tails[i].sound) add_voice(&m->tails[i], m->mixes[m->tails[i].bus], frames);
+        if (m->tails[i].sound) add_and_let_go(&m->tails[i], m->mixes[m->tails[i].bus], frames);
     }
 
     // Bus 0 is the master, which the others flow into.
@@ -364,6 +378,7 @@ static bool give(Mixer *m, Order o) {
         return false;
     }
     uint32_t tail = atomic_load_explicit(&m->tail, memory_order_relaxed);
+    if (o.kind == START) atomic_fetch_add_explicit(&o.sound->users, 1, memory_order_relaxed);
     m->orders[tail % ORDERS] = o;
     atomic_store_explicit(&m->tail, tail + 1, memory_order_release);
     return true;
@@ -452,6 +467,8 @@ static int choose_slot(Mixer *m, const SaCue *c, float loud) {
     return least;
 }
 
+static uint32_t next_gen(const Slot *s) { return s->gen + 1 ? s->gen + 1 : 1; }
+
 /* Starts a cue that was checked, under that id. */
 static void begin(Mixer *m, uint32_t id, const SaCue *c, float fade_in) {
     float l, r;
@@ -462,9 +479,9 @@ static void begin(Mixer *m, uint32_t id, const SaCue *c, float fade_in) {
         return;
     }
     Slot *s = &m->slots[i];
-    const Sound *sound = m->sounds[c->sound - 1];
+    Sound *sound = m->sounds[c->sound - 1];
     bool steals = sounds_on(m, i);
-    uint32_t gen = s->gen + 1 ? s->gen + 1 : 1;
+    uint32_t gen = next_gen(s);
     Order o = { .kind = START, .slot = (uint32_t)i, .gen = gen, .bus = c->bus, .loop = c->looping != 0, .gain = c->gain, .left = l, .right = r,
                 .frames = fade_in > 0 ? frames_of(fade_in) : 0, .step = step_of(sound, c->pitch), .sound = sound };
     if (!give(m, o)) return;
@@ -524,6 +541,11 @@ void sausage_audio_close(uint64_t h) {
         free(m->sounds[i]);
     }
     free(m->sounds);
+    for (uint32_t i = 0; i < m->old_count; ++i) {
+        free(m->old[i]->data);
+        free(m->old[i]);
+    }
+    free(m->old);
     SDL_aligned_free(m);
 }
 
@@ -582,6 +604,71 @@ uint32_t sausage_audio_load_samples(uint64_t h, const float *samples, size_t cou
     SoundFault why = { 0 };
     bool ok = sa_take_samples(samples, count, channels, rate, &s, &why);
     return keep(m, ok, s, &why, hash, count * sizeof(float));
+}
+
+static uint64_t bytes_of(const Sound *s) { return s->frames * s->channels * (s->is_float ? 4 : 2); }
+
+/* Frees what was replaced and is no longer heard. */
+static void sweep(Mixer *m) {
+    uint32_t left = 0;
+    for (uint32_t i = 0; i < m->old_count; ++i) {
+        Sound *s = m->old[i];
+        if (atomic_load_explicit(&s->users, memory_order_acquire)) {
+            m->old[left++] = s;
+            continue;
+        }
+        m->sound_bytes -= bytes_of(s);
+        free(s->data);
+        free(s);
+    }
+    m->old_count = left;
+}
+
+/*
+ * The id now means the sound in that file. What plays it goes on in the new one from where it is, or ends if that is too
+ * short. False when the file is refused, and then nothing changes.
+ */
+uint32_t sausage_audio_replace(uint64_t h, uint32_t id, const uint8_t *file, size_t len, uint64_t hash) {
+    Mixer *m = mixer_of(h);
+    sweep(m);
+    if (!id || id > m->sound_count) {
+        m->counts.refused += 1;
+        complain(m, true, "audio.unknown_sound", "sound", "there is no such sound to replace", "an id from load_sound", "load the sound first", "%u of %u", id, m->sound_count);
+        return 0;
+    }
+    Sound **old = realloc(m->old, (m->old_count + 1) * sizeof *old);
+    if (old) m->old = old;
+    // It joins the others at the end, and then takes the old one's place.
+    uint32_t count = m->sound_count;
+    Sound s = { 0 };
+    SoundFault why = { 0 };
+    bool ok = old && sa_decode(file, len, &s, &why);
+    if (!old) why = (SoundFault){ .code = "sound.no_memory", .message = "there is no memory left for the sound", .expected = "", .fix = "load fewer or shorter sounds" };
+    if (!keep(m, ok, s, &why, hash, len)) return 0;
+    Sound *new = m->sounds[count], *was = m->sounds[id - 1];
+    m->sound_count = count;
+    m->sounds[id - 1] = new;
+    m->old[m->old_count++] = was;
+
+    for (int i = 0; i < SA_VOICES; ++i) {
+        Slot *v = &m->slots[i];
+        if (v->cue.sound != id || v->stopping || !sounds_on(m, i)) continue;
+        double at = (double)atomic_load_explicit(&m->at[i], memory_order_relaxed) / (double)ONE;
+        uint64_t frame = (uint64_t)(at / was->rate * new->rate);
+        if (frame >= new->frames && !v->cue.looping) {
+            stop_slot(m, i, RAMP);
+            continue;
+        }
+        frame %= new->frames;
+        uint32_t gen = next_gen(v);
+        Order o = { .kind = START, .slot = (uint32_t)i, .gen = gen, .bus = v->cue.bus, .loop = v->cue.looping != 0, .gain = v->cue.gain, .left = v->left, .right = v->right,
+                    .frames = RAMP, .pos = frame << 32, .step = step_of(new, v->cue.pitch), .sound = new };
+        if (!give(m, o)) continue;
+        atomic_store_explicit(&m->at[i], o.pos, memory_order_relaxed);
+        v->gen = gen;
+    }
+    sweep(m);
+    return 1;
 }
 
 float sausage_audio_seconds(uint64_t h, uint32_t sound) {
