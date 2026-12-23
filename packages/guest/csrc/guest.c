@@ -39,3 +39,12 @@ void sausage_guest_flush(const void *cmds, size_t count) { g->flush(g->ctx, cmds
 uint32_t sausage_guest_overlap_sphere(float cx, float cy, float cz, float radius, uint32_t exclude_id, uint32_t *out_ids, size_t out_count) {
     return g->overlap_sphere(g->ctx, cx, cy, cz, radius, exclude_id, out_ids, out_count);
 }
+
+uint32_t sausage_guest_load_sound(const uint8_t *file, size_t len) { return g->load_sound(g->ctx, file, len); }
+uint32_t sausage_guest_load_samples(const float *samples, size_t count, uint32_t channels, uint32_t rate) { return g->load_samples(g->ctx, samples, count, channels, rate); }
+float sausage_guest_sound_seconds(uint32_t sound) { return g->sound_seconds(g->ctx, sound); }
+uint32_t sausage_guest_play_cue(const void *cue, size_t count) { return g->play_cue(g->ctx, cue, count); }
+void sausage_guest_stop_voice(uint32_t voice, float fade) { g->stop_voice(g->ctx, voice, fade); }
+void sausage_guest_adjust_voices(const void *changes, size_t count) { g->adjust_voices(g->ctx, changes, count); }
+void sausage_guest_set_bus_gain(uint32_t bus, float gain) { g->set_bus_gain(g->ctx, bus, gain); }
+void sausage_guest_set_listeners(const void *ears, size_t count) { g->set_listeners(g->ctx, ears, count); }

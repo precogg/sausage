@@ -22,6 +22,14 @@ uint32_t sausage_runner_capture(uint64_t, const uint32_t *, size_t, void *, size
 uint32_t sausage_runner_capture_contacts(uint64_t, void *, size_t);
 void sausage_runner_flush(uint64_t, const void *, size_t);
 uint32_t sausage_runner_overlap_sphere(uint64_t, float, float, float, float, uint32_t, uint32_t *, size_t);
+uint32_t sausage_runner_load_sound(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_load_samples(uint64_t, const float *, size_t, uint32_t, uint32_t);
+float sausage_runner_sound_seconds(uint64_t, uint32_t);
+uint32_t sausage_runner_play_cue(uint64_t, const void *, size_t);
+void sausage_runner_stop_voice(uint64_t, uint32_t, float);
+void sausage_runner_adjust_voices(uint64_t, const void *, size_t);
+void sausage_runner_set_bus_gain(uint64_t, uint32_t, float);
+void sausage_runner_set_listeners(uint64_t, const void *, size_t);
 
 static SausageApi g_api = {
     .size = sizeof(SausageApi),
@@ -44,6 +52,14 @@ static SausageApi g_api = {
     .capture_contacts = sausage_runner_capture_contacts,
     .flush = sausage_runner_flush,
     .overlap_sphere = sausage_runner_overlap_sphere,
+    .load_sound = sausage_runner_load_sound,
+    .load_samples = sausage_runner_load_samples,
+    .sound_seconds = sausage_runner_sound_seconds,
+    .play_cue = sausage_runner_play_cue,
+    .stop_voice = sausage_runner_stop_voice,
+    .adjust_voices = sausage_runner_adjust_voices,
+    .set_bus_gain = sausage_runner_set_bus_gain,
+    .set_listeners = sausage_runner_set_listeners,
 };
 
 uint64_t sausage_runner_table(uint64_t ctx) {

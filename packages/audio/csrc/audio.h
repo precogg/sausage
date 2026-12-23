@@ -38,11 +38,10 @@ typedef struct SaListener { // platform.Listener
 } SaListener;
 
 typedef struct SaStats { // audio.MixerStats
+    uint64_t sound_bytes, frames;
     uint32_t voices, max_voices, sounds;
     uint32_t played, stolen, dropped, refused, stalled;
     uint32_t callbacks, worst_us, limited;
-    uint32_t reserved;
-    uint64_t sound_bytes, frames;
 } SaStats;
 
 typedef struct SaBus { // audio.BusView
