@@ -19,3 +19,6 @@
 | [0015](0015-rich-text-prompts-and-i18n.md) | Rich Text, Seat-Bound Input Prompts, Text Effects, and i18n | Accepted |
 | [0016](0016-audio-as-built.md) | Sound as Built | Accepted |
 | [0017](0017-asset-files.md) | Asset Files | Accepted |
+| [0018](0018-unified-time-timelines-and-feel.md) | Unified Time, Clocks, Timelines, and Game Feel | Accepted |
+| [0019](0019-areas-and-triggers.md) | Areas and Triggers | Accepted |
+| [0020](0020-live-timeline-and-rolling-dvr.md) | Live Timeline Overlay and Rolling DVR | Accepted |
