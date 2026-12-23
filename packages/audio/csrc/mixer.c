@@ -20,11 +20,25 @@
 #define MAX_GAIN 4.0f
 #define MAX_PITCH 8.0f
 #define MAX_SECONDS 600.0f
+#define MIN_CUTOFF 20.0f
+#define MAX_CUTOFF 20000.0f
+#define OPEN 19500.0f        /* from here on a bus is not filtered at all */
+#define NEARLY_OPEN 18000.0f /* from here to OPEN the filter fades out, so that it comes and goes without a click */
+#define TURN 16u             /* frames between two looks at a cutoff that moves */
 #define ONE 0x100000000ull   /* a position is a frame in the upper 32 bits and a part of one in the lower */
 
 // --- what the audio thread owns ---
 
 typedef struct Ramp { float now, to, step; uint32_t left; } Ramp;
+
+/* A lowpass of 12 dB an octave without a bump (a Butterworth state variable filter), which stays calm while it is turned. */
+typedef struct Lowpass {
+    Ramp pitch;        // the cutoff as log2 of its Hz, as an ear counts
+    float to_hz;
+    float a1, a2, a3;  // what the cutoff makes of a sample
+    float wet;         // 0: not filtered
+    float low[2], band[2];
+} Lowpass;
 
 typedef struct Voice {
     Sound *sound; // NULL when silent
@@ -53,6 +67,8 @@ typedef struct Slot {
     bool stopping;
     SaCue cue;
     float left, right;
+    uint32_t rate;   // of its sound, which may be unloaded before the voice is over
+    uint64_t length; // in frames
 } Slot;
 
 typedef struct Complaint { char code[32], severity[12], field[16], message[160], expected[96], actual[96], fix[120]; } Complaint;
@@ -60,10 +76,10 @@ typedef struct Complaint { char code[32], severity[12], field[16], message[160],
 typedef struct Mixer {
     // The game's thread.
     Slot slots[SA_VOICES];
-    Sound **sounds;
-    uint32_t sound_count, sound_room;
+    Sound **sounds; // by id; NULL once unloaded, as no id is given twice
+    uint32_t sound_count, sound_room, unloaded;
     uint64_t sound_bytes;
-    Sound **old; // replaced, and perhaps still heard
+    Sound **old; // replaced or unloaded, and perhaps still heard
     uint32_t old_count;
     uint32_t last_id;
     SaListener ears[SA_LISTENERS];
@@ -82,6 +98,7 @@ typedef struct Mixer {
     atomic_ullong at[SA_VOICES];  // where each voice is
     _Atomic float bus_gain[SA_BUSES];
     _Atomic float bus_peak[SA_BUSES];
+    atomic_ullong bus_lowpass[SA_BUSES]; // the cutoff's bits in the upper half, the frames to get there in the lower
     atomic_ullong frames;
     atomic_uint callbacks, worst_us, limited;
 
@@ -89,6 +106,7 @@ typedef struct Mixer {
     _Alignas(64) Voice voices[SA_VOICES];
     Voice tails[SA_VOICES]; // voices that gave way, for their last 5 ms
     Ramp bus[SA_BUSES];
+    Lowpass lowpass[SA_BUSES];
     float limit;
     float mixes[SA_BUSES][BLOCK * 2];
     float out[BLOCK * 2];
@@ -111,6 +129,67 @@ static void ramp_on(Ramp *r, uint32_t frames) {
     if (!r->left) {
         r->now = r->to;
         r->step = 0;
+    }
+}
+
+static uint64_t pack_lowpass(float hz, uint32_t frames) {
+    uint32_t bits;
+    memcpy(&bits, &hz, sizeof bits);
+    return (uint64_t)bits << 32 | frames;
+}
+
+static float cutoff_of(uint64_t packed) {
+    uint32_t bits = (uint32_t)(packed >> 32);
+    float hz;
+    memcpy(&hz, &bits, sizeof hz);
+    return hz;
+}
+
+static void tune(Lowpass *f) {
+    float hz = exp2f(f->pitch.now);
+    f->wet = SDL_clamp((OPEN - hz) / (OPEN - NEARLY_OPEN), 0, 1);
+    float g = tanf((float)M_PI * SDL_min(hz, OPEN) / (float)SA_RATE);
+    f->a1 = 1 / (1 + g * (g + (float)M_SQRT2));
+    f->a2 = g * f->a1;
+    f->a3 = g * f->a2;
+}
+
+/* Filters a block in place. An open one costs nothing and changes nothing. */
+static void lowpass(Lowpass *f, uint64_t want, float *mix, uint32_t frames) {
+    float hz = cutoff_of(want);
+    if (hz != f->to_hz) {
+        // One that was open takes up what comes in as if it had always been there.
+        if (!f->pitch.left && f->to_hz >= OPEN) for (int c = 0; c < 2; ++c) f->low[c] = mix[c], f->band[c] = 0;
+        f->to_hz = hz;
+        ramp_to(&f->pitch, log2f(hz), (uint32_t)want);
+        if (!f->a1) tune(f);
+    }
+    if (!f->pitch.left && f->to_hz >= OPEN) return;
+    for (uint32_t at = 0; at < frames;) {
+        uint32_t n = SDL_min(frames - at, TURN);
+        float wet = f->wet, wetter = 0;
+        if (f->pitch.left) {
+            n = SDL_min(n, f->pitch.left);
+            ramp_on(&f->pitch, n);
+            tune(f);
+            wetter = (f->wet - wet) / (float)n;
+        }
+        for (uint32_t i = at; i < at + n; ++i) {
+            wet += wetter;
+            for (int c = 0; c < 2; ++c) {
+                float x = mix[2 * i + c], v3 = x - f->low[c];
+                float band = f->a1 * f->band[c] + f->a2 * v3, low = f->low[c] + f->a2 * f->band[c] + f->a3 * v3;
+                f->band[c] = 2 * band - f->band[c];
+                f->low[c] = 2 * low - f->low[c];
+                mix[2 * i + c] = x + (low - x) * wet;
+            }
+        }
+        at += n;
+    }
+    // Numbers too small to hear are slow to count with.
+    for (int c = 0; c < 2; ++c) {
+        if (fabsf(f->low[c]) < 1e-15f) f->low[c] = 0;
+        if (fabsf(f->band[c]) < 1e-15f) f->band[c] = 0;
     }
 }
 
@@ -263,6 +342,7 @@ static void mix_block(Mixer *m, float *out, uint32_t frames) {
         Ramp *g = &m->bus[b];
         float want = atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed), peak = 0;
         if (want != g->to) ramp_to(g, want, RAMP);
+        lowpass(&m->lowpass[b], atomic_load_explicit(&m->bus_lowpass[b], memory_order_relaxed), m->mixes[b], frames);
         for (uint32_t i = 0; i < frames; ++i) {
             for (int c = 0; c < 2; ++c) {
                 float x = m->mixes[b][2 * i + c] * g->now;
@@ -396,7 +476,7 @@ static int find(Mixer *m, uint32_t id) {
 
 static uint32_t frames_of(float seconds) { return (uint32_t)SDL_max(seconds * (float)SA_RATE, (float)RAMP); }
 
-static uint64_t step_of(const Sound *s, float pitch) { return (uint64_t)((double)pitch * s->rate / SA_RATE * (double)ONE); }
+static uint64_t step_of(uint32_t rate, float pitch) { return (uint64_t)((double)pitch * rate / SA_RATE * (double)ONE); }
 
 static void stop_slot(Mixer *m, int i, uint32_t frames) {
     if (m->slots[i].stopping && free_orders(m) <= SA_VOICES) return;
@@ -483,11 +563,11 @@ static void begin(Mixer *m, uint32_t id, const SaCue *c, float fade_in) {
     bool steals = sounds_on(m, i);
     uint32_t gen = next_gen(s);
     Order o = { .kind = START, .slot = (uint32_t)i, .gen = gen, .bus = c->bus, .loop = c->looping != 0, .gain = c->gain, .left = l, .right = r,
-                .frames = fade_in > 0 ? frames_of(fade_in) : 0, .step = step_of(sound, c->pitch), .sound = sound };
+                .frames = fade_in > 0 ? frames_of(fade_in) : 0, .step = step_of(sound->rate, c->pitch), .sound = sound };
     if (!give(m, o)) return;
     if (steals) m->counts.stolen += 1;
     atomic_store_explicit(&m->at[i], 0, memory_order_relaxed);
-    *s = (Slot){ .id = id, .gen = gen, .cue = *c, .left = l, .right = r };
+    *s = (Slot){ .id = id, .gen = gen, .cue = *c, .left = l, .right = r, .rate = sound->rate, .length = sound->frames };
 }
 
 // --- the game's calls ---
@@ -515,6 +595,9 @@ uint64_t sausage_audio_open(uint32_t speakers) {
     for (int b = 0; b < SA_BUSES; ++b) {
         m->bus[b].now = m->bus[b].to = 1;
         atomic_store(&m->bus_gain[b], 1);
+        m->lowpass[b].to_hz = MAX_CUTOFF;
+        m->lowpass[b].pitch.now = m->lowpass[b].pitch.to = log2f(MAX_CUTOFF);
+        atomic_store(&m->bus_lowpass[b], pack_lowpass(MAX_CUTOFF, RAMP));
     }
     SDL_strlcpy(m->driver, "offline", sizeof m->driver);
     if (speakers && !open_device(m)) {
@@ -537,6 +620,7 @@ void sausage_audio_close(uint64_t h) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
     for (uint32_t i = 0; i < m->sound_count; ++i) {
+        if (!m->sounds[i]) continue;
         free(m->sounds[i]->data);
         free(m->sounds[i]);
     }
@@ -555,9 +639,30 @@ uint64_t sausage_audio_driver(uint64_t h, uint8_t *out, size_t out_len) {
     return n;
 }
 
+static uint64_t bytes_of(const Sound *s) { return s->frames * s->channels * (s->is_float ? 4 : 2); }
+
+/* Frees what was replaced or unloaded and is no longer heard. */
+static void sweep(Mixer *m) {
+    uint32_t left = 0;
+    for (uint32_t i = 0; i < m->old_count; ++i) {
+        Sound *s = m->old[i];
+        if (atomic_load_explicit(&s->users, memory_order_acquire)) {
+            m->old[left++] = s;
+            continue;
+        }
+        m->sound_bytes -= bytes_of(s);
+        free(s->data);
+        free(s);
+    }
+    m->old_count = left;
+}
+
+/* The sound with that id, or NULL when there is none or it was unloaded. */
+static const Sound *loaded(const Mixer *m, uint32_t id) { return id && id <= m->sound_count ? m->sounds[id - 1] : NULL; }
+
 /* The sound with that content, or 0. */
 static uint32_t known(const Mixer *m, uint64_t hash, uint64_t bytes) {
-    for (uint32_t i = 0; i < m->sound_count; ++i) if (m->sounds[i]->hash == hash && m->sounds[i]->source_bytes == bytes) return i + 1;
+    for (uint32_t i = 0; i < m->sound_count; ++i) if (m->sounds[i] && m->sounds[i]->hash == hash && m->sounds[i]->source_bytes == bytes) return i + 1;
     return 0;
 }
 
@@ -574,7 +679,7 @@ static uint32_t keep(Mixer *m, bool ok, Sound s, const SoundFault *why, uint64_t
     if (!kept) {
         if (ok) free(s.data);
         m->counts.refused += 1;
-        if (ok) complain(m, true, "sound.no_memory", "", "there is no memory left for the sound", "", "load fewer or shorter sounds", "%u loaded", m->sound_count);
+        if (ok) complain(m, true, "sound.no_memory", "", "there is no memory left for the sound", "", "load fewer or shorter sounds", "%u loaded", m->sound_count - m->unloaded);
         else complain(m, true, why->code, "", why->message, why->expected, why->fix, "%s", why->actual);
         return 0;
     }
@@ -582,12 +687,13 @@ static uint32_t keep(Mixer *m, bool ok, Sound s, const SoundFault *why, uint64_t
     s.source_bytes = bytes;
     *kept = s;
     m->sounds[m->sound_count++] = kept;
-    m->sound_bytes += s.frames * s.channels * (s.is_float ? 4 : 2);
+    m->sound_bytes += bytes_of(kept);
     return m->sound_count;
 }
 
 uint32_t sausage_audio_load(uint64_t h, const uint8_t *file, size_t len, uint64_t hash) {
     Mixer *m = mixer_of(h);
+    sweep(m);
     uint32_t id = known(m, hash, len);
     if (id) return id;
     Sound s = { 0 };
@@ -598,30 +704,13 @@ uint32_t sausage_audio_load(uint64_t h, const uint8_t *file, size_t len, uint64_
 
 uint32_t sausage_audio_load_samples(uint64_t h, const float *samples, size_t count, uint32_t channels, uint32_t rate, uint64_t hash) {
     Mixer *m = mixer_of(h);
+    sweep(m);
     uint32_t id = known(m, hash, count * sizeof(float));
     if (id) return id;
     Sound s = { 0 };
     SoundFault why = { 0 };
     bool ok = sa_take_samples(samples, count, channels, rate, &s, &why);
     return keep(m, ok, s, &why, hash, count * sizeof(float));
-}
-
-static uint64_t bytes_of(const Sound *s) { return s->frames * s->channels * (s->is_float ? 4 : 2); }
-
-/* Frees what was replaced and is no longer heard. */
-static void sweep(Mixer *m) {
-    uint32_t left = 0;
-    for (uint32_t i = 0; i < m->old_count; ++i) {
-        Sound *s = m->old[i];
-        if (atomic_load_explicit(&s->users, memory_order_acquire)) {
-            m->old[left++] = s;
-            continue;
-        }
-        m->sound_bytes -= bytes_of(s);
-        free(s->data);
-        free(s);
-    }
-    m->old_count = left;
 }
 
 /*
@@ -631,7 +720,7 @@ static void sweep(Mixer *m) {
 uint32_t sausage_audio_replace(uint64_t h, uint32_t id, const uint8_t *file, size_t len, uint64_t hash) {
     Mixer *m = mixer_of(h);
     sweep(m);
-    if (!id || id > m->sound_count) {
+    if (!loaded(m, id)) {
         m->counts.refused += 1;
         complain(m, true, "audio.unknown_sound", "sound", "there is no such sound to replace", "an id from load_sound", "load the sound first", "%u of %u", id, m->sound_count);
         return 0;
@@ -662,29 +751,55 @@ uint32_t sausage_audio_replace(uint64_t h, uint32_t id, const uint8_t *file, siz
         frame %= new->frames;
         uint32_t gen = next_gen(v);
         Order o = { .kind = START, .slot = (uint32_t)i, .gen = gen, .bus = v->cue.bus, .loop = v->cue.looping != 0, .gain = v->cue.gain, .left = v->left, .right = v->right,
-                    .frames = RAMP, .pos = frame << 32, .step = step_of(new, v->cue.pitch), .sound = new };
+                    .frames = RAMP, .pos = frame << 32, .step = step_of(new->rate, v->cue.pitch), .sound = new };
         if (!give(m, o)) continue;
         atomic_store_explicit(&m->at[i], o.pos, memory_order_relaxed);
         v->gen = gen;
+        v->rate = new->rate;
+        v->length = new->frames;
     }
     sweep(m);
     return 1;
 }
 
-float sausage_audio_seconds(uint64_t h, uint32_t sound) {
+/*
+ * The id means nothing from now on, and is not given again. What plays the sound plays on, a loop until it is stopped, and
+ * then its memory is freed. Again, or for 0, it does nothing.
+ */
+void sausage_audio_unload(uint64_t h, uint32_t id) {
     Mixer *m = mixer_of(h);
-    if (!sound || sound > m->sound_count) return 0;
-    const Sound *s = m->sounds[sound - 1];
-    return (float)((double)s->frames / s->rate);
+    sweep(m);
+    if (!id) return;
+    if (id > m->sound_count) {
+        m->counts.refused += 1;
+        complain(m, true, "audio.unknown_sound", "sound", "there is no such sound to unload", "an id from load_sound or load_samples", "unload what was loaded, once", "%u of %u", id, m->sound_count);
+        return;
+    }
+    if (!m->sounds[id - 1]) return;
+    Sound **old = realloc(m->old, (m->old_count + 1) * sizeof *old);
+    if (!old) {
+        complain(m, true, "sound.no_memory", "sound", "there is no memory left to unload the sound, so it stays", "", "load fewer or shorter sounds", "%u loaded", m->sound_count - m->unloaded);
+        return;
+    }
+    m->old = old;
+    m->old[m->old_count++] = m->sounds[id - 1];
+    m->sounds[id - 1] = NULL;
+    m->unloaded += 1;
+    sweep(m);
+}
+
+float sausage_audio_seconds(uint64_t h, uint32_t sound) {
+    const Sound *s = loaded(mixer_of(h), sound);
+    return s ? (float)((double)s->frames / s->rate) : 0;
 }
 
 static const char *const CUE_FIELDS[] = { "gain", "pitch", "pan", "fade_in", "x", "y", "z", "near", "far" };
 
 /* False when the cue must not play. What is merely out of range is brought into it. */
 static bool check_cue(Mixer *m, SaCue *c) {
-    if (!c->sound || c->sound > m->sound_count) {
+    if (!loaded(m, c->sound)) {
         m->counts.refused += 1;
-        complain(m, true, "audio.unknown_sound", "sound", "a cue names a sound that was not loaded", "an id from load_sound or load_samples", "load the sound in on_reload, and see why if it was refused", "%u of %u", c->sound, m->sound_count);
+        complain(m, true, "audio.unknown_sound", "sound", c->sound && c->sound <= m->sound_count ? "a cue names a sound that was unloaded" : "a cue names a sound that was not loaded", "an id from load_sound or load_samples", "load the sound in on_reload, and see why if it was refused", "%u of %u", c->sound, m->sound_count);
         return false;
     }
     const float values[] = { c->gain, c->pitch, c->pan, c->fade_in, c->x, c->y, c->z, c->near_by, c->far_off };
@@ -706,6 +821,7 @@ static bool check_cue(Mixer *m, SaCue *c) {
 uint32_t sausage_audio_play(uint64_t h, const SaCue *cues, size_t count) {
     Mixer *m = mixer_of(h);
     if (!count) return 0;
+    if (m->old_count) sweep(m);
     SaCue c = cues[0];
     if (!check_cue(m, &c)) return 0;
     m->counts.played += 1;
@@ -747,7 +863,7 @@ void sausage_audio_adjust(uint64_t h, const SaChange *changes, size_t count) {
         }
         if (c.flags & SET_PITCH) {
             float pitch = within(m, "pitch", c.pitch, 1 / MAX_PITCH, MAX_PITCH);
-            Order o = { .kind = PITCH, .slot = (uint32_t)i, .gen = s->gen, .step = step_of(m->sounds[s->cue.sound - 1], pitch) };
+            Order o = { .kind = PITCH, .slot = (uint32_t)i, .gen = s->gen, .step = step_of(s->rate, pitch) };
             if (pitch != s->cue.pitch && give(m, o)) s->cue.pitch = pitch;
         }
         if (c.flags & SET_PAN) s->cue.pan = within(m, "pan", c.pan, -1, 1);
@@ -765,6 +881,17 @@ void sausage_audio_set_bus_gain(uint64_t h, uint32_t bus, float gain) {
     static const char *const names[] = { "gain" };
     if (bus >= SA_BUSES || !finite_all(m, &gain, names, 1)) return;
     atomic_store_explicit(&m->bus_gain[bus], within(m, "gain", gain, 0, MAX_GAIN), memory_order_relaxed);
+}
+
+/* From OPEN on there is no filter. */
+void sausage_audio_set_bus_lowpass(uint64_t h, uint32_t bus, float cutoff, float seconds) {
+    Mixer *m = mixer_of(h);
+    static const char *const names[] = { "cutoff_hz", "ramp_s" };
+    const float values[] = { cutoff, seconds };
+    if (bus >= SA_BUSES || !finite_all(m, values, names, 2)) return;
+    cutoff = within(m, "cutoff_hz", cutoff, MIN_CUTOFF, MAX_CUTOFF);
+    uint32_t frames = frames_of(within(m, "ramp_s", seconds, 0, MAX_SECONDS));
+    atomic_store_explicit(&m->bus_lowpass[bus], pack_lowpass(cutoff, frames), memory_order_relaxed);
 }
 
 static const char *const EAR_FIELDS[] = { "x", "y", "z", "right_x", "right_y", "right_z" };
@@ -795,20 +922,20 @@ typedef struct SavedVoice { uint32_t id; SaCue cue; } SavedVoice;
 
 typedef struct Saved {
     uint32_t magic, last_id;
-    float bus_gain[SA_BUSES];
+    float bus_gain[SA_BUSES], bus_lowpass[SA_BUSES];
     uint32_t ear_count, voice_count;
     SaListener ears[SA_LISTENERS];
     SavedVoice voices[SA_VOICES];
 } Saved;
 
-#define SAVED_MAGIC 0x31444E53u /* "SND1": raise it when what is saved changes */
+#define SAVED_MAGIC 0x32444E53u /* "SND2": raise it when what is saved changes */
 
 _Static_assert(sizeof(Saved) <= 4096, "save_mixer in src/mixer.blood has room for 4096");
 
 static size_t saved_size(uint32_t voices) { return offsetof(Saved, voices) + voices * sizeof(SavedVoice); }
 
 /*
- * What the game changed and would find again: the bus gains, the listeners, the loops it started, and the number of the
+ * What the game changed and would find again: the bus gains and lowpasses, the listeners, the loops it started, and the number of the
  * next voice. Nothing in it depends on the device's clock. Returns the bytes, 0 without room.
  */
 uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
@@ -820,7 +947,10 @@ uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
     s.last_id = m->last_id;
     s.ear_count = m->ear_count;
     memcpy(s.ears, m->ears, m->ear_count * sizeof *s.ears);
-    for (int b = 0; b < SA_BUSES; ++b) s.bus_gain[b] = atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed);
+    for (int b = 0; b < SA_BUSES; ++b) {
+        s.bus_gain[b] = atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed);
+        s.bus_lowpass[b] = cutoff_of(atomic_load_explicit(&m->bus_lowpass[b], memory_order_relaxed));
+    }
     for (uint32_t after = 0;;) { // in the order of their ids, as their slots are chance
         int next = -1;
         for (int i = 0; i < SA_VOICES; ++i) {
@@ -846,7 +976,9 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
     if (len < saved_size(0) || len > sizeof s) return 0;
     memcpy(&s, bytes, len);
     if (s.magic != SAVED_MAGIC || s.ear_count > SA_LISTENERS || s.voice_count > SA_VOICES || len != saved_size(s.voice_count)) return 0;
-    for (int b = 0; b < SA_BUSES; ++b) if (!(s.bus_gain[b] >= 0 && s.bus_gain[b] <= MAX_GAIN)) return 0;
+    for (int b = 0; b < SA_BUSES; ++b) {
+        if (!(s.bus_gain[b] >= 0 && s.bus_gain[b] <= MAX_GAIN) || !(s.bus_lowpass[b] >= MIN_CUTOFF && s.bus_lowpass[b] <= MAX_CUTOFF)) return 0;
+    }
 
     for (int i = 0; i < SA_VOICES; ++i) {
         Slot *v = &m->slots[i];
@@ -859,7 +991,10 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
         stop_slot(m, i, CUT);
         v->id = 0;
     }
-    for (int b = 0; b < SA_BUSES; ++b) sausage_audio_set_bus_gain(h, (uint32_t)b, s.bus_gain[b]);
+    for (int b = 0; b < SA_BUSES; ++b) {
+        sausage_audio_set_bus_gain(h, (uint32_t)b, s.bus_gain[b]);
+        sausage_audio_set_bus_lowpass(h, (uint32_t)b, s.bus_lowpass[b], 0);
+    }
     sausage_audio_set_listeners(h, s.ears, s.ear_count);
     m->last_id = s.last_id;
     for (uint32_t k = 0; k < s.voice_count; ++k) {
@@ -903,9 +1038,10 @@ void sausage_audio_skip(uint64_t h, uint32_t frames) {
 void sausage_audio_stats(uint64_t h, SaStats *out, size_t count) {
     Mixer *m = mixer_of(h);
     if (!count) return;
+    sweep(m);
     SaStats s = m->counts;
     s.max_voices = SA_VOICES;
-    s.sounds = m->sound_count;
+    s.sounds = m->sound_count - m->unloaded;
     s.sound_bytes = m->sound_bytes;
     for (int i = 0; i < SA_VOICES; ++i) s.voices += sounds_on(m, i);
     s.callbacks = atomic_load_explicit(&m->callbacks, memory_order_relaxed);
@@ -919,7 +1055,8 @@ void sausage_audio_stats(uint64_t h, SaStats *out, size_t count) {
 void sausage_audio_buses(uint64_t h, SaBus *out, size_t count) {
     Mixer *m = mixer_of(h);
     for (uint32_t b = 0; b < SA_BUSES && b < count; ++b) {
-        out[b] = (SaBus){ b, atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed), atomic_exchange_explicit(&m->bus_peak[b], 0, memory_order_relaxed) };
+        out[b] = (SaBus){ b, atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed), atomic_exchange_explicit(&m->bus_peak[b], 0, memory_order_relaxed),
+                           cutoff_of(atomic_load_explicit(&m->bus_lowpass[b], memory_order_relaxed)) };
     }
 }
 
@@ -930,10 +1067,9 @@ uint32_t sausage_audio_voices(uint64_t h, SaVoice *out, size_t count) {
     for (int i = 0; i < SA_VOICES && n < count; ++i) {
         const Slot *s = &m->slots[i];
         if (!sounds_on(m, i)) continue;
-        const Sound *sound = m->sounds[s->cue.sound - 1];
         double at = (double)atomic_load_explicit(&m->at[i], memory_order_relaxed) / (double)ONE;
         out[n++] = (SaVoice){ s->id, s->cue.sound, s->cue.bus, s->cue.looping, s->stopping, s->cue.priority, s->cue.gain, s->cue.pitch,
-                              s->left, s->right, (float)(at / sound->rate), (float)((double)sound->frames / sound->rate) };
+                              s->left, s->right, (float)(at / s->rate), (float)((double)s->length / s->rate) };
     }
     return n;
 }

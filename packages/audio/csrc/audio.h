@@ -47,7 +47,7 @@ typedef struct SaStats { // audio.MixerStats
 
 typedef struct SaBus { // audio.BusView
     uint32_t bus;
-    float gain, peak;
+    float gain, peak, lowpass_hz;
 } SaBus;
 
 typedef struct SaVoice { // audio.VoiceView
@@ -59,7 +59,7 @@ typedef struct SaVoice { // audio.VoiceView
 /*
  * A loaded sound: interleaved frames of int16_t, or of float when `is_float`. It never changes. `users` counts the orders and
  * voices that point to it: the game's thread adds one with each START, the audio thread takes it off when the voice is over,
- * and a sound that was replaced is freed once there are none.
+ * and a sound that was replaced or unloaded is freed once there are none.
  */
 typedef struct Sound {
     void *data;
