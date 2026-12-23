@@ -15,5 +15,7 @@
 | [0011](0011-ask-the-player.md) | Ask the Player | Accepted |
 | [0012](0012-articulated-physics.md) | Articulated Physics | Accepted |
 | [0013](0013-pictures-of-play.md) | Pictures of Play | Accepted |
+| [0014](0014-game-options.md) | Game Options, Profiles, and Headless Presentation | Accepted |
+| [0015](0015-rich-text-prompts-and-i18n.md) | Rich Text, Seat-Bound Input Prompts, Text Effects, and i18n | Accepted |
 | [0016](0016-audio-as-built.md) | Sound as Built | Accepted |
 | [0017](0017-asset-files.md) | Asset Files | Accepted |
