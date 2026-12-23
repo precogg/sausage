@@ -21,6 +21,7 @@ packages/
   ui/         Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, JSON tree dump
   anim/       Ring 1: Skeletons, packed clips, CPU pose blending
   observe/    Ring 1: Game Tape, tape diffing, visual contact sheets / filmstrips, pixel diff heatmaps, oracles
+  save/       Ring 1: Save slots with checksums, backups and migrations over `platform.SaveStore`, and the OS storage paths
   assets/     Ring 1: A game's asset files behind `platform.Assets`, in a folder or in the shipped program
   cook/       Ring 1, stays in the engine: cooks what changed in a game's assets/ (PNG, meshes, HLSL)
   jolt/       Ring 2: JoltPhysics behind `platform.Physics`
