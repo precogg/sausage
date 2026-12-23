@@ -13,3 +13,4 @@
 | [0009](0009-physics-snapshots.md) | Physics Snapshots | Accepted |
 | [0010](0010-record-and-loop.md) | Record and Loop | Accepted |
 | [0011](0011-ask-the-player.md) | Ask the Player | Accepted |
+| [0012](0012-articulated-physics.md) | Articulated Physics | Accepted |
