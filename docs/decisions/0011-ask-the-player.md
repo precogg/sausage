@@ -40,7 +40,7 @@ The agent's command ends when the player sends or skips. It gets every change of
 7. **New games get an `AGENTS.md`** that says to ask before writing a script. `sausage guide ask` has the details.
 
 ## Event
-`asked`: `answer` is `sent`, `refused` or `cancelled`. With `sent` come `take`, `ticks`, `did`, `start` and `end`.
+`asked`: `answer` is `sent`, `refused` or `cancelled`. With `sent`, which waits for the first pass to end so that its pictures are there, come `take`, `ticks`, `did`, `start` and `end`.
 
 ## Checks
 - `examples/dev_proof`: asks, records, starts over, records, sends, then edits and waits for the result.
@@ -48,7 +48,6 @@ The agent's command ends when the player sends or skips. It gets every change of
 - By hand, with key presses in a virtual window, including a take played again after a restart.
 
 ## Limits
-- **No pictures.** The agent gets states, and a window keeps no copy of its frames yet.
 - **Takes are not cleaned up,** and lie in `.sausage/`, which git ignores. Copy one elsewhere to keep it.
 - **A take has the physics snapshot's limits:** one version of Jolt, one machine (ADR 0009). After an engine update an old take with physics may be refused.
 - **A game that uses SELECT, or TAB on the keyboard,** cannot show that while asked.

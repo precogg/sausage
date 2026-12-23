@@ -43,6 +43,11 @@ priv struct Play {
     reported: str = ""
     tape: Tape = Tape {}
     ask: Ask = Ask {}
+    /// Whether the player sent the recording, but its first pass is not over: the pictures are still being taken.
+    sending: bool = false
+    /// The folder this pass puts its pictures in, and the one with those of the recording.
+    pictures: str = ""
+    recorded: str = ""
 }
 
 /// The physics world goes back with the game's state.
@@ -71,12 +76,37 @@ priv fn Play.rewind(mut p: Play) needs { host.Raw, host.Outside } fails { core.D
     p.tape.rewind(mut p.game)?
 }
 
-priv fn Play.set_tape(mut p: Play, mode: TapeMode) needs { host.Raw, host.Outside, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+/// Empties the folder for the pictures of a first pass.
+priv fn Play.new_pictures(mut p: Play, of_recording: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.state_file.is_empty() { return }
+    p.pictures = "${std.path.parent(p.state_file) ?? "."}/pictures/${if of_recording { "recorded" } else { "now" }}"
+    if of_recording { p.recorded = p.pictures.clone() }
+    std.sys.Fs.remove_tree(p.pictures)?
+    std.sys.Fs.make_dir_all(p.pictures)?
+}
+
+/// Takes a picture when it is time for one. The game draws once more for it, so that it shows this very tick.
+priv fn Play.photograph(mut p: Play) needs { host.Raw, platform.Render, platform.Gpu, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let v = p.tape.view()
+    if v.mode != .Looping || v.passes > 0u64 || p.pictures.is_empty() || !is_mark(v.at, v.ticks) { return }
+    let (w, h) = std.hot.with_box_mut<Kept, (u32, u32)>(p.ctx) { mut k => k.still = true; (k.input.view_w, k.input.view_h) }
+    defer std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.still = false }
+    p.game.draw(w.to_f32(), h.to_f32())?
+    picture(p.ctx, "${p.pictures}/${v.at}.rgba", PICTURE_SIZE)?
+}
+
+/// Says in an event where the pictures of the pass and of the recording are.
+priv fn Play.where_pictures(p: Play) -> str { if p.pictures.is_empty() { "" } else { ",\"pictures\":${std.json.encode(p.pictures)},\"before\":${std.json.encode(p.recorded)}" } }
+
+priv fn Play.set_tape(mut p: Play, mode: TapeMode) needs { host.Raw, host.Outside, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    p.deliver()?
     match mode {
         .Off => { p.tape.mode = .Off },
         .Recording => p.tape.record(mut p.game)?,
         .Looping => {
+            let of_recording = p.tape.mode == .Recording
             p.tape.play(mut p.game)?
+            p.new_pictures(of_recording)?
             p.rewind()?
             set_banner(p.ctx, .None)
         },
@@ -85,20 +115,25 @@ priv fn Play.set_tape(mut p: Play, mode: TapeMode) needs { host.Raw, host.Outsid
 }
 
 /// One tick, with the player's input or the tape's.
-priv fn Play.tick(mut p: Play, live: platform.InputFrame) needs { host.Raw, host.Outside, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+priv fn Play.tick(mut p: Play, live: platform.InputFrame) needs { host.Raw, host.Outside, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
     if p.tape.at_end() {
         let same = p.tape.finish_pass(mut p.game)?
         // The state is worth its size only when it is news.
         let first = p.tape.view().passes == 1u64
         let end = if same == .Some(true) && !first { "" } else { ",\"end\":${p.game.inspect()?}" }
-        if first { end.push(p.write_trace()?) }
+        if first {
+            end.push(p.write_trace()?)
+            end.push(p.where_pictures())
+        }
         emit("looped", ",\"tape\":${std.json.encode(p.tape.view())},\"same\":${std.json.encode(same)}${end}")?
+        p.deliver()?
         p.rewind()?
     }
     let input = p.tape.next(live)
     std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input = input }
     p.game.tick()?
     p.tape.look(p.game)?
+    p.photograph()?
     if p.tape.is_full() { p.set_tape(.Looping)? }
 }
 
@@ -114,6 +149,7 @@ priv fn Play.write_trace(p: Play) -> str needs { std.sys.Fs } fails { std.sys.Io
 priv fn Play.fetch(mut p: Play, take: str) needs { std.sys.Fs } fails { core.Diagnostic } {
     let text = std.sys.Fs.read_text("${take}/take.json") ?? fail bad_take("there is no take in ${take}")
     p.tape = Tape.from_file(try { std.json.decode<TakeFile>(text)? } catch { std.json.Bad { .. } => fail bad_take("${take}/take.json is damaged") })?
+    p.recorded = "${take}/pictures"
 }
 
 /// The player pressed a key of the card. Returns the mode the tape must change to.
@@ -121,7 +157,12 @@ priv fn Play.answer(mut p: Play, key: AskKey) -> Option<TapeMode> needs { host.R
     match (key, p.tape.mode) {
         (.Next, .Off) => .Some(.Recording),
         (.Next, .Recording) => .Some(.Looping),
-        (.Next, .Looping) => { p.send()?; .None },
+        (.Next, .Looping) => {
+            p.sending = true
+            p.ask.message = ""
+            if p.tape.view().passes > 0u64 || p.game.is_halted() { p.deliver()? }
+            .None
+        },
         (.Again, .Off) => .None,
         (.Again, _) => {
             p.rewind()?
@@ -136,16 +177,24 @@ priv fn Play.answer(mut p: Play, key: AskKey) -> Option<TapeMode> needs { host.R
     }
 }
 
-/// Gives the agent what the player recorded. It goes on repeating.
-priv fn Play.send(mut p: Play) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Gives the agent what the player sent, once the pictures are there or something else ends the first pass. It goes on
+/// repeating.
+priv fn Play.deliver(mut p: Play) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !p.sending { return }
+    p.sending = false
     let ask = p.ask.take.clone()
     let file = p.tape.to_file()
     std.sys.Fs.make_dir_all(ask)?
     std.sys.write_text("${ask}/take.json", std.json.encode(file))?
     std.sys.write_text("${ask}/trace.jsonl", p.tape.recorded_trace())?
+    let folder = "${ask}/pictures"
+    if !p.recorded.is_empty() {
+        std.sys.Fs.rename(p.recorded, folder)?
+        if p.pictures == p.recorded { p.pictures = folder.clone() }
+        p.recorded = folder
+    }
     let (start, end) = p.tape.ends()
     emit("asked", ",\"answer\":\"sent\",\"take\":${std.json.encode(ask)},\"ticks\":${p.tape.view().ticks},\"did\":${std.json.encode(describe(file.input))},\"start\":${start},\"end\":${end}")?
-    p.ask.message = ""
 }
 
 /// Writes the state file, for people and tools to look at while the game runs. It is written before the event that
@@ -181,7 +230,7 @@ priv fn Play.show(p: Play, input: platform.InputFrame) {
     std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input = input; k.tape = tape; k.card = card.clone() }
 }
 
-priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, world: jolt.World) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, platform.Render, platform.Input, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
+priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, world: jolt.World) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, platform.Render, platform.Gpu, platform.Input, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
     let p = Play { game: host.Session.empty(table(ctx)), ctx, state_file: o.state_file.clone() }
     let first = p.load(o.lib)
     p.save(window, view, world)?
@@ -201,6 +250,7 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
         for c in commands.take()? {
             match c.cmd {
                 "reload" => {
+                    p.deliver()?
                     let report = p.load(c.path)
                     p.save(window, view, world)?
                     emit("reloaded", ",\"report\":${std.json.encode(report)}")?
@@ -224,13 +274,23 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
                     window.flash()
                 },
                 "unask" => {
+                    p.sending = false
                     p.ask.message = ""
                     emit("asked", ",\"answer\":\"cancelled\"")?
+                },
+                "look" => {
+                    try {
+                        picture(ctx, c.path, 16384u32)?
+                        emit("looked", ",\"pictures\":${std.json.encode(c.path)}")?
+                    } catch {
+                        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+                        d => emit_diagnostic("diagnostic", d)?,
+                    }
                 },
                 "key" => { pressed |= match c.message { "F5" => F5, "F6" => F6, "F7" => F7, _ => 0u32 } },
                 "quit" => { why = if commands.ended { "input ended" } else { "quit" } },
                 _ => emit_diagnostic("diagnostic", core.Diagnostic {
-                    code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, error, record, play, stop, ask, unask, key or quit",
+                    code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, error, record, play, stop, ask, unask, look, key or quit",
                     actual: if c.cmd.is_empty() { c.message.clone() } else { c.cmd.clone() }, fix: "see docs/decisions/0008-build-run-dev.md",
                 })?,
             }
@@ -257,9 +317,15 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
                 p.show(input)
                 if p.game.is_halted() { set_banner(ctx, .Some(TRAPPED)) }
                 p.save(window, view, world)?
-                if p.game.is_halted() && p.tape.mode == .Looping { let _ = p.write_trace()? }
+                let more = ""
+                if p.game.is_halted() && p.tape.mode == .Looping {
+                    more = "${p.write_trace()?}${p.where_pictures()}"
+                    // The last thing that was seen of it.
+                    if p.tape.view().passes == 0u64 && !p.pictures.is_empty() { picture(ctx, "${p.pictures}/${p.tape.view().at}.rgba", PICTURE_SIZE) ?? () }
+                }
                 // A refused command is no trap, also when the game had stopped before.
-                emit_diagnostic(if p.game.is_halted() && !d.code.starts_with("loop.") { "trap" } else { "diagnostic" }, d)?
+                emit(if p.game.is_halted() && !d.code.starts_with("loop.") { "trap" } else { "diagnostic" }, ",\"diagnostic\":${std.json.encode(d)}${more}")?
+                p.deliver()?
             },
         }
         last = now
