@@ -109,7 +109,7 @@ sausage/
 │   ├── jolt/                     # Ring 2: JoltPhysics C++17 static lib + batched rigid/articulated C ABI shim
 │   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend + multi-device input + windowing
 │   ├── host/                     # Ring 2 (dev only): Loads, swaps and rolls back game cdylibs for hot-reload
-│   ├── runner/                   # Ring 2 (dev only): What `sausage dev` runs: window, GPU, physics and input that outlive the game's code
+│   ├── runner/                   # Ring 2 (dev only): What `sausage dev` runs: window, GPU, physics, sound and input that outlive the game's code
 │   ├── guest/                    # Ring 2 (dev only): The same services inside a reloadable game library
 │   ├── audio/                    # Ring 2: Multi-bus SDL_AudioStream mixer + WAV/OGG/DSP + headless Audio Probe
 │   ├── net/                      # Ring 2: ENet static lib + UDP transport + in-process `net.Chaos` fault injection
@@ -126,6 +126,7 @@ sausage/
 ├── shaders/                      # Built-in HLSL shaders (shadow, forward/cel, ink, sky, ui, msdf, debug, tonemap)
 ├── vendor/                       # Pinned native sources/build scripts (SDL3, SDL_shadercross, JoltPhysics, ENet)
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
+    ├── sandbox_audio/           # The mixer checked by its samples, and what it costs
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
     ├── render_proof/             # The renderer with a game's own surface shader and an offscreen target
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
@@ -310,6 +311,8 @@ Evolves directly from `gamestack/ui` (which already outperforms Godot's node-tre
 
 ### 6.6 Observable Multi-Bus Audio: `sausage_audio`
 
+**Built** ([ADR 0016](decisions/0016-audio-as-built.md)): `packages/audio` with 64 voices, five buses with gains, WAV and OGG, places for up to 4 listeners, a limiter, an offline render, and `platform.AudioProbe`. Not yet: streaming, ducking, and effects on buses.
+
 - Built on `SDL_AudioStream` with a lightweight native mixer:
   - Named buses (`master`, `sfx`, `crowd`, `music`, `voice`) with gain/ducking/mute.
   - Polyphonic WAV/OGG playback (streaming for music/crowd loops, decoded buffers for SFX) + simple procedural/DSP hooks (whistles, impacts, synth tones).
@@ -450,7 +453,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 - **Proof Milestone:** **11v11 Scrimmage** playable locally (1–4 couch seats, menus, play calling, HUD, score replay) natively on Sausage at 60+ Hz, verified by headless scenario + filmstrip + allocation-budget tests.
 
 ### Phase 3 — Audio, Venues/Crowd, Online Net & Native Film Room
-- **Audio (`sausage_audio`)**: Multi-bus mixer (SFX, crowd, music, voice), WAV/OGG + DSP/synth hooks, headless Audio Probe.
+- **Audio (`sausage_audio`)**: Multi-bus mixer (SFX, crowd, music, voice), WAV/OGG + DSP/synth hooks, headless Audio Probe. *Built, but for streaming and effects: [ADR 0016](decisions/0016-audio-as-built.md).*
 - **Networking (`sausage_net` + `sausage_netcode`)**: `net.Chaos` fault-injection layer, quantized/delta packing, `SeatRouter`, proxy prediction, host-vs-guest tape diff, and the driver game's match/lobby transport.
 - **Venues & Presentation**: Instanced stadium/crowd/props, offscreen portraits, replay wipes/post-FX.
 - **Game Tape & Film Room**: Engine-native `sausage_tape` powering both the driver game's Film Room and `sausage tape inspect/diff`.

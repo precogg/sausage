@@ -56,6 +56,15 @@ typedef struct SausageApi {
     uint32_t (*capture_mass)(uint64_t ctx, const uint32_t *ids, size_t ids_count, void *out, size_t out_count);
     uint32_t (*capture_shapes)(uint64_t ctx, void *out, size_t out_count);
     uint32_t (*cast)(uint64_t ctx, const void *casts, size_t casts_count, void *hits, size_t hits_count);
+
+    uint32_t (*load_sound)(uint64_t ctx, const uint8_t *file, size_t len);
+    uint32_t (*load_samples)(uint64_t ctx, const float *samples, size_t count, uint32_t channels, uint32_t rate);
+    float (*sound_seconds)(uint64_t ctx, uint32_t sound);
+    uint32_t (*play_cue)(uint64_t ctx, const void *cue, size_t count);
+    void (*stop_voice)(uint64_t ctx, uint32_t voice, float fade);
+    void (*adjust_voices)(uint64_t ctx, const void *changes, size_t count);
+    void (*set_bus_gain)(uint64_t ctx, uint32_t bus, float gain);
+    void (*set_listeners)(uint64_t ctx, const void *ears, size_t count);
 } SausageApi;
 
 #endif

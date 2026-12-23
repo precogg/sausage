@@ -50,3 +50,12 @@ uint32_t sausage_guest_capture_joints(const uint32_t *ids, size_t ids_count, voi
 uint32_t sausage_guest_capture_mass(const uint32_t *ids, size_t ids_count, void *out, size_t out_count) { return g->capture_mass(g->ctx, ids, ids_count, out, out_count); }
 uint32_t sausage_guest_capture_shapes(void *out, size_t out_count) { return g->capture_shapes(g->ctx, out, out_count); }
 uint32_t sausage_guest_cast(const void *casts, size_t casts_count, void *hits, size_t hits_count) { return g->cast(g->ctx, casts, casts_count, hits, hits_count); }
+
+uint32_t sausage_guest_load_sound(const uint8_t *file, size_t len) { return g->load_sound(g->ctx, file, len); }
+uint32_t sausage_guest_load_samples(const float *samples, size_t count, uint32_t channels, uint32_t rate) { return g->load_samples(g->ctx, samples, count, channels, rate); }
+float sausage_guest_sound_seconds(uint32_t sound) { return g->sound_seconds(g->ctx, sound); }
+uint32_t sausage_guest_play_cue(const void *cue, size_t count) { return g->play_cue(g->ctx, cue, count); }
+void sausage_guest_stop_voice(uint32_t voice, float fade) { g->stop_voice(g->ctx, voice, fade); }
+void sausage_guest_adjust_voices(const void *changes, size_t count) { g->adjust_voices(g->ctx, changes, count); }
+void sausage_guest_set_bus_gain(uint32_t bus, float gain) { g->set_bus_gain(g->ctx, bus, gain); }
+void sausage_guest_set_listeners(const void *ears, size_t count) { g->set_listeners(g->ctx, ears, count); }

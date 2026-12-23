@@ -23,17 +23,18 @@ packages/
   observe/    Ring 1: Game Tape, tape diffing, visual contact sheets / filmstrips, pixel diff heatmaps, oracles
   jolt/       Ring 2: JoltPhysics behind `platform.Physics`
   sdl3/       Ring 2: SDL3 window, input and SDL_GPU behind `platform.Input` and `platform.Gpu`
+  audio/      Ring 2: a mixer over SDL3 behind `platform.Audio`, with WAV, OGG and an offline render
   net/        Ring 2: ENet UDP behind `platform.Net`
   host/       Ring 2, dev only: loads, swaps and rolls back game libraries (hot-reload)
-  runner/     Ring 2, dev only: the window, GPU, physics and input that `sausage dev` keeps alive
+  runner/     Ring 2, dev only: the window, GPU, physics, sound and input that `sausage dev` keeps alive
   guest/      Ring 2, dev only: those services inside a reloadable game library
   cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, check, test, sync, doctor, guide)
 shaders/      Built-in HLSL, compiled into packages/render/src/shaders_gen.blood; surface.hlsli is for games
 examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
-              render_proof (a game's own shader, a rendered texture in the UI),
+              sandbox_audio (the mixer by its numbers), render_proof (a game's own shader, a rendered texture in the UI),
               sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen)
 docs/         Architecture specification and ADRs
-tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, SDL_shadercross)
+tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, stb_vorbis, SDL_shadercross)
 ```
 
 ## Quick Start
@@ -47,6 +48,7 @@ blood check
 blood test
 blood run examples/native_backends
 blood run examples/render_proof
+SDL_AUDIO_DRIVER=dummy blood run examples/sandbox_audio   # no sound
 
 # The `sausage` command
 blood build packages/cli -o build/sausage
