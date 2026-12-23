@@ -26,7 +26,14 @@ pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets 
 
 `sausage build`, `run`, `test` and `dev` cook first. `sausage cook` does only that, and lists what there is.
 
-@@TABLE@@
+| Measured on one machine, headless, RTX 3070 | median | worst of 50 |
+|---|---|---|
+| A saved picture is in the running game | 33 ms | 46 ms |
+| A saved shader | 50 ms | 61 ms |
+| A saved mesh, once | 33 ms | |
+
+This is from before the save until the runner says it has the file; the next frame shows it. About 13 ms of it is the proof's own save, which waits for the disk.
+`sausage cook` takes about 1 ms when none of 200 pictures (40 MB) changed, and 32 ms for all of them.
 
 ## Decision
 1. **One method, `platform.Assets.read(name) -> bytes`.** The loaders of `platform.Render` already take bytes. `packages/assets` has it for tests and shipped programs, and `packages/guest` for `sausage dev`.
@@ -49,9 +56,10 @@ Add a value to `assets.Kind`, its ending and its stand-in (`packages/assets/src/
 - `sausage dev --jsonl` adds `cook_failed` with a diagnostic for each broken file.
 
 ## Checks
-- `examples/dev_proof -- --assets`: edits of all three kinds, mistakes in both kinds of text and picture, 50 edits of a texture and of a shader with the GPU's counts, eight edits in a loop with a look at the color each pass shows, and the shipped program alone in another folder without a `PATH`.
+- `examples/dev_proof -- --assets`: edits of all three kinds, a broken picture and a broken shader, 50 edits of a texture and of a shader with the GPU's counts, eight edits in a loop with a look at the color each pass shows, and the shipped program alone in another folder without a `PATH`.
 - `packages/assets/src/assets_tests.blood`, `packages/cook/src/cook_tests.blood`, `packages/cli/src/assets_tests.blood`.
-- @@MUTATIONS@@
+- Two faults put in on purpose were found. When the old version of a shader is not freed, the proof counts 63 pipelines in place of 13. When passes with older files count, `assets_tests.blood` fails; the proof does not see that one, as the moment is too short to hit by chance.
+- By hand in a virtual window: the amber bar, and the filmstrip of an edit in a loop.
 
 ## Limits
 - **Vulkan only.** Shaders are cooked to SPIR-V, as in ADR 0007.
