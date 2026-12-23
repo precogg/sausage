@@ -8,7 +8,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/decisions/README.md]
 2. **Three-Ring Capability Isolation:**
    - **Ring 0** (`packages/core`, `packages/world`): `caps: []`, zero `needs`, zero FFI.
    - **Ring 1** (`packages/platform`, `packages/scene`, `packages/gpu`, `packages/render`, `packages/anim`, `packages/ui`, `packages/observe`, `packages/netcode`, `packages/script`, `packages/bridge`, `packages/client`, `packages/cook`, `packages/cli`): zero `allow_ffi`. All platform interaction goes through algebraic `service` contracts.
-   - **Ring 2** (`packages/jolt`, `packages/sdl3`, `packages/audio`, `packages/net`, and the dev-only `packages/host`): the *only* packages allowed `ffi` / `allow_ffi`. Batched `@repr(C)` ABI only—never per-object FFI loops.
+   - **Ring 2** (`packages/jolt`, `packages/sdl3`, `packages/audio`, `packages/net`, and the dev-only `packages/host`, `packages/guest`, `packages/runner`): the *only* packages allowed `ffi` / `allow_ffi`. Batched `@repr(C)` ABI only—never per-object FFI loops.
 3. **Religiously follow Postel's Law at authoring boundaries.** Accept unambiguous shorthand and normalize canonically; when rejecting invalid input, emit a structured `core.Diagnostic` with `code`, `path`, `expected`, `actual`, `did_you_mean`, and `fix`. Never fail silently or propagate `NaN`.
 4. **Zero-allocation steady state on hot paths.** Guard hot tick, `Pool`, `TransformGraph`, `anim`, and `ui` paths with `@budget(max_heap_allocs: 0)` in private test wrappers.
 5. **Dual-parity authoring.** Any text schema (`.bp.toml`, `.scene.toml`, rigs, manifests) maps cleanly to typed Blood structs so code-first construction and hot-reloadable TOML share one canonical representation.

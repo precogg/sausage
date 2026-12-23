@@ -1,0 +1,299 @@
+/// Scaffolds a game with `sausage new`, plays it with `sausage dev`, and edits it over and over while the same process
+/// runs it. Prints one JSON report; exits 1 when a check fails.
+///
+/// Run it from the repository root: `blood run examples/dev_proof [-- --window]`.
+namespace dev_proof
+
+priv const WORK: str = "build/dev_proof"
+priv const SIM: str = "build/dev_proof/game/sim/src/state.blood"
+priv const GAME: str = "build/dev_proof/game/game/src/game.blood"
+priv const STATE: str = "build/dev_proof/game/.sausage/dev/state.json"
+priv const RELOADS: u64 = 50
+priv const SECOND: u64 = 1_000_000_000u64
+
+priv const COUNT: str = "    s.tick += 1u64\n"
+priv const FIELD: str = "    pub tick: u64 = 0u64\n"
+priv const ON_RELOAD: str = "pub fn on_reload(mut s: sim.GameState) {}\n"
+/// Loads assets the way a real game would: all of them, every time.
+priv const LOADS: str = """
+    pub fn on_reload(mut s: sim.GameState) needs { platform.Render } {
+        let tex_0 = platform.Render.load_rgba([255u8, 128u8, 0u8, 255u8], 1u32).raw
+        let _ = platform.Render.add_material(platform.MaterialDesc { tex_0 })
+        let _ = platform.Render.add_target(256u32, 256u32)
+    }
+
+    """
+
+@derive(std.Json)
+pub struct Check { pub name: str, pub ok: bool, pub detail: str = "" }
+
+@derive(std.Json)
+pub struct Proof {
+    pub ok: bool = true
+    pub headless: bool = true
+    pub checks: Vec<Check> = []
+    /// Milliseconds from saving an edit to having run a tick of it: for logic, for a new field, and of all reloads in a row.
+    pub logic_ms: u64 = 0u64
+    pub field_ms: u64 = 0u64
+    pub soak_median_ms: u64 = 0u64
+    pub soak_worst_ms: u64 = 0u64
+    /// Milliseconds of the first start, runner included.
+    pub start_ms: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct Report { ok: bool = false, tick: u64 = 0u64, added: Vec<str> = [], unloaded: bool = false }
+
+@derive(std.Json)
+priv struct Event { event: str = "", pid: u64 = 0u64, message: str = "", report: Report = Report {}, diagnostic: core.Diagnostic = core.Diagnostic {} }
+
+@derive(Copy, std.Json)
+priv struct GameState { tick: u64 = 0u64, score: u64 = 0u64 }
+@derive(Copy, std.Json)
+priv struct RenderStats { frames: u32 = 0u32, loaded_materials: u32 = 0u32 }
+@derive(Copy, std.Json)
+priv struct GpuStats { textures: u32 = 0u32, buffers: u32 = 0u32, pipelines: u32 = 0u32 }
+
+/// The state file.
+@derive(Copy, std.Json)
+priv struct Seen { tick: u64 = 0u64, halted: bool = false, state: GameState = GameState {}, render: RenderStats = RenderStats {}, gpu: GpuStats = GpuStats {} }
+
+priv fn Proof.check(mut p: Proof, name: str, ok: bool, detail: str) {
+    if !ok { p.ok = false }
+    p.checks.push(Check { name: name.clone(), ok, detail: detail.clone() })
+}
+
+priv fn stop(why: str) -> core.Diagnostic { core.Diagnostic { code: "proof.stopped", message: why.clone() } }
+
+priv fn run(program: str, args: [str]) -> str needs { std.sys.Process } fails { core.Diagnostic } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { path, .. } => fail stop("could not run ${path}"),
+        std.sys.Nonzero { output } => fail stop("${program} failed: ${output.stdout}${output.stderr}"),
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { core.Diagnostic } { try { std.sys.Fs.read_text(path)? } catch { _ => fail stop("cannot read ${path}") } }
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { core.Diagnostic } { try { std.sys.write_text(path, text)? } catch { _ => fail stop("cannot write ${path}") } }
+
+priv fn edit(source: str, from: str, to: str) -> str fails { core.Diagnostic } {
+    if !source.contains(from) { fail stop("the scaffold changed; this line is gone: ${from}") }
+    source.replace(from, to)
+}
+
+priv fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000i64 }) }
+
+/// A running `sausage dev`, and what it said that was not read yet.
+priv struct Dev { child: std.sys.IoChild, heard: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn start(headless: bool) -> Dev needs { std.sys.Process, std.sys.Fs } fails { core.Diagnostic } {
+    try {
+        let cmd = std.sys.command(std.sys.Fs.resolve("${WORK}/sausage")?)
+        cmd.args = ["dev", "--jsonl"]
+        if headless { cmd.args.push("--headless") }
+        cmd.cwd = "${WORK}/game"
+        Dev { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })? }
+    } catch { std.sys.IoError { path, .. } => fail stop("could not start ${path}") }
+}
+
+/// The next event of that name; others before it are dropped.
+priv fn Dev.wait(mut d: Dev, name: str) -> Event needs { std.sys.Clock } fails { core.Diagnostic } {
+    let deadline = std.sys.Clock.now() + 120u64 * SECOND
+    let skipped = ""
+    loop {
+        let text = std.text.from_utf8_lossy(d.heard.view_of())
+        let end = std.text.find_sub_in(text, 0u64, text.len(), "\n")
+        if end is .Some(at) {
+            d.heard.clear()
+            d.heard.push_str(text[at + 1..text.len()])
+            let e = try { std.json.decode<Event>(text[0..at])? } catch { std.json.Bad { .. } => fail stop("not an event: ${text[0..at]}") }
+            if e.event == name { return e }
+            skipped.push("${text[0..at]}\n")
+            continue
+        }
+        if std.sys.Clock.now() > deadline { fail stop("no `${name}` in two minutes, only: ${skipped}") }
+        let n = try { d.child.read_stdout_within(mut d.heard, SECOND)? } catch { e => if e.kind == .TimedOut { 1u64 } else { fail stop("lost `sausage dev`") } }
+        if n == 0u64 { fail stop("`sausage dev` ended before `${name}`: ${skipped}") }
+    }
+}
+
+/// Whether it said anything since the last `wait`.
+priv fn Dev.heard_more(mut d: Dev) -> bool fails { core.Diagnostic } {
+    let _ = try { d.child.read_stdout_within(mut d.heard, 1u64)? } catch { e => if e.kind == .TimedOut { 0u64 } else { fail stop("lost `sausage dev`") } }
+    !d.heard.is_empty()
+}
+
+priv fn see() -> Seen needs { std.sys.Fs } fails { core.Diagnostic } {
+    let text = read(STATE)?
+    try { std.json.decode<Seen>(text)? } catch { std.json.Bad { .. } => fail stop("the state file is not JSON: ${text}") }
+}
+
+/// The state file, once it shows a later tick.
+priv fn see_after(tick: u64) -> Seen needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    for _ in 0..100 {
+        let s = see()?
+        if s.tick > tick { return s }
+        sleep_ms(50i64)
+    }
+    fail stop("the game stands still at tick ${tick}")
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Fs } {
+    // A process that ended but was not reaped still has a folder, with state Z.
+    let status = std.sys.Fs.read_text("/proc/${pid}/status") ?? ""
+    !status.is_empty() && !status.contains("State:\tZ")
+}
+
+priv fn Proof.play(mut p: Proof, mut d: Dev) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let t0 = std.sys.Clock.now()
+    let pid = d.wait("started")?.pid
+    p.start_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let a = see_after(30u64)?
+    p.check("the scaffolded game plays", a.state.tick == a.tick && a.render.frames > 0u32, "tick ${a.tick}, ${a.render.frames} frames")
+
+    // New logic, same layout.
+    let v1 = read(SIM)?
+    let v2 = edit(v1, COUNT, "    s.tick += 1000u64\n")?
+    let t1 = std.sys.Clock.now()
+    save(SIM, v2)?
+    let r2 = d.wait("reloaded")?.report
+    p.logic_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+    let b = see_after(r2.tick)?
+    p.check("new logic: the state goes on under the new code", r2.ok && r2.unloaded && b.state.tick == r2.tick + 1000u64 * (b.tick - r2.tick), "tick ${r2.tick}, then ${b.state.tick} after ${b.tick - r2.tick} more")
+
+    // A new field.
+    let v3 = edit(edit(v1, FIELD, "${FIELD}    pub score: u64 = 5u64\n")?, COUNT, "${COUNT}    s.score += 1u64\n")?
+    let t2 = std.sys.Clock.now()
+    save(SIM, v3)?
+    let r3 = d.wait("reloaded")?.report
+    p.field_ms = (std.sys.Clock.now() - t2) / 1_000_000u64
+    let c = see_after(r3.tick)?
+    p.check("a new field: the rest of the state stays, and it starts at its default", r3.ok && r3.added.contains("state.score: u64")
+        && c.state.tick >= b.state.tick && c.state.score == 5u64 + c.tick - r3.tick, "tick ${c.state.tick}, score ${c.state.score}")
+
+    // A compile error.
+    save(SIM, edit(v3, "s.score += 1u64", "s.scroe += 1u64")?)?
+    let words = d.wait("build_failed")?.message
+    let e = see()?
+    let f = see_after(e.tick)?
+    p.check("a compile error: the compiler's words arrive and the game plays on", words.contains("scroe") && !f.halted && f.state.score > e.state.score, "${e.tick} -> ${f.tick}")
+    save(SIM, v3)?
+    p.check("and its fix reloads", d.wait("reloaded")?.report.ok, "")
+
+    // A trap in the middle of play. The build takes a few seconds at most, and the trap has to come after it.
+    let at = see()?.state.score + 400u64
+    save(SIM, edit(v3, "    s.score += 1u64\n", "    s.score += 1u64\n    if s.score == ${at}u64 { let none: Vec<u64> = []; s.score = none[3] }\n")?)?
+    p.check("the faulty build loads", d.wait("reloaded")?.report.ok, "")
+    let trap = d.wait("trap")?.diagnostic
+    let g = see()?
+    sleep_ms(1500i64)
+    let h = see()?
+    p.check("a trap: the game halts, and the window goes on", trap.code == "hot.trap" && trap.message.contains("sim/src/state.blood") && h.halted && h.render.frames > g.render.frames && alive(pid), trap.message)
+    save(SIM, v3)?
+    let r5 = d.wait("reloaded")?.report
+    let i = see_after(r5.tick)?
+    let from = i.state.score - (i.tick - r5.tick)
+    p.check("and its fix goes on from the last checkpoint", r5.ok && !i.halted && from < at && from + 90u64 >= at, "trap at score ${at}, went on from ${from}")
+
+    // Many reloads, each with assets to load again.
+    let game = edit(read(GAME)?, ON_RELOAD, LOADS)?
+    save(GAME, game)?
+    p.check("a game that loads assets", d.wait("reloaded")?.report.ok, "")
+    let before = see_after(0u64)?
+    let spent: Vec<u64> = []
+    let good = true
+    for n in 0..RELOADS {
+        let t = std.sys.Clock.now()
+        save(SIM, edit(v3, "s.score += 1u64", "s.score += ${n % 9 + 2}u64")?)?
+        good = d.wait("reloaded")?.report.ok && good
+        spent.push((std.sys.Clock.now() - t) / 1_000_000u64)
+    }
+    spent.sort()
+    p.soak_median_ms = spent[RELOADS / 2]
+    p.soak_worst_ms = spent[RELOADS - 1]
+    let after = see_after(before.tick)?
+    p.check("${RELOADS} reloads", good && after.state.tick > before.state.tick, "tick ${before.state.tick} -> ${after.state.tick}")
+    let same = before.gpu.textures == after.gpu.textures && before.gpu.buffers == after.gpu.buffers && before.gpu.pipelines == after.gpu.pipelines
+    p.check("which load every asset again and add none", same && before.render.loaded_materials == 1u32 && after.render.loaded_materials == 1u32,
+        "textures ${before.gpu.textures} -> ${after.gpu.textures}, materials ${before.render.loaded_materials} -> ${after.render.loaded_materials}")
+    let libs = try { std.sys.Fs.list("${WORK}/game/.sausage/dev/lib")?.len() } catch { std.sys.IoError { .. } => 0u64 }
+    p.check("old libraries are deleted", libs == 1u64, "${libs} left")
+
+    // An edit while the one before it is being built.
+    let _ = save(SIM, edit(v3, "s.score += 1u64", "s.score += 100u64")?)?
+    let _ = d.wait("building")?
+    save(SIM, edit(v3, "s.score += 1u64", "s.score += 7000u64")?)?
+    let last = d.wait("reloaded")?.report
+    let j = see()?
+    let k = see_after(j.tick)?
+    let settled = (k.state.score - j.state.score) / (k.tick - j.tick)
+    if settled != 7000u64 {
+        last = d.wait("reloaded")?.report
+        j = see()?
+        k = see_after(j.tick)?
+        settled = (k.state.score - j.state.score) / (k.tick - j.tick)
+    }
+    p.check("an edit during a build is built too", last.ok && settled == 7000u64, "score grows by ${settled} a tick")
+    // Something else in the project changes, such as a log or a saved game.
+    save("${WORK}/game/notes.log", "hello")?
+    sleep_ms(500i64)
+    p.check("a file that is not source does not reload", !d.heard_more()?, "")
+    p.check("all of it in one process", alive(pid), "pid ${pid}")
+
+    // SDL turns this into the event of a window that closes. Not SIGINT, which a shell's background jobs ignore.
+    std.sys.Process.kill(pid, 15i32) ?? ()
+    let _ = d.wait("closed")?
+}
+
+/// The ways it can end.
+priv fn Proof.end(mut p: Proof, headless: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let d = start(headless)?
+    let pid = try { d.wait("started")?.pid } catch { e => { d.child.abort(); fail e } }
+    std.sys.Process.kill(pid, 9i32) ?? ()
+    let crashed = code_of(move d)
+    p.check("a runner that crashes ends `sausage dev` with a code", crashed == 4i64, "exit code ${crashed}")
+
+    let e = start(headless)?
+    let orphan = try { e.wait("started")?.pid } catch { x => { e.child.abort(); fail x } }
+    std.sys.Process.kill(e.child.pid().to_u64(), 9i32) ?? ()
+    let _ = code_of(move e)
+    for _ in 0..40 { if alive(orphan) { sleep_ms(50i64) } }
+    p.check("a runner whose `sausage dev` is gone ends too", !alive(orphan), "")
+}
+
+/// The exit code, or -1 when a signal ended it.
+priv fn code_of(move d: Dev) -> i64 needs { std.sys.Process } {
+    let Dev { child, .. } = d
+    match child.close_exit() ?? .Unknown { .Code { code } => code.to_i64(), _ => -1i64 }
+}
+
+priv fn prove(mut p: Proof, headless: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let engine = try {
+        std.sys.Fs.remove_tree(WORK)?
+        std.sys.Fs.make_dir_all(WORK)?
+        std.sys.Fs.resolve(".")?
+    } catch { std.sys.IoError { path, .. } => fail stop("could not use ${path}") }
+    let _ = run("blood", ["build", "cli.main", "-o", "${WORK}/sausage"])?
+    let _ = run("${WORK}/sausage", ["new", "${WORK}/game", "--engine", engine])?
+
+    let d = start(headless)?
+    let failure = try { p.play(mut d)?; "" } catch { e => e.format_human() }
+    if !failure.is_empty() {
+        d.child.abort()
+        fail stop(failure)
+    }
+    let code = code_of(move d)
+    p.check("closing the window ends `sausage dev` with 0", code == 0i64, "exit code ${code}")
+    p.end(headless)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let headless = !std.os.args().contains("--window")
+        let p = Proof { headless }
+        try { prove(mut p, headless)? } catch { d => p.check("the proof ran to its end", false, d.format_human()) }
+        std.sys.Stdio.write_out("${std.json.encode(p)}\n") ?? ()
+        if p.ok { 0u8 } else { 1u8 }
+    }
+}

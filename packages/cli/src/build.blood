@@ -1,0 +1,148 @@
+namespace cli
+
+/// What `sausage build` and `sausage run` were asked for.
+@derive(Eq)
+pub struct BuildArgs {
+    pub release: bool = false
+    pub out: str = ""
+}
+
+pub fn parse_build_args(p: Project, verb: str, args: [str]) -> BuildArgs fails { core.Diagnostic } {
+    let a = BuildArgs { out: join_path(p.dir, "build/${p.name}") }
+    let known = if verb == "build" { ["--release", "-o"].to_vec() } else { ["--release"].to_vec() }
+    let i = 0u64
+    while i < args.len() {
+        if !known.contains(args[i]) {
+            let near = core.suggest_closest(args[i], known.view_of()) ?? ""
+            fail core.Diagnostic {
+                code: "cli.unknown_arg", field: "sausage ${verb}", message: "unknown argument '${args[i]}'",
+                expected: if verb == "build" { "--release or -o PATH" } else { "--release" }, actual: args[i].clone(),
+                fix: if verb == "run" { "put the game's own arguments after --" } else if near.len() > 0 { "use ${near}" } else { "remove it" },
+                did_you_mean: near,
+            }
+        }
+        if args[i] == "-o" {
+            i += 1
+            if i == args.len() { fail core.Diagnostic { code: "cli.missing_arg", field: "sausage ${verb}", message: "-o needs a path", fix: "write -o build/my_game" } }
+            a.out = args[i].clone()
+        } else {
+            a.release = true
+        }
+        i += 1
+    }
+    a
+}
+
+/// One package of the ship build.
+pub struct Shipped {
+    pub name: str = ""
+    /// Its folder in the project.
+    pub path: str = ""
+    /// How the ship package reaches it: "app -> game -> sim".
+    pub chain: str = ""
+}
+
+@derive(std.Json)
+priv struct PkgSource { path: str = "" }
+
+/// The part of `blood --json pkg info` used here.
+@derive(std.Json)
+priv struct PkgInfo { source: PkgSource = PkgSource {}, deps: Vec<str> = [], error: str = "" }
+
+/// The ship package and all it depends on, as Blood itself resolves them. Tests' dependencies are not among them.
+priv fn shipped_packages(ship: str) -> Vec<Shipped> needs { std.sys.Process } fails { core.Diagnostic } {
+    let found = [Shipped { name: ship.clone(), chain: ship.clone() }].to_vec()
+    let i = 0u64
+    while i < found.len() {
+        let r = run_blood("pkg", ["--json", "pkg", "info", found[i].name.clone()].to_vec())?
+        let info = try { std.json.decode<PkgInfo>(r.stdout)? } catch { std.json.Bad { .. } => PkgInfo { error: "blood said: ${r.stdout}${r.stderr}" } }
+        if !r.ok || info.error.len() > 0 {
+            fail core.Diagnostic {
+                code: "build.bad_package", path: found[i].name.clone(), message: info.error.clone(),
+                fix: "check workspace.blood, the package.blood files, and `ship` in sausage.toml",
+            }
+        }
+        found[i].path = info.source.path.clone()
+        for d in info.deps {
+            if !(found.any { f => f.name == d }) { found.push(Shipped { name: d.clone(), chain: "${found[i].chain} -> ${d}" }) }
+        }
+        i += 1
+    }
+    found
+}
+
+/// The first package that must not ship.
+pub fn dev_in_ship(shipped: [Shipped]) -> Option<core.Diagnostic> {
+    for s in shipped {
+        let engine_dev = s.name is "host" | "guest" | "runner" && s.path == "${STAGED}/${s.name}"
+        if engine_dev || "${s.path}/".starts_with(".sausage/dev/") || "${s.path}/".starts_with("dev/") {
+            return .Some(core.Diagnostic {
+                code: "build.dev_in_ship", path: s.path.clone(), message: "a development package would ship with the game",
+                expected: "only packages the player needs", actual: s.chain.clone(),
+                fix: "remove the last step of that chain from its package.blood",
+            })
+        }
+    }
+    .None
+}
+
+priv fn missing_archives(p: Project, shipped: [Shipped]) -> Option<core.Diagnostic> needs { std.sys.Fs } {
+    for s in shipped {
+        let vendor = join_path(p.dir, "${s.path}/vendor")
+        if file_exists(vendor) && !file_exists("${vendor}/lib") {
+            return .Some(core.Diagnostic {
+                code: "build.missing_archives", path: std.sys.Fs.read_link(vendor) ?? vendor,
+                message: "the native libraries of ${s.name} are not built", fix: "in the engine's folder, run python3 tools/build_deps.py",
+            })
+        }
+    }
+    .None
+}
+
+/// Checks what would ship, then compiles it to `a.out`.
+priv fn build_ship(p: Project, a: BuildArgs) -> CommandReport needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    let shipped = shipped_packages(p.ship)?
+    if dev_in_ship(shipped.view_of()) is .Some(d) { fail d }
+    if missing_archives(p, shipped.view_of()) is .Some(d) { fail d }
+    let folder = std.path.parent_in(std.path.host_flavor(), a.out) ?? "."
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail core.Diagnostic {
+        code: "build.io_error", path: e.path, message: "cannot create the output's folder: ${e.kind}", fix: "choose another path with -o",
+    } }
+    run_blood("build", ["build", "${p.ship}.main", if a.release { "--release" } else { "--dev" }, "-o", a.out.clone()].to_vec())?
+}
+
+/// `sausage build [--release] [-o PATH]`: the ship binary. Returns the exit code.
+pub fn run_build(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        emit_report(build_ship(p, parse_build_args(p, "build", args)?)?, json_out)
+    } catch { d => { emit_diag(d, json_out); 2u8 } }
+}
+
+/// `sausage run [--release] [-- ARGS]`: builds, then runs with `rest`; the exit code is the game's.
+pub fn run_run(p: Project, args: [str], rest: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let a = parse_build_args(p, "run", args)?
+        let built = build_ship(p, a)?
+        if !built.ok { return emit_report(built, json_out) }
+        play(a.out, rest)?
+    } catch { d => { emit_diag(d, json_out); 2u8 } }
+}
+
+/// The game gets this terminal, and stdout is all its own.
+priv fn play(program: str, args: [str]) -> u8 needs { std.sys.Process } fails { core.Diagnostic } {
+    let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))].to_vec()
+    for x in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(x))) }
+    let ended = try {
+        std.sys.run_raw_inherit(std.sys.RawCommand.new(argv), std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+    } catch { e => fail core.Diagnostic {
+        code: "run.no_start", path: program.clone(), message: "the game did not start: ${e.kind}", fix: "run `sausage build` and look at the file",
+    } }
+    match ended {
+        .Code { code } => code,
+        // What a shell reports.
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}

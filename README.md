@@ -25,9 +25,11 @@ packages/
   sdl3/       Ring 2: SDL3 window, input and SDL_GPU behind `platform.Input` and `platform.Gpu`
   net/        Ring 2: ENet UDP behind `platform.Net`
   host/       Ring 2, dev only: loads, swaps and rolls back game libraries (hot-reload)
-  cli/        Ring 1: `sausage` front-door CLI (doctor, check, test, new, guide, --json)
+  runner/     Ring 2, dev only: the window, GPU, physics and input that `sausage dev` keeps alive
+  guest/      Ring 2, dev only: those services inside a reloadable game library
+  cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, check, test, sync, doctor, guide)
 shaders/      Built-in HLSL, compiled into packages/render/src/shaders_gen.blood; surface.hlsli is for games
-examples/     hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
+examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
               render_proof (a game's own shader, a rendered texture in the UI),
               sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen)
 docs/         Architecture specification and ADRs
@@ -46,10 +48,20 @@ blood test
 blood run examples/native_backends
 blood run examples/render_proof
 
-# Build and run the `sausage` front-door CLI
-blood run packages/cli -- doctor --json
-blood run packages/cli -- guide
-blood run packages/cli -- test --json
+# The `sausage` command
+blood build packages/cli -o build/sausage
+export SAUSAGE_HOME="$PWD" PATH="$PWD/build:$PATH"
+sausage doctor
+sausage guide
+```
+
+## Make a Game
+
+```sh
+sausage new ../my_game && cd ../my_game
+sausage dev               # play; every edit you save reloads the code, and the game goes on where it was
+sausage test
+sausage build --release   # build/my_game, one file
 ```
 
 After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_deps.py --shadercross` once, then `tools/build_shaders.py`. The same script cooks a game's shader: `tools/build_shaders.py --cook glow.frag.hlsl glow.shader`.

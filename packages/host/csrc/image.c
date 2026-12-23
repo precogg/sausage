@@ -22,6 +22,7 @@ typedef struct Image {
                      const uint8_t *layout, size_t layout_len);
     uint32_t (*start)(uint64_t inst);
     uint32_t (*tick)(uint64_t inst);
+    uint32_t (*draw)(uint64_t inst, float width, float height);
     uint64_t (*save)(uint64_t inst, uint32_t what);
     uint32_t (*read)(uint64_t inst, uint8_t *out, size_t out_len);
     uint32_t (*close)(uint64_t inst);
@@ -104,6 +105,7 @@ uint64_t sausage_host_open(const uint8_t *path, size_t path_len) {
     *(void **)&im->load = need(lib, "sausage_game_load", &missing);
     *(void **)&im->start = need(lib, "sausage_game_start", &missing);
     *(void **)&im->tick = need(lib, "sausage_game_tick", &missing);
+    *(void **)&im->draw = need(lib, "sausage_game_draw", &missing);
     *(void **)&im->save = need(lib, "sausage_game_save", &missing);
     *(void **)&im->read = need(lib, "sausage_game_read", &missing);
     *(void **)&im->close = need(lib, "sausage_game_close", &missing);
@@ -133,6 +135,9 @@ uint32_t sausage_host_game_load(uint64_t h, uint64_t inst, uint32_t format, cons
 }
 uint32_t sausage_host_game_start(uint64_t h, uint64_t inst) { return IMAGE(h)->start(inst); }
 uint32_t sausage_host_game_tick(uint64_t h, uint64_t inst) { return IMAGE(h)->tick(inst); }
+uint32_t sausage_host_game_draw(uint64_t h, uint64_t inst, float width, float height) {
+    return IMAGE(h)->draw(inst, width, height);
+}
 uint64_t sausage_host_game_save(uint64_t h, uint64_t inst, uint32_t what) { return IMAGE(h)->save(inst, what); }
 uint32_t sausage_host_game_read(uint64_t h, uint64_t inst, uint8_t *out, size_t out_len) {
     return IMAGE(h)->read(inst, out, out_len);

@@ -19,6 +19,7 @@ Empirical testing against **Blood `0.0.19`** (`#5e13f0cd`) established three har
 3. **Implement `sausage sync` to stage gitignored `.sausage/`:**
    - Incrementally copies Sausage's Blood packages into `.sausage/packages/` as real workspace directories, skipping byte-identical files so Blood's incremental compiler cache stays warm (<10 ms when unchanged).
    - Populates `.sausage/vendor/<target>/` from a **machine-wide static-library cache** (`~/.cache/sausage/native/<dep-hash>/<target>/`) so SDL3, JoltPhysics, ENet, and console-target archives build once per machine/target rather than per game or agent worktree.
+   - *As built, [ADR 0008](0008-build-run-dev.md) replaces that cache with a link to the engine's own `vendor/`.*
    - `sausage check`, `sausage build`, `sausage test`, and `sausage dev` run `sync` automatically whenever `sausage.toml` is present.
 4. **Preserve strict Three-Ring FFI boundaries:**
    - `sim/package.blood` depends only on `.sausage/packages/{core,world}` (`caps: []`, zero FFI).

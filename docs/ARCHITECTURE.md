@@ -109,6 +109,8 @@ sausage/
 │   ├── jolt/                     # Ring 2: JoltPhysics C++17 static lib + batched rigid/articulated C ABI shim
 │   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend + multi-device input + windowing
 │   ├── host/                     # Ring 2 (dev only): Loads, swaps and rolls back game cdylibs for hot-reload
+│   ├── runner/                   # Ring 2 (dev only): What `sausage dev` runs: window, GPU, physics and input that outlive the game's code
+│   ├── guest/                    # Ring 2 (dev only): The same services inside a reloadable game library
 │   ├── audio/                    # Ring 2: Multi-bus SDL_AudioStream mixer + WAV/OGG/DSP + headless Audio Probe
 │   ├── net/                      # Ring 2: ENet static lib + UDP transport + in-process `net.Chaos` fault injection
 │   ├── netcode/                  # Ring 1: Quantized packing, delta compression, SeatRouter, interpolation & prediction
@@ -171,7 +173,7 @@ To get the best of `bloodot`'s frictionless front door **and** support deep, gam
    | `sausage build [--release]` | Builds the **clean ship binary** (`app/`). Never links `bridge`, `observe` debug UI, or `dev/`. |
    | `sausage run [-- ...]` | Cooks + builds + launches the game. |
    | `sausage test [-k FILTER] [--tag T]` | Builds the **dev binary** (with 3-way build-hash stamp + `bridge`), sets `BLOOD_NO_VERDICT_CACHE=1` for integration tests, and runs all tests (Ring 0 pure + Ring 1 mock + native headless/rendered). |
-   | `sausage dev` | Watches source/assets/shaders; hot-reloads data/shaders in place, or warm-restarts Blood code while snapshotting and restoring both Blood state *and* Jolt physics state over the bridge. |
+   | `sausage dev` | *(Built so far: code reload, see [ADR 0008](decisions/0008-build-run-dev.md).)* Watches source/assets/shaders; hot-reloads data/shaders in place, or warm-restarts Blood code while snapshotting and restoring both Blood state *and* Jolt physics state over the bridge. |
    | `sausage lab <name> [args]` | Runs a game-registered lab/scenario through the dev binary (with `--headless`, `--ticks`, `--filmstrip`, `--debug-overlay`, `--tape`). |
    | `sausage editor` | Builds and launches the game's optional `editor/` target (never linked into `app/`). |
    | `sausage tape <inspect\|diff\|filmstrip>` | Queries a recorded Game Tape as text/JSON, diffs two runs, or renders a contact sheet from a tick window. |

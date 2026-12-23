@@ -40,4 +40,4 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
 - **Neighbouring draws merge; distant ones do not.** Sort by mesh and material to get fewer draw calls.
 - **The outline darkens `tex_0`**, whatever the surface shows. A surface that ignores `tex_0` gets a grey outline; `MAT_NO_OUTLINE` turns it off.
 - **Meshes, materials and surfaces are never unloaded** before the session closes.
-- **Watching shader files is not here.** `reload_surface` is the seam; `sausage dev` will call it.
+- **Watching shader files is not here.** `reload_surface` is the seam; nothing calls it by itself yet.

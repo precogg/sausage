@@ -41,4 +41,4 @@ Each library registers a `pthread` key whose destructor is in the library, and n
 - **About 8 kB of memory stays behind per swap.** A plain C library in the same loop leaves almost none, so it comes from the Blood library. Its cause is unknown.
 - **One thread.** Open, tick, reload and close a `Session` on the same thread.
 - **Linux only.** macOS is untested; Windows needs another `image.c`.
-- **`sausage dev` does not exist yet:** no file watching, no generated glue, no input stream, and `sausage sync` does not stage `host`.
+- **Watching, generated glue and the real renderer** came with `sausage dev` in [ADR 0008](0008-build-run-dev.md). Recorded input does not exist yet.

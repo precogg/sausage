@@ -9,3 +9,4 @@
 | [0005](0005-hot-reload-seam-as-built.md) | The Hot-Reload Seam as Built (`core.HotState` + `packages/host`) | Accepted |
 | [0006](0006-native-backends-as-built.md) | The Native Backends as Built (`jolt`, `sdl3`, `net`) | Accepted |
 | [0007](0007-gpu-and-render-as-built.md) | `gpu` and `render` as Built, and the Shader Contract | Accepted |
+| [0008](0008-build-run-dev.md) | `sausage build`, `run` and `dev` | Accepted |

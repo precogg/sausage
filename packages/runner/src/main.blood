@@ -1,0 +1,172 @@
+/// The steady half of `sausage dev`: opens the window once and plays every build of a game in it. The protocol, one JSON
+/// object per line on stdin and stdout, is in docs/decisions/0008-build-run-dev.md.
+namespace runner
+
+priv const TRAPPED: core.Color = core.Color { r: 0.85f32, g: 0.12f32, b: 0.12f32 }
+priv const STALE: core.Color = core.Color { r: 0.95f32, g: 0.65f32, b: 0.1f32 }
+priv const SECOND: u64 = 1_000_000_000u64
+
+@derive(std.Json)
+priv struct Command { cmd: str = "", path: str = "", message: str = "" }
+
+priv struct Commands { pending: std.bytes.Bytes = std.bytes.Bytes.new(), ended: bool = false }
+
+/// The commands that have arrived. The end of input counts as `quit`.
+priv fn Commands.take(mut c: Commands) -> Vec<Command> needs { Raw, std.sys.Stdio } fails { std.sys.IoError } {
+    while !c.ended && Raw.stdin_ready() != 0u32 { c.ended = std.sys.Stdio.read_in(mut c.pending)? == 0u64 }
+    let out: Vec<Command> = []
+    let text = std.text.from_utf8_lossy(c.pending.view_of())
+    let lines = text.split("\n")
+    c.pending.clear()
+    c.pending.push_str(lines[lines.len() - 1])
+    for line in lines[0..lines.len() - 1] {
+        if !line.trim().is_empty() { out.push(try { std.json.decode<Command>(line)? } catch { std.json.Bad { .. } => Command { message: line.clone() } }) }
+    }
+    if c.ended { out.push(Command { cmd: "quit" }) }
+    out
+}
+
+priv fn emit(event: str, fields: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"event\":\"${event}\"${fields}}\n")?
+}
+
+priv fn emit_diagnostic(event: str, d: core.Diagnostic) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit(event, ",\"diagnostic\":${std.json.encode(d)}")?
+}
+
+/// Everything about a run except the native sessions.
+priv struct Play {
+    game: host.Session
+    ctx: u64
+    state_file: str
+    /// The last failure of the engine that was reported. One that repeats every frame is reported once.
+    reported: str = ""
+}
+
+priv fn set_banner(ctx: u64, banner: Option<core.Color>) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.banner = banner } }
+
+/// Moves the game into another build, or starts it with its first.
+priv fn Play.load(mut p: Play, path: str) -> host.ReloadReport needs { host.Raw } {
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.start() }
+    let report = p.game.reload(path)
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.starting = false }
+    set_banner(p.ctx, if report.ok { .None } else if p.game.is_halted() { .Some(TRAPPED) } else { .Some(STALE) })
+    p.reported = ""
+    report
+}
+
+/// Writes the state file, for people and tools to look at while the game runs. It is written before the event that
+/// tells of a change, so whoever reads the event finds it there.
+priv fn Play.save(p: Play, window: sdl3.Session, view: render.Session) needs { host.Raw, sdl3.Raw, std.sys.Fs } fails { std.sys.IoError, core.Diagnostic } {
+    if p.state_file.is_empty() { return }
+    let state = p.game.inspect()?
+    if state.is_empty() { state = "null" }
+    let text = "{\"tick\":${p.game.tick_count()},\"halted\":${p.game.is_halted()},\"render\":${std.json.encode(view.stats())},\"gpu\":${std.json.encode(window.stats())},\"state\":${state}}\n"
+    // Not `write_atomic`: that also waits for the disk, which would show as a stutter.
+    let next = "${p.state_file}.next"
+    std.sys.write_text(next, text)?
+    std.sys.Fs.rename(next, p.state_file)?
+}
+
+/// What the renderer and the physics world refused since the last call, which the game itself is not told.
+priv fn Play.report_refusals(mut p: Play, view: render.Session, world: jolt.World) needs { jolt.Raw, std.sys.Stdio } fails { std.sys.IoError } {
+    for found in [view.last_error(), world.diagnose()] {
+        if found is .Some(d) {
+            let key = "${d.code} ${d.field} ${d.message}\n"
+            if !p.reported.contains(key) {
+                p.reported.push(key)
+                emit_diagnostic("diagnostic", d)?
+            }
+        }
+    }
+}
+
+priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, world: jolt.World) needs { Raw, host.Raw, sdl3.Raw, jolt.Raw, platform.Render, platform.Input, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
+    let p = Play { game: host.Session.empty(table(ctx)), ctx, state_file: o.state_file.clone() }
+    let first = p.load(o.lib)
+    p.save(window, view)?
+    emit("started", ",\"pid\":${std.sys.Process.pid()},\"width\":${o.width},\"height\":${o.height},\"headless\":${o.headless}")?
+    for d in first.diagnostics { emit_diagnostic(if first.ok { "diagnostic" } else { "trap" }, d)? }
+
+    let commands = Commands {}
+    let steps = core.FixedStep.hz(60u32)
+    let pause = if o.headless { SECOND / 60u64 } else { SECOND / 250u64 }
+    let last = std.sys.Clock.now()
+    let saved = last
+    let why = ""
+    while why.is_empty() {
+        let now = std.sys.Clock.now()
+        for c in commands.take()? {
+            match c.cmd {
+                "reload" => {
+                    let report = p.load(c.path)
+                    p.save(window, view)?
+                    emit("reloaded", ",\"report\":${std.json.encode(report)}")?
+                },
+                "error" => { if !p.game.is_halted() { set_banner(ctx, .Some(STALE)) } },
+                "quit" => { why = if commands.ended { "input ended" } else { "quit" } },
+                _ => emit_diagnostic("diagnostic", core.Diagnostic {
+                    code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, error or quit",
+                    actual: if c.cmd.is_empty() { c.message.clone() } else { c.cmd.clone() }, fix: "see docs/decisions/0008-build-run-dev.md",
+                })?,
+            }
+        }
+
+        let input = platform.Input.poll()
+        if input.quit != 0u32 { why = "window" }
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.input = input; k.presented = false }
+        try {
+            for _ in 0..steps.advance((now - last).to_f32() / 1.0e9f32) { if !p.game.is_halted() { p.game.tick()? } }
+            if now - saved >= SECOND { p.game.checkpoint()? }
+            if !p.game.is_halted() { p.game.draw(input.view_w.to_f32(), input.view_h.to_f32())? }
+        } catch { d => {
+            set_banner(ctx, .Some(TRAPPED))
+            p.save(window, view)?
+            emit_diagnostic("trap", d)?
+        } }
+        last = now
+        if now - saved >= SECOND {
+            p.save(window, view)?
+            saved = now
+        }
+        let presented = std.hot.with_box<Kept, bool>(ctx) { k => k.presented }
+        if !presented { let _ = present(ctx) }
+        p.report_refusals(view, world)?
+
+        // The screen paces a window. Headless or minimised, nothing does.
+        let took = std.sys.Clock.now() - now
+        if took < pause { std.sys.Clock.sleep(std.time.Duration { ns: (pause - took).to_i64() }) }
+    }
+    p.save(window, view)?
+    let ticks = p.game.tick_count()
+    p.game.close()
+    emit("closed", ",\"why\":\"${why}\",\"tick\":${ticks}")?
+}
+
+priv fn run(o: Options) needs { Raw, host.Raw, sdl3.Raw, jolt.Raw, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
+    let window = sdl3.Session.open(o.title, o.width, o.height, o.headless)?
+    defer window.close()
+    provide { sdl3.Gpu(window.handle), sdl3.Input(window.handle) } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        let world = jolt.World.open()
+        defer world.close()
+        let ctx = std.hot.box_new(Kept { handles: Handles { window: window.handle, view: view.handle, world: world.handle } })
+        defer std.hot.box_drop<Kept>(ctx)
+        provide { render.Live(view.handle) } { play(o, ctx, window, view, world)? }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Raw, host.Raw, sdl3.Raw, jolt.Raw } {
+        try {
+            let options = parse_options(std.os.args().view_of())?
+            run(options)?
+            0u8
+        } catch {
+            // Whoever reads stdout is gone, or the state file cannot be written.
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("runner: could not use ${path}"); 1u8 },
+            d => { emit_diagnostic("failed", d) ?? (); 2u8 },
+        }
+    }
+}

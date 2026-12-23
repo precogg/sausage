@@ -1,0 +1,245 @@
+namespace cli
+
+priv const LIBS: str = ".sausage/dev/lib"
+priv const RUNNER: str = ".sausage/dev/runner"
+/// How often to look for edits. A build starts once two looks in a row agree, so a save of many files is one build.
+priv const LOOK_NS: u64 = 50_000_000u64
+
+@derive(Copy, Eq)
+priv struct DevArgs { json: bool = false, headless: bool = false }
+
+priv fn parse_dev_args(args: [str], json_out: bool) -> DevArgs fails { core.Diagnostic } {
+    let a = DevArgs { json: json_out }
+    for x in args {
+        match x {
+            "--jsonl" => { a.json = true },
+            "--headless" => { a.headless = true },
+            _ => fail diag_with_code(core.unknown_field("sausage dev", x, ["--jsonl", "--headless"]), "cli.unknown_arg"),
+        }
+    }
+    a
+}
+
+/// What the runner says; see docs/decisions/0008-build-run-dev.md.
+@derive(std.Json)
+priv struct RunnerEvent {
+    event: str = ""
+    report: DevReload = DevReload {}
+    diagnostic: core.Diagnostic = core.Diagnostic {}
+}
+
+/// The part of `host.ReloadReport` people are told.
+@derive(std.Json)
+priv struct DevReload {
+    ok: bool = false
+    tick: u64 = 0u64
+    added: Vec<str> = []
+    removed: Vec<str> = []
+    diagnostics: Vec<core.Diagnostic> = []
+}
+
+priv struct Dev {
+    dir: str = "."
+    args: DevArgs = DevArgs {}
+    /// The files and folders the game is built from. Anything else in the project may change freely, such as a log.
+    sources: Vec<str> = ["."]
+    /// The sources of the last build, good or bad.
+    built: u64 = 0u64
+    builds: u64 = 0u64
+    build_start: u64 = 0u64
+    /// The libraries the runner was sent, and how many of them it answered for.
+    sent: Vec<str> = []
+    answers: u64 = 0u64
+    /// Whether the runner said why it is about to end.
+    failed: bool = false
+}
+
+/// `sausage dev [--jsonl] [--headless]`: runs the game and reloads it on every edit. Returns the exit code.
+pub fn run_dev(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let d = Dev { dir: p.dir.clone(), args: DevArgs { json: json_out } }
+    let code = try {
+        d.args = parse_dev_args(args, json_out)?
+        d.run(p)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            tell_fault(core.Diagnostic { code: "dev.io_error", path, message: "a file or program could not be used: ${kind}", fix: "check that it exists and that you may write to the project" }, d.args.json)
+            1u8
+        },
+        e => { tell_fault(e, d.args.json); 2u8 },
+    }
+    std.sys.Fs.remove_tree(join_path(p.dir, LIBS)) ?? ()
+    code
+}
+
+priv fn Dev.run(mut d: Dev, p: Project) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { core.Diagnostic, std.sys.IoError } {
+    let natives = [Shipped { name: "sdl3", path: "${STAGED}/sdl3" }, Shipped { name: "jolt", path: "${STAGED}/jolt" }]
+    if missing_archives(p, natives) is .Some(e) { fail e }
+    write_glue(p)?
+    std.sys.Fs.remove_tree(join_path(d.dir, LIBS))?
+    std.sys.Fs.make_dir_all(join_path(d.dir, LIBS))?
+
+    d.say("building", "", "building ${p.name}")?
+    let runner = run_blood("build", ["build", "runner.main", "-o", join_path(d.dir, RUNNER)].to_vec())?
+    if !runner.ok {
+        fail core.Diagnostic { code: "dev.runner_not_built", path: "${STAGED}/runner", message: words(runner), fix: "fix what the message names; if that is not in your project, run `sausage doctor`" }
+    }
+    let first = d.build()?
+    d.say("watching", "", "")?
+    while first.is_empty() {
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+        if d.edited() {
+            d.say("building", "", "building")?
+            first = d.build()?
+        }
+    }
+
+    let cmd = std.sys.command(std.sys.Fs.resolve(join_path(d.dir, RUNNER))?)
+    cmd.args = ["--lib", first.clone(), "--title", p.name.clone(), "--state-file", join_path(d.dir, ".sausage/dev/state.json")]
+    if d.args.headless { cmd.args.push("--headless") }
+    d.sent.push(first)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    let stopped = try { d.watch(mut child)?; Option<core.Diagnostic>.None } catch {
+        std.sys.IoError { path, kind } => .Some(core.Diagnostic { code: "dev.io_error", path, message: "`sausage dev` had to stop: ${kind}", fix: "check the disk and the project's folder, then run it again" }),
+    }
+    // Closes its stdin, which ends a runner that still plays.
+    let ended = child.close_exit()?
+    if stopped is .Some(e) { fail e }
+    if (ended == .Code { code: 0u8 }) { return 0u8 }
+    if !d.failed {
+        let how = match ended { .Code { code } => "exit code ${code}", .Signal { number } => "signal ${number}", .Unknown => "unknown" }
+        tell_fault(core.Diagnostic {
+            code: "dev.runner_died", path: join_path(d.dir, RUNNER), message: "the program around the game crashed, which is a fault in the engine and not in the game",
+            expected: "exit code 0", actual: how, fix: "run `sausage dev` again, and report what it printed",
+        }, d.args.json)
+    }
+    4u8
+}
+
+/// Passes the runner's events on, and sends it a build after every edit, until it ends.
+priv fn Dev.watch(mut d: Dev, mut runner: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    loop {
+        let ended = try { runner.read_stdout_within(mut heard, LOOK_NS)? == 0u64 } catch { e => if e.kind == .TimedOut { false } else { fail e } }
+        let text = std.text.from_utf8_lossy(heard.view_of())
+        let lines = text.split("\n")
+        heard.clear()
+        heard.push_str(lines[lines.len() - 1])
+        for line in lines[0..lines.len() - 1] { d.on_event(line)? }
+        if ended { return }
+
+        if d.edited() {
+            d.say("building", "", "")?
+            let lib = d.build()?
+            let command = if lib.is_empty() { "{\"cmd\":\"error\",\"message\":\"the build failed\"}\n" } else { "{\"cmd\":\"reload\",\"path\":${std.json.encode(lib)}}\n" }
+            if !lib.is_empty() { d.sent.push(lib) }
+            // It fails when the window was closed meanwhile; the next read says so.
+            runner.write_all(std.bytes.of_str(command)) ?? ()
+        }
+    }
+}
+
+/// Whether the sources differ from the last build's and have stopped changing.
+priv fn Dev.edited(d: Dev) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = d.stamp()
+    if now == d.built { return false }
+    std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+    d.stamp() == now
+}
+
+priv fn Dev.stamp(d: Dev) -> u64 needs { std.sys.Fs } {
+    let stamp = 0u64
+    for s in d.sources { stamp = source_stamp(join_path(d.dir, s), stamp) }
+    stamp
+}
+
+/// The manifests, and the project's own packages that the game library reaches.
+priv fn game_sources(p: Project) -> Vec<str> needs { std.sys.Process } fails { core.Diagnostic } {
+    let out = ["sausage.toml", "workspace.blood"].to_vec()
+    for s in shipped_packages(GLUE_PACKAGE)? { if !s.path.starts_with(".sausage/") { out.push(s.path.clone()) } }
+    out
+}
+
+/// Changes with every edit of the file at `path`, or of any file below it outside of build output and hidden files.
+pub fn source_stamp(path: str, seed: u64) -> u64 needs { std.sys.Fs } {
+    // What disappears while we look is an edit in progress: the next look is different again.
+    let s = std.sys.Fs.stat(path) ?? return seed
+    let stamp = std.hash.fnv1a_from(seed, std.bytes.of_str(path))
+    if !(s.kind is .Dir) { return std.hash.mix64(stamp ^ s.modified.ns.to_u64()) ^ std.hash.mix64(s.len ^ (s.inode << 20u64)) }
+    for e in std.sys.Fs.list(path) ?? [] {
+        if e.name.starts_with(".") || e.name.ends_with("~") || e.name == "build" { continue }
+        stamp = source_stamp(join_path(path, e.name), stamp)
+    }
+    stamp
+}
+
+/// Builds the game as a library under a name never used before, as the system would hand back the old code for a known
+/// one. Returns its path, or "" after telling what is wrong.
+priv fn Dev.build(mut d: Dev) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    d.build_start = std.sys.Clock.now()
+    d.built = d.stamp()
+    d.builds += 1u64
+    let lib = std.path.join(std.sys.Fs.resolve(join_path(d.dir, LIBS))?, "game-${d.builds}.so")
+    let problem = try {
+        let p = load_project(d.dir)?
+        write_glue(p)?
+        // Without an answer, the fix may come from anywhere.
+        d.sources = ["."]
+        d.sources = game_sources(p)?
+        // Before the build, so that an edit during it counts as a new one.
+        d.built = d.stamp()
+        let r = run_blood("build", ["build", GLUE_PACKAGE, "--emit", "cdylib", "-o", lib.clone()].to_vec())?
+        if r.ok { return lib }
+        words(r)
+    } catch {
+        std.sys.IoError { path, kind } => "${path}: ${kind}",
+        e => e.format_human(),
+    }
+    d.say("build_failed", ",\"message\":${std.json.encode(problem)}", "build failed${if d.sent.is_empty() { "" } else { "; the game goes on without the edit" }}\n${problem}")?
+    ""
+}
+
+/// Why `sausage dev` ends early.
+priv fn tell_fault(d: core.Diagnostic, json: bool) needs { std.sys.Stdio } {
+    if json { out_line("{\"event\":\"failed\",\"diagnostic\":${std.json.encode(d)}}") } else { emit_diag(d, false) }
+}
+
+priv fn words(r: CommandReport) -> str { "${r.stdout.trim()}\n${r.stderr.trim()}".trim().clone() }
+
+/// One of our own events: a JSON line, or for people a line that may be empty.
+priv fn Dev.say(d: Dev, event: str, fields: str, human: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if d.args.json {
+        std.sys.Stdio.write_out("{\"event\":\"${event}\"${fields}}\n")?
+    } else if !human.is_empty() {
+        std.sys.Stdio.write_out("${human}\n")?
+    }
+}
+
+priv fn Dev.on_event(mut d: Dev, line: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let e = try { std.json.decode<RunnerEvent>(line)? } catch { std.json.Bad { .. } => RunnerEvent {} }
+    if e.event is "started" | "reloaded" {
+        // The last library stays on disk for debuggers. The one before it is out of use, or at least fully loaded.
+        if d.answers > 0u64 { std.sys.Fs.remove(d.sent[d.answers - 1]) ?? () }
+        d.answers += 1u64
+    }
+    if e.event == "failed" { d.failed = true }
+    if d.args.json { std.sys.Stdio.write_out("${line}\n")? } else {
+        let text = tell(e, (std.sys.Clock.now() - d.build_start) / 1_000_000u64)
+        if !text.is_empty() { std.sys.Stdio.write_out("${text}\n")? }
+    }
+}
+
+/// A runner's event for people.
+priv fn tell(e: RunnerEvent, ms: u64) -> str {
+    match e.event {
+        "started" => "playing; save an edit to reload, close the window to stop",
+        "reloaded" => {
+            let out = if e.report.ok { "reloaded in ${ms} ms at tick ${e.report.tick}" } else { "reload refused; the game goes on without the edit" }
+            for x in e.report.added { out.push("\n  added ${x}") }
+            for x in e.report.removed { out.push("\n  removed ${x}") }
+            for x in e.report.diagnostics { out.push("\n${x.format_human()}") }
+            out
+        },
+        "trap" | "diagnostic" | "failed" => e.diagnostic.format_human(),
+        _ => "",
+    }
+}

@@ -1,0 +1,58 @@
+/* The table handed to every game library. Its functions are the exports in src/exports.blood. */
+#include "../../guest/csrc/sausage_api.h"
+
+#include <poll.h>
+#include <unistd.h>
+
+uint32_t sausage_runner_load_mesh(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_load_png(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
+uint32_t sausage_runner_load_rgba(uint64_t, const uint8_t *, size_t, uint32_t);
+uint32_t sausage_runner_add_target(uint64_t, uint32_t, uint32_t);
+uint32_t sausage_runner_add_surface(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_reload_surface(uint64_t, uint32_t, const uint8_t *, size_t);
+uint32_t sausage_runner_add_material(uint64_t, const void *, size_t);
+uint32_t sausage_runner_render_frame(uint64_t, SAUSAGE_FRAME_PARAMS);
+uint32_t sausage_runner_render_to(uint64_t, uint32_t, SAUSAGE_FRAME_PARAMS);
+void sausage_runner_poll(uint64_t, void *, size_t);
+uint32_t sausage_runner_add_static_box(uint64_t, float, float, float, float, float, float, float);
+uint32_t sausage_runner_add_dynamic_box(uint64_t, float, float, float, float, float, float, float, float, float);
+uint32_t sausage_runner_add_upright_box(uint64_t, float, float, float, float, float, float, float, float);
+void sausage_runner_step(uint64_t, float);
+uint32_t sausage_runner_capture(uint64_t, const uint32_t *, size_t, void *, size_t);
+uint32_t sausage_runner_capture_contacts(uint64_t, void *, size_t);
+void sausage_runner_flush(uint64_t, const void *, size_t);
+uint32_t sausage_runner_overlap_sphere(uint64_t, float, float, float, float, uint32_t, uint32_t *, size_t);
+
+static SausageApi g_api = {
+    .size = sizeof(SausageApi),
+    .version = SAUSAGE_API_VERSION,
+    .load_mesh = sausage_runner_load_mesh,
+    .load_png = sausage_runner_load_png,
+    .load_rgba = sausage_runner_load_rgba,
+    .add_target = sausage_runner_add_target,
+    .add_surface = sausage_runner_add_surface,
+    .reload_surface = sausage_runner_reload_surface,
+    .add_material = sausage_runner_add_material,
+    .render_frame = sausage_runner_render_frame,
+    .render_to = sausage_runner_render_to,
+    .poll = sausage_runner_poll,
+    .add_static_box = sausage_runner_add_static_box,
+    .add_dynamic_box = sausage_runner_add_dynamic_box,
+    .add_upright_box = sausage_runner_add_upright_box,
+    .step = sausage_runner_step,
+    .capture = sausage_runner_capture,
+    .capture_contacts = sausage_runner_capture_contacts,
+    .flush = sausage_runner_flush,
+    .overlap_sphere = sausage_runner_overlap_sphere,
+};
+
+uint64_t sausage_runner_table(uint64_t ctx) {
+    g_api.ctx = ctx;
+    return (uint64_t)(uintptr_t)&g_api;
+}
+
+/* Whether a read from stdin would return at once, also at its end. */
+uint32_t sausage_runner_stdin_ready(void) {
+    struct pollfd p = { .fd = STDIN_FILENO, .events = POLLIN };
+    return poll(&p, 1, 0) > 0;
+}
