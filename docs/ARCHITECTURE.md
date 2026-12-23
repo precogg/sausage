@@ -124,6 +124,7 @@ sausage/
 ├── shaders/                      # Built-in HLSL shaders (shadow, forward/cel, ink, sky, ui, msdf, debug, tonemap)
 ├── vendor/                       # Pinned native sources/build scripts (SDL3, SDL_shadercross, JoltPhysics, ENet)
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
+    ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
     ├── sandbox_ui_seats/         # 4-seat split-screen + focus + MSDF UI lab

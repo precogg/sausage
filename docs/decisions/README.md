@@ -7,3 +7,4 @@
 | [0003](0003-two-tier-gpu-and-renderer.md) | Two-Tier Rendering (`sausage_gpu` + `sausage_render`) & Zero Game-Specific Fields | Accepted |
 | [0004](0004-consumer-dependencies-and-sync.md) | Consumer Dependencies, Static Linking & `sausage sync` *(transitional for Blood sources)* | Accepted |
 | [0005](0005-hot-reload-seam-as-built.md) | The Hot-Reload Seam as Built (`core.HotState` + `packages/host`) | Accepted |
+| [0006](0006-native-backends-as-built.md) | The Native Backends as Built (`jolt`, `sdl3`, `net`) | Accepted |

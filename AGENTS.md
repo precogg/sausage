@@ -18,6 +18,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/decisions/README.md]
 ## Verification
 
 ```sh
+python3 tools/build_deps.py   # once per clone, and after changing packages/jolt/csrc
 blood check
 blood test
 blood lint
