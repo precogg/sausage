@@ -22,3 +22,6 @@
 | [0018](0018-unified-time-timelines-and-feel.md) | Unified Time, Clocks, Timelines, and Game Feel | Accepted |
 | [0019](0019-areas-and-triggers.md) | Areas and Triggers | Accepted |
 | [0020](0020-live-timeline-and-rolling-dvr.md) | Live Timeline Overlay and Rolling DVR | Accepted |
+| [0021](0021-sound-cues-and-synth.md) | Sound Cues, Mix Snapshots, and Procedural Synth | Accepted |
+| [0022](0022-vfx-particles-trails-decals.md) | VFX — Particles, Trails, Decals, and Budgeting | Accepted |
+| [0023](0023-haptics-and-effect-bundles.md) | Haptics and Unified Effect Bundles | Accepted |
