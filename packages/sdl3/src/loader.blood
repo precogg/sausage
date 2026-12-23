@@ -1,0 +1,100 @@
+/// Cooked assets, read and decoded by threads while the game goes on (ADR 0027). Nothing here needs a window.
+namespace sdl3
+
+/// Where the bytes of one asset are.
+priv struct Source { pub path: str = "", pub at: u64 = 0u64, pub content: assets.Content = assets.Content {} }
+priv struct Shelf { pub loader: u64, pub sources: Map<str, Source> }
+
+/// The cooked files of a game, and the threads that read them. Close it exactly once.
+pub linear struct Loader { pub handle: u64 }
+
+/// The files that `sausage cook` left in `dir`, for `sausage dev` and tests. Open it again after cooking.
+pub fn Loader.open_folder(dir: str) -> Loader needs { Raw, std.sys.Fs } fails { core.Diagnostic } {
+    let sources = Map.new<str, Source>()
+    for f in assets.Library.open_folder(dir)?.files { sources.insert(f.name.clone(), Source { path: "${dir}/${f.content.file()}", content: f.content }) }
+    start(move sources)?
+}
+
+/// The files that `sausage build` put at the end of the program at `path`.
+pub fn Loader.open_pack(path: str) -> Loader needs { Raw, std.sys.Fs } fails { core.Diagnostic } {
+    let files = assets.Library.open_pack(path)?.files
+    let start_at = pack_start(path, files)?
+    let sources = Map.new<str, Source>()
+    for f in files { sources.insert(f.name.clone(), Source { path: path.clone(), at: start_at + f.at, content: f.content }) }
+    start(move sources)?
+}
+
+/// The files that `sausage build` put at the end of this very program.
+pub fn Loader.open_own() -> Loader needs { Raw, std.sys.Fs } fails { core.Diagnostic } { Loader.open_pack("/proc/self/exe")? }
+
+/// Where the first file of a pack is. `assets.Library.open_pack` has found it whole: files, index, and 24 bytes that begin with
+/// the length of the index and the length of the files.
+priv fn pack_start(path: str, files: Vec<assets.File>) -> u64 needs { std.sys.Fs } fails { core.Diagnostic } {
+    try {
+        let f = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move f)
+        let len = std.sys.Fs.size(f)?
+        let tail = std.sys.Fs.read_exact_at(f, len - 24u64, 16u64)?
+        len - 24u64 - std.bytes.load_u64_le(tail.view_of(), 0) - std.bytes.load_u64_le(tail.view_of(), 8)
+    } catch { std.sys.IoError { .. } => fail core.Diagnostic {
+        code: "assets.no_pack", path: path.clone(), message: "the ${files.len()} assets at the end of the program cannot be read", fix: "build the program again with `sausage build`",
+    } }
+}
+
+priv fn start(move sources: Map<str, Source>) -> Loader needs { Raw } fails { core.Diagnostic } {
+    let loader = Raw.loader_open(2u32)
+    if loader == 0u64 { fail last_error() ?? unknown_error() }
+    Loader { handle: std.hot.box_new<Shelf>(Shelf { loader, sources: move sources }) }
+}
+
+/// Waits for the files that are being read at this moment, and drops the rest.
+pub fn Loader.close(move l: Loader) needs { Raw } {
+    let Loader { handle } = l
+    let loader = loader_of(handle)
+    std.hot.box_drop<Shelf>(handle)
+    Raw.loader_close(loader)
+}
+
+pub fn Loader.stats(l: Loader) -> LoaderStats needs { Raw } {
+    let out = [LoaderStats {}]
+    Raw.loader_stats(loader_of(l.handle), mut out)
+    out[0]
+}
+
+/// For tests: a disk that takes its time. Nothing more is read until this is off.
+pub fn Loader.hold(l: Loader, on: bool) needs { Raw } { Raw.loader_hold(loader_of(l.handle), if on { 1u32 } else { 0u32 }) }
+
+priv fn loader_of(handle: u64) -> u64 { std.hot.with_box<Shelf, u64>(handle) { s => s.loader } }
+
+/// `platform.AssetLoader` over an open `Loader`. Every file is checked against the hash it was cooked with.
+///
+/// `.Rgba8FromPng` gives pixels, with `width` and `height`. Sounds stay as they are, with `samples` empty, because decoding them
+/// is the mixer's part; so do pictures that need mipmaps or are not sRGB, which `load_rgba` cannot make, and a PNG that is
+/// damaged. `assets.AssetStore` then hands the file to `load_sound` or `load_png`. A name that is not there, or a damaged file,
+/// comes back with `ok` false. What is done first comes out first, whatever was asked for first.
+pub layer AssetLoader(handle: u64): platform.AssetLoader needs { Raw } {
+    fn enqueue(req: platform.LoadReq) -> platform.LoadToken {
+        let name = assets.plain_name(req.name) ?? ""
+        let (loader, source) = std.hot.with_box<Shelf, (u64, Source)>(handle) { s => (s.loader, s.sources.lookup(name) ?? Source {}) }
+        let pixels = req.kind == .Rgba8FromPng && req.srgb && !req.mipmaps
+        platform.LoadToken { raw: Raw.loader_enqueue(
+            loader, std.bytes.of_str(source.path), std.bytes.of_str("'${req.name}' is not among the cooked assets"),
+            source.at, source.content.bytes, source.content.hash, if pixels { 1u32 } else { 0u32 },
+        ) }
+    }
+    fn poll(max_items: u32) -> Vec<platform.LoadReady> {
+        let loader = loader_of(handle)
+        let out: Vec<platform.LoadReady> = []
+        let next = [RawLoaded {}]
+        while (max_items == 0u32 || out.len() < max_items.to_u64()) && Raw.loader_next(loader, mut next) != 0u32 {
+            let l = next[0]
+            let bytes = Vec.filled<u8>(l.bytes, 0u8)
+            Raw.loader_take(loader, mut bytes.slice_mut(0, l.bytes))
+            let token = platform.LoadToken { raw: l.token }
+            out.push(if l.ok != 0u32 { platform.LoadReady { token, ok: true, bytes: move bytes, width: l.width, height: l.height } }
+                else { platform.LoadReady { token, error: std.text.from_utf8_lossy(bytes.view_of()) } })
+        }
+        out
+    }
+    fn cancel(token: platform.LoadToken) { Raw.loader_cancel(loader_of(handle), token.raw) }
+}

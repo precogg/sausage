@@ -1,50 +1,22 @@
 #include "sdl3_shim.h"
+#include "loader.h"
+#include "pads.h"
+#include "storage.h"
 #include "window.h"
 
 #include <SDL3/SDL.h>
-#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SUBSYSTEMS (SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)
-#define MAX_VIRTUAL_PADS 8
 // What waits for the next polls when one frame cannot hold it.
 #define MAX_WAITING_KEYS 64
 #define MAX_WAITING_TEXT 1024
 #define MAX_WAITING_FILES 32
 
-// platform.BTN_* and platform.UI_*
-enum {
-    BTN_SOUTH = 1, BTN_EAST = 2, BTN_WEST = 4, BTN_NORTH = 8,
-    BTN_L1 = 16, BTN_R1 = 32, BTN_L2 = 64, BTN_R2 = 128, BTN_L3 = 256, BTN_R3 = 512,
-    BTN_SELECT = 1024, BTN_START = 2048,
-    BTN_UP = 4096, BTN_DOWN = 8192, BTN_LEFT = 16384, BTN_RIGHT = 32768,
-};
 enum { MOD_SHIFT = 1, MOD_CTRL = 2, MOD_ALT = 4, MOD_GUI = 8 };
-enum { UI_UP = 1, UI_DOWN = 2, UI_LEFT = 4, UI_RIGHT = 8, UI_CONFIRM = 16, UI_CANCEL = 32, UI_PAUSE = 64 };
-
-static const struct {
-    SDL_GamepadButton pad;
-    uint32_t button, ui;
-} PAD_BUTTONS[] = {
-    { SDL_GAMEPAD_BUTTON_SOUTH, BTN_SOUTH, UI_CONFIRM },
-    { SDL_GAMEPAD_BUTTON_EAST, BTN_EAST, UI_CANCEL },
-    { SDL_GAMEPAD_BUTTON_WEST, BTN_WEST, 0 },
-    { SDL_GAMEPAD_BUTTON_NORTH, BTN_NORTH, 0 },
-    { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, BTN_L1, 0 },
-    { SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, BTN_R1, 0 },
-    { SDL_GAMEPAD_BUTTON_LEFT_STICK, BTN_L3, 0 },
-    { SDL_GAMEPAD_BUTTON_RIGHT_STICK, BTN_R3, 0 },
-    { SDL_GAMEPAD_BUTTON_BACK, BTN_SELECT, 0 },
-    { SDL_GAMEPAD_BUTTON_START, BTN_START, UI_PAUSE },
-    { SDL_GAMEPAD_BUTTON_DPAD_UP, BTN_UP, UI_UP },
-    { SDL_GAMEPAD_BUTTON_DPAD_DOWN, BTN_DOWN, UI_DOWN },
-    { SDL_GAMEPAD_BUTTON_DPAD_LEFT, BTN_LEFT, UI_LEFT },
-    { SDL_GAMEPAD_BUTTON_DPAD_RIGHT, BTN_RIGHT, UI_RIGHT },
-};
-
 // Fixed until input maps exist.
 static const struct {
     SDL_Scancode key;
@@ -66,15 +38,15 @@ typedef struct SgSdl {
     SDL_Window *window; // NULL when headless
     SgGpu *gpu;
     SgWin win;
-    uint32_t function_keys;                      // pressed since last asked for, F1 lowest
-    SDL_Gamepad *pads[SG_SEATS];                 // by seat
-    SDL_Joystick *virtual_pads[MAX_VIRTUAL_PADS]; // by slot - 1
+    uint32_t function_keys; // pressed since last asked for, F1 lowest
+    SgPads pads;
 
     // From events and not SDL_GetKeyboardState, so that `muted` can tell a key that is still down from one pressed anew.
     bool held[SDL_SCANCODE_COUNT];
     bool muted[SDL_SCANCODE_COUNT]; // typed with; plays again once it was up
     uint32_t clicked;               // buttons that went down since the last poll, also if they are up again
     float scroll_x, scroll_y;
+    float moved_x, moved_y;         // while the cursor is locked, since last asked for
     SgKeyEvent keys[MAX_WAITING_KEYS];
     uint32_t key_count;
     uint8_t text[MAX_WAITING_TEXT];
@@ -89,6 +61,7 @@ typedef struct SgSdl {
 
 static SgSdl *sdl_of(uint64_t ctx) { return (SgSdl *)(uintptr_t)ctx; }
 SgWin *sg_win_of(uint64_t ctx) { return &sdl_of(ctx)->win; }
+SgPads *sg_pads_of(uint64_t ctx) { return &sdl_of(ctx)->pads; }
 
 static char g_error[512], g_printed[512];
 
@@ -119,26 +92,9 @@ void sausage_sdl_layout(uint32_t *out, size_t out_count) {
         sizeof(SgVertexAttr), sizeof(SgPipelineDesc), sizeof(SgBufferWrite), sizeof(SgTextureBind), sizeof(SgPassDesc),
         sizeof(SgDrawCall), sizeof(SgScreenSize), sizeof(SgGpuStats), sizeof(SgWindowStats),
         sizeof(SgDisplay), sizeof(SgWindowState), sizeof(SgWindowEvent), sizeof(SgCursorMode),
+        sizeof(SgRawPad), sizeof(SgRumble), sizeof(SgHapticsStats), sizeof(SgSaveStats), sizeof(SgLoaded), sizeof(SgLoaderStats),
     };
     for (size_t i = 0; i < out_count && i < SDL_arraysize(sizes); ++i) out[i] = sizes[i];
-}
-
-// Gives every connected pad without a seat the first free one. A pad keeps its seat until it is unplugged.
-static void seat_pads(SgSdl *s) {
-    int count = 0;
-    SDL_JoystickID *ids = SDL_GetGamepads(&count);
-    for (int i = 0; i < count; ++i) {
-        // Headless runs must not depend on what is plugged into the machine.
-        if (!s->window && !SDL_IsJoystickVirtual(ids[i])) continue;
-        int free_seat = -1;
-        bool seated = false;
-        for (int seat = SG_SEATS - 1; seat >= 0; --seat) {
-            if (!s->pads[seat]) free_seat = seat;
-            else if (SDL_GetGamepadID(s->pads[seat]) == ids[i]) seated = true;
-        }
-        if (!seated && free_seat >= 0) s->pads[free_seat] = SDL_OpenGamepad(ids[i]);
-    }
-    SDL_free(ids);
 }
 
 uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height, uint32_t headless) {
@@ -173,16 +129,16 @@ uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t wid
         return 0;
     }
     sg_win_open(&s->win, s->window, s->gpu, width, height);
-    seat_pads(s);
+    s->pads.real = s->window != NULL;
+    sg_pads_sync(&s->pads);
     return ctx;
 }
 
 void sausage_sdl_destroy(uint64_t ctx) {
     SgSdl *s = sdl_of(ctx);
     if (!s) return;
-    for (int i = 0; i < SG_SEATS; ++i)
-        if (s->pads[i]) SDL_CloseGamepad(s->pads[i]);
-    for (uint32_t slot = 1; slot <= MAX_VIRTUAL_PADS; ++slot) sausage_sdl_pad_detach(ctx, slot);
+    sg_pads_close(&s->pads);
+    for (uint32_t slot = 1; slot <= SG_MAX_VIRTUAL_PADS; ++slot) sausage_sdl_pad_detach(ctx, slot);
     sg_win_close(&s->win);
     sg_gpu_destroy(s->gpu);
     if (s->window) SDL_DestroyWindow(s->window);
@@ -192,14 +148,6 @@ void sausage_sdl_destroy(uint64_t ctx) {
 }
 
 // --- input ---
-
-static void read_stick(SDL_Gamepad *pad, SDL_GamepadAxis x_axis, float *x, float *y) {
-    float sx = SDL_GetGamepadAxis(pad, x_axis) / 32767.0f;
-    float sy = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)(x_axis + 1)) / 32767.0f;
-    if (sx * sx + sy * sy < 0.15f * 0.15f) return; // at rest: leave what the keyboard said
-    *x = sx;
-    *y = sy;
-}
 
 static void read_keyboard(const SgSdl *s, SgSeatInput *in) {
     bool keys[SDL_SCANCODE_COUNT];
@@ -213,32 +161,6 @@ static void read_keyboard(const SgSdl *s, SgSeatInput *in) {
         if (!keys[KEYS[i].key]) continue;
         in->buttons |= KEYS[i].button;
         in->ui_buttons |= KEYS[i].ui;
-    }
-}
-
-static void read_pad(SDL_Gamepad *pad, SgSeatInput *in) {
-    float x = 0.0f, y = 0.0f;
-    read_stick(pad, SDL_GAMEPAD_AXIS_LEFTX, &x, &y);
-    in->ui_buttons |= (y < -0.5f ? UI_UP : 0) | (y > 0.5f ? UI_DOWN : 0) | (x < -0.5f ? UI_LEFT : 0) | (x > 0.5f ? UI_RIGHT : 0);
-    if (x != 0.0f || y != 0.0f) {
-        in->move_x = x;
-        in->move_y = y;
-    }
-    read_stick(pad, SDL_GAMEPAD_AXIS_RIGHTX, &in->look_x, &in->look_y);
-    if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000) in->buttons |= BTN_L2;
-    if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000) in->buttons |= BTN_R2;
-    for (size_t i = 0; i < SDL_arraysize(PAD_BUTTONS); ++i) {
-        if (!SDL_GetGamepadButton(pad, PAD_BUTTONS[i].pad)) continue;
-        in->buttons |= PAD_BUTTONS[i].button;
-        in->ui_buttons |= PAD_BUTTONS[i].ui;
-    }
-}
-
-static void clamp_to_unit(float *x, float *y) {
-    float len = sqrtf(*x * *x + *y * *y);
-    if (len > 1.0f) {
-        *x /= len;
-        *y /= len;
     }
 }
 
@@ -264,6 +186,14 @@ static void take_text(SgSdl *s, const uint8_t *text, size_t len) {
     if (n) memcpy(s->text + s->text_len, text, n);
     s->text_len += (uint32_t)n;
     s->dropped += (uint32_t)(len - n);
+}
+
+// In pixels, as the place of the mouse. A cursor that is free has a place, and this would only pile up.
+static void take_motion(SgSdl *s, float x, float y) {
+    if (s->win.effective.kind != SG_CURSOR_LOCKED) return;
+    const float density = s->window ? SDL_GetWindowPixelDensity(s->window) : 1.0f;
+    if (SDL_fabsf(x) < 1e6f) s->moved_x += x * density; // not for a NaN
+    if (SDL_fabsf(y) < 1e6f) s->moved_y += y * density;
 }
 
 static void take_dropped_file(SgSdl *s, const char *path) {
@@ -328,15 +258,9 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
             s->scroll_y += ev.wheel.y;
             break;
         case SDL_EVENT_DROP_FILE: take_dropped_file(s, ev.drop.data); break;
-        case SDL_EVENT_GAMEPAD_ADDED: seat_pads(s); break;
-        case SDL_EVENT_GAMEPAD_REMOVED:
-            for (int i = 0; i < SG_SEATS; ++i) {
-                if (!s->pads[i] || SDL_GetGamepadID(s->pads[i]) != ev.gdevice.which) continue;
-                SDL_CloseGamepad(s->pads[i]);
-                s->pads[i] = NULL;
-            }
-            seat_pads(s); // someone may have been waiting
-            break;
+        case SDL_EVENT_MOUSE_MOTION: take_motion(s, ev.motion.xrel, ev.motion.yrel); break;
+        case SDL_EVENT_GAMEPAD_ADDED:
+        case SDL_EVENT_GAMEPAD_REMOVED: sg_pads_sync(&s->pads); break;
         default: sg_win_event(&s->win, &ev); break;
         }
     }
@@ -348,7 +272,8 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
     out->view_h = stats.height;
     for (int i = 0; i < SG_SEATS; ++i) {
         SgSeatInput *in = &out->seats[i];
-        in->active = i == 0 || s->pads[i];
+        const SgPad *pad = sg_pad_with_id(&s->pads, s->pads.seats[i]);
+        in->active = i == 0 || pad;
         in->mouse_x = in->mouse_y = -1000.0f;
         // The first seat also has the keyboard and mouse.
         if (i == 0) {
@@ -369,9 +294,16 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
             s->clicked = 0;
             s->scroll_x = s->scroll_y = 0.0f;
         }
-        if (s->pads[i]) read_pad(s->pads[i], in);
-        clamp_to_unit(&in->move_x, &in->move_y);
-        clamp_to_unit(&in->look_x, &in->look_y);
+        if (pad && i == 0) {
+            // What it was last played with is what haptics.c shakes, or not.
+            SgSeatInput held = { 0 };
+            sg_pad_read(pad->gamepad, &held);
+            if (sg_pad_used(&held)) s->pads.pad_plays = true;
+            else if (sg_pad_used(in) || in->mouse_buttons) s->pads.pad_plays = false;
+        }
+        if (pad) sg_pad_read(pad->gamepad, in);
+        sg_clamp_to_unit(&in->move_x, &in->move_y);
+        sg_clamp_to_unit(&in->look_x, &in->look_y);
     }
 }
 
@@ -379,6 +311,16 @@ uint32_t sausage_sdl_take_function_keys(uint64_t ctx) {
     uint32_t keys = sdl_of(ctx)->function_keys;
     sdl_of(ctx)->function_keys = 0;
     return keys;
+}
+
+void sausage_sdl_mouse_delta(uint64_t ctx, float *out, size_t out_len) {
+    SgSdl *s = sdl_of(ctx);
+    if (out_len < 2) return;
+    // What was left when the cursor was let go is old.
+    const bool locked = s->win.effective.kind == SG_CURSOR_LOCKED;
+    out[0] = locked ? s->moved_x : 0.0f;
+    out[1] = locked ? s->moved_y : 0.0f;
+    s->moved_x = s->moved_y = 0.0f;
 }
 
 // --- platform.Window ---
@@ -488,52 +430,12 @@ void sausage_sdl_pretend_mouse(uint64_t ctx, uint32_t button, float scroll_x, fl
     s->scroll_y += scroll_y;
 }
 
+void sausage_sdl_pretend_motion(uint64_t ctx, float x, float y) { take_motion(sdl_of(ctx), x, y); }
+
 void sausage_sdl_pretend_file(uint64_t ctx, const uint8_t *path, size_t len) {
     char *copy = copied(path, len);
     take_dropped_file(sdl_of(ctx), copy);
     SDL_free(copy);
-}
-
-// --- virtual pads ---
-
-uint32_t sausage_sdl_pad_attach(uint64_t ctx) {
-    SgSdl *s = sdl_of(ctx);
-    for (uint32_t i = 0; i < MAX_VIRTUAL_PADS; ++i) {
-        if (s->virtual_pads[i]) continue;
-        SDL_VirtualJoystickDesc desc;
-        SDL_INIT_INTERFACE(&desc);
-        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
-        desc.name = "Sausage virtual pad";
-        s->virtual_pads[i] = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&desc));
-        if (!s->virtual_pads[i]) return sg_fail("input.no_virtual_pad", "%s", SDL_GetError());
-        const SgSeatInput rest = { 0 };
-        sausage_sdl_pad_set(ctx, i + 1, &rest, 1);
-        seat_pads(s); // now, not at the next poll: opening a pad makes SDL forget triggers already held
-        return i + 1;
-    }
-    return sg_fail("input.no_virtual_pad", "every virtual pad is attached already");
-}
-
-void sausage_sdl_pad_set(uint64_t ctx, uint32_t slot, const SgSeatInput *state, size_t count) {
-    SDL_Joystick *pad = slot - 1 < MAX_VIRTUAL_PADS ? sdl_of(ctx)->virtual_pads[slot - 1] : NULL;
-    if (!pad || count == 0) return;
-    const float sticks[] = { state->move_x, state->move_y, state->look_x, state->look_y };
-    for (int i = 0; i < 4; ++i) SDL_SetJoystickVirtualAxis(pad, i, (Sint16)(SDL_clamp(sticks[i], -1.0f, 1.0f) * 32767.0f));
-    SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, state->buttons & BTN_L2 ? 32767 : -32768);
-    SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, state->buttons & BTN_R2 ? 32767 : -32768);
-    for (size_t i = 0; i < SDL_arraysize(PAD_BUTTONS); ++i)
-        SDL_SetJoystickVirtualButton(pad, PAD_BUTTONS[i].pad, (state->buttons & PAD_BUTTONS[i].button) != 0);
-}
-
-void sausage_sdl_pad_detach(uint64_t ctx, uint32_t slot) {
-    SDL_Joystick **pad = slot - 1 < MAX_VIRTUAL_PADS ? &sdl_of(ctx)->virtual_pads[slot - 1] : NULL;
-    if (!pad || !*pad) return;
-    SDL_JoystickID id = SDL_GetJoystickID(*pad);
-    SDL_CloseJoystick(*pad);
-    SDL_DetachVirtualJoystick(id);
-    *pad = NULL;
 }
 
 // --- platform.Gpu ---

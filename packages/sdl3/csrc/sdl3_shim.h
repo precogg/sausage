@@ -5,6 +5,7 @@
 // field. packages/sdl3/src/session_tests.blood checks the sizes.
 
 #define SG_SEATS 4
+#define SG_RAW_PADS 8
 #define SG_KEYS 8
 #define SG_TEXT 64
 
@@ -37,6 +38,22 @@ typedef struct SgInputFrame {
     uint32_t text_len;
     uint32_t dropped;
 } SgInputFrame;
+
+typedef struct SgRawPad {
+    uint32_t device_id;
+    uint64_t fingerprint;
+    uint32_t family, connected;
+    float move_x, move_y;
+    float look_x, look_y;
+    uint32_t buttons, ui_buttons;
+} SgRawPad;
+
+typedef struct SgRumble { float low, high, trig_l, trig_r; } SgRumble;
+
+typedef struct SgHapticsStats {
+    uint32_t taken, refused;
+    uint32_t pads[SG_SEATS]; // which pad each seat's last rumble went to, 0 for none
+} SgHapticsStats;
 
 typedef struct SgWindowStats {
     uint32_t text_input;
@@ -80,11 +97,28 @@ uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t wid
 void sausage_sdl_destroy(uint64_t ctx);
 
 void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len);
-// A gamepad without hardware, seen by SDL as a real one. Returns its slot, or 0.
 uint32_t sausage_sdl_take_function_keys(uint64_t ctx);
+// A gamepad without hardware, seen by SDL as a real one. Returns its slot, or 0.
 uint32_t sausage_sdl_pad_attach(uint64_t ctx);
 void sausage_sdl_pad_set(uint64_t ctx, uint32_t slot, const SgSeatInput *state, size_t count);
 void sausage_sdl_pad_detach(uint64_t ctx, uint32_t slot);
+// The same with a fingerprint of its own, as a pad of that platform.DeviceFamily.
+uint32_t sausage_sdl_pad_attach_as(uint64_t ctx, uint64_t fingerprint, uint32_t family);
+// How it shakes now.
+void sausage_sdl_pad_felt(uint64_t ctx, uint32_t slot, SgRumble *out, size_t out_len);
+// Every pad in its slot, which it keeps until it is unplugged. Returns how many there are. See pads.h.
+uint32_t sausage_sdl_raw_pads(uint64_t ctx, SgRawPad *out, size_t out_len);
+// Whether polls also put pads into the seats of the frame, as they do at first. If not, the first seat is the keyboard and mouse
+// alone, the others are empty, and rumble goes where sausage_sdl_rumble_pads says.
+void sausage_sdl_seat_pads(uint64_t ctx, uint32_t on);
+// How far the mouse went since the last call, x and y, as polls saw it. 0 unless the cursor is locked.
+void sausage_sdl_mouse_delta(uint64_t ctx, float *out, size_t out_len);
+
+// platform.Haptics, for all seats at once. It ends by itself soon after the last call. 0 when refused, and nothing changes.
+uint32_t sausage_sdl_set_rumble(uint64_t ctx, const SgRumble *seats, size_t count);
+// The device_id each seat's rumble goes to, 0 for none. With no ids, seats are those of sausage_sdl_poll_input again.
+void sausage_sdl_rumble_pads(uint64_t ctx, const uint32_t *device_ids, size_t count);
+void sausage_sdl_haptics_stats(uint64_t ctx, SgHapticsStats *out, size_t out_len);
 
 // platform.Window. Text is UTF-8 without a zero at its end; the C side makes its own copy.
 void sausage_sdl_text_input(uint64_t ctx, uint32_t on, const SgRect *area, size_t area_count);
@@ -128,6 +162,7 @@ uint32_t sausage_sdl_set_icon(uint64_t ctx, const uint8_t *rgba, size_t len, uin
 void sausage_sdl_pretend_keys(uint64_t ctx, const SgKeyEvent *keys, size_t count);
 void sausage_sdl_pretend_text(uint64_t ctx, const uint8_t *text, size_t len);
 void sausage_sdl_pretend_mouse(uint64_t ctx, uint32_t button, float scroll_x, float scroll_y);
+void sausage_sdl_pretend_motion(uint64_t ctx, float x, float y);
 void sausage_sdl_pretend_file(uint64_t ctx, const uint8_t *path, size_t len);
 void sausage_sdl_pretend_window(uint64_t ctx, const SgWindowEvent *events, size_t count);
 
