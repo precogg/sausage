@@ -10,6 +10,7 @@ Sources, builds and installs live in vendor/. Every step is skipped while its pi
 
 import argparse
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -32,13 +33,27 @@ PINS = {
     "SDL_shadercross": ("https://github.com/libsdl-org/SDL_shadercross.git", "45ffcfb83004651755c816c196666d0d7456ee63"),
 }
 
+# Blood links against the MSVC ABI on Windows, so MinGW's gcc cannot build these there.
+WINDOWS = sys.platform == "win32"
+CC, CXX, AR = ("clang-cl", "clang-cl", "llvm-ar") if WINDOWS else ("gcc", "g++", "ar")
+
+
+def lib_name(name: str) -> str:
+    return f"{name}.lib" if WINDOWS else f"lib{name}.a"
+
+
+SDL_LIB = lib_name("SDL3-static" if WINDOWS else "SDL3")
+
 CMAKE_COMMON = [
     "-DCMAKE_BUILD_TYPE=Release",
-    "-DCMAKE_C_COMPILER=gcc",
-    "-DCMAKE_CXX_COMPILER=g++",
+    f"-DCMAKE_C_COMPILER={CC}",
+    f"-DCMAKE_CXX_COMPILER={CXX}",
     "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
 ]
+# A new Visual Studio's STL turns down the Clang releases before it, though they compile what Jolt uses.
+STL_FLAGS = ["-DCMAKE_CXX_FLAGS_INIT=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"] if WINDOWS else []
 JOLT_FLAGS = [
+    *STL_FLAGS,
     "-DTARGET_UNIT_TESTS=OFF",
     "-DTARGET_HELLO_WORLD=OFF",
     "-DTARGET_PERFORMANCE_TEST=OFF",
@@ -76,6 +91,8 @@ ENET_FLAGS = [
     "-DHAS_INET_PTON=1", "-DHAS_INET_NTOP=1", "-DHAS_MSGHDR_FLAGS=1",
     "-DHAS_SOCKLEN_T=1",
 ]
+if WINDOWS:
+    ENET_FLAGS = ["/O2", "/MD"]  # enet's win32.c needs no HAS_* answers
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -134,19 +151,21 @@ def build_with_cmake(name: str, lib: str, flags: list[str], subdir: str = ".") -
 
 
 def build_enet() -> None:
-    step = Step("enet", INSTALL / "lib" / "libenet.a", ENET_FLAGS)
+    step = Step("enet", INSTALL / "lib" / lib_name("enet"), ENET_FLAGS)
     if step.fresh():
         return
     src, bdir = fetch("enet"), BUILD / "enet"
     bdir.mkdir(parents=True, exist_ok=True)
     objs = []
     for c in sorted(src.glob("*.c")):
+        if WINDOWS and c.name == "unix.c":
+            continue  # POSIX only; win32.c takes its place
         obj = bdir / f"{c.stem}.o"
-        run(["gcc", "-c", *ENET_FLAGS, f"-I{src / 'include'}", str(c), "-o", str(obj)])
+        run([CC, "-c", *ENET_FLAGS, f"-I{src / 'include'}", str(c), "-o", str(obj)])
         objs.append(str(obj))
     step.output.parent.mkdir(parents=True, exist_ok=True)
     step.output.unlink(missing_ok=True)
-    run(["ar", "rcs", str(step.output), *objs])
+    run([AR, "rcs", str(step.output), *objs])
     copy_tree(src / "include" / "enet", INSTALL / "include" / "enet")
     step.done()
 
@@ -160,29 +179,46 @@ def fetch_stb() -> None:
     step.done()
 
 
+def add_windows_sdk_to_path() -> None:
+    """DXC's build calls mc.exe, which is on PATH only in a Visual Studio prompt."""
+    if shutil.which("mc"):
+        return
+    kits = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "bin"
+    found = sorted(kits.glob("10.*/x64/mc.exe"), key=lambda p: [int(n) for n in p.parts[-3].split(".")])
+    if not found:
+        sys.exit("mc.exe not found; install a Windows 10 or 11 SDK with the Visual Studio Installer")
+    os.environ["PATH"] += os.pathsep + str(found[-1].parent)
+
+
 def build_shadercross() -> None:
     """Opt-in: this compiles DXC, a fork of clang."""
-    flags = CMAKE_COMMON + SHADERCROSS_FLAGS
-    exe = INSTALL / "bin" / "shadercross"
+    flags = CMAKE_COMMON + STL_FLAGS + SHADERCROSS_FLAGS
+    exe = INSTALL / "bin" / ("shadercross.exe" if WINDOWS else "shadercross")
     step = Step("SDL_shadercross", exe, flags)
     if step.fresh():
         return
+    if WINDOWS:
+        add_windows_sdk_to_path()
     src = fetch("SDL_shadercross")
     run(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=src)
     bdir = cmake(src, "SDL_shadercross", flags, target="shadercross")
     exe.parent.mkdir(parents=True, exist_ok=True)
-    for lib in (bdir / "external" / "DirectXShaderCompiler" / "lib").glob("libdxcompiler.so*"):
+    dxc = bdir / "external" / "DirectXShaderCompiler"
+    if WINDOWS:  # which looks for libraries next to the program
+        for lib in (dxc / "bin").glob("dx*.dll"):
+            shutil.copy2(lib, exe.parent / lib.name)
+    for lib in (dxc / "lib").glob("libdxcompiler.so*"):
         shutil.copy2(lib, INSTALL / "lib" / lib.name)
-    shutil.copy2(bdir / "shadercross", exe)
+    shutil.copy2(bdir / exe.name, exe)
     step.done()
 
 
 def build_jolt_shim() -> None:
     """Through CMake, so the shim gets the exact ABI defines Jolt was built with. Ninja skips it when unchanged."""
-    if not (INSTALL / "lib" / "libJolt.a").exists():
+    if not (INSTALL / "lib" / lib_name("Jolt")).exists():
         sys.exit("JoltPhysics is not built yet: run tools/build_deps.py without --shim-only first")
-    bdir = cmake(PACKAGES / "jolt" / "csrc", "jolt_shim", CMAKE_COMMON)
-    shutil.copy2(bdir / "libjolt_shim.a", INSTALL / "lib" / "libjolt_shim.a")
+    bdir = cmake(PACKAGES / "jolt" / "csrc", "jolt_shim", CMAKE_COMMON + STL_FLAGS)
+    shutil.copy2(bdir / lib_name("jolt_shim"), INSTALL / "lib" / lib_name("jolt_shim"))
 
 
 def copy_tree(src: Path, dst: Path) -> None:
@@ -196,7 +232,8 @@ def stage(package: str, libs: list[Path], headers: str | None = None) -> None:
     vendor = PACKAGES / package / "vendor"
     (vendor / "lib").mkdir(parents=True, exist_ok=True)
     for lib in libs:
-        shutil.copy2(lib, vendor / "lib" / lib.name)
+        # SDL's static library has another name on Windows; the manifests say SDL3 everywhere.
+        shutil.copy2(lib, vendor / "lib" / lib.name.replace("SDL3-static", "SDL3"))
     if headers:
         copy_tree(INSTALL / "include" / headers, vendor / "include" / headers)
 
@@ -209,7 +246,7 @@ def gcc_archive(name: str) -> Path:
 
 
 def stage_jolt() -> None:
-    libs = [INSTALL / "lib" / "libJolt.a", INSTALL / "lib" / "libjolt_shim.a"]
+    libs = [INSTALL / "lib" / lib_name("Jolt"), INSTALL / "lib" / lib_name("jolt_shim")]
     if sys.platform.startswith("linux"):
         # Archives, so a shipped game does not need the player's libstdc++.
         libs += [gcc_archive("libstdc++.a"), gcc_archive("libgcc_eh.a")]
@@ -217,7 +254,7 @@ def stage_jolt() -> None:
 
 
 def stage_audio() -> None:
-    stage("audio", [INSTALL / "lib" / "libSDL3.a"], headers="SDL3")
+    stage("audio", [INSTALL / "lib" / SDL_LIB], headers="SDL3")
     shutil.copy2(INSTALL / "include" / "stb_vorbis.c", PACKAGES / "audio" / "vendor" / "include" / "stb_vorbis.c")
 
 
@@ -232,16 +269,16 @@ def main() -> None:
         build_jolt_shim()
         stage_jolt()
         return
-    build_with_cmake("SDL", "libSDL3.a", SDL_FLAGS)
+    build_with_cmake("SDL", SDL_LIB, SDL_FLAGS)
     if opts.shadercross:
         build_shadercross()
         return
     build_enet()
     fetch_stb()
-    build_with_cmake("JoltPhysics", "libJolt.a", JOLT_FLAGS, subdir="Build")
+    build_with_cmake("JoltPhysics", lib_name("Jolt"), JOLT_FLAGS, subdir="Build")
     build_jolt_shim()
-    stage("net", [INSTALL / "lib" / "libenet.a"], headers="enet")
-    stage("sdl3", [INSTALL / "lib" / "libSDL3.a"], headers="SDL3")
+    stage("net", [INSTALL / "lib" / lib_name("enet")], headers="enet")
+    stage("sdl3", [INSTALL / "lib" / SDL_LIB], headers="SDL3")
     stage_audio()
     stage_jolt()
     print("\nNative dependencies are built and staged.")

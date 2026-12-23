@@ -26,7 +26,7 @@ The `gamestack` prototype proved SDL3, JoltPhysics and ENet from Blood, with the
 
 ## Limits
 - **Audio is not here.** The prototype's impact sound went; `packages/audio` will own the device.
-- **Verified on Linux x86-64 only.** The Windows and macOS link lists are carried over, not tried. Shaders are SPIR-V only.
+- **Verified on Linux x86-64,** and on Windows with [ADR 0034](0034-windows-as-built.md). The macOS link lists are carried over, not tried. Shaders are SPIR-V only.
 - **Contact impulses are estimates** from the bodies' centre velocities, as in the prototype.
 - **The physics contract cannot remove a body**, and has only boxes. Settled in [ADR 0012](0012-articulated-physics.md).
 - **Colors are sRGB** in `DrawBox`, `DebugLine` and `UiQuad`, while `core.Color` calls itself linear. Settled in [ADR 0007](0007-gpu-and-render-as-built.md).

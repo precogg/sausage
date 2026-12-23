@@ -1,8 +1,13 @@
 /* The table handed to every game library. Its functions are the exports in src/exports.blood. */
 #include "../../guest/csrc/sausage_api.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <poll.h>
 #include <unistd.h>
+#endif
 
 uint32_t sausage_runner_load_mesh(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_load_png(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
@@ -105,6 +110,15 @@ uint64_t sausage_runner_table(uint64_t ctx) {
 
 /* Whether a read from stdin would return at once, also at its end. */
 uint32_t sausage_runner_stdin_ready(void) {
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD n = 0;
+    /* A console is ready at every key, and a read then waits for the whole line. Nobody types commands: never ready. */
+    if (GetConsoleMode(in, &n)) return 0;
+    /* A pipe that fails here was closed, which is its end. Files never wait. */
+    return GetFileType(in) != FILE_TYPE_PIPE || !PeekNamedPipe(in, NULL, 0, NULL, &n, NULL) || n > 0;
+#else
     struct pollfd p = { .fd = STDIN_FILENO, .events = POLLIN };
     return poll(&p, 1, 0) > 0;
+#endif
 }

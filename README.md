@@ -61,6 +61,8 @@ sausage doctor
 sausage guide
 ```
 
+On Windows, `tools/build_deps.py` needs LLVM (`clang-cl`) and the Visual Studio C++ tools instead of gcc. Run it with `python`, and build the command with `-o build/sausage.exe`. See [ADR 0034](docs/decisions/0034-windows-as-built.md).
+
 ## Make a Game
 
 ```sh

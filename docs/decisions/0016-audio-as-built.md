@@ -71,4 +71,4 @@ Set `SDL_AUDIO_DRIVER=dummy` for tests. Without it, the test that needs a device
 - **No Doppler,** and nothing is muffled behind walls.
 - **Pitch over 1 lets high tones fold back,** as there is no filter before the cubic interpolation.
 - **Cues start with the mixer's next 256 frames,** not at an exact sample.
-- **Not on Windows or macOS yet.** The link lists are those of `sdl3`, not tried.
+- **Not on macOS yet.** The link list is that of `sdl3`, not tried. Windows came with [ADR 0034](0034-windows-as-built.md).

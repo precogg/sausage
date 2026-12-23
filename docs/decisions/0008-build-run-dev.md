@@ -99,4 +99,4 @@ Exit codes: 0 when the window closes, 2 for a project that cannot be played, 4 w
 - **No network in `sausage dev`.** A game cannot ask for it yet.
 - **Edits to the engine need a restart** of `sausage dev`.
 - **The state type must fit ADR 0005's bounds,** or the glue does not compile.
-- **Linux only.** AddressSanitizer covers the runner, not the game library: Blood links the runtime statically, and the library would need a shared one.
+- **Not tried on macOS.** Windows came with [ADR 0034](0034-windows-as-built.md). AddressSanitizer covers the runner, not the game library: Blood links the runtime statically, and the library would need a shared one.
