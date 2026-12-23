@@ -46,7 +46,7 @@ pub fn tick(mut s: GameState, input: platform.InputFrame)       // 60 per second
 pub fn draw(s: GameState, view: core.Rect) needs { platform.Render } // once per shown frame; `view` is the window in pixels
 ```
 
-`on_reload`, `tick` and `draw` may need any of `platform.Render` and `platform.Physics`. `on_reload` and `tick` may also need `platform.Audio` ([ADR 0016](0016-audio-as-built.md)) and `platform.Assets` ([ADR 0017](0017-asset-files.md)). Nothing else.
+`on_reload`, `tick` and `draw` may need any of `platform.Render` and `platform.Physics`. `on_reload` and `tick` may also need `platform.Audio` ([ADR 0016](0016-audio-as-built.md)) and `platform.Assets` ([ADR 0017](0017-asset-files.md)). Nothing else. With `[targets] show` each also gets the game's show, and there is `on_rewind`: [ADR 0043](0043-show-and-data-assets.md).
 
 ## Who owns what in `sausage dev`
 

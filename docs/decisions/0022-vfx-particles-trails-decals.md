@@ -138,8 +138,8 @@ Where the text above left a choice:
 - `steals_by_priority` counts by the priority of what was lost, `budget_drops_by_priority` by that of what found no room.
 - A trail's width and color follow the age of its points, not their place in its length, so that nothing jumps when it is detached.
 - `reduce_flashes` holds additive light (Rec. 709 weights, times alpha) to 0.35.
-- `vfx.World` is not `core.HotState`: after a reload or a rewind the effects begin anew, with `World.clear`.
-- `.vfx.toml` files are read by `vfx.Def.parse`. They are not a kind in `packages/assets` yet.
+- `vfx.World` is not `core.HotState`: after a reload or a rewind the effects begin anew. It lives in the game's show ([ADR 0043](0043-show-and-data-assets.md)): new code makes that anew, and `on_rewind` is where to call `World.clear`.
+- `.vfx.toml` files are read by `vfx.Def.parse`. They are assets since [ADR 0043](0043-show-and-data-assets.md).
 
 ## As built: the passes in `packages/render`
 

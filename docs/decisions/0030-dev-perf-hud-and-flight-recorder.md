@@ -88,7 +88,7 @@ Rendered in `packages/runner/src/kept.blood` (`present`) via `packages/ui` (`pla
 - **A shipped game wires it itself:** it provides `observe.Flight(box)` as its `platform.Telemetry`, tells it of each frame, and calls `dump(folder, why)` when it fails. The scaffold provides `platform.TelemetryNoop`. A trap ends a shipped program at once, so a dump after a trap would need a handler outside of Blood, and there is none yet.
 - **What is measured.** The runner wraps `game.tick`, `game.draw`, the physics step, captures, flushes, the submit and the overlay. `dt_ms` is the time between frames; `frame_total` is the work in one, without the wait for the next. A tick that several frames show keeps the slowest.
 - **Not recorded:** GPU time, network counters, and the peak of each bus.
-- **Rumble is only shown.** `packages/sdl3` has no rumble yet, so `sausage dev` publishes what the game asked for as `haptics` in `state.json`.
+- **Rumble is shown too:** what the game asked for is `haptics` in `state.json`. Since [ADR 0043](0043-show-and-data-assets.md) it also reaches the gamepads.
 - **`window` in `state.json`** is now `{"state": ..., "waiting": ...}`: the window as the game sees it, and the counts that were there before.
 - **Settings.** `sausage dev --perf=frame,sim,32=ai`, `[dev.perf] channels`, `sausage perf enable|disable CHANNELS`, `sausage perf hud off|compact|expanded`, or F9.
 - **State file.** `std.sys.Fs.write` waits for the disk. The recorder showed this as 21 ms once a second, so the runner now writes `state.json` without that wait.
