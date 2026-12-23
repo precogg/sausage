@@ -46,7 +46,7 @@ pub fn tick(mut s: GameState, input: platform.InputFrame)       // 60 per second
 pub fn draw(s: GameState, view: core.Rect) needs { platform.Render } // once per shown frame; `view` is the window in pixels
 ```
 
-`on_reload`, `tick` and `draw` may need any of `platform.Render` and `platform.Physics`, and nothing else.
+`on_reload`, `tick` and `draw` may need any of `platform.Render` and `platform.Physics`, and the first two also `platform.Audio` ([ADR 0014](0014-audio-as-built.md)). Nothing else.
 
 ## Who owns what in `sausage dev`
 
@@ -97,7 +97,7 @@ Exit codes: 0 when the window closes, 2 for a project that cannot be played, 4 w
 - **Call `add_target` in `on_reload` without a condition.** Behind "only if I have none", a second target of the same size can get the first one's id.
 - **An asset's old version stays on the GPU** after its content changes, until `sausage dev` ends.
 - **No Tier 0 or 1.** An edit to any file in the game's packages rebuilds and reloads the code; assets and shaders have no path of their own until `sausage cook` exists.
-- **No audio or network in `sausage dev`.** A game cannot ask for them yet.
+- **No network in `sausage dev`.** A game cannot ask for it yet.
 - **Edits to the engine need a restart** of `sausage dev`.
 - **The state type must fit ADR 0005's bounds,** or the glue does not compile.
 - **Linux only.** AddressSanitizer covers the runner, not the game library: Blood links the runtime statically, and the library would need a shared one.

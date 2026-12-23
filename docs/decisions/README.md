@@ -14,3 +14,4 @@
 | [0010](0010-record-and-loop.md) | Record and Loop | Accepted |
 | [0011](0011-ask-the-player.md) | Ask the Player | Accepted |
 | [0013](0013-pictures-of-play.md) | Pictures of Play | Accepted |
+| [0014](0014-audio-as-built.md) | Sound as Built | Accepted |
