@@ -1,0 +1,485 @@
+/// Keeps what the scopes need on the GPU and in the mixer, and nothing else. Loading goes in three stages: a
+/// `platform.AssetLoader` reads and decodes, `pump` uploads a few in each frame, and a batch tells how far that is.
+///
+///     let batch = store.switch_scope(menu, ScopeManifest.new(level).texture("arena/grass.png"))
+///     let _ = store.pump(2.0f32, 8u32)            // each frame
+///     if store.state(batch).usable() { let swept = store.commit_scope(level)? }
+namespace assets
+
+/// One request to load a manifest. Never reused.
+@derive(Copy, Eq, Hash, std.Json, bind.Pack, core.HotState)
+pub struct BatchId { pub raw: u64 = 0u64 }
+
+@derive(Copy, Eq, std.Json)
+pub enum LoadState {
+    Loading
+    Ready
+    /// All of it has a handle, but something was wrong: the diagnostics say what.
+    ReadyWithStandIns
+    /// Something has no handle at all, not even its stand-in's.
+    Failed
+    Cancelled
+}
+
+/// Whether the scope can be entered.
+pub fn LoadState.usable(s: LoadState) -> bool { s is .Ready | .ReadyWithStandIns }
+
+/// How far a batch is, at one moment.
+@derive(std.Json)
+pub struct LoadBatch {
+    pub id: BatchId = BatchId {}
+    pub scope: ScopeId = ScopeId {}
+    pub state: LoadState = .Loading
+    pub done: u64 = 0u64
+    pub total: u64 = 0u64
+    /// Bytes, as far as they are known; see `AssetStore.set_catalog`.
+    pub done_bytes: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    /// How many times `pump` ran before it was complete.
+    pub pumps: u64 = 0u64
+    pub diagnostics: Vec<core.Diagnostic> = []
+}
+
+/// 0 to 1, by bytes. 1 only when everything is there.
+pub fn LoadBatch.progress(b: LoadBatch) -> f32 { part_of(b.done_bytes, b.total_bytes) }
+
+priv fn part_of(done: u64, total: u64) -> f32 {
+    if done >= total { return 1.0f32 }
+    // Near the end the nearest `f32` is 1.
+    std.num.min((done.to_f64() / total.to_f64()).to_f32(), 0.9999f32)
+}
+
+/// What `commit_scope` or `unload_scope` did.
+@derive(std.Json)
+pub struct Sweep {
+    /// Assets that no scope needs any longer. Their handles are dead.
+    pub released: Vec<AssetKey> = []
+    pub kept: u64 = 0u64
+    pub gpu_bytes: u64 = 0u64
+    pub audio_bytes: u64 = 0u64
+}
+
+/// An asset that at least one scope needs.
+struct Item {
+    pub key: AssetKey = AssetKey {}
+    pub scopes: Vec<ScopeId> = []
+    /// Waits for `token`. Then `raw` is 0.
+    pub pending: bool = true
+    pub token: platform.LoadToken = platform.LoadToken {}
+    /// The handle, or 0 when even the stand-in was refused.
+    pub raw: u32 = 0u32
+    pub bytes: u64 = 0u64
+    pub stand_in: bool = false
+    pub problem: Option<core.Diagnostic> = .None
+}
+
+priv fn Item.drop_scope(mut x: Item, scope: ScopeId) { x.scopes.retain { y => y != scope } }
+
+struct Member {
+    pub key: AssetKey = AssetKey {}
+    /// Fixed when the batch starts, so that progress never goes back.
+    pub weight: u64 = 1u64
+    pub done: bool = false
+    /// The batch put the asset into its scope, and takes it out again when it is cancelled.
+    pub joined: bool = false
+}
+
+@derive(Copy, Eq)
+enum Outcome { Open, Committed, Cancelled }
+
+struct Batch {
+    pub id: BatchId = BatchId {}
+    pub scope: ScopeId = ScopeId {}
+    pub replaces: Option<ScopeId> = .None
+    pub outcome: Outcome = .Open
+    pub members: Vec<Member> = []
+    pub missing: u64 = 0u64
+    pub done: u64 = 0u64
+    pub done_bytes: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub pumps: u64 = 0u64
+    pub diagnostics: Vec<core.Diagnostic> = []
+}
+
+/// A payload that waits for its upload.
+struct Arrived { pub key: AssetKey, pub load: platform.LoadReady }
+
+/// How large an asset counts for progress when nobody knows its size.
+pub const UNKNOWN_BYTES: u64 = 262_144u64
+
+pub struct AssetStore {
+    /// What the game means to stay below, for `view`. 0 is no limit. Nothing is unloaded for it.
+    pub gpu_budget: u64 = 0u64
+    pub audio_budget: u64 = 0u64
+    priv items: Vec<Item> = []
+    /// Where each key is in `items`.
+    priv index: Map<AssetKey, u64> = Map.new()
+    /// Scopes that were committed and are not over. One may need nothing at all.
+    priv entered: Vec<ScopeId> = []
+    priv batches: Vec<Batch> = []
+    priv last_batch: u64 = 0u64
+    /// Requests that the loader has not answered.
+    priv flight: Map<platform.LoadToken, AssetKey> = Map.new()
+    priv arrived: std.VecDeque<Arrived> = std.VecDeque.new()
+    /// What the project has, for sizes and for near names.
+    priv catalog: Vec<File> = []
+    /// The size of each file, from the catalog or from an earlier load.
+    priv sizes: Map<str, u64> = Map.new()
+    /// Handles taken from the host and given back. Two assets with one handle count once.
+    priv acquired: u64 = 0u64
+    priv returned: u64 = 0u64
+}
+
+pub fn AssetStore.new() -> AssetStore { AssetStore {} }
+
+/// `Session.files()`, once. It makes progress count bytes from the first load on, and finds the name that was meant.
+pub fn AssetStore.set_catalog(mut s: AssetStore, files: Vec<File>) {
+    for f in files { s.sizes.insert(f.name.clone(), f.content.bytes) }
+    s.catalog = files.clone()
+}
+
+// -------- handles --------
+
+priv fn AssetStore.raw_of(s: AssetStore, key: AssetKey, kind: Kind) -> u32 {
+    if key.kind != kind { return 0u32 }
+    if s.index.lookup(key) is .Some(i) { s.items[i].raw } else { 0u32 }
+}
+
+/// Invalid until it is loaded, and after its last scope is gone. Keep handles no longer than their scope.
+pub fn AssetStore.texture(s: AssetStore, key: AssetKey) -> platform.TextureId { platform.TextureId { raw: s.raw_of(key, .Texture) } }
+pub fn AssetStore.mesh(s: AssetStore, key: AssetKey) -> platform.MeshId { platform.MeshId { raw: s.raw_of(key, .Mesh) } }
+pub fn AssetStore.surface(s: AssetStore, key: AssetKey) -> platform.SurfaceId { platform.SurfaceId { raw: s.raw_of(key, .Surface) } }
+pub fn AssetStore.sound(s: AssetStore, key: AssetKey) -> platform.SoundId { platform.SoundId { raw: s.raw_of(key, .Sound) } }
+
+/// Whether it is loaded, be it as a stand-in.
+pub fn AssetStore.resident(s: AssetStore, key: AssetKey) -> bool { s.raw_of(key, key.kind) != 0u32 }
+
+// -------- batches --------
+
+/// Loads what `scope` will need next to all that is there. Nothing is unloaded. `commit_scope(scope)` makes the manifest the
+/// whole of the scope.
+pub fn AssetStore.preload(mut s: AssetStore, scope: ScopeId, manifest: ScopeManifest) -> BatchId needs { platform.AssetLoader } { s.start(.None, scope, manifest) }
+
+/// As `preload`, for the manifest's own scope, and `commit_scope` then ends `old`. What both need stays as it is.
+pub fn AssetStore.switch_scope(mut s: AssetStore, old: ScopeId, manifest: ScopeManifest) -> BatchId needs { platform.AssetLoader } { s.start(.Some(old), manifest.scope, manifest) }
+
+priv fn AssetStore.start(mut s: AssetStore, old: Option<ScopeId>, scope: ScopeId, manifest: ScopeManifest) -> BatchId needs { platform.AssetLoader } {
+    // The last ones that ended were kept for whoever still asks.
+    s.batches.retain { b => b.outcome == .Open }
+    s.last_batch += 1u64
+    let b = Batch { id: BatchId { raw: s.last_batch }, scope, replaces: old, diagnostics: manifest.problems.clone() }
+    if old is .Some(gone) && !s.active(gone) {
+        let near = [x.label() for x in s.scopes()]
+        b.diagnostics.push(core.Diagnostic {
+            code: "scope.not_active", severity: "warning", field: gone.label(), message: "the scope to leave is not active, so nothing ends with it", expected: "one of ${std.text.join(near, ", ")}",
+            actual: gone.label(), did_you_mean: core.suggest_closest(gone.label(), near) ?? "", fix: "name the scope that the game is in, or use preload for the first one",
+        })
+    }
+    for key in manifest.entries {
+        if b.members.any({ m => m.key == key }) { continue }
+        let i = s.want(key)
+        let m = Member { key: key.clone(), weight: s.weight_of(key), joined: !s.items[i].scopes.contains(scope) }
+        if m.joined { s.items[i].scopes.push(scope) }
+        b.total_bytes += m.weight
+        b.members.push(move m)
+        if !s.items[i].pending { b.finish(s.items[i]) }
+    }
+    s.batches.push(move b)
+    BatchId { raw: s.last_batch }
+}
+
+/// Where the asset is in `items`. It is asked for if it is not there.
+priv fn AssetStore.want(mut s: AssetStore, key: AssetKey) -> u64 needs { platform.AssetLoader } {
+    if s.index.lookup(key) is .Some(i) { return i }
+    // `load_rgba` makes sRGB textures without mipmaps. For any other, the renderer decodes the file.
+    let how: platform.AssetLoadKind = match key.kind {
+        .Texture => if key.flags == (LoadFlags {}) { .Rgba8FromPng } else { .Raw },
+        .Sound => .PcmFromAudio,
+        .Mesh | .Surface | .Rig => .Raw,
+    }
+    let token = platform.AssetLoader.enqueue(platform.LoadReq { name: key.name.clone(), kind: how, srgb: key.flags.srgb, mipmaps: key.flags.mipmaps })
+    if token.valid() { s.flight.insert(token, key.clone()) } else {
+        s.arrived.push_back(Arrived { key: key.clone(), load: platform.LoadReady { error: "the asset loader does not take requests" } })
+    }
+    let i = s.items.len()
+    s.index.insert(key.clone(), i)
+    s.items.push(Item { key: key.clone(), token })
+    i
+}
+
+priv fn AssetStore.weight_of(s: AssetStore, key: AssetKey) -> u64 { std.num.max(s.sizes.lookup(key.name) ?? UNKNOWN_BYTES, 1u64) }
+
+/// Counts `item`, which is not pending, as done.
+priv fn Batch.finish(mut b: Batch, item: Item) {
+    let found = false
+    for m in mut b.members {
+        if m.done || m.key != item.key { continue }
+        m.done = true
+        found = true
+        b.done += 1u64
+        b.done_bytes += m.weight
+    }
+    if !found { return }
+    if item.raw == 0u32 { b.missing += 1u64 }
+    if item.problem is .Some(d) { b.diagnostics.push(d.clone()) }
+}
+
+priv fn Batch.state(b: Batch) -> LoadState {
+    if b.outcome == .Cancelled { return .Cancelled }
+    if b.missing > 0u64 { return .Failed }
+    if b.done < b.members.len() { return .Loading }
+    if b.diagnostics.any({ d => d.severity != "warning" }) { .ReadyWithStandIns } else { .Ready }
+}
+
+priv fn AssetStore.at(s: AssetStore, id: BatchId) -> Option<u64> {
+    for i in 0..s.batches.len() { if s.batches[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Of a batch that is not there, `Cancelled`. A batch that ended is there until the next one starts.
+pub fn AssetStore.state(s: AssetStore, id: BatchId) -> LoadState { if s.at(id) is .Some(i) { s.batches[i].state() } else { .Cancelled } }
+/// As `LoadBatch.progress`, without making one.
+pub fn AssetStore.progress(s: AssetStore, id: BatchId) -> f32 { if s.at(id) is .Some(i) { part_of(s.batches[i].done_bytes, s.batches[i].total_bytes) } else { 0.0f32 } }
+
+/// The batch as it is now.
+pub fn AssetStore.batch(s: AssetStore, id: BatchId) -> LoadBatch {
+    let .Some(i) = s.at(id) else { return LoadBatch { id, state: .Cancelled, total_bytes: 1u64 } }
+    s.batches[i].shown()
+}
+fn Batch.shown(b: Batch) -> LoadBatch {
+    LoadBatch {
+        id: b.id, scope: b.scope, state: b.state(), done: b.done, total: b.members.len(), done_bytes: b.done_bytes, total_bytes: b.total_bytes, pumps: b.pumps,
+        diagnostics: b.diagnostics.clone(),
+    }
+}
+
+/// Gives up a batch that is not committed. What only it wanted is not loaded, or unloaded again; the scope it would have
+/// replaced goes on. False when there is no such batch any longer.
+pub fn AssetStore.cancel(mut s: AssetStore, id: BatchId) -> bool needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let .Some(at) = s.at(id) else { return false }
+    if s.batches[at].outcome != .Open { return false }
+    s.batches[at].outcome = .Cancelled
+    let scope = s.batches[at].scope
+    for k in 0..s.batches[at].members.len() {
+        if !s.batches[at].members[k].joined { continue }
+        let key = s.batches[at].members[k].key.clone()
+        // Another batch for the same scope may count on it. That one answers for it from now on.
+        let heir = false
+        for b in mut s.batches {
+            if heir || b.outcome != .Open || b.scope != scope { continue }
+            for m in mut b.members { if m.key == key { m.joined = true; heir = true } }
+        }
+        if !heir && s.index.lookup(key) is .Some(i) { s.items[i].drop_scope(scope) }
+    }
+    let _ = s.sweep()
+    true
+}
+
+// -------- uploads --------
+
+/// Uploads what has arrived: at most `max_uploads` assets, and none after `budget_ms` milliseconds. The first one goes through
+/// however long it takes, so loading always ends. 0 is no limit; without a time limit it does the same on every machine.
+/// Returns how many it uploaded. When nothing loads it does nothing.
+pub fn AssetStore.pump(mut s: AssetStore, budget_ms: f32, max_uploads: u32) -> u32 needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    if s.flight.len() == 0 && s.arrived.len() == 0 { return 0u32 }
+    for b in mut s.batches { if b.outcome == .Open && b.done < b.members.len() { b.pumps += 1u64 } }
+    let limit = max_uploads.to_u64()
+    if s.flight.len() > 0 && (limit == 0 || s.arrived.len() < limit) {
+        let room = if limit == 0 { 0u32 } else { (limit - s.arrived.len()).to_u32() }
+        for load in move platform.AssetLoader.poll(room) {
+            // One that was cancelled too late.
+            if s.flight.remove(load.token) is .Some(key) { s.arrived.push_back(Arrived { key: move key, load: move load }) }
+        }
+    }
+    let timed = budget_ms > 0.0f32
+    let start = if timed { std.perf.now_ns() } else { 0u64 }
+    let uploads = 0u32
+    while limit == 0 || uploads.to_u64() < limit {
+        if timed && uploads > 0u32 && (std.perf.now_ns() - start).to_f64() >= budget_ms.to_f64() * 1.0e6f64 { break }
+        let .Some(a) = s.arrived.pop_front() else { break }
+        let .Some(i) = s.index.lookup(a.key) else { continue }
+        if !s.items[i].pending || s.items[i].token != a.load.token { continue }
+        s.settle(i, a.load)
+        uploads += 1u32
+    }
+    uploads
+}
+
+/// Item `i` has its payload: makes a handle from it, or from the stand-in.
+priv fn AssetStore.settle(mut s: AssetStore, i: u64, load: platform.LoadReady) needs { platform.Render, platform.Audio } {
+    let key = s.items[i].key.clone()
+    let raw = 0u32
+    let bytes = 0u64
+    let problem: Option<core.Diagnostic> = .None
+    if load.ok {
+        let made = upload(key, load)
+        raw = made.0
+        bytes = made.1
+        if !s.sizes.contains(key.name) { s.sizes.insert(key.name.clone(), std.num.max(load.bytes.len(), load.samples.len() * 4)) }
+        if raw == 0u32 { problem = .Some(refused(key)) }
+    } else { problem = .Some(s.not_loaded(key, load.error)) }
+    if raw == 0u32 {
+        let made = upload(key, platform.LoadReady { ok: true, bytes: stand_in(key.kind) })
+        raw = made.0
+        bytes = made.1
+    }
+    // The host may give two assets of the same content one handle.
+    if raw != 0u32 && !s.items.any({ x => x.raw == raw && x.key.kind == key.kind }) { s.acquired += 1u64 }
+    s.items[i].pending = false
+    s.items[i].raw = raw
+    s.items[i].bytes = if raw == 0u32 { 0u64 } else { bytes }
+    s.items[i].stand_in = problem is .Some(_)
+    s.items[i].problem = move problem
+    for b in mut s.batches { if b.outcome == .Open { b.finish(s.items[i]) } }
+}
+
+/// The handle, 0 for none, and the bytes it holds on the GPU or in the mixer.
+priv fn upload(key: AssetKey, load: platform.LoadReady) -> (u32, u64) needs { platform.Render, platform.Audio } {
+    let len = load.bytes.len()
+    match key.kind {
+        .Texture => {
+            if load.width > 0u32 { return (platform.Render.load_rgba(load.bytes, load.width).raw, len) }
+            let id = platform.Render.load_png(load.bytes, key.flags.srgb, key.flags.mipmaps)
+            (id.raw, png_bytes(load.bytes, key.flags.mipmaps))
+        },
+        .Mesh => (platform.Render.load_mesh(load.bytes).raw, len),
+        .Surface => (platform.Render.add_surface(load.bytes).raw, len),
+        .Sound => if load.samples.is_empty() { (platform.Audio.load_sound(load.bytes).raw, len) } else {
+            (platform.Audio.load_samples(load.samples, load.channels, load.sample_rate).raw, load.samples.len() * 4)
+        },
+        .Rig => (0u32, 0u64),
+    }
+}
+
+/// What a PNG file takes once it is a texture. Its size is at a fixed place.
+priv fn png_bytes(png: [u8], mipmaps: bool) -> u64 {
+    if png.len() < 24 { return png.len() }
+    let size = [0u64; 2]
+    for i in 0..8u64 { size[i / 4] = size[i / 4] << 8u64 | png[16 + i].to_u64() }
+    // A damaged header can claim anything.
+    if size[0] > 65_536 || size[1] > 65_536 { return png.len() }
+    let flat = size[0] * size[1] * 4
+    if mipmaps { flat + flat / 3 } else { flat }
+}
+
+priv fn refused(key: AssetKey) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "assets.refused", path: key.name.clone(), message: "the file was read, but it cannot be used as a ${word(key.kind)}, so a stand-in takes its place",
+        expected: "a ${word(key.kind)}", actual: key.name.clone(), fix: "open the file in the program that made it, save it again, and run `sausage cook`",
+    }
+}
+
+priv fn AssetStore.not_loaded(s: AssetStore, key: AssetKey, error: str) -> core.Diagnostic {
+    if s.catalog.len() > 0 && !s.catalog.any({ f => f.name == key.name }) { return unknown_asset(s.catalog, key.name) }
+    core.Diagnostic {
+        code: "assets.not_loaded", path: key.name.clone(), message: "${if error.is_empty() { "the file could not be loaded" } else { error }}; a stand-in takes its place",
+        expected: "a cooked file", actual: key.name.clone(), fix: "see that assets/${key.name} exists, and run `sausage cook`",
+    }
+}
+
+// -------- ending scopes --------
+
+pub fn AssetStore.active(s: AssetStore, scope: ScopeId) -> bool {
+    s.entered.contains(scope) || s.items.any({ x => x.scopes.contains(scope) }) || s.batches.any({ b => b.scope == scope && b.outcome == .Open })
+}
+
+/// The scopes the game is in, and then those that load.
+pub fn AssetStore.scopes(s: AssetStore) -> Vec<ScopeId> {
+    let out = s.entered.clone()
+    for x in s.items { for id in x.scopes { if !out.contains(id) { out.push(id) } } }
+    out
+}
+
+/// Enters the scope of the last `switch_scope` or `preload` for it, once that is loaded: it needs its manifest and no more, the
+/// scope it replaces is over, and what no scope needs is released. The handles of those are dead at once, so draw the new scene
+/// next, not the old one.
+pub fn AssetStore.commit_scope(mut s: AssetStore, scope: ScopeId) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } fails { core.Diagnostic } {
+    let at: Option<u64> = .None
+    for i in 0..s.batches.len() { if s.batches[i].scope == scope && s.batches[i].outcome == .Open { at = .Some(i) } }
+    let .Some(i) = at else {
+        let open = [b.scope.label() for b in s.batches if b.outcome == .Open]
+        fail core.Diagnostic {
+            code: "scope.nothing_to_commit", field: scope.label(), message: "nothing was loaded for this scope since the last commit", expected: "a scope from switch_scope or preload",
+            actual: scope.label(), did_you_mean: core.suggest_closest(scope.label(), open) ?? "", fix: "call switch_scope first, and commit once",
+        }
+    }
+    s.commit_at(i)?
+}
+
+/// Enters the scope of batch `id`, if it is ready. True also when that was done before.
+pub fn AssetStore.commit_batch(mut s: AssetStore, id: BatchId) -> bool needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let .Some(i) = s.at(id) else { return false }
+    if s.batches[i].outcome == .Committed { return true }
+    try { let _ = s.commit_at(i)?; true } catch { core.Diagnostic { .. } => false }
+}
+
+priv fn AssetStore.commit_at(mut s: AssetStore, i: u64) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } fails { core.Diagnostic } {
+    let scope = s.batches[i].scope
+    let state = s.batches[i].state()
+    if !state.usable() {
+        fail core.Diagnostic {
+            code: "scope.not_ready", field: scope.label(), message: if state == .Failed { "part of this scope could not be loaded at all" } else { "this scope is still loading" }, expected: "Ready or ReadyWithStandIns",
+            actual: "${s.batches[i].done} of ${s.batches[i].members.len()} assets", fix: if state == .Failed { "cancel the batch, and stay in the old scope" } else { "call pump each frame until the batch is ready" },
+        }
+    }
+    let old = s.batches[i].replaces
+    // Older requests for this scope are answered by this one. A newer one goes on, with what it asked for.
+    for k in 0..i { if s.batches[k].scope == scope && s.batches[k].outcome == .Open { s.batches[k].outcome = .Cancelled } }
+    let needed = Set.new<AssetKey>()
+    for b in s.batches { if b.scope == scope && b.outcome == .Open { for m in b.members { let _ = needed.insert(m.key.clone()) } } }
+    for x in mut s.items { if !needed.contains(x.key) { x.drop_scope(scope) } }
+    s.batches[i].outcome = .Committed
+    if !s.entered.contains(scope) { s.entered.push(scope) }
+    if old is .Some(gone) && gone != scope { s.leave(gone) }
+    s.sweep()
+}
+
+/// Ends a scope that nothing replaces, such as a cutscene's.
+pub fn AssetStore.unload_scope(mut s: AssetStore, scope: ScopeId) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    s.leave(scope)
+    s.sweep()
+}
+
+priv fn AssetStore.leave(mut s: AssetStore, scope: ScopeId) {
+    s.entered.retain { x => x != scope }
+    for x in mut s.items { x.drop_scope(scope) }
+    for b in mut s.batches { if b.scope == scope && b.outcome == .Open { b.outcome = .Cancelled } }
+}
+
+priv fn slot(kind: Kind, raw: u32) -> u64 { (match kind { .Texture => 1u64, .Mesh => 2u64, .Surface => 3u64, .Sound => 4u64, .Rig => 5u64 }) << 32u64 | raw.to_u64() }
+
+/// Releases all that no scope needs, in the order it was loaded.
+priv fn AssetStore.sweep(mut s: AssetStore) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let out = Sweep {}
+    // A handle that something else still uses stays, and none is released twice.
+    let held = Set.new<u64>()
+    for x in s.items { if x.scopes.len() > 0 { let _ = held.insert(slot(x.key.kind, x.raw)) } }
+    let kept: Vec<Item> = []
+    for x in move std.mem.take(mut s.items) {
+        if x.scopes.len() > 0 {
+            kept.push(move x)
+            continue
+        }
+        if x.pending {
+            if s.flight.remove(x.token) is .Some(_) { platform.AssetLoader.cancel(x.token) }
+            continue
+        }
+        if x.raw != 0u32 && held.insert(slot(x.key.kind, x.raw)) {
+            match x.key.kind {
+                .Texture => platform.Render.release_texture(platform.TextureId { raw: x.raw }),
+                .Mesh => platform.Render.release_mesh(platform.MeshId { raw: x.raw }),
+                .Surface => platform.Render.release_surface(platform.SurfaceId { raw: x.raw }),
+                .Sound => platform.Audio.unload_sound(platform.SoundId { raw: x.raw }),
+                .Rig => (),
+            }
+            s.returned += 1u64
+            if x.key.kind == .Sound { out.audio_bytes += x.bytes } else { out.gpu_bytes += x.bytes }
+        }
+        out.released.push(x.key.clone())
+    }
+    s.index.clear()
+    for i in 0..kept.len() { s.index.insert(kept[i].key.clone(), i) }
+    out.kept = kept.len()
+    s.items = move kept
+    out
+}
