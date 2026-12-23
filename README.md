@@ -28,7 +28,8 @@ packages/
   cli/        Ring 1: `sausage` front-door CLI (doctor, check, test, new, guide, --json)
 shaders/      Built-in HLSL, compiled into packages/render/src/shaders_gen.blood; surface.hlsli is for games
 examples/     hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
-              render_proof (a game's own shader, a rendered texture in the UI)
+              render_proof (a game's own shader, a rendered texture in the UI),
+              sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen)
 docs/         Architecture specification and ADRs
 tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, SDL_shadercross)
 ```
@@ -39,7 +40,7 @@ tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics
 # Once: build SDL3, JoltPhysics and ENet into vendor/ (needs cmake, ninja, gcc)
 python3 tools/build_deps.py
 
-# Check & run all engine tests. Those of sdl3 and render_proof render headless and need a Vulkan driver; Mesa's software one will do.
+# Check & run all engine tests. Those of sdl3 and the examples render headless and need a Vulkan driver; Mesa's software one will do.
 blood check
 blood test
 blood run examples/native_backends

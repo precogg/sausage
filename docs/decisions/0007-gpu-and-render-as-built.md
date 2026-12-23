@@ -30,9 +30,11 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
 ## Evidence
 - The `native_backends` frame from the C renderer and from this one differ in 5 of 518,400 pixels.
 - A frame of 1,000 boxes, 500 meshes and 2,000 UI quads takes 116 µs of CPU time in a release build, and a steady frame allocates nothing in Blood (`packages/render/src/render_tests.blood`).
+- `examples/sandbox_render_graph` draws a very different look (moving vertices, blending, bloom) with `gpu` alone.
 - `examples/render_proof` draws with a game's own shader, reloads it, and shows a rendered texture in the UI.
 
 ## Limits
+- **A NaN from a shader spreads.** With multisampling, a value read just past a triangle's edge can leave its range, turn into NaN in a `pow` or `sqrt`, and grow into black squares when a later pass blurs it. Mark such inputs `centroid` or `saturate` them; the graph cannot see it.
 - **Vulkan and SPIR-V only**, tried on Linux only.
 - **Surfaces are opaque** and cannot move vertices. Transparency, custom vertex shaders and compute come when a game needs them; `gpu` can already do the first two.
 - **Neighbouring draws merge; distant ones do not.** Sort by mesh and material to get fewer draw calls.

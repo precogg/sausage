@@ -128,7 +128,7 @@ sausage/
     ├── render_proof/             # The renderer with a game's own surface shader and an offscreen target
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
-    ├── sandbox_ui_seats/         # 4-seat split-screen + focus + MSDF UI lab
+    ├── sandbox_ui_seats/         # 4-seat split-screen + focus UI lab
     └── sandbox_net_chaos/        # Loopback ENet + simulated 100 ms RTT / 2% drop test
 ```
 
@@ -294,7 +294,8 @@ Evolves directly from `gamestack/ui` (which already outperforms Godot's node-tre
   - **MSDF/SDF font rendering** (cooked from `.ttf`/`.otf` in `sausage cook`) replacing quad/bitmap placeholders.
   - **Textured images, sprite atlases, icons, badges, and offscreen render-target views** (for portraits/replays).
   - **Scissor clipping & scroll containers.**
-  - **Observability built in**: `ui.dump_tree()` emits canonical JSON/text of every widget's ID, rect, text, state, and seat focus; `ui.emit_debug_overlay()` draws node bounds and IDs directly onto the frame.
+  - **Observability built in**: `ui.dump_tree()` emits canonical JSON/text of every widget's ID, rect, text, state, and seat focus; `ui.emit_debug_overlay()` draws node bounds onto the frame (IDs are still to come).
+  - **Split screen**: `v.pane(key, rect, seat, body)` gives each seat its own layout, pins and focus in one shared tree.
 
 ### 6.5 Multi-Seat Input: `sausage_input`
 

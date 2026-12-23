@@ -11,6 +11,7 @@ shadercross (tools/build_deps.py --shadercross).
 
 import argparse
 import json
+import shutil
 import struct
 import subprocess
 import sys
@@ -25,8 +26,8 @@ STAGES = {"vert": ("vertex", 0), "frag": ("fragment", 1)}
 MAGIC = 0x31534753  # "SGS1", gpu.SHADER_MAGIC
 
 
-def shadercross(src: Path, out: Path, stage: str, fmt: str) -> None:
-    cmd = [str(SHADERCROSS), str(src), "-s", "HLSL", "-d", fmt, "-t", stage, "-I", str(SRC), "-o", str(out)]
+def shadercross(src: Path, out: Path, stage: str, fmt: str, include: Path) -> None:
+    cmd = [str(SHADERCROSS), str(src), "-s", "HLSL", "-d", fmt, "-t", stage, "-I", str(include), "-o", str(out)]
     done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode != 0 or not out.exists():
         sys.exit(f"{src}: {fmt} failed\n{done.stdout}{done.stderr}")
@@ -59,8 +60,15 @@ def cook(src: Path) -> bytes:
     stage, number = STAGES[parts[1]]
     with tempfile.TemporaryDirectory() as tmp:
         spv, refl = Path(tmp) / "out.spv", Path(tmp) / "out.json"
-        shadercross(src, spv, stage, "SPIRV")
-        shadercross(src, refl, stage, "JSON")
+        # shadercross takes one include folder; a game needs its own headers and the engine's.
+        include = Path(tmp) / "include"
+        include.mkdir()
+        for header in {*SRC.glob("*.hlsli"), *src.resolve().parent.glob("*.hlsli")}:
+            if (include / header.name).exists():
+                sys.exit(f"{src}: {header.name} is also an engine header in {SRC}; rename yours")
+            shutil.copy(header, include)
+        shadercross(src, spv, stage, "SPIRV", include)
+        shadercross(src, refl, stage, "JSON", include)
         info, code = json.loads(refl.read_text()), spv.read_bytes()
     used = binding_counts(code)
     if number == 0:  # SDL_GPU's sets: 0 resources, 1 uniforms
