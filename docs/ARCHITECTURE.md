@@ -173,7 +173,7 @@ To get the best of `bloodot`'s frictionless front door **and** support deep, gam
    | `sausage build [--release]` | Builds the **clean ship binary** (`app/`). Never links `bridge`, `observe` debug UI, or `dev/`. |
    | `sausage run [-- ...]` | Cooks + builds + launches the game. |
    | `sausage test [-k FILTER] [--tag T]` | Builds the **dev binary** (with 3-way build-hash stamp + `bridge`), sets `BLOOD_NO_VERDICT_CACHE=1` for integration tests, and runs all tests (Ring 0 pure + Ring 1 mock + native headless/rendered). |
-   | `sausage dev` | *(Built so far: code reload, see [ADR 0008](decisions/0008-build-run-dev.md).)* Watches source/assets/shaders; hot-reloads data/shaders in place, or warm-restarts Blood code while snapshotting and restoring both Blood state *and* Jolt physics state over the bridge. |
+   | `sausage dev` | *(Built so far: code reload, see [ADR 0008](decisions/0008-build-run-dev.md), and `sausage loop`, see [ADR 0010](decisions/0010-record-and-loop.md).)* Watches source/assets/shaders; hot-reloads data/shaders in place, or warm-restarts Blood code while snapshotting and restoring both Blood state *and* Jolt physics state over the bridge. |
    | `sausage lab <name> [args]` | Runs a game-registered lab/scenario through the dev binary (with `--headless`, `--ticks`, `--filmstrip`, `--debug-overlay`, `--tape`). |
    | `sausage editor` | Builds and launches the game's optional `editor/` target (never linked into `app/`). |
    | `sausage tape <inspect\|diff\|filmstrip>` | Queries a recorded Game Tape as text/JSON, diffs two runs, or renders a contact sheet from a tick window. |
@@ -392,9 +392,11 @@ To make staying reload-safe obvious for both humans and agents:
 4. `sausage check` warns immediately if a type breaks `HotState` bounds—never surprising you mid-session.
 
 #### Live Loop-Tape (Playtest → Record → Loop → Live-Edit)
+*(Steps 1-3 are built, see [ADR 0010](decisions/0010-record-and-loop.md). Step 4 is not.)*
+
 Directly uniting hot-reload with `sausage_observe`:
-1. While playtesting, press **Record** (or `sausage dev loop-start`): host captures a **checkpoint** (`GameState` + Jolt `SaveState`) at tick `T0` and records every seat's `InputState` through `T1`.
-2. Press **Loop**: the host continuously restores `T0` and replays `T0..T1` in real time.
+1. While playtesting, press **F5** (or run `sausage loop record`): host captures a **checkpoint** (`GameState` + Jolt `SaveState`) at tick `T0` and records every seat's `InputState` through `T1`.
+2. Press **F5** again (`sausage loop play`): the host continuously restores `T0` and replays `T0..T1` in real time.
 3. Edit gameplay code, muscle parameters, Blueprints, or shaders (or ask an agent to tweak the tackle feel): every save hot-reloads *inside the live loop*, letting you watch the exact same 5-second play evolve in real time.
 4. An agent can run the exact same `(checkpoint_T0, inputs_T0..T1)` tape **headless at 1000× speed**, inspect before/after filmstrips, and push the verified reload straight into your open window.
 

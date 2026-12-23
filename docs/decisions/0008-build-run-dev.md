@@ -71,12 +71,12 @@ Two bridged calls with 1,000 quads cost about 1.5 microseconds, measured before 
 
 One JSON object per line. The runner's arguments are in `packages/runner/src/options.blood`.
 
-- stdin: `{"cmd":"reload","path":"..."}`, `{"cmd":"error","message":"..."}` (the build failed: show it), `{"cmd":"quit"}`. End of input quits.
-- stdout: `started`, `reloaded` (with a `host.ReloadReport`), `closed`, and three with a `diagnostic`: `trap` (the game stopped), `diagnostic` (the renderer or physics refused something) and `failed` (the runner cannot go on).
+- stdin: `{"cmd":"reload","path":"..."}`, `{"cmd":"error","message":"..."}` (the build failed: show it), `{"cmd":"record"}`, `{"cmd":"play"}`, `{"cmd":"stop"}` (see [ADR 0010](0010-record-and-loop.md)), `{"cmd":"quit"}`. End of input quits.
+- stdout: `started`, `reloaded` (with a `host.ReloadReport`), `loop`, `looped`, `closed`, and three with a `diagnostic`: `trap` (the game stopped), `diagnostic` (the renderer or physics refused something) and `failed` (the runner cannot go on).
 
 `sausage dev --jsonl` passes these on and adds its own `building`, `build_failed` (with the compiler's words) and `watching`. `failed` also reports why `sausage dev` itself ends early.
 
-About once a second, and before the event of any change, the runner writes `.sausage/dev/state.json`: the tick, whether the game is halted, renderer, GPU and physics counts, and the whole state.
+About once a second, and before the event of any change, the runner writes `.sausage/dev/state.json`: the tick, whether the game is halted, renderer, GPU and physics counts, the tape, and the whole state.
 
 Exit codes: 0 when the window closes, 2 for a project that cannot be played, 4 when the runner crashed.
 

@@ -59,6 +59,7 @@ static const struct {
 typedef struct SgSdl {
     SDL_Window *window; // NULL when headless
     SgGpu *gpu;
+    uint32_t function_keys;                      // pressed since last asked for, F1 lowest
     SDL_Gamepad *pads[SG_SEATS];                 // by seat
     SDL_Joystick *virtual_pads[MAX_VIRTUAL_PADS]; // by slot - 1
 } SgSdl;
@@ -216,6 +217,8 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_EVENT_QUIT) {
             out->quit = 1;
+        } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode >= SDL_SCANCODE_F1 && ev.key.scancode <= SDL_SCANCODE_F12) {
+            s->function_keys |= 1u << (ev.key.scancode - SDL_SCANCODE_F1);
         } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
             seat_pads(s);
         } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED) {
@@ -244,6 +247,12 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
         clamp_to_unit(&in->move_x, &in->move_y);
         clamp_to_unit(&in->look_x, &in->look_y);
     }
+}
+
+uint32_t sausage_sdl_take_function_keys(uint64_t ctx) {
+    uint32_t keys = sdl_of(ctx)->function_keys;
+    sdl_of(ctx)->function_keys = 0;
+    return keys;
 }
 
 uint32_t sausage_sdl_pad_attach(uint64_t ctx) {

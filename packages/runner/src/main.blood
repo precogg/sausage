@@ -4,6 +4,7 @@ namespace runner
 
 priv const TRAPPED: core.Color = core.Color { r: 0.85f32, g: 0.12f32, b: 0.12f32 }
 priv const STALE: core.Color = core.Color { r: 0.95f32, g: 0.65f32, b: 0.1f32 }
+priv const F5: u32 = 1u32 << 4u32
 priv const SECOND: u64 = 1_000_000_000u64
 
 @derive(std.Json)
@@ -41,6 +42,7 @@ priv struct Play {
     state_file: str
     /// The last failure of the engine that was reported. One that repeats every frame is reported once.
     reported: str = ""
+    tape: Tape = Tape {}
 }
 
 /// The physics world goes back with the game's state.
@@ -58,7 +60,43 @@ priv fn Play.load(mut p: Play, path: str) -> host.ReloadReport needs { host.Raw,
     std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.starting = false }
     set_banner(p.ctx, if report.ok { .None } else if p.game.is_halted() { .Some(TRAPPED) } else { .Some(STALE) })
     p.reported = ""
+    if report.ok { p.tape.on_reload(report.tick, std.hot.with_box<Kept, platform.InputFrame>(p.ctx) { k => k.input }) }
     report
+}
+
+/// Goes back to the start of the tape, which may run `on_reload`.
+priv fn Play.rewind(mut p: Play) needs { host.Raw, host.Outside } fails { core.Diagnostic } {
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.start() }
+    defer std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.starting = false }
+    p.tape.rewind(mut p.game)?
+}
+
+priv fn Play.set_tape(mut p: Play, mode: TapeMode) needs { host.Raw, host.Outside, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    match mode {
+        .Off => { p.tape.mode = .Off },
+        .Recording => p.tape.record(mut p.game)?,
+        .Looping => {
+            p.tape.play(mut p.game)?
+            p.rewind()?
+            set_banner(p.ctx, .None)
+        },
+    }
+    emit("loop", ",\"tape\":${std.json.encode(p.tape.view())}")?
+}
+
+/// One tick, with the player's input or the tape's.
+priv fn Play.tick(mut p: Play, live: platform.InputFrame) needs { host.Raw, host.Outside, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    if p.tape.at_end() {
+        let same = p.tape.finish_pass(mut p.game)?
+        // The state is worth its size only when it is news.
+        let end = if same == .Some(true) { "" } else { ",\"end\":${p.game.inspect()?}" }
+        emit("looped", ",\"tape\":${std.json.encode(p.tape.view())},\"same\":${std.json.encode(same)}${end}")?
+        p.rewind()?
+    }
+    let input = p.tape.next(live)
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input = input }
+    p.game.tick()?
+    if p.tape.is_full() { p.set_tape(.Looping)? }
 }
 
 /// Writes the state file, for people and tools to look at while the game runs. It is written before the event that
@@ -67,7 +105,7 @@ priv fn Play.save(p: Play, window: sdl3.Session, view: render.Session, world: jo
     if p.state_file.is_empty() { return }
     let state = p.game.inspect()?
     if state.is_empty() { state = "null" }
-    let text = "{\"tick\":${p.game.tick_count()},\"halted\":${p.game.is_halted()},\"render\":${std.json.encode(view.stats())},\"gpu\":${std.json.encode(window.stats())},\"physics\":${std.json.encode(world.stats())},\"state\":${state}}\n"
+    let text = "{\"tick\":${p.game.tick_count()},\"halted\":${p.game.is_halted()},\"render\":${std.json.encode(view.stats())},\"gpu\":${std.json.encode(window.stats())},\"physics\":${std.json.encode(world.stats())},\"tape\":${std.json.encode(p.tape.view())},\"state\":${state}}\n"
     // Not `write_atomic`: that also waits for the disk, which would show as a stutter.
     let next = "${p.state_file}.next"
     std.sys.write_text(next, text)?
@@ -102,17 +140,23 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
     let why = ""
     while why.is_empty() {
         let now = std.sys.Clock.now()
+        let wanted: Option<TapeMode> = .None
         for c in commands.take()? {
             match c.cmd {
                 "reload" => {
                     let report = p.load(c.path)
                     p.save(window, view, world)?
                     emit("reloaded", ",\"report\":${std.json.encode(report)}")?
+                    // The same seconds again from their start, for the new code to show what it changed.
+                    if report.ok && p.tape.mode == .Looping { wanted = .Some(.Looping) }
                 },
                 "error" => { if !p.game.is_halted() { set_banner(ctx, .Some(STALE)) } },
+                "record" => { wanted = .Some(.Recording) },
+                "play" => { wanted = .Some(.Looping) },
+                "stop" => { wanted = .Some(.Off) },
                 "quit" => { why = if commands.ended { "input ended" } else { "quit" } },
                 _ => emit_diagnostic("diagnostic", core.Diagnostic {
-                    code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, error or quit",
+                    code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, error, record, play, stop or quit",
                     actual: if c.cmd.is_empty() { c.message.clone() } else { c.cmd.clone() }, fix: "see docs/decisions/0008-build-run-dev.md",
                 })?,
             }
@@ -120,16 +164,26 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
 
         let input = platform.Input.poll()
         if input.quit != 0u32 { why = "window" }
-        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.input = input; k.presented = false }
+        if window.take_function_keys() & F5 != 0u32 {
+            wanted = .Some(match p.tape.mode { .Off => .Recording, .Recording => .Looping, .Looping => .Off })
+        }
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.presented = false }
         try {
-            for _ in 0..steps.advance((now - last).to_f32() / 1.0e9f32) { if !p.game.is_halted() { p.game.tick()? } }
+            if wanted is .Some(mode) { p.set_tape(mode)? }
+            for _ in 0..steps.advance((now - last).to_f32() / 1.0e9f32) { if !p.game.is_halted() { p.tick(input)? } }
+            std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.input = input; k.tape = p.tape.view() }
             if now - saved >= SECOND { p.game.checkpoint()? }
             if !p.game.is_halted() { p.game.draw(input.view_w.to_f32(), input.view_h.to_f32())? }
-        } catch { d => {
-            set_banner(ctx, .Some(TRAPPED))
-            p.save(window, view, world)?
-            emit_diagnostic("trap", d)?
-        } }
+        } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            d => {
+                std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.input = input; k.tape = p.tape.view() }
+                if p.game.is_halted() { set_banner(ctx, .Some(TRAPPED)) }
+                p.save(window, view, world)?
+                // A refused command is no trap, also when the game had stopped before.
+                emit_diagnostic(if p.game.is_halted() && !d.code.starts_with("loop.") { "trap" } else { "diagnostic" }, d)?
+            },
+        }
         last = now
         if now - saved >= SECOND {
             p.save(window, view, world)?
