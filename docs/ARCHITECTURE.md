@@ -116,6 +116,7 @@ sausage/
 │   ├── netcode/                  # Ring 1: Quantized packing, delta compression, SeatRouter, interpolation & prediction
 │   ├── anim/                     # Ring 1: Skeletons, packed clips, CPU pose blending, active-ragdoll pose sampling
 │   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, MSDF fonts, tree dump
+│   ├── text/                    # Ring 1: Rich-text markup, locales, seat prompts, line breaking, typewriter and glyph motion (ADR 0015)
 │   ├── script/                   # Ring 1 (optional): Sandboxed TS/JS modding & coroutines via pure-Blood PsychoScript
 │   ├── edit/                     # Ring 1 (dev/editor only): Reusable editor kit (3D gizmos, picking, fly-cam, TOML writer)
 │   ├── observe/                  # Ring 1: Game Tape, PNG/filmstrip compositor, visual/semantic diff, oracle harness
