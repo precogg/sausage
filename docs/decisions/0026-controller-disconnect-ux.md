@@ -92,3 +92,14 @@ pub struct DisconnectPolicy {
 - Seat assignment and disconnect handling are 100% deterministic, Ring-1 testable, and identical across live hardware, `VirtualPad`, and recorded tapes.
 - Games get console-cert-grade disconnect UX out of the box with zero boilerplate, while retaining full control over visual presentation and online/local policies.
 - `packages/sdl3` becomes simpler (no seat-stealing heuristics in C), and games that do not opt into `packages/input` can use a tiny `input.default_frame()` adapter preserving existing 4-seat ergonomics.
+
+## As Built (Ring 1)
+- **One step, two inputs.** `SeatManager.step(raw_pads, frame, real_dt)` takes the 8 `RawPadState` beside the frame. `frame.seats[0]` is the keyboard and mouse; seats 1 to 3 of the frame are not read. The result has `frame` for the game and `ui` for the prompt, because a seat without its pad still has to reach the prompt's buttons with the keyboard.
+- **The seat is empty at once, the pause waits.** `Disconnected` begins, and input ends, in the step that misses the pad. Event, pause and prompt come when `elapsed_real` reaches `debounce_ms`. A pad that is back before that has its seat without a prompt.
+- **Spare pads** are those at no seat, at a seat that has not joined, or beside a seat 0 that plays with the keyboard. The same pad is known by its fingerprint and only when it arrives, so a second pad of the same make does not jump into the seat. Pads without a fingerprint need a press.
+- **A press is a new press.** A button that is down when a pad arrives confirms nothing. When the prompt closes, held buttons are masked for every seat, also for the one that pressed "resume" for somebody else.
+- **`Countdown(n)`** is in seconds and runs once every seat has its device.
+- **The world's pause.** `ClockTree` has one pause switch for each clock, not bits. `apply_to_clocks` therefore remembers what the switch was and puts it back. A game that changes its own pause under a prompt calls `SeatManager.set_world_paused`; a direct `ClockTree.set_paused` would be overwritten.
+- **`SeatManager` can be in `GameState`.** It holds fixed arrays, and packs, migrates and encodes as lists.
+- **`input_ui`** draws in a `ui.View<input.PromptAction>` of its own. `packages/ui` has no pictures in its text yet, so a prompt is the label of the button in brackets: `[Cross]`. Buttons that give a seat away appear 600 ms after the loss, so that whoever hammers a button does not send a partner home. A banner has a button only for seat 0.
+- **Open:** raw pads from `packages/sdl3`, `VirtualPad` identities, raw pads in tapes, and the `pad.disconnect` and `pad.reconnect` commands of `packages/runner`. Until then `input.default_frame` returns the frame that `sdl3` fills today.
