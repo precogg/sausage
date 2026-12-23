@@ -27,7 +27,7 @@ Jolt's `SaveState` holds how bodies move and touch. It does not hold which bodie
 - `examples/dev_proof`: a falling body never disagrees with the state across a refused build and a trap. The check fails when the restore is taken out.
 
 ## Limits
-- **New things a body can be told must join the snapshot:** when mass, layers, joints, other shapes or removal arrive, add them to the body's description and raise the format number.
+- **New things a body can be told must join the snapshot:** when mass, layers, joints, other shapes or removal arrive, add them to the body's description and raise the format number. [ADR 0012](0012-articulated-physics.md) did so for all of these.
 - **Snapshots are for one version of Jolt.** A saved game that must outlive an engine update needs its own format.
 - **The same bytes are promised on one machine and build only.** Jolt's cross-platform mode is off.
 - **Not on `platform.Physics`.** The owner of the `World` saves it, and a game library cannot. Rollback netcode may need that later.

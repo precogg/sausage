@@ -264,7 +264,9 @@ Ships with the engine and drives the driver game (keeping that game simple while
 
 ### 6.2 Batched Articulated Physics: `sausage_jolt`
 
-Built directly on `gamestack`'s proven batched C-ABI pattern (1 capture call + 1 flush call per tick instead of thousands of per-object FFI crossings):
+Built directly on `gamestack`'s proven batched C-ABI pattern (1 capture call + 1 flush call per tick instead of thousands of per-object FFI crossings).
+
+Shapes, layers, joints with motors, removal, casts and debug lines are built, see [ADR 0012](decisions/0012-articulated-physics.md). Meshes, height fields, kinematic bodies and text rig blueprints are still to come.
 
 - **Shapes**: Box, Sphere, Capsule, Compound/Offset local shapes, Static mesh/heightfield.
 - **Articulated Rigs & Constraints**:
@@ -277,7 +279,7 @@ Built directly on `gamestack`'s proven batched C-ABI pattern (1 capture call + 1
   - `flush(cmds)`: central impulse, offset impulse (`r × J` torque), torque impulse, set velocity/spin, teleport (respecting exact drain-before-teleport semantics), layer/mass updates.
   - Queries: batched raycasts, sphere/capsule overlaps, swept shape casts.
 - **Text Physics Rig Blueprints**: Declarative `.rig.json`/`.toml` defining parts, shapes, local transforms, mass fractions, joints, limits, and exclusion pairs—validated with Postel diagnostics and cooked into binary rig descriptors.
-- **Snapshot & Restore** *(built, see [ADR 0009](decisions/0009-physics-snapshots.md))*: Expose Jolt's `SaveState` / `RestoreState` through the shim for deterministic rollback/testing and `sausage dev` warm restart!
+- **Snapshot & Restore** *(built, see [ADR 0009](decisions/0009-physics-snapshots.md) and, for joints, [ADR 0012](decisions/0012-articulated-physics.md))*: Expose Jolt's `SaveState` / `RestoreState` through the shim for deterministic rollback/testing and `sausage dev` warm restart!
 
 ### 6.3 Skeletal Animation: `sausage_anim`
 
@@ -433,10 +435,10 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 - **Proof Milestone:** `examples/sandbox_render_graph` and `examples/sandbox_ui_seats` pass headless + visual filmstrip checks via `sausage test --json`, and live-edit logic + new `GameState` fields without closing the window in `sausage dev`.
 
 ### Phase 1 — Articulated Active-Ragdoll Physics (`sausage_jolt` + `sausage_anim`) & Live Loop-Tape
-- Upgrade `sausage_jolt` with capsules/spheres/compounds, collision layers/masks/pair exceptions, 6DOF/hinge/swing-twist constraints, dynamic mass/layer toggles, inverse inertia capture, detailed batched contact pairs, ray/shape casts, and `SaveState`/`RestoreState`.
+- *(Built, see [ADR 0012](decisions/0012-articulated-physics.md).)* Upgrade `sausage_jolt` with capsules/spheres/compounds, collision layers/masks/pair exceptions, 6DOF/hinge/swing-twist constraints, dynamic mass/layer toggles, inverse inertia capture, detailed batched contact pairs, ray/shape casts, and `SaveState`/`RestoreState`.
 - Wire `Jolt.SaveState` + `GameState` checkpoints into **Live Loop-Tape** (`Record → Loop → Hot-Reload` in `sausage dev` and headless filmstrip comparison).
 - Add declarative text Physics Rig Blueprints to `sausage_cook`.
-- Add `sausage_render` collider/joint/contact-vector debug overlay.
+- *(Built as `platform.PhysicsLines`.)* Add `sausage_render` collider/joint/contact-vector debug overlay.
 - **Proof Milestones:**
   1. `examples/sandbox_ragdoll` passes automated active-ragdoll stability + filmstrip checks in `sausage`.
   2. **Open Field 1v1** (`port/sim` + 15-bone active ragdoll) runs natively on Sausage with **zero Godot**, validated against the driver game's paired body/contact oracle (`port/pilot.py body`) with a tape diff + contact sheet.

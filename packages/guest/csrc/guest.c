@@ -39,3 +39,14 @@ void sausage_guest_flush(const void *cmds, size_t count) { g->flush(g->ctx, cmds
 uint32_t sausage_guest_overlap_sphere(float cx, float cy, float cz, float radius, uint32_t exclude_id, uint32_t *out_ids, size_t out_count) {
     return g->overlap_sphere(g->ctx, cx, cy, cz, radius, exclude_id, out_ids, out_count);
 }
+uint32_t sausage_guest_add_bodies(const void *descs, size_t descs_count, const void *parts, size_t parts_count, uint32_t *out_ids, size_t out_ids_count) { return g->add_bodies(g->ctx, descs, descs_count, parts, parts_count, out_ids, out_ids_count); }
+uint32_t sausage_guest_remove_bodies(const uint32_t *ids, size_t ids_count) { return g->remove_bodies(g->ctx, ids, ids_count); }
+void sausage_guest_change_bodies(const void *changes, size_t changes_count) { g->change_bodies(g->ctx, changes, changes_count); }
+void sausage_guest_set_pairs(const void *rules, size_t rules_count) { g->set_pairs(g->ctx, rules, rules_count); }
+uint32_t sausage_guest_add_joints(const void *descs, size_t descs_count, uint32_t *out_ids, size_t out_ids_count) { return g->add_joints(g->ctx, descs, descs_count, out_ids, out_ids_count); }
+uint32_t sausage_guest_remove_joints(const uint32_t *ids, size_t ids_count) { return g->remove_joints(g->ctx, ids, ids_count); }
+void sausage_guest_drive_joints(const void *drives, size_t drives_count) { g->drive_joints(g->ctx, drives, drives_count); }
+uint32_t sausage_guest_capture_joints(const uint32_t *ids, size_t ids_count, void *out, size_t out_count) { return g->capture_joints(g->ctx, ids, ids_count, out, out_count); }
+uint32_t sausage_guest_capture_mass(const uint32_t *ids, size_t ids_count, void *out, size_t out_count) { return g->capture_mass(g->ctx, ids, ids_count, out, out_count); }
+uint32_t sausage_guest_capture_shapes(void *out, size_t out_count) { return g->capture_shapes(g->ctx, out, out_count); }
+uint32_t sausage_guest_cast(const void *casts, size_t casts_count, void *hits, size_t hits_count) { return g->cast(g->ctx, casts, casts_count, hits, hits_count); }
