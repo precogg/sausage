@@ -87,3 +87,11 @@ Idle ─(begin)─▶ FadeOut ─(t >= out_dur)─▶ Holding/Loading ─(batch.
 - Games can swap levels/modes cleanly with zero VRAM/audio leaks and zero manual per-handle refcounting.
 - Main-thread loading hitches disappear because I/O and PNG/OGG decoding move off-thread and uploads are frame-budgeted.
 - Transitions, loading bars, and scope sweeps stay 100% deterministic and testable in headless mode via `assets.SyncLoader`.
+
+## As built: release in `packages/render`
+
+- An id is a place in a list. Releasing empties the place for good, so an old id names nothing and never something newer. Textures and targets use the ids of `gpu.Device`, which never repeat.
+- Release frees the GPU's memory at once; SDL keeps what a frame on its way still needs. `release_texture` also takes a target.
+- Releasing 0 does nothing. Releasing what is not there is told by `last_error` (`mesh.unknown` and so on), as is replacing or reloading it.
+- What still refers to something released is left out of the frame and counted: a mesh whose material, surface or texture is gone is in `skipped_meshes`. Releasing a material leaves its surface and textures.
+- `Stats.loaded_*` counts what is live, for meshes, textures, targets, surfaces, materials and text effects. After a scope round trip they are what they were before. Text effects have no release, as `platform.Render` offers none.

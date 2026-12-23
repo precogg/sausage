@@ -72,3 +72,13 @@ Layout and reveal are strictly separated:
 - **MSDF font & icon cooking:** Requires adding MSDF atlas generation to `sausage cook` (and a fallback strategy or dynamic glyph cache for large CJK character sets).
 - **Glyph quad ABI:** `platform.UiQuad` will either extend with glyph/effect fields or pair with a dedicated `platform.GlyphQuad` batch in `Render.render_frame` so non-text UI quads stay compact.
 - **Complex RTL/Indic shaping:** Deferred behind `platform.TextShaper` until a game requires it; Phase 1 covers Latin, Cyrillic, Greek, and CJK.
+
+## As built: Phase 2 in `packages/render` and `packages/cook`
+
+- `platform.GlyphQuad`s come with `set_frame_extras` and are drawn over the UI quads, one draw call for each run with the same texture and effect. A quad slants and then turns about its middle.
+- **`shaders/text_fx.hlsli`** is the whole interface of an effect: one texture and one cbuffer. `plain(g)` is the built-in look. There `p0` is the width of the outline in pixels, `p1` its glow, `p2` the drop shadow and `p3` how much the color darkens toward the foot; all 0 is plain text, outlined when `out_a` is above 0. Results are sRGB, as in the UI.
+- **A texture loaded with srgb off is an atlas of distances; one with srgb on is a picture**, such as an icon in color. So both kinds go through the same batch, and an atlas has to be loaded with `load_png(png, false, false)`.
+- Distances go from outside to inside over `render.GLYPH_RANGE`, 8 pixels of the atlas. That is also how far outlines, glows and shadows can reach.
+- **`x.text_fx.hlsl` in `assets/`** is cooked, and kept as `.cooked`, like a surface. In the index it has the kind `Surface`, so `packages/assets` did not have to change; its missing-file stand-in is therefore no shader, `add_text_fx` refuses it with a reason, and text falls back to the built-in look. Under `sausage dev` an edit runs `on_reload` again.
+- **`cook.make_atlas`** draws the characters of a TrueType font (`cook.Font.read`) and icons (one filled SVG path each) into one atlas, and gives a `text.Face` and `text.Icon`s with it. It is a function for tools: a `.ttf` in `assets/` is not cooked by itself yet.
+- Not read: PostScript outlines, GPOS kerning (only `kern`), arcs in SVG paths. Each but GPOS is refused with what to do. Glyphs with overlapping loops can have dents where they cross; `kind = .Sdf` does not avoid that either, so merge the loops in a font editor.

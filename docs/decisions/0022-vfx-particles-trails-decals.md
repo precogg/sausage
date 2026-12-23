@@ -129,7 +129,7 @@ Render order inside `packages/render`:
 
 ## As built: `packages/vfx`
 
-`packages/vfx` is there; the passes in `packages/render` are not yet. Where the text above left a choice:
+Where the text above left a choice:
 
 - `vfx.World` keeps the definitions. A game loads the assets a definition names and hands over their ids as a `Look`; `spawn`, `start_trail` and `place_decal` then take only ids and places.
 - A particle is never moved. It keeps where it began, its push and its age, and its place follows from those, so its path is the same at any tick rate and in slow motion.
@@ -140,3 +140,15 @@ Render order inside `packages/render`:
 - `reduce_flashes` holds additive light (Rec. 709 weights, times alpha) to 0.35.
 - `vfx.World` is not `core.HotState`: after a reload or a rewind the effects begin anew, with `World.clear`.
 - `.vfx.toml` files are read by `vfx.Def.parse`. They are not a kind in `packages/assets` yet.
+
+## As built: the passes in `packages/render`
+
+`set_frame_extras` keeps a copy for the next `render_frame` or `render_to`, which draws and then forgets it, also when it fails. `pass_vfx.blood` has the passes; `Stats` counts what was drawn and what was left out (`skipped_vfx`: an unknown texture, a value that is no number, no size, a ribbon past its vertices).
+
+- **Scene depth is drawn again, not resolved.** SDL_GPU can neither resolve nor sample multisampled depth. When there is a decal or a soft particle, a `depth` pass draws the boxes and meshes once more with one sample per pixel. Without either there is no such pass.
+- **Order in a pane:** `shadow`, `scene`, `depth`, `decals`, `vfx` (ribbons, particles, debug lines). Lines stay in `scene` when no effect follows it. The last of them for the last pane resolves the image.
+- **One blend state for all three modes.** The shader's result is premultiplied, with alpha 0 for light that is added, so `platform.Gpu` needed no new blend mode and a draw call may mix them.
+- **Particles are sorted here**, for each pane: those of one texture together from far to near, and the textures by their farthest particle. That is a draw call per texture. Particles of two textures that mingle can cover each other wrongly.
+- Ribbon strips become triangles through an index buffer. Their textures repeat, for `uv_scroll`. A span fades near surfaces when its `flags` have `PARTICLE_SOFT_DEPTH`.
+- A stretched particle is as long as its way in 50 ms, between 1 and 12 times its width. Soft ones fade over 35 cm.
+- A decal is unlit, and its picture lies on the box's xz plane with the top toward -z. It paints everything in its box, moving figures too.
