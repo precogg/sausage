@@ -255,6 +255,11 @@ uint32_t sausage_sdl_take_function_keys(uint64_t ctx) {
     return keys;
 }
 
+void sausage_sdl_flash(uint64_t ctx) {
+    SDL_Window *w = sdl_of(ctx)->window;
+    if (w && !(SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS)) SDL_FlashWindow(w, SDL_FLASH_UNTIL_FOCUSED);
+}
+
 uint32_t sausage_sdl_pad_attach(uint64_t ctx) {
     SgSdl *s = sdl_of(ctx);
     for (uint32_t i = 0; i < MAX_VIRTUAL_PADS; ++i) {

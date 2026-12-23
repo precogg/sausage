@@ -3,6 +3,8 @@ namespace runner
 
 /// Ten minutes. A longer recording starts to play by itself.
 priv const TAPE_LIMIT: u64 = 36_000u64
+/// Ticks between two looks at the state.
+pub const LOOK_TICKS: u64 = 6u64
 
 @derive(Copy, Eq, std.Json)
 pub enum TapeMode { Off, Recording, Looping }
@@ -19,7 +21,21 @@ pub struct Tape {
     priv passes: u64 = 0u64
     /// Where the last pass ended, or the recording itself. None once a new build makes them incomparable.
     priv end: Option<u64> = .None
+    /// The state along the recording, and along the first pass of this build.
+    priv recorded: Vec<Moment> = []
+    priv replayed: Vec<Moment> = []
 }
+
+/// The state as JSON, `at` ticks after the start.
+priv struct Moment { at: u64, state: str }
+
+/// The same input for a number of ticks. Seats behind the last active one are left out.
+@derive(std.Json)
+pub struct Held { pub ticks: u64 = 0u64, pub view_w: u32 = 1280u32, pub view_h: u32 = 720u32, pub seats: Vec<platform.SeatInput> = [] }
+
+/// A tape on disk.
+@derive(std.Json)
+pub struct TakeFile { pub version: u32 = 0u32, pub start: host.Checkpoint = host.Checkpoint {}, pub input: Vec<Held> = [] }
 
 @derive(Copy, std.Json)
 pub struct TapeView { pub mode: TapeMode = .Off, pub ticks: u64 = 0u64, pub at: u64 = 0u64, pub passes: u64 = 0u64 }
@@ -46,6 +62,7 @@ pub fn Tape.on_reload(mut t: Tape, tick: u64, input: platform.InputFrame) {
     t.passes = 0u64
     if t.mode == .Recording {
         t.inputs.truncate(tick - t.start.tick)
+        while !t.recorded.is_empty() && t.recorded[t.recorded.len() - 1].at > t.inputs.len() { t.recorded.truncate(t.recorded.len() - 1) }
         t.inputs.push(input)
     }
 }
@@ -61,7 +78,10 @@ pub fn Tape.play(mut t: Tape, mut game: host.Session) needs { host.Raw, host.Out
     if t.inputs.is_empty() {
         fail core.Diagnostic { code: "loop.nothing_recorded", message: "there is nothing to repeat", fix: "record first: F5, or `sausage loop record`" }
     }
-    if t.mode == .Recording && !game.is_halted() && !t.stale { t.end = .Some(fingerprint(mut game)?) }
+    if t.mode == .Recording && !game.is_halted() {
+        if !t.stale { t.end = .Some(fingerprint(mut game)?) }
+        t.recorded.push(Moment { at: t.inputs.len(), state: game.inspect()? })
+    }
     t.mode = .Looping
     t.passes = 0u64
 }
@@ -71,6 +91,7 @@ pub fn Tape.finish_pass(mut t: Tape, mut game: host.Session) -> Option<bool> nee
     let now = fingerprint(mut game)?
     let same = if t.end is .Some(before) { .Some(before == now) } else { .None }
     t.end = .Some(now)
+    if t.passes == 0u64 { t.replayed.push(Moment { at: t.at, state: game.inspect()? }) }
     t.passes += 1
     same
 }
@@ -78,10 +99,97 @@ pub fn Tape.finish_pass(mut t: Tape, mut game: host.Session) -> Option<bool> nee
 /// Goes back to the start of the recording.
 pub fn Tape.rewind(mut t: Tape, mut game: host.Session) needs { host.Raw, host.Outside } fails { core.Diagnostic } {
     t.at = 0u64
+    if t.passes == 0u64 { t.replayed = [] }
     if !t.stale { return game.rewind(t.from, false)? }
     game.rewind(t.start, true)?
     t.from = game.last_checkpoint()
     t.stale = false
+}
+
+/// Looks at the state now and then, while recording and in the first pass of a build. Call it after every tick.
+pub fn Tape.look(mut t: Tape, game: host.Session) needs { host.Raw } fails { core.Diagnostic } {
+    if t.mode == .Recording && t.inputs.len() % LOOK_TICKS == 0 { t.recorded.push(Moment { at: t.inputs.len(), state: game.inspect()? }) }
+    if t.mode == .Looping && t.passes == 0u64 && t.at % LOOK_TICKS == 0 { t.replayed.push(Moment { at: t.at, state: game.inspect()? }) }
+}
+
+priv fn lines(moments: [Moment]) -> str {
+    let out = ""
+    for m in moments { out.push("{\"at\":${m.at},\"state\":${m.state}}\n") }
+    out
+}
+/// One JSON object per line: `at`, in ticks after the start, and `state`.
+pub fn Tape.recorded_trace(t: Tape) -> str { lines(t.recorded) }
+pub fn Tape.replayed_trace(t: Tape) -> str { lines(t.replayed) }
+/// The states the recording starts and ends with, as JSON.
+pub fn Tape.ends(t: Tape) -> (str, str) {
+    (t.start.text.clone(), if t.recorded.is_empty() { "null" } else { t.recorded[t.recorded.len() - 1].state.clone() })
+}
+
+pub fn Tape.to_file(t: Tape) -> TakeFile {
+    let input: Vec<Held> = []
+    for f in t.inputs {
+        let seats = f.seats.to_vec()
+        while !seats.is_empty() && seats[seats.len() - 1].active == 0u32 { seats.truncate(seats.len() - 1) }
+        let n = input.len()
+        if n > 0 && input[n - 1].seats == seats && input[n - 1].view_w == f.view_w && input[n - 1].view_h == f.view_h { input[n - 1].ticks += 1u64 } else {
+            input.push(Held { ticks: 1u64, view_w: f.view_w, view_h: f.view_h, seats })
+        }
+    }
+    TakeFile { version: 1u32, start: t.start.clone(), input }
+}
+
+/// Takes the place of what was recorded. `play` comes next.
+pub fn Tape.from_file(f: TakeFile) -> Tape fails { core.Diagnostic } {
+    let inputs: Vec<platform.InputFrame> = []
+    for h in f.input {
+        if h.seats.len() > 4 || h.ticks > TAPE_LIMIT - inputs.len() { fail bad_take("a take has at most 4 seats and ${TAPE_LIMIT} ticks") }
+        let frame = platform.InputFrame { view_w: h.view_w, view_h: h.view_h }
+        for i in 0..h.seats.len() { frame.seats[i] = h.seats[i] }
+        for _ in 0..h.ticks { inputs.push(frame) }
+    }
+    if f.version != 1u32 || inputs.is_empty() { fail bad_take("this is not a take, or one of another version") }
+    Tape { start: f.start.clone(), inputs }
+}
+
+pub fn bad_take(why: str) -> core.Diagnostic { core.Diagnostic { code: "loop.bad_take", message: why.clone(), fix: "record it again: F5, or `sausage ask`" } }
+
+/// What the players did, in words: every change of a stick or button, with its time in seconds.
+pub fn describe(input: [Held]) -> Vec<str> {
+    let out: Vec<str> = []
+    let before: Vec<Vec<str>> = [[], [], [], []]
+    let at = 0u64
+    for h in input {
+        for i in 0..4u64 {
+            let now = if i < h.seats.len() { held(h.seats[i]) } else { [] }
+            if now != before[i] {
+                let who = if i == 0u64 { "" } else { "seat ${i + 1}: " }
+                let what = if now.is_empty() { "nothing" } else { std.text.join(now, " + ") }
+                out.push("${seconds(at)} s  ${who}${what}")
+                before[i] = now
+            }
+        }
+        at += h.ticks
+    }
+    out.push("${seconds(at)} s  end")
+    out
+}
+
+priv fn seconds(ticks: u64) -> str {
+    let c = ticks * 100u64 / 60u64
+    "${c / 100u64}.${c / 10u64 % 10u64}${c % 10u64}"
+}
+
+priv fn held(s: platform.SeatInput) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, x, y) in [("move", s.move_x, s.move_y), ("look", s.look_x, s.look_y)] {
+        let way = if y < -0.3f32 { "up" } else if y > 0.3f32 { "down" } else { "" }
+        let side = if x < -0.3f32 { "left" } else if x > 0.3f32 { "right" } else { "" }
+        if !way.is_empty() || !side.is_empty() { out.push("${name} ${way}${if way.is_empty() || side.is_empty() { "" } else { "-" }}${side}") }
+    }
+    let names = ["SOUTH", "EAST", "WEST", "NORTH", "L1", "R1", "L2", "R2", "L3", "R3", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT"]
+    for i in 0..names.len() { if s.buttons & (1u32 << i.to_u32()) != 0u32 { out.push(names[i].clone()) } }
+    if s.mouse_down != 0u32 { out.push("mouse") }
+    out
 }
 
 priv fn fingerprint(mut game: host.Session) -> u64 needs { host.Raw, host.Outside } fails { core.Diagnostic } {

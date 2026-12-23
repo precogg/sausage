@@ -61,6 +61,7 @@ sausage guide
 sausage new ../my_game && cd ../my_game
 sausage dev               # play; every edit you save reloads the code, and the game goes on where it was
 sausage loop record       # from another terminal, or F5 in the game: then `play` repeats it while you edit, `stop` ends it
+sausage ask "Jump late"   # for agents: whoever plays shows it, and the agent gets the recording, repeating in the game
 sausage test
 sausage build --release   # build/my_game, one file
 ```

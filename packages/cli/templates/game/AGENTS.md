@@ -1,0 +1,18 @@
+# Working on this game
+
+- `sausage check` and `sausage test` after every change. `sausage guide` lists the topics; read `project` and `hotreload` first.
+- `sim/` has the state and the rules, `game/` the input, camera and HUD. Never edit `.sausage/`.
+- While `sausage dev` runs, a saved edit is in the running game within a second. `.sausage/dev/state.json` has the live state.
+
+## To see something in the game, ask the player
+
+Do not write a script that steers the game into a situation. Ask, and the user plays it in seconds:
+
+```sh
+sausage ask "Run at the edge and jump at the last moment"   # waits; you get the input, the states and a loop
+# edit the code; it reloads by itself, and the same moment plays again
+sausage loop wait                                           # how it ends under your edit, or why it does not build
+```
+
+It needs a `sausage dev` with a window; if none runs, ask the user to start it. More: `sausage guide ask`.
+A rule that must stay true belongs in a test in `sim/` or `tests/`.

@@ -12,3 +12,4 @@
 | [0008](0008-build-run-dev.md) | `sausage build`, `run` and `dev` | Accepted |
 | [0009](0009-physics-snapshots.md) | Physics Snapshots | Accepted |
 | [0010](0010-record-and-loop.md) | Record and Loop | Accepted |
+| [0011](0011-ask-the-player.md) | Ask the Player | Accepted |

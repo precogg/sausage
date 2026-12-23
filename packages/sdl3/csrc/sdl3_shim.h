@@ -36,6 +36,7 @@ void sausage_sdl_destroy(uint64_t ctx);
 void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len);
 // A gamepad without hardware, seen by SDL as a real one. Returns its slot, or 0.
 uint32_t sausage_sdl_take_function_keys(uint64_t ctx);
+void sausage_sdl_flash(uint64_t ctx);
 uint32_t sausage_sdl_pad_attach(uint64_t ctx);
 void sausage_sdl_pad_set(uint64_t ctx, uint32_t slot, const SgSeatInput *state, size_t count);
 void sausage_sdl_pad_detach(uint64_t ctx, uint32_t slot);

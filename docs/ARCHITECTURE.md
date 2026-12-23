@@ -392,7 +392,7 @@ To make staying reload-safe obvious for both humans and agents:
 4. `sausage check` warns immediately if a type breaks `HotState` bounds—never surprising you mid-session.
 
 #### Live Loop-Tape (Playtest → Record → Loop → Live-Edit)
-*(Steps 1-3 are built, see [ADR 0010](decisions/0010-record-and-loop.md). Step 4 is not.)*
+*(Steps 1-3 are built, see [ADR 0010](decisions/0010-record-and-loop.md). An agent can also ask the player for a tape, see [ADR 0011](decisions/0011-ask-the-player.md). Step 4 is not built.)*
 
 Directly uniting hot-reload with `sausage_observe`:
 1. While playtesting, press **F5** (or run `sausage loop record`): host captures a **checkpoint** (`GameState` + Jolt `SaveState`) at tick `T0` and records every seat's `InputState` through `T1`.

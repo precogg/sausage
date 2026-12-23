@@ -1,54 +1,267 @@
+/// What `sausage loop` and `sausage ask` say to the `sausage dev` of the same project, and its answers. A request is a
+/// file that `sausage dev` takes away; the answer is a file with the request's id.
 namespace cli
 
-/// Where `sausage loop` leaves a word for the `sausage dev` of the same project.
 pub const LOOP_FILE: str = ".sausage/dev/loop"
+pub const ANSWERS: str = ".sausage/dev/answers"
+priv const TAKES: str = ".sausage/dev/takes"
+priv const STATE_FILE: str = ".sausage/dev/state.json"
+priv const TRACE_FILE: str = ".sausage/dev/trace.jsonl"
+/// Many tools stop a command after two minutes. The answer to an ask can be fetched later.
+priv const PATIENCE: u64 = 100u64
+priv const POLL_NS: u64 = 50_000_000u64
+priv const SECOND_NS: u64 = 1_000_000_000u64
 
-/// `sausage loop record|play|stop`: repeats a few seconds of the game that `sausage dev` plays. Returns the exit code.
-pub fn run_loop(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let known = ["record", "play", "stop"]
-    if args.len() != 1 || !(args[0] is "record" | "play" | "stop") {
+@derive(std.Json)
+pub struct Request {
+    pub id: str = ""
+    /// ask, cancel, record, play, stop, wait or key.
+    pub cmd: str = ""
+    pub message: str = ""
+    /// For tests: also ask a game without a window.
+    pub anyway: bool = false
+}
+
+@derive(std.Json)
+priv struct Answer { ok: bool = false, event: Told = Told {}, diagnostic: core.Diagnostic = core.Diagnostic {} }
+
+/// The parts of `asked` and `looped` that are shown.
+@derive(std.Json)
+priv struct Told {
+    tape: DevTape = DevTape {}
+    same: Option<bool> = .None
+    take: str = ""
+    ticks: u64 = 0u64
+    did: Vec<str> = []
+    start: std.json.Value = .Null
+    end: std.json.Value = .Null
+}
+
+pub fn refusal(d: core.Diagnostic) -> str { "{\"ok\":false,\"diagnostic\":${std.json.encode(d)}}" }
+priv fn success(event: str) -> str { "{\"ok\":true,\"event\":${event}}" }
+pub fn dev_ended() -> core.Diagnostic { core.Diagnostic { code: "loop.nobody_plays", message: "`sausage dev` ended", fix: "start `sausage dev` again, in another terminal" } }
+
+/// `sausage loop record | play [TAKE] | stop | wait`: repeats a few seconds of the game that `sausage dev` plays, and
+/// tells how the first pass under the newest code went. Returns the exit code.
+pub fn run_loop(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let a = try { parse_ask_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    let cmd = if a.words.is_empty() { "" } else { a.words[0].clone() }
+    if !(cmd is "record" | "play" | "stop" | "wait") || a.words.len() > (if cmd == "play" { 2u64 } else { 1u64 }) || a.wait || a.cancel {
         let said = std.text.join(args.to_vec(), " ")
         emit_diag(core.Diagnostic {
-            code: "cli.unknown_arg", field: "sausage loop", message: "say what to do with the loop", expected: "record, play or stop", actual: said.clone(),
-            did_you_mean: core.suggest_closest(said, known) ?? "", fix: "run e.g. `sausage loop record`",
+            code: "cli.unknown_arg", field: "sausage loop", message: "say what to do with the loop", expected: "record, play [TAKE], stop or wait", actual: said.clone(),
+            did_you_mean: core.suggest_closest(said, ["record", "play", "stop", "wait"]) ?? "", fix: "run e.g. `sausage loop record`",
         }, json_out)
         return 2u8
     }
-    let file = join_path(p.dir, LOOP_FILE)
-    let heard = try {
-        std.sys.write_text("${file}.next", args[0])?
-        std.sys.Fs.rename("${file}.next", file)?
-        // `sausage dev` takes the file away. It looks between builds.
-        let left = 200u64
-        while left > 0u64 && file_exists(file) {
-            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
-            left -= 1u64
-        }
-        left > 0u64
-    } catch { std.sys.IoError { .. } => false }
-    if !heard {
-        std.sys.Fs.remove(file) ?? ()
-        emit_diag(core.Diagnostic { code: "loop.nobody_plays", path: p.dir.clone(), message: "no `sausage dev` answers in this project", fix: "start `sausage dev` first, in another terminal" }, json_out)
-        return 1u8
+    let message = if a.words.len() == 2u64 { join_path(p.dir, a.words[1]) } else { "" }
+    let r = Request { cmd: cmd.clone(), message }
+    let waiting = core.Diagnostic { code: "loop.waiting", message: "no pass of the loop has ended yet", fix: "run `sausage loop wait` again" }
+    let text = call(p, move r, a.timeout, waiting)
+    let answer = read_answer(text)
+    if json_out { out_line(text) } else if !answer.ok { emit_diag(answer.diagnostic, false) } else if cmd == "wait" { out_line(tell_pass(answer.event)) }
+    exit_code(answer)
+}
+
+/// `sausage ask "WHAT"`: asks whoever plays the game to show something, and waits for the recording.
+pub fn run_ask(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let a = try { parse_ask_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    let message = std.text.join(a.words, " ").trim().clone()
+    let flags = if a.wait { 1u64 } else { 0u64 } + if a.cancel { 1u64 } else { 0u64 } + if message.is_empty() { 0u64 } else { 1u64 }
+    if flags != 1u64 || message.len() > 400 {
+        emit_diag(core.Diagnostic {
+            code: "cli.bad_ask", field: "sausage ask", message: "say what the player should show, in at most 400 characters", actual: message,
+            fix: "run e.g. `sausage ask \"Jump onto the crate and fall off the far side\"`, or `sausage ask --wait` or `--cancel`",
+        }, json_out)
+        return 2u8
     }
-    if json_out { out_line("{\"ok\":true}") }
-    0u8
+    let r = Request { cmd: if a.cancel { "cancel" } else { "ask" }, message }
+    let waiting = core.Diagnostic { code: "ask.waiting", message: "the player has not answered yet, and still sees the question", fix: "run `sausage ask --wait` to go on waiting, or `sausage ask --cancel`" }
+    let text = call(p, move r, a.timeout, waiting)
+    let answer = read_answer(text)
+    if json_out { out_line(text) } else if !answer.ok { emit_diag(answer.diagnostic, false) } else if !a.cancel { out_line(tell_take(answer.event)) }
+    exit_code(answer)
 }
 
-/// The word that was left, once.
-pub fn take_loop_word(dir: str) -> Option<str> needs { std.sys.Fs } {
+priv struct AskArgs { words: Vec<str> = [], wait: bool = false, cancel: bool = false, timeout: u64 = PATIENCE }
+
+priv fn parse_ask_args(args: [str]) -> AskArgs fails { core.Diagnostic } {
+    let a = AskArgs {}
+    let i = 0u64
+    while i < args.len() {
+        let x = args[i]
+        i += 1
+        if x == "--wait" { a.wait = true } else if x == "--cancel" { a.cancel = true } else if x == "--timeout" {
+            let given = if i < args.len() { args[i].clone() } else { "" }
+            i += 1
+            a.timeout = std.num.parse_u64(given) ?? fail core.Diagnostic { code: "cli.unknown_arg", field: "--timeout", message: "this is not a number of seconds", expected: "seconds, e.g. 100", actual: given, fix: "run e.g. `sausage ask --wait --timeout 600`" }
+            // A day. More would not fit once it is in nanoseconds.
+            a.timeout = std.num.min(a.timeout, 86_400u64)
+        } else if x.starts_with("--") {
+            fail diag_with_code(core.unknown_field("sausage", x, ["--wait", "--cancel", "--timeout"]), "cli.unknown_arg")
+        } else { a.words.push(x.clone()) }
+    }
+    a
+}
+
+priv fn read_answer(text: str) -> Answer {
+    try { std.json.decode<Answer>(text)? } catch { std.json.Bad { .. } => Answer { diagnostic: core.Diagnostic { code: "loop.bad_answer", message: "`sausage dev` gave an answer that makes no sense", actual: text.clone(), fix: "restart `sausage dev`, so that both are the same version" } } }
+}
+
+priv fn exit_code(a: Answer) -> u8 { if a.ok { 0u8 } else if a.diagnostic.code.ends_with(".waiting") { 4u8 } else { 1u8 } }
+
+/// Leaves a request and waits for its answer.
+priv fn call(p: Project, move r: Request, timeout: u64, waiting: core.Diagnostic) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let start = std.sys.Clock.now()
+    r.id = "${std.sys.Process.pid()}-${start}"
+    let file = join_path(p.dir, LOOP_FILE)
+    let answer = join_path(p.dir, "${ANSWERS}/${r.id}.json")
+    let left = false
+    // The game writes its state every second, also while `sausage dev` builds.
+    let pulse = 0u64
+    let heard = start
+    loop {
+        let now = std.sys.Clock.now()
+        if left {
+            let text = std.sys.Fs.read_text(answer) ?? ""
+            if !text.is_empty() {
+                std.sys.Fs.remove(answer) ?? ()
+                return text
+            }
+        }
+        if !left && !file_exists(file) {
+            let written = try { std.sys.write_text("${file}.${r.id}", std.json.encode(r))?; std.sys.Fs.rename("${file}.${r.id}", file)?; true } catch { std.sys.IoError { .. } => false }
+            if !written { return refusal(core.Diagnostic { path: p.dir.clone(), ..nobody() }) }
+            left = true
+        }
+        let beat = source_stamp(join_path(p.dir, STATE_FILE), 0u64)
+        if beat != pulse { pulse = beat; heard = now }
+        if now - heard > 10u64 * SECOND_NS {
+            std.sys.Fs.remove(file) ?? ()
+            return refusal(core.Diagnostic { path: p.dir.clone(), ..nobody() })
+        }
+        if now - start > timeout * SECOND_NS { return refusal(waiting) }
+        std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS.to_i64() })
+    }
+}
+
+priv fn nobody() -> core.Diagnostic {
+    core.Diagnostic { code: "loop.nobody_plays", message: "no `sausage dev` answers in this project", fix: "start `sausage dev` first, in another terminal or in the background" }
+}
+
+priv fn seconds(ticks: u64) -> str { "${ticks / 60u64}.${ticks % 60u64 / 6u64} s" }
+
+priv fn tell_take(t: Told) -> str {
+    let out = "The player showed it, in ${seconds(t.ticks)}:\n"
+    for x in t.did { out.push("  ${x}\n") }
+    out.push("\nstate at the start: ${std.json.encode(t.start)}\nstate at the end:   ${std.json.encode(t.end)}\n")
+    out.push("${t.take}/trace.jsonl has the state every 0.1 s, and ${t.take}/take.json the exact input.\n\n")
+    out.push("It repeats in the game now. Edit the code, then run `sausage loop wait`: it tells how the same input ends under the new code.\n")
+    out.push("`sausage loop play ${t.take}` brings it back later.")
+    out
+}
+
+priv fn tell_pass(t: Told) -> str {
+    let out = "The loop ran under the newest code, ${seconds(t.tape.ticks)}.\nstate at the end: ${std.json.encode(t.end)}\n${TRACE_FILE} has the state every 0.1 s."
+    if t.same == .Some(true) { out.push("\nIt ended exactly as the pass before.") }
+    if t.same == .Some(false) { out.push("\nIt ended differently from the pass before, without an edit: the game depends on something outside its state.") }
+    out
+}
+
+/// The request that was left, once.
+pub fn take_request(dir: str) -> Option<Request> needs { std.sys.Fs } {
     let file = join_path(dir, LOOP_FILE)
-    let word = std.sys.Fs.read_text(file) ?? return .None
+    let text = std.sys.Fs.read_text(file) ?? return .None
     std.sys.Fs.remove(file) ?? ()
-    if word is "record" | "play" | "stop" { .Some(word) } else { .None }
+    let r = try { std.json.decode<Request>(text)? } catch { std.json.Bad { .. } => return .None }
+    // The id becomes the name of a file.
+    if r.id.is_empty() || r.id.contains("/") || r.id.contains(".") { return .None }
+    .Some(r)
 }
 
-test "a word for the loop is taken once" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all(".sausage/dev")?
-        std.sys.write_text(LOOP_FILE, "play")?
-        assert take_loop_word(".") == .Some("play") && take_loop_word(".") is .None
-        std.sys.write_text(LOOP_FILE, "\",")?
-        assert take_loop_word(".") is .None && !file_exists(LOOP_FILE)
+/// Answers all who wait for one of `cmds`.
+pub fn Dev.answer(mut d: Dev, cmds: Vec<str>, text: str) needs { std.sys.Fs } {
+    let still: Vec<Request> = []
+    for r in d.waiting {
+        if cmds.contains(r.cmd) { put_answer(d.dir, r.id, text) } else { still.push(r.clone()) }
+    }
+    d.waiting = still
+}
+
+/// Whoever asked may be gone, so it does not matter when this fails.
+priv fn put_answer(dir: str, id: str, text: str) needs { std.sys.Fs } {
+    let path = join_path(dir, "${ANSWERS}/${id}.json")
+    std.sys.write_text("${path}.next", text) ?? return
+    std.sys.Fs.rename("${path}.next", path) ?? ()
+}
+
+/// Returns what to send to the runner, if anything.
+pub fn Dev.on_request(mut d: Dev, r: Request) -> str needs { std.sys.Fs } {
+    let now = ""
+    let command = ""
+    match r.cmd {
+        "record" | "stop" => { command = "{\"cmd\":\"${r.cmd}\"}\n" },
+        "play" => { command = "{\"cmd\":\"play\",\"path\":${std.json.encode(r.message)}}\n" },
+        "wait" => (),
+        "key" => { command = "{\"cmd\":\"key\",\"message\":${std.json.encode(r.message)}}\n"; now = success("{}") },
+        "cancel" => if d.asking.is_empty() { now = success("{}") } else { command = "{\"cmd\":\"unask\"}\n" },
+        "ask" => {
+            if d.args.headless && !r.anyway {
+                now = refusal(core.Diagnostic { code: "ask.no_window", message: "`sausage dev` runs without a window, so nobody can show anything", fix: "ask the user to run `sausage dev` without --headless" })
+            } else if r.message.is_empty() && d.asking.is_empty() {
+                now = if d.asked.is_empty() { refusal(core.Diagnostic { code: "ask.nothing_asked", message: "the player was not asked anything", fix: "run `sausage ask \"WHAT\"`" }) } else { d.asked.clone() }
+            } else if d.asking.is_empty() {
+                d.asking = r.message.clone()
+                command = "{\"cmd\":\"ask\",\"message\":${std.json.encode(r.message)},\"path\":${std.json.encode(next_take(d.dir))}}\n"
+            } else if !r.message.is_empty() && r.message != d.asking {
+                now = refusal(core.Diagnostic { code: "ask.busy", message: "the player is being asked something else", actual: d.asking.clone(), fix: "wait for that with `sausage ask --wait`, or withdraw it with `sausage ask --cancel`" })
+            }
+        },
+        _ => { now = refusal(core.Diagnostic { code: "loop.bad_request", message: "`sausage dev` does not know this request", actual: r.cmd.clone(), fix: "restart `sausage dev`, so that both are the same version" }) },
+    }
+    if now.is_empty() { d.waiting.push(r.clone()) } else { put_answer(d.dir, r.id, now) }
+    command
+}
+
+priv fn next_take(dir: str) -> str needs { std.sys.Fs } {
+    let last = 0u64
+    for e in std.sys.Fs.list(join_path(dir, TAKES)) ?? [] { last = std.num.max(last, std.num.parse_u64(e.name) ?? 0u64) }
+    join_path(dir, "${TAKES}/${last + 1}")
+}
+
+/// Learns from the runner's events what those who wait want to know.
+pub fn Dev.note(mut d: Dev, e: RunnerEvent, line: str) needs { std.sys.Fs } {
+    match e.event {
+        "loop" => {
+            d.mode = e.tape.mode
+            if !d.behind { d.outcome = "" }
+            d.answer(["record", "play", "stop"], success(line))
+        },
+        "looped" => if !d.behind && (e.tape.passes == 1u64 || e.same == .Some(false)) { d.outcome = success(line) },
+        "trap" => if !d.behind && d.mode == .Looping { d.outcome = refusal(e.diagnostic) },
+        "diagnostic" => if e.diagnostic.code.starts_with("loop.") { d.answer(["record", "play", "stop"], refusal(e.diagnostic)) },
+        "started" => { d.behind = false },
+        "reloaded" => if e.report.ok { d.behind = false } else if !e.report.diagnostics.is_empty() { d.outcome = refusal(e.report.diagnostics[0]) },
+        "asked" => {
+            d.asking = ""
+            d.asked = match e.answer {
+                "sent" => success(line),
+                "refused" => refusal(core.Diagnostic { code: "ask.refused", message: "the player skipped it", fix: "go on without it, or ask for something easier" }),
+                _ => refusal(core.Diagnostic { code: "ask.cancelled", message: "the question was withdrawn" }),
+            }
+            d.answer(["ask"], d.asked.clone())
+            d.answer(["cancel"], success("{}"))
+        },
+        _ => (),
+    }
+}
+
+/// Answers `wait` once the newest code has shown what it does.
+pub fn Dev.settle(mut d: Dev) needs { std.sys.Fs } {
+    let waits = false
+    for r in d.waiting { if r.cmd == "wait" { waits = true } }
+    if !waits || d.stamp() != d.built { return }
+    if !d.outcome.is_empty() { d.answer(["wait"], d.outcome.clone()) } else if d.mode != .Looping {
+        d.answer(["wait"], refusal(core.Diagnostic { code: "loop.not_looping", message: "nothing repeats, so there is nothing to wait for", fix: "run `sausage loop play` or `sausage ask \"WHAT\"` first" }))
     }
 }

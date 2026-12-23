@@ -15,14 +15,14 @@ In `sausage dev`, F5 records, F5 again repeats, and F5 stops. From another termi
 2. **A good reload starts the loop again from its beginning,** so the whole moment shows the new code. The checkpoint is made anew: the recorded state crosses into the build as in a reload, `on_reload` runs once, and later passes start from the result.
 3. **Every pass is compared with the one before.** The state and the physics snapshot at the end are hashed. The first pass is compared with the recording, unless there was a reload in between. A difference without an edit means that the game reads something outside its state, and `sausage dev` says so.
 4. **A reload while recording goes into the recording.** After a trap the game goes back to its last checkpoint, and so does the tape. A recording that ends in a trap repeats the trap until the code is fixed.
-5. **`sausage loop` leaves its word in `.sausage/dev/loop`.** `sausage dev` takes it within 50 ms, or after the build that is going on. When nothing takes it for 10 seconds, the command fails with `loop.nobody_plays`.
+5. **`sausage loop` leaves a request in `.sausage/dev/loop`,** and `sausage dev` its answer in `.sausage/dev/answers/`. When the state file stands still for 10 seconds, nobody plays: `loop.nobody_plays`.
 6. **A recording stops at 10 minutes** and starts to repeat.
 
 ## Events
 Both have `tape`: `mode` (`Off`, `Recording`, `Looping`), `ticks`, `at` and `passes`.
 
 - `loop`: the mode changed, or a reload started the loop again.
-- `looped`: a pass ended. `same` is true, false, or null when there is nothing to compare with. `end` is the state there, left out when `same` is true. So after an edit, the first `looped` shows an agent what the edit did to the same moment.
+- `looped`: a pass ended. `same` is true, false, or null when there is nothing to compare with. `end` is the state there, left out when a later pass has `same` true. So after an edit, the first `looped` shows an agent what the edit did to the same moment.
 
 A refused command gives a `diagnostic` event: `loop.nothing_recorded` for `play` without a recording, `loop.game_stopped` for `record` after a trap.
 
@@ -32,7 +32,7 @@ A refused command gives a `diagnostic` event: `loop.nothing_recorded` for `play`
 - By hand, with key presses in a virtual window: F5, a run and a jump, and both indicators; a trap inside the loop and its fix; and a game that reads a counter outside its state, which is reported as `same: false`.
 
 ## Limits
-- **The tape is lost when `sausage dev` ends.** It cannot be saved, shared or used in a test yet.
+- **A tape from F5 is lost when `sausage dev` ends.** One from `sausage ask` is kept, see [ADR 0011](0011-ask-the-player.md). Tests cannot use either yet.
 - **Only in real time.** Running a tape headless at full speed, with pictures before and after to compare, comes later.
 - **What is outside the state and the physics world does not go back.** Assets and render targets stay as they are.
 - **F5 belongs to `sausage dev`,** and a gamepad has no button for it.
