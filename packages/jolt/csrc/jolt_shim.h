@@ -35,6 +35,103 @@ typedef struct SgBodyCmd {
     float tx, ty, tz;
 } SgBodyCmd;
 
+typedef struct SgV3 { float x, y, z; } SgV3;
+typedef struct SgQuat { float x, y, z, w; } SgQuat;
+
+enum { SG_SHAPE_BOX, SG_SHAPE_SPHERE, SG_SHAPE_CAPSULE, SG_SHAPE_POINT };
+enum { SG_MOTION_DYNAMIC, SG_MOTION_FIXED, SG_MOTION_UPRIGHT };
+enum { SG_JOINT_FIXED, SG_JOINT_HINGE, SG_JOINT_SWING_TWIST, SG_JOINT_SIX_DOF };
+enum { SG_MOTOR_OFF, SG_MOTOR_VELOCITY, SG_MOTOR_POSITION, SG_MOTOR_BOTH };
+
+typedef struct SgShape {
+    uint32_t kind; // SG_SHAPE_*
+    SgV3 size;     // box: half extents; sphere: radius; capsule: radius and half the length of its straight part, along Y
+    SgV3 pos;      // in the body
+    SgQuat rot;
+} SgShape;
+
+typedef struct SgBodyDesc {
+    uint32_t motion; // SG_MOTION_*
+    SgShape shape;
+    uint32_t first_part, part_count; // with a count, these parts are the shape and `shape` is not read
+    SgV3 pos;
+    SgQuat rot;
+    float mass, friction, restitution, linear_damping, angular_damping, gravity;
+    uint32_t layer, mask, group;
+} SgBodyDesc;
+
+enum {
+    SG_CHANGE_POSE = 1, SG_CHANGE_MASS = 2, SG_CHANGE_SURFACE = 4, SG_CHANGE_DAMPING = 8, SG_CHANGE_GRAVITY = 16,
+    SG_CHANGE_LAYERS = 32, SG_CHANGE_GROUP = 64, SG_CHANGE_ALL = 127
+};
+
+typedef struct SgBodyChange {
+    uint32_t id, flags; // SG_CHANGE_*: which of these are meant
+    SgV3 pos;
+    SgQuat rot;
+    float mass, friction, restitution, linear_damping, angular_damping, gravity;
+    uint32_t layer, mask, group;
+} SgBodyChange;
+
+typedef struct SgPairRule { uint32_t a, b, collide; } SgPairRule;
+
+typedef struct SgJointDesc {
+    uint32_t kind; // SG_JOINT_*
+    uint32_t a, b; // 0: the world
+    uint32_t collide; // whether the two bodies still touch each other
+    SgV3 pos_a; SgQuat rot_a; // the joint's frame in each body
+    SgV3 pos_b; SgQuat rot_b;
+    SgV3 angle_min, angle_max; // radians: twist about x, swing about y and z
+    SgV3 move_min, move_max;   // metres, SG_JOINT_SIX_DOF only
+} SgJointDesc;
+
+typedef struct SgJointDrive {
+    uint32_t id, motor; // SG_MOTOR_*
+    uint32_t body_space; // `rot` is b's rotation as seen from a, and `spin` is in b's axes, rather than the joint's
+    SgQuat rot;
+    SgV3 spin, pos, vel;
+    float frequency, damping, max_torque, max_force, friction;
+} SgJointDrive;
+
+typedef struct SgJointObs {
+    uint32_t id, a, b, kind;
+    SgQuat rot; // b's frame in a's
+    float gap;  // metres the two anchors are apart, beyond what the joint allows
+    float over; // radians past the limits
+    float motor_impulse; // N m s in the last step
+    SgV3 at_a, at_b;     // the anchors in the world
+    SgQuat frame;        // a's frame in the world
+    SgV3 angle_min, angle_max;
+} SgJointObs;
+
+typedef struct SgMassObs {
+    uint32_t id;
+    float inv_mass;
+    SgV3 center; // of mass, in the world
+    float inv_xx, inv_yy, inv_zz, inv_xy, inv_xz, inv_yz; // inverse inertia about it, in world axes
+} SgMassObs;
+
+typedef struct SgShapeObs {
+    uint32_t body, kind, motion, sleeping;
+    SgV3 size, pos;
+    SgQuat rot;
+} SgShapeObs;
+
+typedef struct SgCast {
+    uint32_t kind; // SG_SHAPE_*; a point makes it a ray
+    SgV3 size;
+    SgQuat rot;
+    SgV3 from, to;
+    uint32_t mask; // layers that can be hit
+    uint32_t ignore_body, ignore_group;
+} SgCast;
+
+typedef struct SgCastHit {
+    uint32_t body;  // 0: nothing was hit
+    float fraction; // of the way from `from` to `to`
+    SgV3 point, normal; // on the body that was hit, pointing out of it
+} SgCastHit;
+
 typedef struct SgWorldStats {
     uint32_t bodies, active_bodies, max_bodies;
     uint32_t contacts;         // in the last step
@@ -42,11 +139,18 @@ typedef struct SgWorldStats {
     uint32_t step_errors;      // EPhysicsUpdateError bits of every step so far
     uint32_t rejected_bodies, rejected_cmds;
     uint32_t last_reject; // SG_REJECT_*
+    uint32_t last_reject_at; // its place in the batch it came in
+    uint32_t joints, max_joints, rejected_joints;
 } SgWorldStats;
 
-enum { SG_REJECT_NONE, SG_REJECT_NOT_FINITE, SG_REJECT_SIZE, SG_REJECT_MASS, SG_REJECT_FULL, SG_REJECT_UNKNOWN_BODY };
+enum {
+    SG_REJECT_NONE, SG_REJECT_NOT_FINITE, SG_REJECT_SIZE, SG_REJECT_MASS, SG_REJECT_FULL, SG_REJECT_UNKNOWN_BODY,
+    SG_REJECT_UNKNOWN_JOINT, SG_REJECT_JOINTS_FULL, SG_REJECT_ROTATION, SG_REJECT_LIMITS, SG_REJECT_PARTS,
+    SG_REJECT_KIND, SG_REJECT_PAIR, SG_REJECT_MOTOR
+};
 
-// Sizes of SgBodyObs, SgContactObs, SgBodyCmd and SgWorldStats.
+// Sizes of the structs above, in this order: BodyObs, ContactObs, BodyCmd, WorldStats, Shape, BodyDesc, BodyChange,
+// PairRule, JointDesc, JointDrive, JointObs, MassObs, ShapeObs, Cast, CastHit.
 void sausage_jolt_layout(uint32_t *out, size_t out_count);
 
 uint64_t sausage_jolt_create(void);
@@ -71,6 +175,32 @@ uint32_t sausage_jolt_add_upright_box(
     float px, float py, float pz,
     float hx, float hy, float hz,
     float mass, float friction);
+
+// Writes one id for each description, 0 for a refused one, and returns how many were made. `parts` may be shared.
+uint32_t sausage_jolt_add_bodies(
+    uint64_t world,
+    const SgBodyDesc *descs, size_t desc_count,
+    const SgShape *parts, size_t part_count,
+    uint32_t *out_ids, size_t out_count);
+
+// Also removes their joints and pair rules, and wakes what they touched. Returns how many there were.
+uint32_t sausage_jolt_remove_bodies(uint64_t world, const uint32_t *ids, size_t count);
+
+void sausage_jolt_change_bodies(uint64_t world, const SgBodyChange *changes, size_t count);
+void sausage_jolt_set_pairs(uint64_t world, const SgPairRule *rules, size_t count);
+
+uint32_t sausage_jolt_add_joints(uint64_t world, const SgJointDesc *descs, size_t count, uint32_t *out_ids, size_t out_count);
+uint32_t sausage_jolt_remove_joints(uint64_t world, const uint32_t *ids, size_t count);
+void sausage_jolt_drive_joints(uint64_t world, const SgJointDrive *drives, size_t count);
+
+// Without ids, all joints. Returns how many were written; the id of an unknown joint comes back as 0.
+uint32_t sausage_jolt_capture_joints(uint64_t world, const uint32_t *ids, size_t id_count, SgJointObs *out, size_t out_count);
+uint32_t sausage_jolt_capture_mass(uint64_t world, const uint32_t *ids, size_t id_count, SgMassObs *out, size_t out_count);
+// Every shape of every body. Returns how many there are, which may be more than fit.
+uint32_t sausage_jolt_capture_shapes(uint64_t world, SgShapeObs *out, size_t out_count);
+
+// The first hit of each ray or moving shape. Returns how many hit something.
+uint32_t sausage_jolt_cast(uint64_t world, const SgCast *casts, size_t count, SgCastHit *out, size_t out_count);
 
 void sausage_jolt_step(uint64_t world, float dt);
 

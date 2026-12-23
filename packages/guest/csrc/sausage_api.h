@@ -45,6 +45,17 @@ typedef struct SausageApi {
     uint32_t (*capture_contacts)(uint64_t ctx, void *out, size_t out_count);
     void (*flush)(uint64_t ctx, const void *cmds, size_t count);
     uint32_t (*overlap_sphere)(uint64_t ctx, float cx, float cy, float cz, float radius, uint32_t exclude_id, uint32_t *out_ids, size_t out_count);
+    uint32_t (*add_bodies)(uint64_t ctx, const void *descs, size_t descs_count, const void *parts, size_t parts_count, uint32_t *out_ids, size_t out_ids_count);
+    uint32_t (*remove_bodies)(uint64_t ctx, const uint32_t *ids, size_t ids_count);
+    void (*change_bodies)(uint64_t ctx, const void *changes, size_t changes_count);
+    void (*set_pairs)(uint64_t ctx, const void *rules, size_t rules_count);
+    uint32_t (*add_joints)(uint64_t ctx, const void *descs, size_t descs_count, uint32_t *out_ids, size_t out_ids_count);
+    uint32_t (*remove_joints)(uint64_t ctx, const uint32_t *ids, size_t ids_count);
+    void (*drive_joints)(uint64_t ctx, const void *drives, size_t drives_count);
+    uint32_t (*capture_joints)(uint64_t ctx, const uint32_t *ids, size_t ids_count, void *out, size_t out_count);
+    uint32_t (*capture_mass)(uint64_t ctx, const uint32_t *ids, size_t ids_count, void *out, size_t out_count);
+    uint32_t (*capture_shapes)(uint64_t ctx, void *out, size_t out_count);
+    uint32_t (*cast)(uint64_t ctx, const void *casts, size_t casts_count, void *hits, size_t hits_count);
 } SausageApi;
 
 #endif

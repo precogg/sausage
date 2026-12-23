@@ -6,12 +6,22 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SixDOFConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/StateRecorder.h>
@@ -35,15 +45,16 @@ constexpr uint32_t CMD_TORQUE   = 2u;
 constexpr uint32_t CMD_SET_VEL  = 4u;
 constexpr uint32_t CMD_TELEPORT = 8u;
 constexpr uint32_t CMD_SET_SPIN = 16u;
+constexpr uint32_t CMD_WAKE     = 32u;
+constexpr uint32_t CMD_SLEEP    = 64u;
 
 constexpr uint kMaxBodies = 2048;
-constexpr uint kMaxContacts = 4096;
-
-namespace Layers {
-    static constexpr ObjectLayer NON_MOVING = 0;
-    static constexpr ObjectLayer MOVING = 1;
-    static constexpr ObjectLayer NUM_LAYERS = 2;
-}
+constexpr uint kMaxJoints = 4096;
+constexpr uint kMaxContacts = 8192;
+constexpr uint kMaxBodyPairs = 16384;
+constexpr uint32_t kMaxParts = 64; // of one body
+constexpr uint32_t kNone = ~0u;
+constexpr float kMost = 1.0e9f; // no number may be larger; as a limit, it is none
 
 namespace BroadPhaseLayers {
     static constexpr BroadPhaseLayer NON_MOVING(0);
@@ -51,43 +62,62 @@ namespace BroadPhaseLayers {
     static constexpr uint NUM_LAYERS(2);
 }
 
-class ObjectLayerPairFilterImpl final : public ObjectLayerPairFilter {
+// A set of pairs of bodies, by index. Broad phase threads read it for every pair they find.
+class PairTable {
 public:
-    bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override {
-        switch (a) {
-            case Layers::NON_MOVING: return b == Layers::MOVING;
-            case Layers::MOVING:     return true;
-            default:                 return false;
+    PairTable() : mBits(kMaxBodies * kMaxBodies / 64), mCount(kMaxBodies) {}
+
+    bool Has(uint32_t a, uint32_t b) const { return mBits[(a * kMaxBodies + b) / 64] >> (b % 64) & 1; }
+
+    // Whether that changed anything.
+    bool Set(uint32_t a, uint32_t b, bool on) {
+        if (Has(a, b) == on) return false;
+        for (int n = 0; n < 2; ++n, std::swap(a, b)) {
+            mBits[(a * kMaxBodies + b) / 64] ^= uint64_t(1) << (b % 64);
+            mCount[a] += on ? 1 : -1;
         }
+        return true;
     }
+
+    // Calls `f` with each partner of `a`, lowest first. `f` may take that pair out.
+    template <class F> void Each(uint32_t a, F f) const {
+        if (mCount[a] == 0) return;
+        for (uint32_t word = 0; word < kMaxBodies / 64; ++word)
+            for (uint64_t bits = mBits[a * (kMaxBodies / 64) + word]; bits; bits &= bits - 1)
+                f(word * 64 + CountTrailingZeros((uint32)bits ? (uint32)bits : (uint32)(bits >> 32)) + ((uint32)bits ? 0 : 32));
+    }
+
+    void Clear(uint32_t a) { Each(a, [&](uint32_t b) { Set(a, b, false); }); }
+
+private:
+    std::vector<uint64_t> mBits;
+    std::vector<uint32_t> mCount;
 };
 
-class BPLayerInterfaceImpl final : public BroadPhaseLayerInterface {
+// Who touches whom. Jolt knows each body by an "object layer" of its own, which is its index, so that every body can
+// have its own mask and exceptions, and a change needs no word to Jolt.
+struct Filter { uint32_t layer = 0, mask = 0, group = 0, fixed = 0; };
+
+class Filters final : public ObjectLayerPairFilter, public ObjectVsBroadPhaseLayerFilter, public BroadPhaseLayerInterface {
 public:
-    BPLayerInterfaceImpl() {
-        mMap[Layers::NON_MOVING] = BroadPhaseLayers::NON_MOVING;
-        mMap[Layers::MOVING]     = BroadPhaseLayers::MOVING;
+    Filter of[kMaxBodies];
+    PairTable apart;  // told to
+    PairTable joined; // by a joint that says so
+
+    bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override {
+        const Filter &x = of[a], &y = of[b];
+        return (x.layer & y.mask) && (y.layer & x.mask) && !(x.group && x.group == y.group) && !apart.Has(a, b) && !joined.Has(a, b);
     }
+    bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override { return !of[a].fixed || b == BroadPhaseLayers::MOVING; }
     uint GetNumBroadPhaseLayers() const override { return BroadPhaseLayers::NUM_LAYERS; }
-    BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer layer) const override { return mMap[layer]; }
+    BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer a) const override {
+        return of[a].fixed ? BroadPhaseLayers::NON_MOVING : BroadPhaseLayers::MOVING;
+    }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
     const char *GetBroadPhaseLayerName(BroadPhaseLayer layer) const override {
         return layer == BroadPhaseLayers::NON_MOVING ? "NON_MOVING" : "MOVING";
     }
 #endif
-private:
-    BroadPhaseLayer mMap[Layers::NUM_LAYERS];
-};
-
-class ObjectVsBroadPhaseLayerFilterImpl final : public ObjectVsBroadPhaseLayerFilter {
-public:
-    bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override {
-        switch (a) {
-            case Layers::NON_MOVING: return b == BroadPhaseLayers::MOVING;
-            case Layers::MOVING:     return true;
-            default:                 return false;
-        }
-    }
 };
 
 struct BodyContacts {
@@ -139,6 +169,14 @@ public:
         End();
     }
 
+    // Drops the contacts of bodies that are gone.
+    template <class Gone> void Forget(Gone gone) {
+        std::vector<SgContactObs> kept;
+        for (const SgContactObs &c : mContacts)
+            if (!gone(c.body_a) && !gone(c.body_b)) kept.push_back(c);
+        if (kept.size() != mContacts.size()) Restore(kept.data(), kept.size(), mDropped);
+    }
+
     const std::vector<SgContactObs> &Contacts() const { return mContacts; }
     BodyContacts Of(BodyID id) const { return mBodies[id.GetIndex()]; }
     uint32_t Dropped() const { return mDropped; }
@@ -170,14 +208,6 @@ private:
     uint32_t mDropped = 0;
 };
 
-// All it takes to make a body again. Without padding, as snapshots hold it byte for byte.
-struct BoxDesc {
-    float pos[3], half[3];
-    float mass; // 0: static
-    float friction, restitution;
-    uint32_t dofs; // EAllowedDOFs
-};
-
 // Reads or writes a snapshot in memory.
 class SnapshotStream final : public StateRecorder {
 public:
@@ -187,6 +217,12 @@ public:
     void WriteBytes(const void *data, size_t size) override {
         const uint8_t *bytes = static_cast<const uint8_t *>(data);
         mOut->insert(mOut->end(), bytes, bytes + size);
+    }
+    template <class T> void WriteAll(const std::vector<T> &v) { WriteBytes(v.data(), v.size() * sizeof(T)); }
+    template <class T> void ReadAll(std::vector<T> &v, size_t count) {
+        mFailed |= count > (mSize - mAt) / sizeof(T);
+        v.resize(mFailed ? 0 : count);
+        ReadBytes(v.data(), v.size() * sizeof(T));
     }
     void ReadBytes(void *data, size_t size) override {
         mFailed |= size > mSize - mAt;
@@ -204,51 +240,130 @@ private:
     bool mFailed = false;
 };
 
-// A snapshot is this, the bodies' BoxDescs, the contacts of the last step, and Jolt's own state.
+// Numbers for bodies, and for joints. A number comes back only when all others had their turn, and then as another id, so
+// that an old id does not name something new.
+struct Slots {
+    static constexpr uint32_t kLive = 256;
+
+    explicit Slots(uint32_t limit) : max(limit) { state.reserve(limit); }
+
+    uint32_t Next() const { // or `max` when all are taken
+        if (state.size() < max) return (uint32_t)state.size();
+        for (uint32_t i = 0; i < max && live < max; ++i)
+            if (!Live((cursor + i) % max)) return (cursor + i) % max;
+        return max;
+    }
+    uint32_t Take(uint32_t i) {
+        if (i == state.size()) state.push_back(1);
+        state[i] |= kLive;
+        cursor = (i + 1) % max;
+        live += 1;
+        return Id(i);
+    }
+    void Free(uint32_t i) {
+        state[i] = Generation(i) % 255 + 1;
+        live -= 1;
+    }
+    bool Live(uint32_t i) const { return i < state.size() && state[i] & kLive; }
+    uint32_t Generation(uint32_t i) const { return i < state.size() ? state[i] & 255 : 1; }
+    uint32_t Id(uint32_t i) const { return Generation(i) << 24 | i; }
+    uint32_t Find(uint32_t id) const { // or kNone
+        uint32_t i = id & 0xffffff;
+        return Live(i) && Id(i) == id ? i : kNone;
+    }
+
+    uint32_t max;
+    std::vector<uint32_t> state; // the generation, and kLive
+    uint32_t cursor = 0, live = 0;
+};
+
+// What can change about a body besides how it moves, and what it is made of. Snapshots hold these byte for byte.
+struct BodyRecord {
+    uint32_t motion;
+    float mass, friction, restitution, linear_damping, angular_damping, gravity;
+    uint32_t layer, mask, group;
+    uint32_t part_count;
+};
+struct BodyEntry {
+    BodyRecord rec;
+    std::vector<SgShape> parts;
+};
+
+struct JointRecord {
+    SgJointDesc desc;
+    SgJointDrive drive; // the last one; its id is the joint's
+};
+struct JointEntry {
+    JointRecord rec;
+    Ref<TwoBodyConstraint> made;
+};
+
+template <class T> bool same_bytes(const T &a, const T &b) { return !std::memcmp(&a, &b, sizeof(T)); }
+
+// A snapshot is this and then: the body slots, a BodyRecord for each live one, all their parts, the joint slots, a
+// JointRecord for each joint in Jolt's order, which decides the order they are solved in, the pairs told apart, the
+// contacts of the last step, and Jolt's own state.
 struct SnapshotHeader {
     uint32_t magic, format;
     uint64_t jolt; // version and build options, which decide what Jolt writes
-    uint64_t hash; // of all that follows this header, and of the counts
-    uint32_t bodies, contacts, dropped_contacts, unused;
+    uint64_t hash; // of the header, with 0 here, and of all that follows it
+    uint32_t body_slots, body_cursor, bodies, parts;
+    uint32_t joint_slots, joint_cursor, joints, pairs;
+    uint32_t contacts, dropped_contacts;
 };
 constexpr uint32_t kSnapshotMagic = 0x504a4753; // "SGJP"
-constexpr uint32_t kSnapshotFormat = 1;
+constexpr uint32_t kSnapshotFormat = 2;
 
-uint64_t snapshot_hash(const SnapshotHeader &h, const uint8_t *body, size_t size) {
-    uint64_t hash = 0xcbf29ce484222325u;
-    auto mix = [&hash](uint64_t v) { hash = (hash ^ v) * 0x9e3779b97f4a7c15u; hash ^= hash >> 32; };
-    for (uint64_t v : { (uint64_t)h.bodies, (uint64_t)h.contacts, (uint64_t)h.dropped_contacts, (uint64_t)size }) mix(v);
-    for (size_t at = 0; at < size; at += 8) {
-        uint64_t v = 0;
-        std::memcpy(&v, body + at, std::min<size_t>(8, size - at));
-        mix(v);
-    }
+uint64_t snapshot_hash(SnapshotHeader h, const uint8_t *body, size_t size) {
+    uint64_t hash = 0xcbf29ce484222325u ^ size;
+    auto mix = [&hash](const uint8_t *bytes, size_t count) {
+        for (size_t at = 0; at < count; at += 8) {
+            uint64_t v = 0;
+            std::memcpy(&v, bytes + at, std::min<size_t>(8, count - at));
+            hash = (hash ^ v) * 0x9e3779b97f4a7c15u;
+            hash ^= hash >> 32;
+        }
+    };
+    h.hash = 0;
+    mix(reinterpret_cast<const uint8_t *>(&h), sizeof h);
+    mix(body, size);
     return hash;
 }
 
 struct World {
     TempAllocatorImpl temp_allocator;
     JobSystemThreadPool job_system;
-    BPLayerInterfaceImpl bp_interface;
-    ObjectVsBroadPhaseLayerFilterImpl obj_vs_bp;
-    ObjectLayerPairFilterImpl obj_vs_obj;
+    Filters filters;
     ContactRecorder contacts;
     PhysicsSystem physics;
-    std::vector<BoxDesc> bodies; // by body index
+    Slots body_slots { kMaxBodies }, joint_slots { kMaxJoints };
+    std::vector<BodyEntry> bodies; // by index
+    std::vector<JointEntry> joints;
     std::vector<uint8_t> snapshot; // the last one saved
     bool optimize = false; // the broad phase, before the next step: bodies were added to it one by one
-    uint32_t step_errors = 0, rejected_bodies = 0, rejected_cmds = 0, last_reject = SG_REJECT_NONE;
+    uint32_t added = 0;    // since the broad phase was last tidied
+    uint32_t step_errors = 0, rejected_bodies = 0, rejected_joints = 0, rejected_cmds = 0;
+    uint32_t last_reject = SG_REJECT_NONE, last_reject_at = 0;
 
     World()
-        : temp_allocator(10 * 1024 * 1024),
+        : temp_allocator(64 * 1024 * 1024), // memory it never needs is never touched
           job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers,
-                     std::max(1, (int)std::thread::hardware_concurrency() - 1)) {
+                     std::max(1, (int)std::thread::hardware_concurrency() - 1)),
+          bodies(kMaxBodies), joints(kMaxJoints) {
         const uint cBodyMutexes = 0; // Jolt's default
-        const uint cMaxBodyPairs = 4096;
-        physics.Init(kMaxBodies, cBodyMutexes, cMaxBodyPairs, kMaxContacts, bp_interface, obj_vs_bp, obj_vs_obj);
+        physics.Init(kMaxBodies, cBodyMutexes, kMaxBodyPairs, kMaxContacts, filters, filters, filters);
         physics.SetGravity(Vec3(0.0f, -9.81f, 0.0f));
+        // Jolt's own 2 leave limbs bent well past their limits under a heap. It stops early when nothing is off.
+        PhysicsSettings settings;
+        settings.mNumPositionSteps = 6;
+        physics.SetPhysicsSettings(settings);
         physics.SetContactListener(&contacts);
     }
+
+    BodyInterface &Interface() { return physics.GetBodyInterfaceNoLock(); }
+    // By index, of a live body.
+    BodyID IdOf(uint32_t i) const { return BodyID(body_slots.Id(i)); }
+    Body &BodyAt(uint32_t i) const { return *physics.GetBodyLockInterfaceNoLock().TryGetBody(IdOf(i)); }
 };
 
 std::mutex gInitMutex;
@@ -276,54 +391,441 @@ void ReleaseJoltInit() {
 
 World &world_of(uint64_t world) { return *reinterpret_cast<World *>(world); }
 
-bool finite3(float x, float y, float z) { return std::isfinite(x) && std::isfinite(y) && std::isfinite(z); }
+bool sane(std::initializer_list<float> numbers) {
+    for (float x : numbers)
+        if (!(std::fabs(x) <= kMost)) return false;
+    return true;
+}
+bool sane(const SgV3 &v) { return sane({ v.x, v.y, v.z }); }
 
-uint32_t reject_body(World &w, uint32_t why) {
-    w.rejected_bodies += 1;
+Vec3 vec(const SgV3 &v) { return Vec3(v.x, v.y, v.z); }
+Quat quat(const SgQuat &q) { return Quat(q.x, q.y, q.z, q.w); }
+SgV3 from(Vec3 v) { return { v.GetX(), v.GetY(), v.GetZ() }; }
+SgQuat from(Quat q) { return { q.GetX(), q.GetY(), q.GetZ(), q.GetW() }; }
+
+// Any length but none will do: rotations drift.
+bool make_unit(SgQuat &q) {
+    const float length = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (!(length > 1.0e-6f && length <= kMost)) return false;
+    if (std::fabs(length - 1.0f) > 1.0e-6f) q = { q.x / length, q.y / length, q.z / length, q.w / length };
+    return true;
+}
+
+uint32_t reject(World &w, uint32_t &count, uint32_t why, size_t at) {
+    count += 1;
     w.last_reject = why;
+    w.last_reject_at = (uint32_t)at;
     return 0;
 }
 
-// Bodies are numbered in the order they are added, and not by Jolt: a world that went back to a snapshot has to give the
-// next body the number it gave it the first time.
-BodyID body_id(size_t index) { return BodyID((uint32)index, 1); }
-
-uint32_t make_box(World &w, const BoxDesc &d, BodyID id) {
-    const bool moving = d.dofs != (uint32_t)EAllowedDOFs::None;
-    if (!finite3(d.pos[0], d.pos[1], d.pos[2]) || !finite3(d.half[0], d.half[1], d.half[2])
-        || !finite3(d.mass, d.friction, d.restitution))
-        return reject_body(w, SG_REJECT_NOT_FINITE);
-    const float thinnest = std::min({ d.half[0], d.half[1], d.half[2] });
-    if (thinnest <= 0.0f) return reject_body(w, SG_REJECT_SIZE);
-    if (moving && d.mass <= 0.0f) return reject_body(w, SG_REJECT_MASS);
-
-    // Jolt refuses a box thinner than its rounded edge.
-    BoxShapeSettings shape(Vec3(d.half[0], d.half[1], d.half[2]), std::min(cDefaultConvexRadius, thinnest));
-    ShapeSettings::ShapeResult made = shape.Create();
-    if (made.HasError()) return reject_body(w, SG_REJECT_SIZE);
-    BodyCreationSettings settings(
-        made.Get(), RVec3(d.pos[0], d.pos[1], d.pos[2]), Quat::sIdentity(),
-        moving ? EMotionType::Dynamic : EMotionType::Static, moving ? Layers::MOVING : Layers::NON_MOVING);
-    settings.mFriction = d.friction;
-    settings.mRestitution = d.restitution;
-    if (moving) {
-        settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
-        settings.mMassPropertiesOverride.mMass = d.mass;
-        settings.mLinearDamping = 0.08f;
-        settings.mAngularDamping = 0.25f;
-        settings.mAllowedDOFs = (EAllowedDOFs)d.dofs;
+// These `check` functions put what they are given in one form and return SG_REJECT_*.
+uint32_t check(SgShape &s, bool point = false) {
+    if (s.kind > (point ? SG_SHAPE_POINT : SG_SHAPE_CAPSULE)) return SG_REJECT_KIND;
+    if (!sane(s.size) || !sane(s.pos)) return SG_REJECT_NOT_FINITE;
+    if (!make_unit(s.rot)) return SG_REJECT_ROTATION;
+    if (s.kind == SG_SHAPE_CAPSULE && s.size.y == 0.0f) s.kind = SG_SHAPE_SPHERE;
+    switch (s.kind) {
+        case SG_SHAPE_SPHERE: s.size.y = s.size.z = s.size.x; break;
+        case SG_SHAPE_CAPSULE: s.size.z = s.size.x; break;
+        case SG_SHAPE_POINT: return SG_REJECT_NONE;
     }
-    BodyInterface &bi = w.physics.GetBodyInterface();
-    if (id.GetIndex() >= kMaxBodies || !bi.CreateBodyWithID(id, settings)) return reject_body(w, SG_REJECT_FULL);
-    bi.AddBody(id, moving ? EActivation::Activate : EActivation::DontActivate);
-    w.optimize |= !moving;
-    return id.GetIndexAndSequenceNumber();
+    return s.size.x > 0.0f && s.size.y > 0.0f && s.size.z > 0.0f ? SG_REJECT_NONE : SG_REJECT_SIZE;
 }
 
-uint32_t add_box(World &w, const BoxDesc &d) {
-    uint32_t raw = make_box(w, d, body_id(w.bodies.size()));
-    if (raw != 0) w.bodies.push_back(d);
-    return raw;
+uint32_t check(BodyRecord &r) {
+    if (r.motion > SG_MOTION_UPRIGHT) return SG_REJECT_KIND;
+    if (r.motion == SG_MOTION_FIXED) r.mass = 0.0f;
+    if (!sane({ r.mass, r.friction, r.restitution, r.linear_damping, r.angular_damping, r.gravity })) return SG_REJECT_NOT_FINITE;
+    if (std::min({ r.friction, r.restitution, r.linear_damping, r.angular_damping }) < 0.0f) return SG_REJECT_NOT_FINITE;
+    return r.motion == SG_MOTION_FIXED || r.mass >= 1.0e-6f ? SG_REJECT_NONE : SG_REJECT_MASS;
+}
+
+RefConst<Shape> make_shape(const SgShape &s) {
+    switch (s.kind) {
+        case SG_SHAPE_SPHERE: return new SphereShape(s.size.x);
+        case SG_SHAPE_CAPSULE: return new CapsuleShape(s.size.y, s.size.x);
+        default: { // Jolt refuses a box thinner than its rounded edge
+            const Vec3 half = vec(s.size);
+            return new BoxShape(half, std::min(cDefaultConvexRadius, half.ReduceMin()));
+        }
+    }
+}
+
+RefConst<Shape> make_shape(const std::vector<SgShape> &parts) {
+    if (parts.size() == 1) {
+        const SgShape &s = parts[0];
+        if (vec(s.pos) == Vec3::sZero() && quat(s.rot) == Quat::sIdentity()) return make_shape(s);
+        return new RotatedTranslatedShape(vec(s.pos), quat(s.rot), make_shape(s));
+    }
+    StaticCompoundShapeSettings all;
+    for (const SgShape &s : parts) all.AddShape(vec(s.pos), quat(s.rot), make_shape(s));
+    ShapeSettings::ShapeResult made = all.Create();
+    return made.HasError() ? nullptr : made.Get();
+}
+
+EAllowedDOFs dofs_of(uint32_t motion) {
+    const EAllowedDOFs slide = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
+    return motion == SG_MOTION_UPRIGHT ? slide : EAllowedDOFs::All;
+}
+
+// The same record always gives the same body, whether it was just made or changed: a restore relies on it.
+void apply(World &w, uint32_t index, Body &body) {
+    const BodyRecord &r = w.bodies[index].rec;
+    w.filters.of[index] = { r.layer, r.mask, r.group, r.motion == SG_MOTION_FIXED };
+    body.SetFriction(r.friction);
+    body.SetRestitution(r.restitution);
+    if (body.IsStatic()) return;
+    MotionProperties &m = *body.GetMotionProperties();
+    m.SetLinearDamping(r.linear_damping);
+    m.SetAngularDamping(r.angular_damping);
+    m.SetGravityFactor(r.gravity);
+    MassProperties mass = body.GetShape()->GetMassProperties();
+    mass.ScaleToMass(r.mass);
+    mass.mInertia(3, 3) = 1.0f;
+    m.SetMassProperties(dofs_of(r.motion), mass);
+}
+
+// Makes what `w.bodies[index]` describes, under `id`.
+bool make_body(World &w, uint32_t index, BodyID id, RVec3 pos, Quat rot) {
+    const BodyEntry &e = w.bodies[index];
+    const bool moving = e.rec.motion != SG_MOTION_FIXED;
+    RefConst<Shape> shape = make_shape(e.parts);
+    if (!shape) return false;
+    w.filters.of[index].fixed = !moving;
+    BodyCreationSettings settings(shape, pos, rot, moving ? EMotionType::Dynamic : EMotionType::Static, (ObjectLayer)index);
+    if (moving) {
+        settings.mAllowedDOFs = dofs_of(e.rec.motion);
+        settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = e.rec.mass;
+    }
+    // Every body that is added takes a node of the broad phase's tree, which only a step or this gives back.
+    if (++w.added >= kMaxBodies / 2) {
+        w.physics.OptimizeBroadPhase();
+        w.added = 0;
+    }
+    BodyInterface &bi = w.Interface();
+    Body *body = bi.CreateBodyWithID(id, settings);
+    if (!body) return false;
+    apply(w, index, *body);
+    bi.AddBody(id, moving ? EActivation::Activate : EActivation::DontActivate);
+    w.optimize |= !moving;
+    return true;
+}
+
+uint32_t add_body(World &w, const SgBodyDesc &d, const SgShape *parts, size_t part_count, size_t at) {
+    auto refuse = [&](uint32_t why) { return reject(w, w.rejected_bodies, why, at); };
+    BodyEntry e;
+    if (d.part_count == 0) e.parts = { d.shape };
+    else if (d.part_count > kMaxParts || d.first_part > part_count || d.part_count > part_count - d.first_part) return refuse(SG_REJECT_PARTS);
+    else e.parts.assign(parts + d.first_part, parts + d.first_part + d.part_count);
+    for (SgShape &s : e.parts)
+        if (uint32_t why = check(s)) return refuse(why);
+    e.rec = { d.motion, d.mass, d.friction, d.restitution, d.linear_damping, d.angular_damping, d.gravity, d.layer, d.mask, d.group, (uint32_t)e.parts.size() };
+    if (uint32_t why = check(e.rec)) return refuse(why);
+    SgQuat rot = d.rot;
+    if (!sane(d.pos)) return refuse(SG_REJECT_NOT_FINITE);
+    if (!make_unit(rot)) return refuse(SG_REJECT_ROTATION);
+
+    const uint32_t index = w.body_slots.Next();
+    if (index == kMaxBodies) return refuse(SG_REJECT_FULL);
+    w.bodies[index] = std::move(e);
+    if (!make_body(w, index, BodyID(w.body_slots.Id(index)), RVec3(vec(d.pos)), quat(rot))) return refuse(SG_REJECT_SIZE);
+    return w.body_slots.Take(index);
+}
+
+uint32_t add_box(World &w, uint32_t motion, SgV3 pos, SgV3 half, float mass, float friction, float restitution) {
+    SgBodyDesc d = {};
+    d.motion = motion;
+    d.shape = { SG_SHAPE_BOX, half, {}, { 0, 0, 0, 1 } };
+    d.pos = pos;
+    d.rot = { 0, 0, 0, 1 };
+    d.mass = mass;
+    d.friction = friction;
+    d.restitution = restitution;
+    d.linear_damping = 0.08f;
+    d.angular_damping = 0.25f;
+    d.gravity = 1.0f;
+    d.layer = 1;
+    d.mask = ~0u;
+    return add_body(w, d, nullptr, 0, 0);
+}
+
+// Wakes all that touches the body, as it may be resting on it.
+void wake_around(World &w, uint32_t index) {
+    AABox box = w.BodyAt(index).GetWorldSpaceBounds();
+    box.ExpandBy(Vec3::sReplicate(0.05f));
+    w.Interface().ActivateBodiesInAABox(box, BroadPhaseLayerFilter(), ObjectLayerFilter());
+}
+
+// Free ranges come out as Jolt wants them.
+bool check_range(float &lo, float &hi, float most, float free) {
+    if (!(lo <= hi)) return false;
+    if (lo <= -most) lo = -free;
+    if (hi >= most) hi = free;
+    return true;
+}
+
+uint32_t check(World &w, SgJointDesc &d) {
+    if (d.kind > SG_JOINT_SIX_DOF) return SG_REJECT_KIND;
+    bool moves = false;
+    for (uint32_t id : { d.a, d.b }) {
+        if (id == 0) continue;
+        const uint32_t i = w.body_slots.Find(id);
+        if (i == kNone) return SG_REJECT_UNKNOWN_BODY;
+        moves |= w.bodies[i].rec.motion != SG_MOTION_FIXED;
+    }
+    if (d.a == d.b || !moves) return SG_REJECT_PAIR;
+    if (!sane(d.pos_a) || !sane(d.pos_b) || !sane(d.angle_min) || !sane(d.angle_max) || !sane(d.move_min) || !sane(d.move_max)) return SG_REJECT_NOT_FINITE;
+    if (!make_unit(d.rot_a) || !make_unit(d.rot_b)) return SG_REJECT_ROTATION;
+    d.collide = d.collide != 0;
+
+    if (d.kind == SG_JOINT_FIXED) d.angle_min = d.angle_max = {};
+    if (d.kind == SG_JOINT_HINGE) d.angle_min.y = d.angle_min.z = d.angle_max.y = d.angle_max.z = 0.0f;
+    if (d.kind != SG_JOINT_SIX_DOF) d.move_min = d.move_max = {};
+    SgV3 &lo = d.angle_min, &hi = d.angle_max;
+    if (!check_range(lo.x, hi.x, JPH_PI, JPH_PI) || !check_range(lo.y, hi.y, JPH_PI, JPH_PI) || !check_range(lo.z, hi.z, JPH_PI, JPH_PI)) return SG_REJECT_LIMITS;
+    if (d.kind == SG_JOINT_HINGE && !(lo.x <= 0.0f && hi.x >= 0.0f)) return SG_REJECT_LIMITS;
+    if (d.kind == SG_JOINT_SWING_TWIST && !(lo.y == -hi.y && lo.z == -hi.z)) return SG_REJECT_LIMITS;
+    // Jolt holds an axis without a range at zero.
+    for (auto range : { std::tie(lo.x, hi.x), std::tie(lo.y, hi.y), std::tie(lo.z, hi.z), std::tie(d.move_min.x, d.move_max.x), std::tie(d.move_min.y, d.move_max.y), std::tie(d.move_min.z, d.move_max.z) })
+        if (std::get<0>(range) == std::get<1>(range) && std::get<0>(range) != 0.0f) return SG_REJECT_LIMITS;
+    if (!check_range(d.move_min.x, d.move_max.x, kMost, kMost) || !check_range(d.move_min.y, d.move_max.y, kMost, kMost)
+        || !check_range(d.move_min.z, d.move_max.z, kMost, kMost)) return SG_REJECT_LIMITS;
+    return SG_REJECT_NONE;
+}
+
+uint32_t check(uint32_t joint_kind, SgJointDrive &d) {
+    if (d.motor > SG_MOTOR_BOTH) return SG_REJECT_KIND;
+    if (joint_kind == SG_JOINT_FIXED) return SG_REJECT_MOTOR;
+    if (!sane(d.spin) || !sane(d.pos) || !sane(d.vel) || !sane({ d.frequency, d.damping, d.max_torque, d.max_force, d.friction })) return SG_REJECT_NOT_FINITE;
+    if (std::min({ d.frequency, d.damping, d.max_torque, d.max_force, d.friction }) < 0.0f) return SG_REJECT_NOT_FINITE;
+    if (!make_unit(d.rot)) return SG_REJECT_ROTATION;
+    d.body_space = d.body_space != 0;
+    return SG_REJECT_NONE;
+}
+
+// Makes Jolt's constraint for the description. Our frames start at a body's origin, and Jolt's at its centre of mass.
+Ref<TwoBodyConstraint> make_constraint(World &w, uint32_t index) {
+    const SgJointDesc &d = w.joints[index].rec.desc;
+    Body &a = d.a ? w.BodyAt(w.body_slots.Find(d.a)) : Body::sFixedToWorld;
+    Body &b = d.b ? w.BodyAt(w.body_slots.Find(d.b)) : Body::sFixedToWorld;
+    const RVec3 pos_a(vec(d.pos_a) - a.GetShape()->GetCenterOfMass()), pos_b(vec(d.pos_b) - b.GetShape()->GetCenterOfMass());
+    const Quat rot_a = quat(d.rot_a), rot_b = quat(d.rot_b);
+    const SgV3 &lo = d.angle_min, &hi = d.angle_max;
+    Ref<TwoBodyConstraint> made;
+    if (d.kind == SG_JOINT_FIXED) {
+        FixedConstraintSettings s;
+        s.mSpace = EConstraintSpace::LocalToBodyCOM;
+        s.mPoint1 = pos_a; s.mAxisX1 = rot_a.RotateAxisX(); s.mAxisY1 = rot_a.RotateAxisY();
+        s.mPoint2 = pos_b; s.mAxisX2 = rot_b.RotateAxisX(); s.mAxisY2 = rot_b.RotateAxisY();
+        made = s.Create(a, b);
+    } else if (d.kind == SG_JOINT_HINGE) {
+        HingeConstraintSettings s;
+        s.mSpace = EConstraintSpace::LocalToBodyCOM;
+        s.mPoint1 = pos_a; s.mHingeAxis1 = rot_a.RotateAxisX(); s.mNormalAxis1 = rot_a.RotateAxisY();
+        s.mPoint2 = pos_b; s.mHingeAxis2 = rot_b.RotateAxisX(); s.mNormalAxis2 = rot_b.RotateAxisY();
+        s.mLimitsMin = lo.x; s.mLimitsMax = hi.x;
+        made = s.Create(a, b);
+    } else if (d.kind == SG_JOINT_SWING_TWIST) {
+        SwingTwistConstraintSettings s;
+        s.mSpace = EConstraintSpace::LocalToBodyCOM;
+        s.mPosition1 = pos_a; s.mTwistAxis1 = rot_a.RotateAxisX(); s.mPlaneAxis1 = rot_a.RotateAxisZ();
+        s.mPosition2 = pos_b; s.mTwistAxis2 = rot_b.RotateAxisX(); s.mPlaneAxis2 = rot_b.RotateAxisZ();
+        // Jolt makes its y axis from these two.
+        s.mPlaneHalfConeAngle = hi.y; s.mNormalHalfConeAngle = hi.z;
+        s.mTwistMinAngle = lo.x; s.mTwistMaxAngle = hi.x;
+        made = s.Create(a, b);
+    } else {
+        using S = SixDOFConstraintSettings;
+        S s;
+        s.mSpace = EConstraintSpace::LocalToBodyCOM;
+        s.mPosition1 = pos_a; s.mAxisX1 = rot_a.RotateAxisX(); s.mAxisY1 = rot_a.RotateAxisY();
+        s.mPosition2 = pos_b; s.mAxisX2 = rot_b.RotateAxisX(); s.mAxisY2 = rot_b.RotateAxisY();
+        s.mSwingType = lo.y == -hi.y && lo.z == -hi.z ? ESwingType::Cone : ESwingType::Pyramid;
+        for (int i = 0; i < 3; ++i) {
+            const float from = vec(d.move_min)[i], to = vec(d.move_max)[i];
+            s.mLimitMin[S::TranslationX + i] = from <= -kMost ? -FLT_MAX : from;
+            s.mLimitMax[S::TranslationX + i] = to >= kMost ? FLT_MAX : to;
+            s.mLimitMin[S::RotationX + i] = vec(lo)[i];
+            s.mLimitMax[S::RotationX + i] = vec(hi)[i];
+        }
+        made = s.Create(a, b);
+    }
+    made->SetUserData(index);
+    return made;
+}
+
+float twist_of(Quat q) { return CenterAngleAroundZero(2.0f * std::atan2(q.GetX(), q.GetW())); }
+
+void apply_drive(JointEntry &j) {
+    const SgJointDrive &d = j.rec.drive;
+    const EMotorState state = (EMotorState)d.motor;
+    const MotorSettings motor(ESpringMode::FrequencyAndDamping, d.frequency, d.damping, d.max_force, d.max_torque);
+    const Quat rot = quat(d.rot);
+    const Vec3 spin = vec(d.spin);
+    if (j.rec.desc.kind == SG_JOINT_HINGE) {
+        HingeConstraint &c = static_cast<HingeConstraint &>(*j.made);
+        c.GetMotorSettings() = motor;
+        c.SetMaxFrictionTorque(d.friction);
+        c.SetMotorState(state);
+        if (d.body_space) c.SetTargetOrientationBS(rot);
+        else c.SetTargetAngle(twist_of(rot));
+        c.SetTargetAngularVelocity(d.body_space ? spin.Dot(c.GetLocalSpaceHingeAxis2()) : spin.GetX());
+    } else if (j.rec.desc.kind == SG_JOINT_SWING_TWIST) {
+        SwingTwistConstraint &c = static_cast<SwingTwistConstraint &>(*j.made);
+        c.GetSwingMotorSettings() = c.GetTwistMotorSettings() = motor;
+        c.SetMaxFrictionTorque(d.friction);
+        c.SetSwingMotorState(state);
+        c.SetTwistMotorState(state);
+        if (d.body_space) { c.SetTargetOrientationBS(rot); c.SetTargetAngularVelocityBS(spin); }
+        else { c.SetTargetOrientationCS(rot); c.SetTargetAngularVelocityCS(spin); }
+    } else if (j.rec.desc.kind == SG_JOINT_SIX_DOF) {
+        SixDOFConstraint &c = static_cast<SixDOFConstraint &>(*j.made);
+        for (int i = 0; i < SixDOFConstraint::EAxis::Num; ++i) {
+            const auto axis = (SixDOFConstraint::EAxis)i;
+            c.GetMotorSettings(axis) = motor;
+            if (i >= SixDOFConstraint::EAxis::RotationX) c.SetMaxFriction(axis, d.friction);
+            c.SetMotorState(axis, c.IsFixedAxis(axis) ? EMotorState::Off : state);
+        }
+        if (d.body_space) c.SetTargetOrientationBS(rot);
+        else c.SetTargetOrientationCS(rot);
+        c.SetTargetAngularVelocityCS(d.body_space ? Mat44(c.GetConstraintToBody2Matrix()).Multiply3x3Transposed(spin) : spin);
+        c.SetTargetPositionCS(vec(d.pos));
+        c.SetTargetVelocityCS(vec(d.vel));
+    }
+}
+
+// Whether two bodies pass through each other because a joint holds them.
+void update_joined(World &w, const SgJointDesc &d) {
+    if (!d.a || !d.b) return;
+    bool joined = false;
+    for (uint32_t i = 0; i < w.joint_slots.state.size() && !joined; ++i) {
+        const SgJointDesc &o = w.joints[i].rec.desc;
+        joined = w.joint_slots.Live(i) && !o.collide && ((o.a == d.a && o.b == d.b) || (o.a == d.b && o.b == d.a));
+    }
+    w.filters.joined.Set(w.body_slots.Find(d.a), w.body_slots.Find(d.b), joined);
+}
+
+void wake_joined(World &w, const SgJointDesc &d) {
+    for (uint32_t id : { d.a, d.b })
+        if (id) w.Interface().ActivateBody(BodyID(id));
+}
+
+uint32_t add_joint(World &w, SgJointDesc d, size_t at) {
+    if (uint32_t why = check(w, d)) return reject(w, w.rejected_joints, why, at);
+    const uint32_t index = w.joint_slots.Next();
+    if (index == kMaxJoints) return reject(w, w.rejected_joints, SG_REJECT_JOINTS_FULL, at);
+    JointEntry &j = w.joints[index];
+    j.rec = {};
+    j.rec.desc = d;
+    j.rec.drive.id = w.joint_slots.Take(index);
+    j.rec.drive.rot.w = 1.0f;
+    j.made = make_constraint(w, index);
+    w.physics.AddConstraint(j.made);
+    if (!d.collide && d.a && d.b) w.filters.joined.Set(w.body_slots.Find(d.a), w.body_slots.Find(d.b), true);
+    wake_joined(w, d);
+    return j.rec.drive.id;
+}
+
+void remove_joint(World &w, uint32_t index) {
+    JointEntry &j = w.joints[index];
+    w.physics.RemoveConstraint(j.made);
+    j.made = nullptr;
+    w.joint_slots.Free(index);
+    update_joined(w, j.rec.desc);
+    wake_joined(w, j.rec.desc);
+}
+
+// The body only: its joints are gone already.
+void drop_body(World &w, uint32_t index) {
+    BodyInterface &bi = w.Interface();
+    bi.RemoveBody(w.IdOf(index));
+    bi.DestroyBody(w.IdOf(index));
+    w.filters.apart.Clear(index);
+    w.filters.joined.Clear(index);
+}
+
+SgJointObs observe(const World &w, uint32_t index) {
+    const JointEntry &j = w.joints[index];
+    const SgJointDesc &d = j.rec.desc;
+    auto world_of_body = [&](uint32_t id) { return id ? w.BodyAt(w.body_slots.Find(id)).GetWorldTransform() : RMat44::sIdentity(); };
+    auto rot_of_body = [&](uint32_t id) { return id ? w.BodyAt(w.body_slots.Find(id)).GetRotation() : Quat::sIdentity(); };
+    const Vec3 at_a(world_of_body(d.a) * vec(d.pos_a)), at_b(world_of_body(d.b) * vec(d.pos_b));
+    const Quat frame = (rot_of_body(d.a) * quat(d.rot_a)).Normalized();
+    const Quat q = (frame.Conjugated() * rot_of_body(d.b) * quat(d.rot_b)).Normalized();
+
+    const Vec3 apart = frame.InverseRotate(at_b - at_a);
+    const Vec3 allowed = Vec3::sMin(Vec3::sMax(apart, vec(d.move_min)), vec(d.move_max));
+
+    // What Jolt itself would pull the joint back to.
+    SwingTwistConstraintPart limits;
+    limits.SetSwingType(d.angle_min.y == -d.angle_max.y && d.angle_min.z == -d.angle_max.z ? ESwingType::Cone : ESwingType::Pyramid);
+    limits.SetLimits(d.angle_min.x, d.angle_max.x, d.angle_min.y, d.angle_max.y, d.angle_min.z, d.angle_max.z);
+    Quat swing, twist;
+    q.GetSwingTwist(swing, twist);
+    uint clamped;
+    limits.ClampSwingTwist(swing, twist, clamped);
+    const Quat off = (swing * twist).Conjugated() * q;
+
+    float motor = 0.0f;
+    if (d.kind == SG_JOINT_HINGE) motor = std::fabs(static_cast<const HingeConstraint &>(*j.made).GetTotalLambdaMotor());
+    if (d.kind == SG_JOINT_SWING_TWIST) motor = static_cast<const SwingTwistConstraint &>(*j.made).GetTotalLambdaMotor().Length();
+    if (d.kind == SG_JOINT_SIX_DOF) motor = static_cast<const SixDOFConstraint &>(*j.made).GetTotalLambdaMotorRotation().Length();
+    return {
+        j.rec.drive.id, d.a, d.b, d.kind, from(q), (apart - allowed).Length(),
+        clamped ? 2.0f * std::atan2(off.GetXYZ().Length(), std::fabs(off.GetW())) : 0.0f, motor,
+        from(at_a), from(at_b), from(frame), d.angle_min, d.angle_max,
+    };
+}
+
+// Which bodies a cast can hit.
+class CastFilter final : public ObjectLayerFilter {
+public:
+    CastFilter(const World &w, const SgCast &c) : mWorld(w), mCast(c), mIgnore(w.body_slots.Find(c.ignore_body)) {}
+    bool ShouldCollide(ObjectLayer i) const override {
+        const Filter &f = mWorld.filters.of[i];
+        return (f.layer & mCast.mask) && i != mIgnore && !(mCast.ignore_group && f.group == mCast.ignore_group);
+    }
+
+private:
+    const World &mWorld;
+    const SgCast &mCast;
+    uint32_t mIgnore;
+};
+
+SgCastHit cast(const World &w, const SgCast &c, const SgShape &shape) {
+    SgCastHit none = {};
+    none.fraction = 1.0f;
+    const NarrowPhaseQuery &query = w.physics.GetNarrowPhaseQueryNoLock();
+    const CastFilter filter(w, c);
+    const Vec3 start = vec(c.from), way = vec(c.to) - start;
+    if (c.kind == SG_SHAPE_POINT) {
+        const RRayCast ray { RVec3(start), way };
+        RayCastResult hit;
+        if (!query.CastRay(ray, hit, BroadPhaseLayerFilter(), filter)) return none;
+        const RVec3 at = ray.GetPointOnRay(hit.mFraction);
+        const Vec3 normal = w.physics.GetBodyLockInterfaceNoLock().TryGetBody(hit.mBodyID)->GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, at);
+        return { hit.mBodyID.GetIndexAndSequenceNumber(), hit.mFraction, from(Vec3(at)), from(normal) };
+    }
+    RefConst<Shape> made = make_shape(shape);
+    ShapeCastSettings settings;
+    settings.mReturnDeepestPoint = true;
+    settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
+    ClosestHitCollisionCollector<CastShapeCollector> hit;
+    const RShapeCast moving = RShapeCast::sFromWorldTransform(made, Vec3::sReplicate(1.0f), RMat44::sRotationTranslation(quat(shape.rot), RVec3(start)), way);
+    query.CastShape(moving, settings, RVec3(start), hit, BroadPhaseLayerFilter(), filter);
+    if (!hit.HadHit()) return none;
+    return {
+        hit.mHit.mBodyID2.GetIndexAndSequenceNumber(), hit.mHit.mFraction, from(start + hit.mHit.mContactPointOn2),
+        from(-hit.mHit.mPenetrationAxis.NormalizedOr(Vec3::sAxisY())),
+    };
+}
+
+// The joints in the order Jolt solves them.
+std::vector<uint32_t> joint_order(const World &w) {
+    std::vector<uint32_t> order;
+    for (const Ref<Constraint> &c : w.physics.GetConstraints()) order.push_back((uint32_t)c->GetUserData());
+    return order;
 }
 
 } // namespace
@@ -331,7 +833,11 @@ uint32_t add_box(World &w, const BoxDesc &d) {
 extern "C" {
 
 void sausage_jolt_layout(uint32_t *out, size_t out_count) {
-    const uint32_t sizes[] = { sizeof(SgBodyObs), sizeof(SgContactObs), sizeof(SgBodyCmd), sizeof(SgWorldStats) };
+    const uint32_t sizes[] = {
+        sizeof(SgBodyObs), sizeof(SgContactObs), sizeof(SgBodyCmd), sizeof(SgWorldStats), sizeof(SgShape), sizeof(SgBodyDesc),
+        sizeof(SgBodyChange), sizeof(SgPairRule), sizeof(SgJointDesc), sizeof(SgJointDrive), sizeof(SgJointObs),
+        sizeof(SgMassObs), sizeof(SgShapeObs), sizeof(SgCast), sizeof(SgCastHit),
+    };
     for (size_t i = 0; i < out_count && i < std::size(sizes); ++i) out[i] = sizes[i];
 }
 
@@ -349,19 +855,226 @@ void sausage_jolt_destroy(uint64_t world) {
 
 uint32_t sausage_jolt_add_static_box(
     uint64_t world, float px, float py, float pz, float hx, float hy, float hz, float friction) {
-    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, 0.0f, friction, 0.0f, (uint32_t)EAllowedDOFs::None });
+    return add_box(world_of(world), SG_MOTION_FIXED, { px, py, pz }, { hx, hy, hz }, 0.0f, friction, 0.0f);
 }
 
 uint32_t sausage_jolt_add_dynamic_box(
     uint64_t world, float px, float py, float pz, float hx, float hy, float hz,
     float mass, float friction, float restitution) {
-    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, mass, friction, restitution, (uint32_t)EAllowedDOFs::All });
+    return add_box(world_of(world), SG_MOTION_DYNAMIC, { px, py, pz }, { hx, hy, hz }, mass, friction, restitution);
 }
 
 uint32_t sausage_jolt_add_upright_box(
     uint64_t world, float px, float py, float pz, float hx, float hy, float hz, float mass, float friction) {
-    const EAllowedDOFs slide = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
-    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, mass, friction, 0.0f, (uint32_t)slide });
+    return add_box(world_of(world), SG_MOTION_UPRIGHT, { px, py, pz }, { hx, hy, hz }, mass, friction, 0.0f);
+}
+
+uint32_t sausage_jolt_add_bodies(
+    uint64_t world, const SgBodyDesc *descs, size_t desc_count, const SgShape *parts, size_t part_count,
+    uint32_t *out_ids, size_t out_count) {
+    World &w = world_of(world);
+    uint32_t made = 0;
+    // A body whose id nobody gets could never be removed.
+    for (size_t i = 0; i < std::min(desc_count, out_count); ++i) {
+        out_ids[i] = add_body(w, descs[i], parts, part_count, i);
+        made += out_ids[i] != 0;
+    }
+    w.optimize |= made >= 32;
+    return made;
+}
+
+uint32_t sausage_jolt_remove_bodies(uint64_t world, const uint32_t *ids, size_t count) {
+    World &w = world_of(world);
+    std::vector<bool> gone(kMaxBodies);
+    uint32_t removed = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t index = w.body_slots.Find(ids[i]);
+        if (index == kNone) { // also one named twice
+            if (ids[i]) reject(w, w.rejected_cmds, SG_REJECT_UNKNOWN_BODY, i);
+            continue;
+        }
+        if (gone[index]) continue;
+        gone[index] = true;
+        removed += 1;
+    }
+    if (removed == 0) return 0;
+    auto is_gone = [&](uint32_t id) { return id != 0 && gone[id & 0xffffff]; };
+    for (uint32_t i = 0; i < w.joint_slots.state.size(); ++i)
+        if (w.joint_slots.Live(i) && (is_gone(w.joints[i].rec.desc.a) || is_gone(w.joints[i].rec.desc.b))) remove_joint(w, i);
+    w.contacts.Forget(is_gone);
+    for (uint32_t i = 0; i < kMaxBodies; ++i) {
+        if (!gone[i]) continue;
+        wake_around(w, i);
+        drop_body(w, i);
+        w.body_slots.Free(i);
+    }
+    return removed;
+}
+
+void sausage_jolt_change_bodies(uint64_t world, const SgBodyChange *changes, size_t count) {
+    World &w = world_of(world);
+    BodyInterface &bi = w.Interface();
+    for (size_t i = 0; i < count; ++i) {
+        const SgBodyChange &c = changes[i];
+        if (c.id == 0) continue;
+        auto refuse = [&](uint32_t why) { reject(w, w.rejected_cmds, why, i); };
+        const uint32_t index = w.body_slots.Find(c.id);
+        if (index == kNone) { refuse(SG_REJECT_UNKNOWN_BODY); continue; }
+        if (c.flags & ~(uint32_t)SG_CHANGE_ALL) { refuse(SG_REJECT_KIND); continue; }
+        BodyRecord r = w.bodies[index].rec;
+        if (c.flags & SG_CHANGE_MASS && r.motion == SG_MOTION_FIXED) { refuse(SG_REJECT_MASS); continue; }
+        if (c.flags & SG_CHANGE_MASS) r.mass = c.mass;
+        if (c.flags & SG_CHANGE_SURFACE) { r.friction = c.friction; r.restitution = c.restitution; }
+        if (c.flags & SG_CHANGE_DAMPING) { r.linear_damping = c.linear_damping; r.angular_damping = c.angular_damping; }
+        if (c.flags & SG_CHANGE_GRAVITY) r.gravity = c.gravity;
+        if (c.flags & SG_CHANGE_LAYERS) { r.layer = c.layer; r.mask = c.mask; }
+        if (c.flags & SG_CHANGE_GROUP) r.group = c.group;
+        SgQuat rot = c.rot;
+        uint32_t why = check(r);
+        if (!why && c.flags & SG_CHANGE_POSE) why = !sane(c.pos) ? SG_REJECT_NOT_FINITE : !make_unit(rot) ? SG_REJECT_ROTATION : SG_REJECT_NONE;
+        if (why) { refuse(why); continue; }
+
+        // The same change every tick lets a body sleep.
+        if (!same_bytes(r, w.bodies[index].rec)) {
+            w.bodies[index].rec = r;
+            apply(w, index, w.BodyAt(index));
+            wake_around(w, index);
+        }
+        if (c.flags & SG_CHANGE_POSE) {
+            wake_around(w, index);
+            bi.SetPositionAndRotation(BodyID(c.id), RVec3(vec(c.pos)), quat(rot), EActivation::Activate);
+            if (r.motion == SG_MOTION_FIXED) wake_around(w, index);
+        }
+    }
+}
+
+void sausage_jolt_set_pairs(uint64_t world, const SgPairRule *rules, size_t count) {
+    World &w = world_of(world);
+    for (size_t i = 0; i < count; ++i) {
+        const SgPairRule &p = rules[i];
+        const uint32_t a = w.body_slots.Find(p.a), b = w.body_slots.Find(p.b);
+        if (a == kNone || b == kNone || a == b) {
+            reject(w, w.rejected_cmds, a == b && a != kNone ? SG_REJECT_PAIR : SG_REJECT_UNKNOWN_BODY, i);
+            continue;
+        }
+        if (!w.filters.apart.Set(a, b, !p.collide)) continue;
+        for (uint32_t id : { p.a, p.b }) w.Interface().ActivateBody(BodyID(id));
+    }
+}
+
+uint32_t sausage_jolt_add_joints(uint64_t world, const SgJointDesc *descs, size_t count, uint32_t *out_ids, size_t out_count) {
+    World &w = world_of(world);
+    uint32_t made = 0;
+    for (size_t i = 0; i < std::min(count, out_count); ++i) {
+        out_ids[i] = add_joint(w, descs[i], i);
+        made += out_ids[i] != 0;
+    }
+    return made;
+}
+
+uint32_t sausage_jolt_remove_joints(uint64_t world, const uint32_t *ids, size_t count) {
+    World &w = world_of(world);
+    uint32_t removed = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t index = w.joint_slots.Find(ids[i]);
+        if (index == kNone) {
+            if (ids[i]) reject(w, w.rejected_cmds, SG_REJECT_UNKNOWN_JOINT, i);
+            continue;
+        }
+        remove_joint(w, index);
+        removed += 1;
+    }
+    return removed;
+}
+
+void sausage_jolt_drive_joints(uint64_t world, const SgJointDrive *drives, size_t count) {
+    World &w = world_of(world);
+    for (size_t i = 0; i < count; ++i) {
+        SgJointDrive d = drives[i];
+        if (d.id == 0) continue;
+        const uint32_t index = w.joint_slots.Find(d.id);
+        const uint32_t why = index == kNone ? (uint32_t)SG_REJECT_UNKNOWN_JOINT : check(w.joints[index].rec.desc.kind, d);
+        if (why) { reject(w, w.rejected_cmds, why, i); continue; }
+        JointEntry &j = w.joints[index];
+        // The same target every tick lets a figure that holds a pose sleep.
+        if (same_bytes(d, j.rec.drive)) continue;
+        j.rec.drive = d;
+        apply_drive(j);
+        wake_joined(w, j.rec.desc);
+    }
+}
+
+uint32_t sausage_jolt_capture_joints(uint64_t world, const uint32_t *ids, size_t id_count, SgJointObs *out, size_t out_count) {
+    const World &w = world_of(world);
+    if (id_count == 0) {
+        size_t n = 0;
+        for (uint32_t i = 0; i < w.joint_slots.state.size() && n < out_count; ++i)
+            if (w.joint_slots.Live(i)) out[n++] = observe(w, i);
+        return (uint32_t)n;
+    }
+    const size_t n = std::min(id_count, out_count);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t index = w.joint_slots.Find(ids[i]);
+        if (index != kNone) { out[i] = observe(w, index); continue; }
+        out[i] = {};
+        out[i].rot.w = out[i].frame.w = 1.0f;
+    }
+    return (uint32_t)n;
+}
+
+uint32_t sausage_jolt_capture_mass(uint64_t world, const uint32_t *ids, size_t id_count, SgMassObs *out, size_t out_count) {
+    const World &w = world_of(world);
+    const size_t n = std::min(id_count, out_count);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = {};
+        const uint32_t index = w.body_slots.Find(ids[i]);
+        if (index == kNone) continue;
+        const Body &body = w.BodyAt(index);
+        out[i].id = ids[i];
+        out[i].center = from(Vec3(body.GetCenterOfMassPosition()));
+        if (!body.IsDynamic()) continue;
+        out[i].inv_mass = body.GetMotionProperties()->GetInverseMass();
+        const Mat44 m = body.GetInverseInertia();
+        out[i].inv_xx = m(0, 0); out[i].inv_yy = m(1, 1); out[i].inv_zz = m(2, 2);
+        out[i].inv_xy = m(0, 1); out[i].inv_xz = m(0, 2); out[i].inv_yz = m(1, 2);
+    }
+    return (uint32_t)n;
+}
+
+uint32_t sausage_jolt_capture_shapes(uint64_t world, SgShapeObs *out, size_t out_count) {
+    const World &w = world_of(world);
+    size_t n = 0;
+    for (uint32_t i = 0; i < w.body_slots.state.size(); ++i) {
+        if (!w.body_slots.Live(i)) continue;
+        const Body &body = w.BodyAt(i);
+        const RMat44 to_world = body.GetWorldTransform();
+        for (const SgShape &s : w.bodies[i].parts) {
+            if (n < out_count)
+                out[n] = { w.body_slots.Id(i), s.kind, w.bodies[i].rec.motion, !body.IsActive(), s.size, from(Vec3(to_world * vec(s.pos))), from(body.GetRotation() * quat(s.rot)) };
+            n += 1;
+        }
+    }
+    return (uint32_t)n;
+}
+
+uint32_t sausage_jolt_cast(uint64_t world, const SgCast *casts, size_t count, SgCastHit *out, size_t out_count) {
+    World &w = world_of(world);
+    uint32_t hits = 0;
+    for (size_t i = 0; i < std::min(count, out_count); ++i) {
+        SgCast c = casts[i];
+        SgShape shape = { c.kind, c.size, {}, c.rot };
+        uint32_t why = check(shape, true);
+        if (!why && (!sane(c.from) || !sane(c.to))) why = SG_REJECT_NOT_FINITE;
+        if (why) {
+            reject(w, w.rejected_cmds, why, i);
+            out[i] = {};
+            out[i].fraction = 1.0f;
+            continue;
+        }
+        out[i] = cast(w, c, shape);
+        hits += out[i].body != 0;
+    }
+    return hits;
 }
 
 void sausage_jolt_step(uint64_t world, float dt) {
@@ -370,6 +1083,7 @@ void sausage_jolt_step(uint64_t world, float dt) {
         w.physics.OptimizeBroadPhase();
         w.optimize = false;
     }
+    w.added = 0;
     w.contacts.Begin();
     w.step_errors |= (uint32_t)w.physics.Update(dt, 1, &w.temp_allocator, &w.job_system);
     w.contacts.End();
@@ -391,10 +1105,10 @@ uint32_t sausage_jolt_capture(
         if (raw == 0) continue;
 
         BodyID bid(raw);
-        BodyLockRead lock(bli, bid);
-        if (!lock.Succeeded()) continue;
-        const Body &body = lock.GetBody();
-        RVec3 p = body.GetCenterOfMassPosition();
+        const Body *found = w->body_slots.Find(raw) == kNone ? nullptr : bli.TryGetBody(bid);
+        if (!found) continue;
+        const Body &body = *found;
+        RVec3 p = body.GetPosition();
         Quat q = body.GetRotation();
         Vec3 v = body.GetLinearVelocity();
         Vec3 av = body.GetAngularVelocity();
@@ -435,10 +1149,9 @@ void sausage_jolt_flush(uint64_t world, const SgBodyCmd *cmds, size_t cmd_count)
         if (c.id == 0) continue;
         BodyID bid(c.id);
         // One bad number would spread through every body it touches.
-        const bool finite = finite3(c.ix, c.iy, c.iz) && finite3(c.tx, c.ty, c.tz);
-        if (!finite || !bi.IsAdded(bid)) {
-            w.rejected_cmds += 1;
-            w.last_reject = finite ? SG_REJECT_UNKNOWN_BODY : SG_REJECT_NOT_FINITE;
+        const bool finite = sane({ c.ix, c.iy, c.iz, c.tx, c.ty, c.tz });
+        if (!finite || w.body_slots.Find(c.id) == kNone) {
+            reject(w, w.rejected_cmds, finite ? SG_REJECT_UNKNOWN_BODY : SG_REJECT_NOT_FINITE, i);
             continue;
         }
         Vec3 linear(c.ix, c.iy, c.iz), angular(c.tx, c.ty, c.tz);
@@ -451,6 +1164,8 @@ void sausage_jolt_flush(uint64_t world, const SgBodyCmd *cmds, size_t cmd_count)
         if (c.flags & CMD_SET_SPIN) bi.SetAngularVelocity(bid, angular);
         if (c.flags & CMD_IMPULSE) bi.AddImpulse(bid, linear);
         if (c.flags & CMD_TORQUE) bi.AddAngularImpulse(bid, angular);
+        if (c.flags & CMD_WAKE) bi.ActivateBody(bid);
+        if (c.flags & CMD_SLEEP) bi.DeactivateBody(bid);
     }
 }
 
@@ -487,13 +1202,34 @@ uint32_t sausage_jolt_overlap_sphere(
 uint64_t sausage_jolt_save(uint64_t world) {
     World &w = world_of(world);
     const std::vector<SgContactObs> &contacts = w.contacts.Contacts();
-    SnapshotHeader h = { kSnapshotMagic, kSnapshotFormat, JPH_VERSION_ID, 0,
-        (uint32_t)w.bodies.size(), (uint32_t)contacts.size(), w.contacts.Dropped(), 0 };
+    std::vector<BodyRecord> records;
+    std::vector<SgShape> parts;
+    std::vector<uint32_t> pairs;
+    for (uint32_t i = 0; i < w.body_slots.state.size(); ++i) {
+        if (!w.body_slots.Live(i)) continue;
+        records.push_back(w.bodies[i].rec);
+        parts.insert(parts.end(), w.bodies[i].parts.begin(), w.bodies[i].parts.end());
+        w.filters.apart.Each(i, [&](uint32_t other) { if (i < other) pairs.push_back(i << 16 | other); });
+    }
+    std::vector<JointRecord> joints;
+    for (uint32_t i : joint_order(w)) joints.push_back(w.joints[i].rec);
+
+    SnapshotHeader h = {
+        kSnapshotMagic, kSnapshotFormat, JPH_VERSION_ID, 0,
+        (uint32_t)w.body_slots.state.size(), w.body_slots.cursor, (uint32_t)records.size(), (uint32_t)parts.size(),
+        (uint32_t)w.joint_slots.state.size(), w.joint_slots.cursor, (uint32_t)joints.size(), (uint32_t)pairs.size(),
+        (uint32_t)contacts.size(), w.contacts.Dropped(),
+    };
     w.snapshot.clear();
     SnapshotStream out(w.snapshot);
     out.WriteBytes(&h, sizeof h);
-    out.WriteBytes(w.bodies.data(), w.bodies.size() * sizeof(BoxDesc));
-    out.WriteBytes(contacts.data(), contacts.size() * sizeof(SgContactObs));
+    out.WriteAll(w.body_slots.state);
+    out.WriteAll(records);
+    out.WriteAll(parts);
+    out.WriteAll(w.joint_slots.state);
+    out.WriteAll(joints);
+    out.WriteAll(pairs);
+    out.WriteAll(contacts);
     w.physics.SaveState(out);
     h.hash = snapshot_hash(h, w.snapshot.data() + sizeof h, w.snapshot.size() - sizeof h);
     std::memcpy(w.snapshot.data(), &h, sizeof h);
@@ -518,31 +1254,89 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
     if (h.hash != snapshot_hash(h, snapshot + sizeof h, size - sizeof h)) return SG_RESTORE_DAMAGED;
 
     SnapshotStream in(snapshot + sizeof h, size - sizeof h);
-    std::vector<BoxDesc> bodies(h.bodies);
-    in.ReadBytes(bodies.data(), bodies.size() * sizeof(BoxDesc));
-    std::vector<SgContactObs> contacts(h.contacts);
-    in.ReadBytes(contacts.data(), contacts.size() * sizeof(SgContactObs));
+    Slots body_slots(kMaxBodies), joint_slots(kMaxJoints);
+    std::vector<BodyRecord> records;
+    std::vector<SgShape> parts;
+    std::vector<JointRecord> joints;
+    std::vector<uint32_t> pairs;
+    std::vector<SgContactObs> contacts;
+    in.ReadAll(body_slots.state, h.body_slots);
+    in.ReadAll(records, h.bodies);
+    in.ReadAll(parts, h.parts);
+    in.ReadAll(joint_slots.state, h.joint_slots);
+    in.ReadAll(joints, h.joints);
+    in.ReadAll(pairs, h.pairs);
+    in.ReadAll(contacts, h.contacts);
+    if (in.IsFailed()) return SG_RESTORE_DAMAGED;
+    body_slots.cursor = h.body_cursor;
+    body_slots.live = h.bodies;
+    joint_slots.cursor = h.joint_cursor;
+    joint_slots.live = h.joints;
 
-    // Jolt restores how bodies move, but not which bodies there are.
-    BodyInterface &bi = w.physics.GetBodyInterface();
-    auto same = [&](size_t i) {
-        return i < w.bodies.size() && i < bodies.size() && !std::memcmp(&w.bodies[i], &bodies[i], sizeof(BoxDesc));
+    // Jolt restores how bodies move and joints pull, but not which there are.
+    std::vector<BodyEntry> wanted(body_slots.state.size());
+    size_t record = 0, part = 0;
+    for (uint32_t i = 0; i < wanted.size(); ++i) {
+        if (!body_slots.Live(i)) continue;
+        wanted[i].rec = records[record++];
+        wanted[i].parts.assign(parts.begin() + part, parts.begin() + part + wanted[i].rec.part_count);
+        part += wanted[i].rec.part_count;
+    }
+    auto stays = [&](uint32_t i) {
+        return w.body_slots.Live(i) && body_slots.Live(i) && w.body_slots.Id(i) == body_slots.Id(i)
+            && w.bodies[i].rec.motion == wanted[i].rec.motion && w.bodies[i].parts.size() == wanted[i].parts.size()
+            && !std::memcmp(w.bodies[i].parts.data(), wanted[i].parts.data(), wanted[i].parts.size() * sizeof(SgShape));
     };
-    for (size_t i = 0; i < w.bodies.size(); ++i) {
-        if (same(i)) continue;
-        bi.RemoveBody(body_id(i));
-        bi.DestroyBody(body_id(i));
+    std::vector<uint32_t> leaving;
+    for (uint32_t i = 0; i < w.body_slots.state.size(); ++i)
+        if (w.body_slots.Live(i) && !stays(i)) leaving.push_back(i);
+
+    // Joints are solved in Jolt's order, so it is all of them or none.
+    const std::vector<uint32_t> order = joint_order(w);
+    bool keep_joints = leaving.empty() && order.size() == joints.size();
+    for (size_t i = 0; i < joints.size() && keep_joints; ++i) {
+        const JointRecord &now = w.joints[order[i]].rec;
+        keep_joints = now.drive.id == joints[i].drive.id && same_bytes(now.desc, joints[i].desc);
     }
-    bool made = false;
-    for (size_t i = 0; i < bodies.size(); ++i) {
-        if (same(i)) continue;
-        make_box(w, bodies[i], body_id(i));
-        made = true;
+    if (!keep_joints) {
+        for (uint32_t i : order) {
+            w.physics.RemoveConstraint(w.joints[i].made);
+            w.joints[i].made = nullptr;
+        }
+        for (uint32_t i = 0; i < w.body_slots.state.size(); ++i) w.filters.joined.Clear(i);
     }
-    w.bodies = std::move(bodies);
+
+    for (uint32_t i : leaving) drop_body(w, i);
+    for (uint32_t i = 0; i < wanted.size(); ++i) {
+        if (!body_slots.Live(i)) continue;
+        const bool made = w.body_slots.Live(i) && stays(i);
+        const bool changed = !made || !same_bytes(w.bodies[i].rec, wanted[i].rec);
+        if (!changed) continue;
+        w.bodies[i] = std::move(wanted[i]);
+        if (made) apply(w, i, w.BodyAt(i));
+        else make_body(w, i, BodyID(body_slots.Id(i)), RVec3::sZero(), Quat::sIdentity());
+        w.optimize |= !made;
+    }
+    w.body_slots = std::move(body_slots);
+
+    for (uint32_t i = 0; i < w.body_slots.state.size(); ++i) w.filters.apart.Clear(i);
+    for (uint32_t p : pairs) w.filters.apart.Set(p >> 16, p & 0xffff, true);
+
+    for (const JointRecord &r : joints) {
+        const uint32_t i = r.drive.id & 0xffffff;
+        JointEntry &j = w.joints[i];
+        j.rec = r;
+        if (!keep_joints) {
+            j.made = make_constraint(w, i);
+            w.physics.AddConstraint(j.made);
+            if (!r.desc.collide && r.desc.a && r.desc.b) w.filters.joined.Set(w.body_slots.Find(r.desc.a), w.body_slots.Find(r.desc.b), true);
+        }
+        if (r.desc.kind != SG_JOINT_FIXED) apply_drive(j);
+    }
+    w.joint_slots = std::move(joint_slots);
+
     w.physics.RestoreState(in);
     w.contacts.Restore(contacts.data(), contacts.size(), h.dropped_contacts);
-    w.optimize |= made;
     return in.IsFailed() ? SG_RESTORE_DAMAGED : SG_RESTORE_OK;
 }
 
@@ -552,7 +1346,8 @@ void sausage_jolt_stats(uint64_t world, SgWorldStats *out, size_t out_count) {
     *out = {
         w.physics.GetNumBodies(), w.physics.GetNumActiveBodies(EBodyType::RigidBody), w.physics.GetMaxBodies(),
         (uint32_t)w.contacts.Contacts().size(), w.contacts.Dropped(), w.step_errors,
-        w.rejected_bodies, w.rejected_cmds, w.last_reject,
+        w.rejected_bodies, w.rejected_cmds, w.last_reject, w.last_reject_at,
+        w.joint_slots.live, kMaxJoints, w.rejected_joints,
     };
 }
 

@@ -22,6 +22,17 @@ uint32_t sausage_runner_capture(uint64_t, const uint32_t *, size_t, void *, size
 uint32_t sausage_runner_capture_contacts(uint64_t, void *, size_t);
 void sausage_runner_flush(uint64_t, const void *, size_t);
 uint32_t sausage_runner_overlap_sphere(uint64_t, float, float, float, float, uint32_t, uint32_t *, size_t);
+uint32_t sausage_runner_add_bodies(uint64_t, const void *, size_t, const void *, size_t, uint32_t *, size_t);
+uint32_t sausage_runner_remove_bodies(uint64_t, const uint32_t *, size_t);
+void sausage_runner_change_bodies(uint64_t, const void *, size_t);
+void sausage_runner_set_pairs(uint64_t, const void *, size_t);
+uint32_t sausage_runner_add_joints(uint64_t, const void *, size_t, uint32_t *, size_t);
+uint32_t sausage_runner_remove_joints(uint64_t, const uint32_t *, size_t);
+void sausage_runner_drive_joints(uint64_t, const void *, size_t);
+uint32_t sausage_runner_capture_joints(uint64_t, const uint32_t *, size_t, void *, size_t);
+uint32_t sausage_runner_capture_mass(uint64_t, const uint32_t *, size_t, void *, size_t);
+uint32_t sausage_runner_capture_shapes(uint64_t, void *, size_t);
+uint32_t sausage_runner_cast(uint64_t, const void *, size_t, void *, size_t);
 
 static SausageApi g_api = {
     .size = sizeof(SausageApi),
@@ -44,6 +55,17 @@ static SausageApi g_api = {
     .capture_contacts = sausage_runner_capture_contacts,
     .flush = sausage_runner_flush,
     .overlap_sphere = sausage_runner_overlap_sphere,
+    .add_bodies = sausage_runner_add_bodies,
+    .remove_bodies = sausage_runner_remove_bodies,
+    .change_bodies = sausage_runner_change_bodies,
+    .set_pairs = sausage_runner_set_pairs,
+    .add_joints = sausage_runner_add_joints,
+    .remove_joints = sausage_runner_remove_joints,
+    .drive_joints = sausage_runner_drive_joints,
+    .capture_joints = sausage_runner_capture_joints,
+    .capture_mass = sausage_runner_capture_mass,
+    .capture_shapes = sausage_runner_capture_shapes,
+    .cast = sausage_runner_cast,
 };
 
 uint64_t sausage_runner_table(uint64_t ctx) {
