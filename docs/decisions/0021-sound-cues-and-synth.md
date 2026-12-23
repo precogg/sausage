@@ -121,3 +121,20 @@ vibrato = { hz = 12.0, depth = 0.02 }
 - Games get FMOD-class day-to-day ergonomics (shuffle bags, surface switches, layers, cooldowns, polyphony caps, RTPC curves, mix snapshots, and procedural synth) with zero external middleware and zero audio-thread risk.
 - `packages/audio` stays small, lock-free, and rock-solid—gaining only one per-bus lowpass filter.
 - Real-time sample-accurate modular DSP graphs (e.g., granular wind synthesis or custom audio-thread node graphs) remain explicitly out of scope for v1; if ever needed, they can be added as an optional Ring 2 mixer source without changing `CueDef`.
+
+## As Built
+- **The bus lowpass** is a Butterworth state variable filter, 12 dB an octave. Its cutoff ramps by octaves. Between 18 kHz and 19.5 kHz the filtered sound gives way to the plain one, so it comes and goes without a click, and from 19.5 kHz on the samples are untouched. `save_mixer` keeps where a ramp goes, not where it is, as it does for gains. Snapshots of mixers from before are refused (`audio.snapshot_damaged`).
+- **`unload_sound`** ([ADR 0027](0027-scoped-assets-and-transitions.md)) takes the id at once and never gives it again. What plays the sound plays on, a loop until it is stopped, and then the samples are freed.
+- **A tick:** `clocks.step`, `bank.tick(clocks)`, and then the tick's `bank.play(cue, opts, params)`. Changes of parameters reach the mixer in one `adjust` in the next `tick`.
+- **How long a play lasts** is counted on the `REAL` clock from `Audio.seconds` and the pitch, because the device plays on whatever the world's clock does. Cooldowns, delays and sequence resets run on the cue's `clock`.
+- **A `Node` is one struct** with a `kind`, not an enum with a struct in each case: the compiler refuses default values and `std.Json` for types that contain each other.
+- **`enable` in a loop** is a gain of 0, so that the layer is in step when it comes back. In a cue that plays once, the layer is left out.
+- **The player's volume** goes to `bank.set_volume(bus, options.gain(bus))`. Once a bank has set a bus, `AudioOptions.play_at` would be written over. A bank without mixes and volumes leaves the buses alone.
+- **The synth** has its own sine, power and logarithm out of `+ - * /`, so that a recipe gives the same bits on every machine. A test holds the hash of one.
+- **Hot reload stays in Ring 1.** `Bank.add_synth` and `Bank.add_cue` with a name that is there put the new version in its place and unload the old samples. Loops begin again under their old handle. `audio.replace_sound` takes files, and only Ring 2 can call it.
+- **`Bank.save` and `Bank.restore`** go with `audio.save_mixer` and `audio.restore_mixer`. A bank with other cues refuses the state (`sfx.other_bank`).
+
+### Open
+- `sausage dev` drops `set_bus_lowpass` and `unload_sound`: `packages/guest` has stubs for them, and passing them on needs two more entries in its table and in `packages/runner`.
+- `packages/assets` and `packages/cook` do not know `.sfx.toml` and `.synth.toml` yet. Until then a game gives the bytes to `Bank.add_file` and the text to `read_cue` itself.
+- `Bank.view` is not in `.sausage/dev/state.json` yet: a game or the runner has to put it there.
