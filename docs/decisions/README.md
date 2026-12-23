@@ -26,3 +26,10 @@
 | [0022](0022-vfx-particles-trails-decals.md) | VFX — Particles, Trails, Decals, and Budgeting | Accepted |
 | [0023](0023-haptics-and-effect-bundles.md) | Haptics and Unified Effect Bundles | Accepted |
 | [0024](0024-figures-as-text-files.md) | Figures as Text Files | Accepted |
+| [0025](0025-camera-rig.md) | Camera Rig (Cinemachine-Lite) | Accepted |
+| [0026](0026-controller-disconnect-ux.md) | Controller-Disconnect UX and Seat Lifecycle | Accepted |
+| [0027](0027-scoped-assets-and-transitions.md) | Scoped Asset Unloading, Async Loading, and Transitions | Accepted |
+| [0028](0028-save-data-and-storage-paths.md) | Save Data and OS Storage Paths | Accepted |
+| [0029](0029-window-and-cursor.md) | Window, Display, and Cursor Niceties | Accepted |
+| [0030](0030-dev-perf-hud-and-flight-recorder.md) | In-Game Dev Perf HUD, Perf-Channel Tapes, and Crash Flight Recorder | Accepted |
+| [0031](0031-games-in-this-repository.md) | Games in This Repository | Accepted |

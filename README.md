@@ -32,6 +32,7 @@ packages/
   guest/      Ring 2, dev only: those services inside a reloadable game library
   cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, cook, check, test, sync, doctor, guide)
 shaders/      Built-in HLSL, compiled into packages/render/src/shaders_gen.blood; surface.hlsli is for games
+games/        ragball: ragdolls with jetpacks and a very big ball, a whole game made with `sausage new`
 examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
               sandbox_audio (the mixer by its numbers), render_proof (a game's own shader, a rendered texture in the UI),
               sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen)

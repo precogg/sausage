@@ -56,7 +56,7 @@ A positive `bend` tips what points up forward, and what points down back. So a k
 ## Decision
 1. **One struct, two ways to write it.** `rig.Blueprint` is plain data that code can build, and `cook.read_rig` makes the same from text. Conveniences of the text (degrees, whole sizes, mirroring, any order) end there.
 2. **The kind of a joint follows from how it turns.** Nothing is fixed, only `bend` is a hinge, and the rest is a ball: a cone when `side` and `bend` go as far both ways, else a pyramid. Nobody has to know Jolt's names.
-3. **`packages/rig` also has what every game would write again:** `stand`, `drive`, `refit`, `remove`. How a figure balances, steps and gets up stays with the game, as in ADR 0012.
+3. **`packages/rig` also has what every game would write again:** `stand`, `drive`, `drive_to`, `refit`, `remove`. How a figure balances, steps and gets up stays with the game, as in ADR 0012.
 4. **An edit rebuilds the figure where it is.** `refit` takes each part's turn and speed from the part of the same name, and puts the parts together again from the first one out, so that no joint is torn. The game calls it in `on_reload`, which runs again since the runner cannot know what the bytes became.
 5. **The cooked form is the blueprint as JSON,** not a binary format. It is small (about 10 kB for a person), read only when the game loads, and anyone can look at it. A game does not link a TOML reader.
 6. **Checked twice.** The reader tells about the text. `Blueprint.check` tells about what physics could not make of it, for code too: names, sizes, ranges, what is not a number. Both name the field, as `parts.left_shin.bend`.
@@ -64,13 +64,13 @@ A positive `bend` tips what points up forward, and what points down back. So a k
 ## Checks
 - `packages/cook/src/rig_tests.blood`: a file with all features equals the same figure in code; 30 mistakes, each with its field.
 - `packages/rig/src/rig_tests.blood`: axes in all directions, and that a mirrored part moves as the mirror image.
-- `examples/sandbox_ragdoll`: the figure now comes from the file. With the angles that the code had, all checks passed as before. `figure_tests.blood` edits a standing figure (a longer neck, one hand gone, a new hat): it stays on its feet. Driving it allocates nothing.
+- `examples/sandbox_ragdoll`: the figure now comes from the file. With the angles that the code had, all checks passed as before. `figure_tests.blood` edits a standing figure (a longer neck, one hand gone, a new hat): it stays on its feet. Driving it allocates nothing, and a pose past a joint's range stops at its end.
 - `examples/dev_proof -- --assets`: the same in a running game. 35 ms from the save until the game has it.
 - The sandbox's limits for a heap of 100 were too close to one lucky run. Ten heaps with every range changed by up to 1% had their widest gap at 44 to 77 mm (the limit was 60) and the lowest part at 7 to 27 mm under the floor (it was 20). They are 100 and 40 mm now. Those for one figure are tighter than before: no part's middle may go under the floor.
 
 ## Limits
 - **`refit` changes the ids** of bodies and joints. Read them from the `Doll`, and do not keep copies.
 - **A longer leg may start inside the floor.** Physics pushes it out.
-- **`drive` has one effort for all joints and one pose.** A figure that follows an animation needs a pose for each tick; that comes with the first game that does.
+- **`drive` and `drive_to` have one effort for all joints.** `drive_to` takes a pose of angles for each tick, as `games/ragball` does to run. There is no way yet to follow a clip of `packages/anim`.
 - **At most 64 parts.** Meshes are not a shape yet.
 - **Overlaps are not found.** Two parts without a joint that overlap in the rest pose push each other away: name them in `apart`.

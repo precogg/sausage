@@ -447,6 +447,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 - *(Built as `platform.PhysicsLines`.)* Add `sausage_render` collider/joint/contact-vector debug overlay.
 - **Proof Milestones:**
   1. `examples/sandbox_ragdoll` passes automated active-ragdoll stability + filmstrip checks in `sausage`.
+  - *Until then, `games/ragball` is the first whole game on the engine: see [ADR 0031](decisions/0031-games-in-this-repository.md).*
   2. **Open Field 1v1** (`port/sim` + 15-bone active ragdoll) runs natively on Sausage with **zero Godot**, validated against the driver game's paired body/contact oracle (`port/pilot.py body`) with a tape diff + contact sheet.
 
 ### Phase 2 — Multi-Viewport Rendering, Rich UI & Multi-Seat Input

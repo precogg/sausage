@@ -22,6 +22,7 @@ python3 tools/build_deps.py   # once per clone, and after changing packages/jolt
 blood check
 blood test
 blood lint
+(cd games/ragball && ../../build/sausage test)   # after `blood build packages/cli -o build/sausage`
 ```
 
 Record non-trivial architectural choices as numbered ADRs in `docs/decisions/`.
