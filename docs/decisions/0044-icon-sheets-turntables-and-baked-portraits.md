@@ -1,7 +1,7 @@
 # ADR 0044: Icon Sheets, Turntables and Baked Portraits
 
 - **Date:** 2026-12-23
-- **Status:** Proposed
+- **Status:** Accepted
 - **Split from:** [ADR 0037](0037-typography-precision-font-cooking-and-studio-harness.md), whose other parts are built
 
 ## Context

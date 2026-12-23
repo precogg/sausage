@@ -37,6 +37,12 @@
 | [0033](0033-sdl3-input-and-os-wrappers.md) | SDL3 Input Extensions and Desktop OS Wrappers | Accepted |
 | [0034](0034-windows-as-built.md) | Windows as Built | Accepted |
 | [0035](0035-wgsl-shaders.md) | Shaders in WGSL, Compiled in Blood | Accepted |
+| [0036](0036-ui-stage-transforms-canvas-and-fx.md) | 2D UI Stage, Affine Transforms, Clipping, Vector Canvas, and `ui_fx` Shaders | Accepted |
 | [0037](0037-typography-precision-font-cooking-and-studio-harness.md) | Exact Type, Fonts as Text Files, and a Readable Dev Overlay | Accepted |
+| [0038](0038-procedural-geometry-and-parametric-layout.md) | Ring 0 Procedural Geometry and Parametric Layout (`packages/geo`) | Accepted |
+| [0039](0039-gltf-cooking-and-anim-rig-bridge.md) | glTF / `.glb` Asset Cooker and `anim` → `rig` Pose Drive Bridge | Accepted |
+| [0040](0040-physics-shapes-kinematic-motion-and-colliders.md) | Physics Shapes, Kinematic Motion, and Static Mesh Colliders | Accepted |
+| [0041](0041-material-samplers-uniforms-and-transparent-surfaces.md) | Per-Texture Samplers, Expanded Material Uniforms, and Transparent 3D Surfaces | Accepted |
+| [0042](0042-game-dev-commands-and-domain-tape-records.md) | Game-Owned Dev Commands (`sausage x`) and Structured Domain Tape Records | Accepted |
 | [0043](0043-show-and-data-assets.md) | The Show, and the Text Files of Effects | Accepted |
-| [0044](0044-icon-sheets-turntables-and-baked-portraits.md) | Icon Sheets, Turntables and Baked Portraits | Proposed |
+| [0044](0044-icon-sheets-turntables-and-baked-portraits.md) | Icon Sheets, Turntables and Baked Portraits | Accepted |
