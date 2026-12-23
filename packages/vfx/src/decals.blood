@@ -1,0 +1,145 @@
+/// Pictures on the ground and the walls.
+namespace vfx
+
+/// Where a decal goes.
+@derive(Copy, Eq, std.Json)
+pub struct DecalAt {
+    pub pos: core.V3 = core.V3 {}
+    /// Its own +Y points out of the surface.
+    pub rot: core.Quat = core.Quat {}
+    pub scale: f32 = 1.0f32
+    pub tint: core.Color = core.Color {}
+    /// For a definition with the clock `Owner`.
+    pub clock: time.Clock = .WORLD
+}
+
+/// On a surface with that normal, turned about it by `radians`. A contact or a cast gives both.
+pub fn DecalAt.on_surface(pos: core.V3, normal: core.V3, radians: f32) -> DecalAt {
+    let up = core.V3 { y: 1.0f32 }
+    DecalAt { pos, rot: core.Quat.from_to(up, normal).mul(core.Quat.from_axis_angle(up, radians)) }
+}
+
+/// How long one takes to go when another needs its place.
+pub const EVICT_FADE: time.SimTime = time.SimTime { subticks: 5_400i64 }
+
+@derive(Copy)
+pub struct Decal {
+    priv kind: u64 = 0u64
+    priv at: DecalAt = DecalAt {}
+    priv clock: time.Clock = .WORLD
+    priv priority: Priority = .Ambient
+    priv order: u64 = 0u64
+    priv age: time.SimTime = time.SimTime {}
+    /// The definition's, shorter at a low density.
+    priv hold: time.SimTime = time.SimTime {}
+    /// It goes early: from this strength to nothing, for `leaving`.
+    priv leaving: time.SimTime = time.SimTime {}
+    priv left_at: time.SimTime = time.SimTime {}
+    priv left_from: f32 = 1.0f32
+}
+
+priv struct DecalKind { pub def: DecalDef, pub look: Look }
+
+/// At most `limit` of them stay, and at most `spare` more are on their way out.
+priv struct DecalPool {
+    pub kinds: Vec<DecalKind> = []
+    pub live: world.Pool<Decal> = world.Pool.new<Decal>()
+    pub limit: u64 = 0u64
+    pub spare: u64 = 0u64
+    pub order: u64 = 0u64
+}
+
+priv fn new_decals(b: Budget) -> DecalPool {
+    DecalPool { live: world.Pool.with_capacity<Decal>(b.decal_slots()), limit: b.decals.to_u64(), spare: b.decal_slots() - b.decals.to_u64() }
+}
+
+priv fn decal_strength(d: Decal, def: DecalDef) -> f32 {
+    if d.leaving.is_positive() { return d.left_from * (1.0f32 - d.age.sub(d.left_at).fraction_of(d.leaving)) }
+    let shown = if d.age.subticks < def.fade_in.subticks { d.age.fraction_of(def.fade_in) } else { 1.0f32 }
+    let gone = d.age.sub(def.fade_in).sub(d.hold)
+    if gone.is_positive() { 1.0f32 - gone.fraction_of(def.fade_out) } else { shown }
+}
+
+priv fn decal_end(d: Decal, def: DecalDef) -> time.SimTime {
+    if d.leaving.is_positive() { d.left_at.add(d.leaving) } else { def.fade_in.add(d.hold).add(def.fade_out) }
+}
+
+/// Fades from what it is now, soon.
+priv fn hurry(mut s: DecalPool, i: u64) {
+    let d = s.live.values[i]
+    if d.leaving.is_positive() { return }
+    let from = decal_strength(d, s.kinds[d.kind].def)
+    let rest = decal_end(d, s.kinds[d.kind].def).sub(d.age)
+    d.leaving = EVICT_FADE.min(rest).max(time.SimTime.new(1i64))
+    d.left_at = d.age
+    d.left_from = from
+    s.live.values[i] = d
+}
+
+/// The one to go: the least important, then the farthest of those too far away to matter, then the oldest.
+priv fn decal_to_evict(s: DecalPool, newcomer: Priority, view: Viewing) -> Option<u64> {
+    let victim: Option<u64> = .None
+    let (rank, far, order) = (0u64, 0.0f32, 0u64)
+    for i in 0..s.live.len() {
+        let d = s.live.values[i]
+        let r = d.priority.rank()
+        if d.leaving.is_positive() || r > newcomer.rank() { continue }
+        let away = beyond_far(view, d.at.pos)
+        let better = if victim is .None { true } else if r != rank { r < rank } else if away != far { away > far } else { d.order < order }
+        if better { victim = .Some(i); rank = r; far = away; order = d.order }
+    }
+    victim
+}
+
+/// Invalid when everything there is more important.
+priv fn stick_decal(mut s: DecalPool, kind: u64, at: DecalAt, view: Viewing, mut stats: Stats) -> world.Handle<Decal> {
+    let none = world.Handle.invalid<Decal>()
+    let priority = s.kinds[kind].def.priority
+    let staying = 0u64
+    for d in s.live.values { if !d.leaving.is_positive() { staying += 1 } }
+    if staying >= s.limit {
+        let .Some(i) = decal_to_evict(s, priority, view) else { stats.drops.count(priority); return none }
+        stats.steals.count(s.live.values[i].priority)
+        hurry(mut s, i)
+    }
+    if s.live.len() >= s.limit + s.spare {
+        // Too many at once: the faintest goes now.
+        let faintest = 0u64
+        let least = 2.0f32
+        for i in 0..s.live.len() {
+            let d = s.live.values[i]
+            if !d.leaving.is_positive() { continue }
+            let a = decal_strength(d, s.kinds[d.kind].def)
+            if a < least { least = a; faintest = i }
+        }
+        let _ = s.live.remove(s.live.handle_at_dense(faintest))
+    }
+    s.order += 1u64
+    let hold = s.kinds[kind].def.hold
+    if priority != .Critical { hold = time.SimTime.new(std.f64.round(hold.subticks.to_f64() * view.density.to_f64()).to_i64()) }
+    s.live.insert(Decal { kind, at, clock: s.kinds[kind].def.clock.pick(at.clock), priority, order: s.order, hold })
+}
+
+priv fn step_decals(mut s: DecalPool, clocks: time.ClockTree) {
+    let i = 0u64
+    while i < s.live.len() {
+        let d = s.live.values[i]
+        s.live.values[i].age = d.age.add(clocks.step_of(d.clock).dt)
+        let d = s.live.values[i]
+        if d.age.subticks >= decal_end(d, s.kinds[d.kind].def).subticks { let _ = s.live.remove(s.live.handle_at_dense(i)) } else { i += 1 }
+    }
+}
+
+priv fn draw_decals(s: DecalPool, reduce_flashes: bool, mut out: Vec<platform.DrawDecal>) {
+    for d in s.live.values {
+        let def: view DecalDef = s.kinds[d.kind].def
+        let c = def.color.mul(d.at.tint)
+        c = calm(core.Color { a: c.a * decal_strength(d, def), ..c }, def.blend, reduce_flashes)
+        let half = def.size.scale(0.5f32 * d.at.scale)
+        out.push(platform.DrawDecal {
+            pos_x: d.at.pos.x, pos_y: d.at.pos.y, pos_z: d.at.pos.z, rot_x: d.at.rot.x, rot_y: d.at.rot.y, rot_z: d.at.rot.z, rot_w: d.at.rot.w,
+            hx: half.x, hy: half.y, hz: half.z, u0: def.uv.u0, v0: def.uv.v0, u1: def.uv.u1, v1: def.uv.v1, r: c.r, g: c.g, b: c.b, a: c.a,
+            tex: s.kinds[d.kind].look.texture.raw, blend: def.blend, normal_fade: def.normal_fade,
+        })
+    }
+}

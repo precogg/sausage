@@ -126,3 +126,17 @@ Render order inside `packages/render`:
 - Stylized 3D games get billboards, flipbooks, 3D mesh particles, smooth detaching ribbons, and slope-wrapping decals with hard memory and frame budgets.
 - `packages/render` needs one depth-resolve copy (when MSAA > 1) so the decal and soft-particle passes can sample scene depth cleanly.
 - Extreme particle counts (50k+ ambient GPU particles) are intentionally deferred to a future compute tier; CPU-sim + GPU-instanced covers 99% of gameplay VFX with superior determinism and debuggability.
+
+## As built: `packages/vfx`
+
+`packages/vfx` is there; the passes in `packages/render` are not yet. Where the text above left a choice:
+
+- `vfx.World` keeps the definitions. A game loads the assets a definition names and hands over their ids as a `Look`; `spawn`, `start_trail` and `place_decal` then take only ids and places.
+- A particle is never moved. It keeps where it began, its push and its age, and its place follows from those, so its path is the same at any tick rate and in slow motion.
+- `Critical` effects are left alone by distance as well as by `vfx_density`. `Gameplay` gives off `lod_far / distance` of its count beyond `lod_far`.
+- When the 256 decals are all there, a new one comes at once and the one it replaces fades out in 150 ms beside it. Up to an eighth more (at least 4) may be fading like that; past that, the faintest goes.
+- `steals_by_priority` counts by the priority of what was lost, `budget_drops_by_priority` by that of what found no room.
+- A trail's width and color follow the age of its points, not their place in its length, so that nothing jumps when it is detached.
+- `reduce_flashes` holds additive light (Rec. 709 weights, times alpha) to 0.35.
+- `vfx.World` is not `core.HotState`: after a reload or a rewind the effects begin anew, with `World.clear`.
+- `.vfx.toml` files are read by `vfx.Def.parse`. They are not a kind in `packages/assets` yet.
