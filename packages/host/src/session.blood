@@ -1,0 +1,218 @@
+namespace host
+
+/// The most a layout, state or message may take. A bigger answer means a broken library.
+priv const MAX_BYTES: u64 = 0x1000_0000u64
+
+/// A loaded build of the game and its running instance.
+@derive(Copy)
+priv struct Build { pub image: u64 = 0u64, pub inst: u64 = 0u64 }
+
+/// A saved state, and all it takes to put it into any later build.
+@derive(std.Json)
+pub struct Checkpoint {
+    pub tick: u64 = 0u64
+    pub layout: str = ""
+    pub packed: Vec<u8> = []
+    pub text: str = ""
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Tier {
+    /// Same layout: the state crossed bit for bit.
+    ExactLayout,
+    /// New layout: the state crossed as text, with defaults for new fields.
+    Migrated,
+}
+
+/// What a reload did. When `ok` is false the previous build is still the one running.
+@derive(std.Json)
+pub struct ReloadReport {
+    pub ok: bool = false
+    pub tier: Option<Tier> = .None
+    /// The tick the state was at when it crossed.
+    pub tick: u64 = 0u64
+    pub added: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub diagnostics: Vec<core.Diagnostic> = []
+    /// Whether the build that lost is out of memory, not just out of use.
+    pub unloaded: bool = false
+}
+
+/// One game kept alive across any number of builds of its code.
+///
+/// The session owns no window, device or socket. The program around it does, and hands the game a
+/// table of C functions (`api`) to reach them, so nothing they own notices a reload.
+pub struct Session {
+    priv build: Build = Build {}
+    priv api: u64 = 0u64
+    priv ticks: u64 = 0u64
+    priv safe: Checkpoint = Checkpoint {}
+    priv halted: bool = false
+}
+
+pub fn Session.tick_count(s: Session) -> u64 { s.ticks }
+/// Whether a trap stopped the game. A reload with fixed code resumes it from the last checkpoint.
+pub fn Session.is_halted(s: Session) -> bool { s.halted }
+
+/// Starts the game from its default state.
+pub fn Session.open(path: str, api: u64) -> Session needs { Raw } fails { core.Diagnostic } {
+    let build = load_build(path, api)?
+    let safe = try {
+        started(build)?
+        capture(build, 0u64)?
+    } catch { d => { let _ = drop_build(build); fail d } }
+    Session { build, api, safe }
+}
+
+pub fn Session.close(move s: Session) needs { Raw } { let _ = drop_build(s.build) }
+
+/// Advances the game by one tick. A trap halts the session: the state it was changing is lost, and
+/// the last checkpoint is what a reload continues from.
+pub fn Session.tick(mut s: Session) needs { Raw } fails { core.Diagnostic } {
+    if s.halted {
+        fail core.Diagnostic {
+            code: "hot.halted",
+            message: "the game stopped at a trap in tick ${s.ticks + 1}",
+            fix: "fix the code and reload; the game resumes from tick ${s.safe.tick}",
+        }
+    }
+    if Raw.game_tick(s.build.image, s.build.inst) != core.HOT_OK {
+        s.halted = true
+        fail trap(s.build.image, "tick ${s.ticks + 1}")
+    }
+    s.ticks += 1
+}
+
+/// Saves the running state as the point to resume from after a trap.
+pub fn Session.checkpoint(mut s: Session) needs { Raw } fails { core.Diagnostic } {
+    if !s.halted { s.safe = capture(s.build, s.ticks)? }
+}
+
+/// The running state as JSON; after a trap, the last checkpoint's.
+pub fn Session.inspect(s: Session) -> str needs { Raw } fails { core.Diagnostic } {
+    if s.halted { return s.safe.text.clone() }
+    save_text(s.build, core.HOT_SAVE_TEXT)?
+}
+
+/// Moves the running state into the build at `path` and runs its first tick. Whatever goes wrong
+/// before that tick ends, the old build is still loaded with its state untouched, and stays in charge.
+///
+/// What a failed first tick did to the host through `api` is not undone.
+pub fn Session.reload(mut s: Session, path: str) -> ReloadReport needs { Raw } {
+    let report = ReloadReport {}
+    try {
+        if !s.halted { s.safe = capture(s.build, s.ticks)? }
+        report.tick = s.safe.tick
+        let next = load_build(path, s.api)?
+        try {
+            enter(next, s.safe, mut report)?
+            if Raw.game_tick(next.image, next.inst) != core.HOT_OK {
+                fail trap(next.image, "its first tick")
+            }
+        } catch { d => {
+            report.unloaded = drop_build(next)
+            fail d
+        } }
+        report.unloaded = drop_build(s.build)
+        s.build = next
+        s.ticks = s.safe.tick + 1
+        s.halted = false
+        report.ok = true
+    } catch { d => { report.diagnostics.push(d) } }
+    report
+}
+
+/// Puts `from` into `next`, exactly when the layouts match and as text otherwise.
+priv fn enter(next: Build, from: Checkpoint, mut report: ReloadReport) needs { Raw } fails { core.Diagnostic } {
+    let exact = save_text(next, core.HOT_SAVE_LAYOUT)? == from.layout
+    report.tier = .Some(if exact { .ExactLayout } else { .Migrated })
+    let status = if exact {
+        Raw.game_load(next.image, next.inst, core.HOT_SAVE_PACKED, from.packed, from.layout)
+    } else {
+        Raw.game_load(next.image, next.inst, core.HOT_SAVE_TEXT, from.text, from.layout)
+    }
+    if status == 0u32 { fail trap(next.image, "loading the state") }
+    let raw = save_text(next, core.HOT_SAVE_MIGRATION)?
+    let m = try { let m: core.Migration = std.json.decode(raw)?; move m } catch {
+        std.json.Bad { .. } => core.Migration {},
+    }
+    report.added = m.added.clone()
+    report.removed = m.removed.clone()
+    for d in m.diagnostics { report.diagnostics.push(d.clone()) }
+    if status != core.HOT_OK {
+        fail core.Diagnostic { code: "hot.state_refused", message: "the new build could not take over the state", fix: "see the other diagnostics, or restart the game" }
+    }
+    started(next)?
+}
+
+priv fn started(b: Build) needs { Raw } fails { core.Diagnostic } {
+    if Raw.game_start(b.image, b.inst) != core.HOT_OK { fail trap(b.image, "on_reload") }
+}
+
+priv fn load_build(path: str, api: u64) -> Build needs { Raw } fails { core.Diagnostic } {
+    let image = Raw.open(std.bytes.of_str(path))
+    if image == 0u64 {
+        fail core.Diagnostic { code: "hot.load_failed", path: path.clone(), message: load_error(), fix: "build the game's glue package with --emit cdylib" }
+    }
+    let abi = Raw.abi(image)
+    if abi != core.HOT_ABI {
+        let _ = Raw.close(image)
+        fail core.Diagnostic {
+            code: "hot.abi_mismatch", path: path.clone(), message: "the library speaks another version of the reload protocol",
+            expected: "${core.HOT_ABI}", actual: "${abi}", fix: "rebuild the host and the game from the same engine",
+        }
+    }
+    let inst = Raw.game_open(image, api)
+    if inst == 0u64 {
+        let d = trap(image, "opening")
+        let _ = Raw.close(image)
+        fail d
+    }
+    Build { image, inst }
+}
+
+/// Whether the library's code left memory.
+priv fn drop_build(b: Build) -> bool needs { Raw } {
+    let _ = Raw.game_close(b.image, b.inst)
+    Raw.close(b.image) == 1u32
+}
+
+priv fn capture(b: Build, tick: u64) -> Checkpoint needs { Raw } fails { core.Diagnostic } {
+    Checkpoint {
+        tick,
+        layout: save_text(b, core.HOT_SAVE_LAYOUT)?,
+        packed: save(b, core.HOT_SAVE_PACKED)?,
+        text: save_text(b, core.HOT_SAVE_TEXT)?,
+    }
+}
+
+priv fn save(b: Build, what: u32) -> Vec<u8> needs { Raw } fails { core.Diagnostic } {
+    let answer = Raw.game_save(b.image, b.inst, what)
+    if answer == 0u64 { fail trap(b.image, "saving the state") }
+    if answer > MAX_BYTES { fail core.Diagnostic { code: "hot.state_too_big", message: "the state takes ${answer} bytes", fix: "keep assets out of GameState and refer to them by id" } }
+    let bytes = std.bytes.Bytes.zeroed(answer - 1)
+    if Raw.game_read(b.image, b.inst, mut bytes.slice_mut(0u64, answer - 1)) != core.HOT_OK { fail trap(b.image, "reading the state") }
+    bytes.into_vec()
+}
+
+priv fn save_text(b: Build, what: u32) -> str needs { Raw } fails { core.Diagnostic } {
+    std.text.from_utf8_lossy(save(b, what)?)
+}
+
+priv fn trap(image: u64, during: str) -> core.Diagnostic needs { Raw } {
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let n = Raw.trap_msg(image, mut buf.slice_mut(0u64, 1024u64))
+    let code = Raw.trap_code(image)
+    core.Diagnostic {
+        code: "hot.trap",
+        message: "the game trapped in ${during}: ${std.text.from_utf8_lossy(buf.view_range(0u64, n))}",
+        actual: "trap ${code}",
+        fix: "fix the code and reload",
+    }
+}
+
+priv fn load_error() -> str needs { Raw } {
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let n = Raw.error(mut buf.slice_mut(0u64, 1024u64))
+    std.text.from_utf8_lossy(buf.view_range(0u64, n))
+}

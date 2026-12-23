@@ -108,6 +108,7 @@ sausage/
 │   ├── render/                   # Ring 1: Opinionated stylized Forward+ renderer built ON TOP of `gpu` + debug overlay
 │   ├── jolt/                     # Ring 2: JoltPhysics C++17 static lib + batched rigid/articulated C ABI shim
 │   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend + multi-device input + windowing
+│   ├── host/                     # Ring 2 (dev only): Loads, swaps and rolls back game cdylibs for hot-reload
 │   ├── audio/                    # Ring 2: Multi-bus SDL_AudioStream mixer + WAV/OGG/DSP + headless Audio Probe
 │   ├── net/                      # Ring 2: ENet static lib + UDP transport + in-process `net.Chaos` fault injection
 │   ├── netcode/                  # Ring 1: Quantized packing, delta compression, SeatRouter, interpolation & prediction
@@ -369,7 +370,7 @@ On every file edit (by you or an AI agent), `sausage dev` picks the fastest safe
 |---|---|---|---|
 | **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). | **100% live.** |
 | **Tier 1: Shaders** | `.hlsl` files | `SDL_shadercross` → `sausage_gpu` rebuilds affected pipelines; compile error keeps old shader live + shows exact HLSL diagnostic (~50–150 ms). | **100% live.** |
-| **Tier 2: Exact-Layout Code Swap** | Gameplay logic, AI, physics tuning, UI layout (same `GameState` schema) | Compile-time **`@derive(sausage.HotState)` structural layout hash matches** → fast binary handoff via Blood `@derive(bind.Pack)` (<1 ms) across the `cdylib` boundary (zero cross-image allocator or static-string lifetime hazards!), then clean `dlclose(old)`. *(Upgradable to zero-copy in-place swap when `--emit dylib --export-rt` ships.)* | **100% live** (exact frame, camera, physics). |
+| **Tier 2: Exact-Layout Code Swap** | Gameplay logic, AI, physics tuning, UI layout (same `GameState` schema) | Compile-time **`@derive(core.HotState)` structural layout hash matches** → fast binary handoff via Blood `@derive(bind.Pack)` (<1 ms) across the `cdylib` boundary (zero cross-image allocator or static-string lifetime hazards!), then clean `dlclose(old)`. *(Upgradable to zero-copy in-place swap when `--emit dylib --export-rt` ships.)* | **100% live** (exact frame, camera, physics). |
 | **Tier 3: Migrating Code Swap** | **New feature added fields to `GameState`** (or renamed/removed fields) | Layout hash differs → old image exports `GameState` via `@derive(std.Json)` → new image imports it with **Postel's Law schema migration** (new fields initialize to their declared Blood defaults, removed fields drop cleanly with a log note, type-changed fields reset just that field with a warning) + calls `on_reload()` to load any newly referenced assets. | **~99% live!** Ask an agent for a brand-new feature while playtesting and watch it appear mid-play without closing the window. |
 
 #### Safety Net: Trap Firewall & Automatic Rollback
@@ -378,7 +379,7 @@ On every file edit (by you or an AI agent), `sausage dev` picks the fastest safe
 
 #### Clear "In-Bounds" Rules (Enforced by `sausage check`)
 To make staying reload-safe obvious for both humans and agents:
-1. One explicit root `GameState` struct with `@derive(sausage.HotState, bind.Pack, std.Json)` (every field serializable with explicit defaults).
+1. One explicit root `GameState` struct with `@derive(core.HotState, bind.Pack, std.Json)` (every field serializable with explicit defaults; no fixed-size arrays, see [ADR 0005](decisions/0005-hot-reload-seam-as-built.md)).
 2. Zero hidden global mutable state outside `GameState` and zero raw C pointers inside `GameState` (always opaque host IDs).
 3. Idempotent `on_reload()` hook for registering newly added shaders/assets/UI resources.
 4. `sausage check` warns immediately if a type breaks `HotState` bounds—never surprising you mid-session.
@@ -418,7 +419,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 ### Phase 0 — Bootstrap `precogg/sausage`, Steady-Host Hot-Reload Seam & Agentic Core
 - Initialize `precogg/sausage` workspace with strict Ring 0 / Ring 1 / Ring 2 separation (`core`, `world`, `scene`, `platform`, `gpu`, `render`, `jolt`, `sdl3`, `net`, `anim`, `ui`, `observe`, `bridge`, `client`, `cook`, `cli`).
 - Migrate the proven static-dep build (`SDL3`, `SDL_shadercross`, `JoltPhysics`, `ENet`) and baseline renderer/UI/anim from `gamestack`, stripping out all football-specific structs (`kit`, jersey fields on `DrawMesh`, hardcoded player cooker).
-- **Build the steady-host / reloadable-`cdylib` seam early** (`@derive(sausage.HotState)` layout fingerprint + Tier 0/1/2/3 hot-reload + trap-rollback) so every subsequent subsystem honors opaque host handles and `HotState` by construction.
+- **Build the steady-host / reloadable-`cdylib` seam early** (`@derive(core.HotState)` layout fingerprint + Tier 0/1/2/3 hot-reload + trap-rollback) so every subsequent subsystem honors opaque host handles and `HotState` by construction.
 - Stand up the **`sausage` CLI** (`doctor`, `cook`, `check`, `build`, `run`, `test`, `dev`, `lab`, `guide`, `--json`, 3-way build hash) and **`sausage_observe`** (native PNG capture, filmstrip compositor, basic 3D/2D debug overlay, structured state/UI dump).
 - **Proof Milestone:** `examples/sandbox_render_graph` and `examples/sandbox_ui_seats` pass headless + visual filmstrip checks via `sausage test --json`, and live-edit logic + new `GameState` fields without closing the window in `sausage dev`.
 

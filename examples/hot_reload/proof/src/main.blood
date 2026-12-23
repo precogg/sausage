@@ -1,0 +1,222 @@
+/// Starts the example game, then edits its source, rebuilds it and swaps it in, over and over, in
+/// this one process. Prints one JSON report; exits 1 when a check fails.
+///
+/// Run it from the repository root: `blood run hot_proof`.
+namespace hot_proof
+
+priv const WORK: str = "build/hot_reload"
+priv const SOURCE: str = "examples/hot_reload/game/src/game.blood"
+priv const SWAPS: u64 = 200
+
+priv const SCORE: str = "    s.score += 1i64 // edit: score\n"
+priv const FIELD: str = "    pub wind: f32 = 0.25f32 // edit: field\n"
+priv const TITLE: str = "    pub title: str = \"bounce\"\n"
+
+@derive(std.Json)
+pub struct Check { pub name: str, pub ok: bool, pub detail: str = "" }
+
+@derive(std.Json)
+pub struct Proof {
+    pub ok: bool = true
+    pub checks: Vec<Check> = []
+    /// Milliseconds of each `blood build` after the first.
+    pub build_ms: Vec<u64> = []
+    /// Microseconds from having the library to having run its first tick.
+    pub swap_exact_us: u64 = 0u64
+    pub swap_migrated_us: u64 = 0u64
+    pub swap_soak_mean_us: u64 = 0u64
+    pub soak_rss_growth_kb: i64 = 0i64
+    pub reports: Vec<host.ReloadReport> = []
+    /// Microseconds the last swap took.
+    pub last_us: u64 = 0u64
+}
+
+/// The parts of the state the checks look at. Fields a build lacks keep these defaults.
+@derive(std.Json)
+priv struct Seen {
+    pub tick: u64 = 0u64
+    pub score: i64 = 0i64
+    pub ball_mesh: SeenMesh = SeenMesh {}
+}
+
+@derive(Copy, std.Json)
+priv struct SeenMesh { pub raw: u32 = 0u32 }
+
+priv fn Proof.check(mut p: Proof, name: str, ok: bool, detail: str) {
+    if !ok { p.ok = false }
+    p.checks.push(Check { name: name.clone(), ok, detail: detail.clone() })
+}
+
+priv fn see(s: host.Session) -> Seen needs { host.Raw } fails { core.Diagnostic } {
+    try { let seen: Seen = std.json.decode(s.inspect()?)?; move seen } catch {
+        std.json.Bad { .. } => fail core.Diagnostic { code: "proof.bad_state", message: "the game's state is not JSON" },
+        d => fail d,
+    }
+}
+
+priv fn io(e: str) -> core.Diagnostic { core.Diagnostic { code: "proof.io", message: "could not use ${e}" } }
+
+/// A workspace of its own for the edited game, so that the repository's files stay as they are.
+priv fn set_up() needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    try {
+        std.sys.Fs.remove_tree(WORK)?
+        for d in ["packages", "examples/hot_reload", "out"] { std.sys.Fs.make_dir_all("${WORK}/${d}")? }
+        for d in ["packages/core", "packages/world", "packages/platform", "examples/hot_reload/game", "examples/hot_reload/native", "examples/hot_reload/glue"] {
+            let cmd = std.sys.command("cp")
+            cmd.args = ["-r", d.clone(), "${WORK}/${d}"]
+            let _ = std.sys.Process.run(cmd)?
+        }
+        std.sys.write_text("${WORK}/workspace.blood", "Workspace { members: [\"packages/*\", \"examples/hot_reload/*\"] }\n")?
+    } catch {
+        std.sys.IoError { path, .. } => fail io(path),
+        std.sys.Nonzero { output } => fail io(output.stderr),
+    }
+}
+
+/// Builds the game from `source` as `out/<name>.so`; the failure holds the compiler's words.
+priv fn build(source: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    try {
+        std.sys.write_text("${WORK}/${SOURCE}", source)?
+        let cmd = std.sys.command("blood")
+        cmd.args = ["build", "hot_glue", "--emit", "cdylib", "-o", "out/${name}.so"]
+        cmd.cwd = WORK
+        let _ = std.sys.Process.run(cmd)?
+        "${WORK}/out/${name}.so"
+    } catch {
+        std.sys.IoError { path, .. } => fail io(path),
+        std.sys.Nonzero { output } => fail core.Diagnostic { code: "proof.build_failed", path: SOURCE, message: output.stderr },
+    }
+}
+
+priv fn edit(source: str, from: str, to: str) -> str fails { core.Diagnostic } {
+    if !source.contains(from) { fail core.Diagnostic { code: "proof.stale_edit", path: SOURCE, message: "the line to edit is gone: ${from}" } }
+    source.replace(from, to)
+}
+
+/// Builds `source` and reloads into it. Whether the swap worked; the report joins `p.reports`.
+priv fn swap(mut p: Proof, mut s: host.Session, source: str, name: str) -> bool needs { host.Raw, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let t0 = std.sys.Clock.now()
+    let path = build(source, name)?
+    let t1 = std.sys.Clock.now()
+    let r = s.reload(path)
+    p.last_us = (std.sys.Clock.now() - t1) / 1000u64
+    p.build_ms.push((t1 - t0) / 1000000u64)
+    let ok = r.ok
+    p.reports.push(move r)
+    ok
+}
+
+priv fn Proof.tier_was(p: Proof, t: host.Tier) -> bool { p.reports[p.reports.len() - 1].tier == .Some(t) }
+priv fn Proof.last_unloaded(p: Proof) -> bool { p.reports[p.reports.len() - 1].unloaded }
+priv fn Proof.last_code(p: Proof) -> str {
+    let r = p.reports[p.reports.len() - 1]
+    if r.diagnostics.is_empty() { "" } else { r.diagnostics[r.diagnostics.len() - 1].code.clone() }
+}
+
+/// Resident memory of this process.
+priv fn rss_kb() -> i64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/statm") ?? ""
+    let parts = text.split(" ")
+    if parts.len() < 2 { return 0i64 }
+    (std.text.parse_i64(parts[1]) ?? 0i64) * 4i64
+}
+
+priv fn run(mut p: Proof) needs { host.Raw, hot_native.HostSide, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    set_up()?
+    let v1 = try { std.sys.Fs.read_text(SOURCE)? } catch { _ => fail io(SOURCE) }
+    let s = host.Session.open(build(v1, "v1")?, hot_native.HostSide.api())?
+
+    for _ in 0..100u64 { s.tick()? }
+    let a = see(s)?
+    p.check("the game runs in the host", a.tick == 100u64 && a.score == 100i64 && a.ball_mesh.raw == 1u32, "tick ${a.tick}, score ${a.score}, mesh ${a.ball_mesh.raw}")
+
+    // Tier 2: new logic, same layout.
+    let v2 = edit(v1, SCORE, "    s.score += 10i64\n")?
+    let r2 = swap(mut p, mut s, v2, "v2")?
+    let b = see(s)?
+    p.swap_exact_us = p.last_us
+    p.check("same layout: the state crosses and the new logic runs", r2 && p.tier_was(.ExactLayout) && b.tick == 101u64 && b.score == 110i64, "score ${a.score} -> ${b.score} in one tick")
+    p.check("the old library left memory", p.last_unloaded(), "")
+    p.check("the host's mesh id still holds", b.ball_mesh.raw == 1u32 && hot_native.HostSide.mesh_count() == 1u32, "${hot_native.HostSide.requests()} requests, ${hot_native.HostSide.mesh_count()} mesh loaded")
+
+    // Tier 3: a field added, one removed, one with a new type.
+    let v3 = edit(edit(edit(v2, FIELD, "    pub wind: bool = true\n    pub combo: i64 = 5i64\n")?, TITLE, "")?, "    s.score += 10i64\n", "    s.score += s.combo\n")?
+    let r3 = swap(mut p, mut s, v3, "v3")?
+    p.swap_migrated_us = p.last_us
+    let raw = s.inspect()?
+    let c = try { std.json.Cursor.new(std.bytes.of_str(raw)).field("combo")?.as_i64()? } catch { std.json.Bad { .. } => -1i64 }
+    let score = try { std.json.Cursor.new(std.bytes.of_str(raw)).field("score")?.as_i64()? } catch { std.json.Bad { .. } => -1i64 }
+    p.check("new layout: old values stay, the new field gets its default", r3 && p.tier_was(.Migrated) && c == 5i64 && score == 115i64, "score ${b.score} -> ${score}, combo ${c}")
+    let last = p.reports[p.reports.len() - 1]
+    p.check("the report names what changed", last.added.contains("state.combo: i64") && last.removed.contains("state.title: str")
+        && last.diagnostics.len() == 1 && last.diagnostics[0].path == "state.wind", "")
+
+    // A build that traps in its first tick.
+    let kept = s.inspect()?
+    let v4 = edit(v3, "    s.score += s.combo\n", "    let none: Vec<i64> = []\n    s.score += none[s.tick]\n")?
+    let r4 = swap(mut p, mut s, v4, "v4")?
+    p.check("a trap in the first tick rolls back", !r4 && !s.is_halted() && s.inspect()? == kept && p.last_code() == "hot.trap", "")
+    p.check("the rejected library left memory", p.last_unloaded(), "")
+    s.tick()?
+    p.check("the old build plays on", s.tick_count() == 103u64, "tick ${s.tick_count()}")
+
+    // A build that does not compile never reaches the host.
+    let broken = try { let _ = build(edit(v3, "s.score += s.combo", "s.score += s.cmobo")?, "v5")?; false } catch { d => d.code == "proof.build_failed" && d.message.contains("cmobo") }
+    s.tick()?
+    p.check("a compile error leaves the game running", broken && s.tick_count() == 104u64, "")
+
+    // A trap long after the swap, and a fix.
+    let v6 = edit(v3, "    s.score += s.combo\n", "    s.score += s.combo\n    if s.tick == 120u64 { let none: Vec<i64> = []; s.score = none[0] }\n")?
+    let _ = swap(mut p, mut s, v6, "v6")?
+    for _ in 0..10u64 { s.tick()? }
+    s.checkpoint()?
+    let trapped = try { for _ in 0..10u64 { s.tick()? }; "" } catch { d => d.code }
+    let refused = try { s.tick()?; "" } catch { d => d.code }
+    p.check("a later trap halts the game, not the host", trapped == "hot.trap" && refused == "hot.halted" && s.is_halted(), "")
+    let r7 = swap(mut p, mut s, v3, "v7")?
+    p.check("a fix resumes from the last checkpoint", r7 && !s.is_halted() && s.tick_count() == 116u64, "tick ${s.tick_count()}")
+
+    // The same file twice would silently run the old code.
+    let again = s.reload("${WORK}/out/v7.so")
+    p.check("a file that is already loaded is refused", !again.ok && again.diagnostics[0].code == "hot.load_failed", again.diagnostics[0].message)
+
+    soak(mut p, mut s)?
+    s.close()
+}
+
+/// Many swaps in a row, for leaks and for what one costs.
+priv fn soak(mut p: Proof, mut s: host.Session) needs { host.Raw, hot_native.HostSide, std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    let start_tick = s.tick_count()
+    let spent = 0u64
+    let unloaded = true
+    let settled = 0i64
+    let hooks = hot_native.HostSide.free_hooks()
+    for i in 0..SWAPS {
+        let path = "${WORK}/out/soak${i}.so"
+        try { let _ = std.sys.Fs.copy_file("${WORK}/out/v7.so", path)? } catch { std.sys.IoError { .. } => fail io(path) }
+        let t = std.sys.Clock.now()
+        let r = s.reload(path)
+        spent += std.sys.Clock.now() - t
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => fail io(path) }
+        if !r.ok { p.check("${SWAPS} swaps in a row", false, std.json.encode(r)); return }
+        if !r.unloaded { unloaded = false }
+        if i == 20u64 { settled = rss_kb() }
+    }
+    p.swap_soak_mean_us = spent / SWAPS / 1000u64
+    p.soak_rss_growth_kb = rss_kb() - settled
+    p.check("${SWAPS} swaps in a row", s.tick_count() == start_tick + SWAPS && unloaded, "every library unloaded: ${unloaded}")
+    let hooks_after = hot_native.HostSide.free_hooks()
+    p.check("unloaded libraries leave no thread-exit hook", hooks_after == hooks, "${hooks} free before, ${hooks_after} after")
+    p.check("swapping does not leak", p.soak_rss_growth_kb < 2048i64, "${p.soak_rss_growth_kb} kB after ${SWAPS - 20} swaps")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { host.Raw, hot_native.HostSide } {
+            let p = Proof {}
+            try { run(mut p)? } catch { d => p.check("the proof ran to its end", false, d.format_human()) }
+            let _ = try { std.sys.Stdio.write_out("${std.json.encode(p)}\n")? } catch { std.sys.IoError { .. } => () }
+            if p.ok { 0u8 } else { 1u8 }
+        }
+    }
+}

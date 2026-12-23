@@ -19,6 +19,7 @@ packages/
   ui/         Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, JSON tree dump
   anim/       Ring 1: Skeletons, packed clips, CPU pose blending
   observe/    Ring 1: Game Tape, tape diffing, visual contact sheets / filmstrips, pixel diff heatmaps, oracles
+  host/       Ring 2, dev only: loads, swaps and rolls back game libraries (hot-reload)
   cli/        Ring 1: `sausage` front-door CLI (doctor, check, test, new, guide, --json)
 docs/         Architecture specification and ADRs
 tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, SDL_shadercross)
