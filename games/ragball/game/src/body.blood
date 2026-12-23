@@ -17,9 +17,51 @@ priv fn at_most(p: core.V3, most: f32) -> core.V3 { let n = p.len(); if n > most
 
 pub fn build_arena(mut s: sim.GameState) needs { platform.Physics } {
     let _ = platform.Physics.remove_bodies(s.arena.view_of())
-    let all = [platform.BodyDesc { motion: .Fixed, shape: platform.Shape.box(b.half), pos: b.pos, rot: b.rot, friction: 0.6f32, restitution: 0.4f32 } for b in sim.slabs()]
+    let _ = platform.Physics.remove_bodies(s.nets.view_of())
+    let venue = sim.VENUES[s.venue.to_u64() % sim.VENUES.len()]
+    let all = [platform.BodyDesc { motion: .Fixed, shape: platform.Shape.box(b.half), pos: b.pos, rot: b.rot, friction: venue.friction, restitution: venue.bounce } for b in sim.slabs()]
     s.arena = [0u32 for _ in all]
     let _ = platform.Physics.add_bodies(all.view_of(), [], mut s.arena.slice_mut(0u64, all.len()))
+    let zones = [platform.BodyDesc { motion: .Fixed, shape: platform.Shape.box(z.half), pos: z.pos, is_sensor: 1u32 } for z in sim.zones()]
+    s.nets = [0u32 for _ in zones]
+    let _ = platform.Physics.add_bodies(zones.view_of(), [], mut s.nets.slice_mut(0u64, zones.len()))
+}
+
+/// The ball's number in `GameState.inside`. A player's is its seat.
+priv const BALL: u64 = 100
+/// The number of a sensor there: the nets are 1 and 2 by who scores in them, and the ground before them 3 and 4.
+priv fn area(k: u64) -> time.AreaId { time.AreaId.from_raw(k + 1) }
+
+priv fn holder(s: sim.GameState, body: u32) -> Option<u64> { if body == s.ball { return .Some(BALL) }; owner(s, body) }
+
+/// Asks physics what is in the goals and before them.
+pub fn notice(mut s: sim.GameState) needs { platform.Physics, platform.Telemetry } {
+    let pairs = [platform.OverlapPair {}; 128]
+    let n = std.num.min(platform.Physics.capture_overlaps(mut pairs).to_u64(), 128)
+    let dt = s.clocks.step_of(.WORLD).dt
+    let seen = [false; 32]
+    for p in pairs[0..n] {
+        let .Some(k) = s.nets.find_index({ id => id == p.sensor }) else { continue }
+        // A figure has many parts, and counts once.
+        let .Some(who) = holder(s, p.other) else { continue }
+        let slot = k * 5 + if who == BALL { 4 } else { who }
+        if slot >= 32 || seen[slot] { continue }
+        seen[slot] = true
+        s.inside.add(area(k), who, dt)
+    }
+    let events: Vec<time.OverlapEvent> = []
+    s.inside.finish(mut events)
+    for e in events {
+        if e.kind == .Stay { continue }
+        let place = match e.area.raw { 1 => "orange net", 2 => "blue net", 3 => "orange box", _ => "blue box" }
+        observe.area(place, if e.other == BALL { "ball" } else { "p${e.other + 1}" }, e.kind == .Enter)
+    }
+}
+
+/// The team whose ball is in the net.
+pub fn scored(s: sim.GameState) -> Option<u32> {
+    for k in 0u64..2 { if s.inside.dwell(area(k), BALL) is .Some(_) { return .Some(k.to_u32()) } }
+    .None
 }
 
 /// Everyone to their places, and the ball to the middle.
@@ -38,8 +80,11 @@ pub fn kickoff(mut s: sim.GameState) needs { platform.Physics } {
         // Its own parts do not touch each other, so that no leg trips over the other one.
         let doll = s.plan.stand(rig.Place { at, turn: core.Quat.from_axis_angle(v(0.0f32, 1.0f32, 0.0f32), yaw), group: i.to_u32() + 1u32 })
         let old = s.players[i]
-        s.players[i] = sim.Player { doll, yaw, human: old.human, goals: old.goals, falls: old.falls, boost: 40.0f32 }
+        s.players[i] = sim.Player { doll, yaw, human: old.human, goals: old.goals, falls: old.falls, tackles: old.tackles, shots: old.shots, boost: 40.0f32 }
     }
+    s.inside = time.OverlapTracker.with_capacity(32)
+    s.shot = sim.Shot {}
+    s.last = 9u32
     look_around(mut s)
 }
 
@@ -82,13 +127,14 @@ pub fn knock(mut s: sim.GameState, i: u64, seconds: f32, push: core.V3) needs { 
     s.players[i].dashing = false
 }
 
-/// A goal goes off like a bomb.
+/// A goal goes off like a bomb. The world stands still, and then takes its time.
 pub fn blast(mut s: sim.GameState) needs { platform.Physics } {
     let at = s.ball_at.pos
-    let color = sim.team_color(s.scorer)
-    s.burst(at, 90, 16.0f32, color)
-    s.burst(at, 40, 12.0f32, core.Color {})
-    s.shake = 1.0f32
+    s.shot.speed = std.num.max(s.shot.speed, s.ball_vel.len())
+    s.tell(sim.Moment { what: .Goal, at: core.V3.new(at.x, 2.4f32, at.z), power: 1.0f32, seat: s.hero })
+    s.jolt(core.V3.new(sim.heading(s.scorer), 0.3f32, 0.0f32), 1.0f32)
+    s.hitstop(8u32)
+    s.slow(0.22f32, 1.9f32)
     for i in 0..s.players.len() {
         let away = s.players[i].pos.sub(at)
         let force = 13.0f32 - away.len() * 0.9f32
@@ -97,9 +143,11 @@ pub fn blast(mut s: sim.GameState) needs { platform.Physics } {
 }
 
 /// One tick of one player: its muscles, and the forces that hold it up and push it.
-pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platform.Physics, platform.Audio } {
-    let dt = sim.DT
+pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platform.Physics } {
+    let dt = s.dt()
+    let grippy = sim.VENUES[s.venue.to_u64() % sim.VENUES.len()].grip
     let p = s.players[i].clone()
+    let (was_jetting, was_dashing, was_down) = (p.jetting, p.dashing, !p.on_ground)
     p.since_kick += dt
     p.since_jump += dt
     if p.down > 0.0f32 {
@@ -108,6 +156,7 @@ pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platfor
         if p.down == 0.0f32 && p.vel.len() > 3.0f32 && p.up > -2.0f32 { p.down = dt; p.up -= dt }
         p.held_jump = wish.jump
         p.on_ground = false
+        p.fall = 0.0f32
         p.doll.drive(s.plan, 0.03f32)
         s.players[i] = p
         return
@@ -118,6 +167,11 @@ pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platfor
     let height = if hit[0].body != 0u32 { hit[0].fraction * 3.0f32 } else { 3.0f32 }
     let stand = s.plan.parts[0].at.y - 0.02f32
     p.on_ground = height < stand + 0.18f32 && p.since_jump > 0.2f32
+    let feet = v(p.pos.x, 0.03f32, p.pos.z)
+    if p.on_ground {
+        if was_down && p.fall > 3.5f32 { s.tell(sim.Moment { what: .Land, at: feet, power: std.num.clamp((p.fall - 3.0f32) / 9.0f32, 0.1f32, 1.0f32), seat: i.to_u32() }) }
+        p.fall = 0.0f32
+    } else { p.fall = std.num.max(-p.vel.y, p.fall * 0.8f32) }
 
     let push = core.V3 {}
     let lift = 0.0f32
@@ -127,13 +181,15 @@ pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platfor
         push.y += JUMP - std.num.min(0.0f32, p.vel.y)
         p.since_jump = 0.0f32
         p.on_ground = false
-        sound(s, s.things.jump, 0.35f32, 0.9f32 + s.random() * 0.2f32, p.pos)
+        s.tell(sim.Moment { what: .Jump, at: feet, seat: i.to_u32() })
     }
     // The jetpack: up, along, or both.
     let empty = p.boost < 1.0f32
     p.jetting = wish.jump && !p.on_ground && p.since_jump > 0.22f32 && !empty
     let want = at_most(v(wish.x, 0.0f32, wish.z), 1.0f32)
     p.dashing = wish.dash && !empty && want.len() > 0.2f32
+    if p.dashing && !was_dashing { s.tell(sim.Moment { what: .Dash, at: feet, dir: v(-wish.x, 0.6f32, -wish.z).normalized(), seat: i.to_u32() }) }
+    else if p.jetting && !was_jetting { s.tell(sim.Moment { what: .Takeoff, at: feet, seat: i.to_u32() }) }
     if p.jetting { p.boost -= 32.0f32 * dt; if p.vel.y < 7.5f32 { lift += GRAVITY + 14.0f32 } }
     if p.dashing { p.boost -= 30.0f32 * dt; if !p.on_ground { lift += GRAVITY * 0.7f32 } }
     p.boost = std.num.max(0.0f32, p.boost)
@@ -142,7 +198,7 @@ pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platfor
     else if p.up < 1.0f32 && height < stand { lift += GRAVITY + 12.0f32 }
 
     let goal = want.scale(if p.dashing { DASH } else { RUN })
-    let grip = if p.dashing { 32.0f32 } else if p.on_ground { 42.0f32 } else { 14.0f32 }
+    let grip = if p.dashing { 32.0f32 * (0.4f32 + 0.6f32 * grippy) } else if p.on_ground { 42.0f32 * grippy } else { 14.0f32 }
     // In the air without a wish it flies on.
     if p.on_ground || want.len() > 0.1f32 { push = push.add(at_most(goal.sub(flat(p.vel)).scale(9.0f32), grip).scale(dt * p.up)) }
     push.y += lift * dt * p.up
@@ -179,43 +235,51 @@ pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platfor
     platform.Physics.flush(cmds.view_of())
     let cheer = s.phase is .Goal | .Over && s.score(sim.team_of(i)) >= s.score(1u32 - sim.team_of(i)) && (s.phase == .Over || s.scorer == sim.team_of(i))
     p.doll.drive_to(s.plan, 0.2f32 + 0.8f32 * p.up, sim.pose(s.plan, p, cheer, s.tick + i * 7).view_of())
-    let (flames, facing) = ((p.jetting || p.dashing) && p.bones.len() > 1, v(std.f32.sin(p.yaw), 0.0f32, std.f32.cos(p.yaw)))
+    let facing = v(std.f32.sin(p.yaw), 0.0f32, std.f32.cos(p.yaw))
     s.players[i] = p
-    if flames { exhaust(mut s, i, s.players[i].bones[1]) }
-    if wish.flop { knock(mut s, i, 0.7f32, facing.scale(4.0f32).add(v(0.0f32, 3.0f32, 0.0f32))) }
-}
-
-priv fn exhaust(mut s: sim.GameState, i: u64, chest: sim.Bone) needs { platform.Audio } {
-    for side in [-0.1f32, 0.1f32] {
-        let at = chest.pos.add(chest.rot.rotate(v(side, -0.2f32, -0.24f32)))
-        let vel = chest.rot.rotate(v(0.0f32, -5.0f32, -1.0f32)).add(s.spread(1.6f32)).add(s.players[i].vel.scale(0.5f32))
-        let hot = s.random()
-        s.puff(sim.Puff { pos: at, vel, color: core.Color { r: 1.0f32, g: 0.35f32 + hot * 0.5f32, b: 0.08f32 }, size: 0.09f32 + hot * 0.06f32, life: 0.16f32 + hot * 0.14f32, glow: 1.0f32 })
-    }
-    if (s.tick + i * 3) % 6 == 0 { sound(s, s.things.jet, 0.35f32, 0.9f32 + s.random() * 0.3f32 + s.players[i].vel.len() * 0.02f32, chest.pos) }
+    if wish.flop { s.tell(sim.Moment { what: .Flop, at: feet, seat: i.to_u32() }); knock(mut s, i, 0.7f32, facing.scale(4.0f32).add(v(0.0f32, 3.0f32, 0.0f32))) }
 }
 
 /// The field throws a wedged ball back to the middle.
-pub fn spit(mut s: sim.GameState) needs { platform.Physics, platform.Audio } {
+pub fn spit(mut s: sim.GameState) needs { platform.Physics } {
     let to = flat(s.ball_at.pos).scale(-1.0f32).normalized().scale(8.0f32)
     platform.Physics.flush([platform.BodyCmd { id: s.ball, flags: platform.CMD_SET_VEL, ix: to.x, iy: 8.0f32, iz: to.z }])
-    let at = s.ball_at.pos
-    s.burst(at, 20, 6.0f32, core.Color {})
-    sound(s, s.things.jump, 0.6f32, 0.5f32, at)
+    s.tell(sim.Moment { what: .Spit, at: flat(s.ball_at.pos) })
+}
+
+/// The ball against the wood, a wall or the ground: only a real blow counts, not that it rolls.
+priv fn ring_out(mut s: sim.GameState, wood: bool, wall: bool, at: core.V3, out: core.V3) {
+    s.since_ring += s.dt()
+    let coming = -s.ball_vel.dot(out)
+    if !wall || coming < 3.0f32 || s.since_ring < 0.12f32 { return }
+    s.since_ring = 0.0f32
+    let power = std.num.clamp((coming - 2.0f32) / 14.0f32, 0.05f32, 1.0f32)
+    s.tell(sim.Moment { what: if wood { .Post } else { .Bounce }, at, dir: out, power })
+    if wood && power > 0.15f32 && s.phase == .Play { s.jolt(out, 0.3f32 + power * 0.4f32); s.hitstop(5u32); s.hype = 1.0f32 }
 }
 
 /// Who holds that body.
 priv fn owner(s: sim.GameState, body: u32) -> Option<u64> { s.players.find_index { p => p.doll.bodies.contains(body) } }
 
 /// After a step: who the ball ran over, who kicked it, and who ran into whom. The speeds are still those before it.
-pub fn collide(mut s: sim.GameState) needs { platform.Physics, platform.Audio } {
-    let contacts = [platform.ContactObs {}; 256]
-    let n = std.num.min(platform.Physics.capture_contacts(mut contacts).to_u64(), 256)
+pub fn collide(mut s: sim.GameState, touches: [platform.ContactObs]) needs { platform.Physics } {
+    let slabs = sim.slabs()
     let hit = [false; 4]
-    for c in contacts[0..n] {
+    let (wood, wall) = (false, false)
+    let (spot, out_of) = (core.V3 {}, core.V3 { y: 1.0f32 })
+    for c in touches {
         if c.body_a != s.ball && c.body_b != s.ball { continue }
-        if owner(s, if c.body_a == s.ball { c.body_b } else { c.body_a }) is .Some(i) { hit[i] = true }
+        let other = if c.body_a == s.ball { c.body_b } else { c.body_a }
+        if owner(s, other) is .Some(i) { hit[i] = true; continue }
+        let .Some(k) = s.arena.find_index({ id => id == other }) else { continue }
+        wall = true
+        // The last of several wins, but a post before all.
+        if wood { continue }
+        spot = v(c.px, c.py, c.pz)
+        out_of = s.ball_at.pos.sub(spot).normalized()
+        wood = k < slabs.len() && slabs[k].frame
     }
+    ring_out(mut s, wood, wall, spot, out_of)
     for i in 0..s.players.len() {
         if !hit[i] { continue }
         let (p, ball) = (s.players[i].vel, s.ball_vel)
@@ -225,26 +289,37 @@ pub fn collide(mut s: sim.GameState) needs { platform.Physics, platform.Audio } 
         if s.players[i].down > 0.0f32 { continue }
         let coming = -ball.dot(out)
         if coming > KNOCK && coming > p.dot(out) {
+            let power = std.num.clamp((coming - KNOCK) / 12.0f32, 0.1f32, 1.0f32)
             s.players[i].falls += 1u32
+            // A shot of the other side that hits is a tackle too.
+            if s.last.to_u64() < s.players.len() && sim.team_of(s.last.to_u64()) != sim.team_of(i) { s.players[s.last.to_u64()].tackles += 1u32 }
             knock(mut s, i, 1.4f32, out.scale(-coming * 0.6f32).add(v(0.0f32, 2.5f32, 0.0f32)))
-            s.shake = std.num.max(s.shake, 0.35f32)
-            let at = s.players[i].pos
-            s.burst(at, 14, 6.0f32, core.Color { r: 1.0f32, g: 0.95f32, b: 0.5f32 })
-            sound(s, s.things.bonk, 0.8f32, 0.85f32 + s.random() * 0.3f32, at)
+            s.tell(sim.Moment { what: .Bonk, at: s.players[i].pos.add(out.scale(0.3f32)), dir: out.scale(-1.0f32), power, seat: i.to_u32() })
+            s.jolt(out.scale(-1.0f32), 0.25f32 + power * 0.5f32)
+            s.hitstop(3u32 + (power * 4.0f32).to_u32())
+            s.hype = std.num.min(1.0f32, s.hype + 0.2f32)
         } else if s.players[i].since_kick > 0.25f32 {
             let closing = std.num.max(0.0f32, p.sub(ball).dot(out))
             // The jetpack pushes too, so whoever boosts wins a scrum.
             if s.players[i].dashing {
-                let j = flat(away).normalized().scale(BALL_MASS * 30.0f32 * sim.DT)
+                let j = flat(away).normalized().scale(BALL_MASS * 30.0f32 * s.dt())
                 platform.Physics.flush([platform.BodyCmd { id: s.ball, flags: platform.CMD_IMPULSE, ix: j.x, iz: j.z }])
             }
             if closing < 1.0f32 { continue }
             s.players[i].since_kick = 0.0f32
             s.last = i.to_u32()
+            s.shot = sim.Shot { from: s.ball_at.pos, flying: !s.players[i].on_ground && s.players[i].pos.y > 2.2f32, fresh: true }
             // More than physics gives, and a little up: it should feel like a kick.
             let j = flat(away).normalized().add(v(0.0f32, 0.42f32, 0.0f32)).scale(BALL_MASS * (1.0f32 + closing * 0.75f32))
             platform.Physics.flush([platform.BodyCmd { id: s.ball, flags: platform.CMD_IMPULSE, ix: j.x, iy: j.y, iz: j.z }])
-            sound(s, s.things.kick, std.num.min(1.0f32, 0.3f32 + closing * 0.06f32), 1.15f32 - closing * 0.02f32, s.ball_at.pos)
+            let power = std.num.clamp((closing - 1.0f32) / 13.0f32, 0.05f32, 1.0f32)
+            s.tell(sim.Moment { what: .Kick, at: s.ball_at.pos.sub(out.scale(sim.BALL_RADIUS)), dir: out, power, seat: i.to_u32() })
+            if power > 0.5f32 {
+                s.players[i].shots += 1u32
+                s.hitstop(2u32 + (power * 3.0f32).to_u32())
+                s.jolt(out, power * 0.45f32)
+                s.hype = std.num.min(1.0f32, s.hype + 0.15f32)
+            }
         }
     }
     for i in 0..s.players.len() {
@@ -253,10 +328,14 @@ pub fn collide(mut s: sim.GameState) needs { platform.Physics, platform.Audio } 
             if i == k || !a.dashing || a.down > 0.0f32 || b.down > 0.0f32 { continue }
             let gap = b.pos.sub(a.pos)
             if gap.len() > 0.95f32 || a.vel.sub(b.vel).dot(gap.normalized()) < TACKLE { continue }
+            // When both charge, the faster one wins, and not whoever is looked at first.
+            if b.dashing && -b.vel.dot(gap) > a.vel.dot(gap) { continue }
             s.players[k].falls += 1u32
+            if sim.team_of(i) != sim.team_of(k) { s.players[i].tackles += 1u32 }
             knock(mut s, k, 1.2f32, a.vel.scale(0.6f32).add(v(0.0f32, 3.0f32, 0.0f32)))
-            s.shake = std.num.max(s.shake, 0.25f32)
-            sound(s, s.things.bonk, 0.7f32, 1.2f32, b.pos)
+            s.tell(sim.Moment { what: .Tackle, at: a.pos.lerp(b.pos, 0.6f32), dir: gap.normalized(), power: 0.7f32, seat: k.to_u32() })
+            s.jolt(gap.normalized(), 0.4f32)
+            s.hitstop(4u32)
         }
     }
     let speed = s.ball_vel.len()
