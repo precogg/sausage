@@ -1,0 +1,778 @@
+namespace ui
+
+/// Per-seat navigation edge state (supports up to 4 simultaneous couch gamepads + mouse on seat 0).
+@derive(Copy)
+pub struct SeatNav {
+    pub active: bool = false
+    pub up: bool = false
+    pub down: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub confirm: bool = false
+    pub cancel: bool = false
+    pub mouse_x: f32 = -1000.0f32
+    pub mouse_y: f32 = -1000.0f32
+    pub mouse_clicked: bool = false
+}
+
+/// Convert raw `platform.SeatInput` + previous `ui_buttons`/`mouse_down` into edge-triggered `SeatNav`.
+@derive(Copy)
+pub struct NavTracker {
+    pub prev_ui: u32 = 0u32
+    pub prev_mouse: u32 = 0u32
+}
+
+pub fn NavTracker.sample(mut t: NavTracker, input: platform.SeatInput) -> SeatNav {
+    let pressed = input.ui_buttons & (t.prev_ui ^ 0xFFFFFFFFu32)
+    let clicked = input.mouse_down != 0u32 && t.prev_mouse == 0u32
+    t.prev_ui = input.ui_buttons
+    t.prev_mouse = input.mouse_down
+    SeatNav {
+        active: input.active != 0u32,
+        up: (pressed & platform.UI_UP) != 0u32,
+        down: (pressed & platform.UI_DOWN) != 0u32,
+        left: (pressed & platform.UI_LEFT) != 0u32,
+        right: (pressed & platform.UI_RIGHT) != 0u32,
+        confirm: (pressed & platform.UI_CONFIRM) != 0u32,
+        cancel: (pressed & platform.UI_CANCEL) != 0u32,
+        mouse_x: input.mouse_x,
+        mouse_y: input.mouse_y,
+        mouse_clicked: clicked,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum NodeKind {
+    Root
+    Row
+    Col
+    Overlay
+    AnchorBox
+    PinBox
+    Rect
+    Bar
+    Text
+    Button
+}
+
+@derive(Copy)
+priv struct Node {
+    kind: NodeKind = .Rect
+    id: u64 = 0u64
+    parent: i32 = -1i32
+    first_child: i32 = -1i32
+    last_child: i32 = -1i32
+    next_sibling: i32 = -1i32
+    box_cfg: Box = Box {}
+    anchor: Anchor = .TopLeft
+    pin_x: f32 = 0.0f32
+    pin_y: f32 = 0.0f32
+    bar_fill: f32 = 0.0f32
+    bar_color: Color = Color {}
+    text_off: u32 = 0u32
+    text_len: u32 = 0u32
+    focus_idx: i32 = -1i32
+    // Pass 1 (measured) & Pass 2 (placed) geometry
+    meas_w: f32 = 0.0f32
+    meas_h: f32 = 0.0f32
+    x: f32 = 0.0f32
+    y: f32 = 0.0f32
+    w: f32 = 0.0f32
+    h: f32 = 0.0f32
+}
+
+@derive(Copy)
+priv struct FocusEntry<Msg: Copy> {
+    id: u64
+    node_idx: u64
+    msg: Msg
+}
+
+/// Reusable per-frame UI arena + multi-seat focus controller.
+/// Pre-allocates node, text, and focus buffers so steady-state frames do ZERO heap allocations.
+pub struct Context<Msg: Copy> {
+    pub view_w: f32 = 1152.0f32
+    pub view_h: f32 = 648.0f32
+    pub safe: Insets = Insets {}
+    pub focus: [u64; 4] = [0u64; 4]
+    pub hovered: u64 = 0u64
+    priv nodes: Vec<Node> = []
+    priv text_buf: Vec<u8> = []
+    priv focus_items: Vec<FocusEntry<Msg>> = []
+    priv stack: Vec<u64> = []
+}
+
+pub fn Context.new<Msg: Copy>(node_cap: u64 = 128, text_cap: u64 = 1024) -> Context<Msg> {
+    Context {
+        nodes: Vec.with_capacity<Node>(node_cap),
+        text_buf: Vec.with_capacity<u8>(text_cap),
+        focus_items: Vec.with_capacity<FocusEntry<Msg>>(32),
+        stack: Vec.with_capacity<u64>(16),
+    }
+}
+
+/// Declarative per-frame builder handle passed to `draw(state, mut v)`.
+pub struct View<Msg: Copy> {
+    pub ctx: Context<Msg>
+}
+
+pub fn View.begin<Msg: Copy>(mut v: View<Msg>, view_w: f32, view_h: f32, safe: Insets) {
+    v.ctx.view_w = view_w
+    v.ctx.view_h = view_h
+    v.ctx.safe = safe
+    v.ctx.nodes.clear()
+    v.ctx.text_buf.clear()
+    v.ctx.focus_items.clear()
+    v.ctx.stack.clear()
+    v.ctx.nodes.push(Node {
+        kind: .Root,
+        id: 1u64,
+        w: view_w,
+        h: view_h,
+    })
+    v.ctx.stack.push(0u64)
+}
+
+priv fn View.push_node<Msg: Copy>(mut v: View<Msg>, node: Node) -> u64 {
+    let parent_idx = v.ctx.stack[v.ctx.stack.len() - 1]
+    let idx = v.ctx.nodes.len()
+    let owned = Node { parent: parent_idx.to_i32(), ..node }
+    v.ctx.nodes.push(owned)
+
+    let last = v.ctx.nodes[parent_idx].last_child
+    if last < 0i32 {
+        v.ctx.nodes[parent_idx].first_child = idx.to_i32()
+        v.ctx.nodes[parent_idx].last_child = idx.to_i32()
+    } else {
+        v.ctx.nodes[last.to_u64()].next_sibling = idx.to_i32()
+        v.ctx.nodes[parent_idx].last_child = idx.to_i32()
+    }
+    idx
+}
+
+priv fn View.parent_id<Msg: Copy>(v: View<Msg>) -> u64 {
+    let top = v.ctx.stack[v.ctx.stack.len() - 1]
+    v.ctx.nodes[top].id
+}
+
+priv fn View.push_text_bytes<Msg: Copy>(mut v: View<Msg>, s: str) -> (u32, u32) {
+    let off = v.ctx.text_buf.len().to_u32()
+    for i in 0..s.len() {
+        v.ctx.text_buf.push(s.byte(i))
+    }
+    (off, s.len().to_u32())
+}
+
+// --- Declarative trailing-block containers (Blood pkg/ui style + Godot anchors) ---
+
+pub fn View.anchor<Msg: Copy>(
+    mut v: View<Msg>,
+    key: str,
+    anchor: Anchor,
+    margin: Insets,
+    body: (mut View<Msg>) -> (),
+) {
+    let id = hash_key(v.parent_id(), key)
+    let idx = v.push_node(Node {
+        kind: .AnchorBox,
+        id,
+        anchor,
+        box_cfg: Box { pad: margin },
+    })
+    v.ctx.stack.push(idx)
+    body(mut v)
+    let _ = v.ctx.stack.pop() ?? 0u64
+}
+
+pub fn View.overlay<Msg: Copy>(
+    mut v: View<Msg>,
+    key: str,
+    cfg: Box,
+    body: (mut View<Msg>) -> (),
+) {
+    let id = hash_key(v.parent_id(), key)
+    let idx = v.push_node(Node { kind: .Overlay, id, box_cfg: cfg })
+    v.ctx.stack.push(idx)
+    body(mut v)
+    let _ = v.ctx.stack.pop() ?? 0u64
+}
+
+pub fn View.pin_world<Msg: Copy>(
+    mut v: View<Msg>,
+    key: str,
+    cam: platform.Camera,
+    world_pos: core.V3,
+    offset_y: f32,
+    body: (mut View<Msg>) -> (),
+) {
+    let .Some((sx, sy)) = project_world(cam, v.ctx.view_w, v.ctx.view_h, world_pos) else { return }
+    let id = hash_key(v.parent_id(), key)
+    let idx = v.push_node(Node {
+        kind: .PinBox,
+        id,
+        pin_x: sx,
+        pin_y: sy + offset_y,
+    })
+    v.ctx.stack.push(idx)
+    body(mut v)
+    let _ = v.ctx.stack.pop() ?? 0u64
+}
+
+pub fn View.row<Msg: Copy>(mut v: View<Msg>, key: str, cfg: Box, body: (mut View<Msg>) -> ()) {
+    let id = hash_key(v.parent_id(), key)
+    let idx = v.push_node(Node { kind: .Row, id, box_cfg: cfg })
+    v.ctx.stack.push(idx)
+    body(mut v)
+    let _ = v.ctx.stack.pop() ?? 0u64
+}
+
+pub fn View.col<Msg: Copy>(mut v: View<Msg>, key: str, cfg: Box, body: (mut View<Msg>) -> ()) {
+    let id = hash_key(v.parent_id(), key)
+    let idx = v.push_node(Node { kind: .Col, id, box_cfg: cfg })
+    v.ctx.stack.push(idx)
+    body(mut v)
+    let _ = v.ctx.stack.pop() ?? 0u64
+}
+
+// --- Leaves ---
+
+pub fn View.rect<Msg: Copy>(mut v: View<Msg>, key: str, cfg: Box) {
+    let id = hash_key(v.parent_id(), key)
+    let _ = v.push_node(Node { kind: .Rect, id, box_cfg: cfg })
+}
+
+pub fn View.bar<Msg: Copy>(mut v: View<Msg>, key: str, fill_01: f32, cfg: Box, fill_color: Color) {
+    let id = hash_key(v.parent_id(), key)
+    let clamped = std.num.clamp(fill_01, 0.0f32, 1.0f32)
+    let _ = v.push_node(Node {
+        kind: .Bar,
+        id,
+        box_cfg: cfg,
+        bar_fill: clamped,
+        bar_color: fill_color,
+    })
+}
+
+pub fn View.text<Msg: Copy>(mut v: View<Msg>, key: str, label: str, style: Style) {
+    let id = hash_key(v.parent_id(), key)
+    let (text_off, text_len) = v.push_text_bytes(label)
+    let _ = v.push_node(Node {
+        kind: .Text,
+        id,
+        box_cfg: Box { style, pad: style.pad },
+        text_off,
+        text_len,
+    })
+}
+
+pub fn View.button<Msg: Copy>(mut v: View<Msg>, key: str, label: str, cfg: Box, msg: Msg) {
+    let id = hash_key(v.parent_id(), key)
+    let (text_off, text_len) = v.push_text_bytes(label)
+    let fidx = v.ctx.focus_items.len().to_i32()
+    let eff_pad = if cfg.pad == Insets.zero() { cfg.style.pad } else { cfg.pad }
+    let node_idx = v.push_node(Node {
+        kind: .Button,
+        id,
+        box_cfg: Box { pad: eff_pad, ..cfg },
+        text_off,
+        text_len,
+        focus_idx: fidx,
+    })
+    v.ctx.focus_items.push(FocusEntry { id, node_idx, msg })
+}
+
+// --- Two-pass layout engine ---
+
+priv fn resolve_dim(rule: Size, measured: f32) -> f32 {
+    match rule {
+        .Fixed(v) => v,
+        .Hug => measured,
+        .Fill => measured,
+    }
+}
+
+priv fn measure_node(mut nodes: [Node], text_buf: [u8], idx: u64) {
+    let child = nodes[idx].first_child
+    while child >= 0i32 {
+        measure_node(mut nodes, text_buf, child.to_u64())
+        child = nodes[child.to_u64()].next_sibling
+    }
+
+    let n = nodes[idx]
+    let pad_h = n.box_cfg.pad.horiz()
+    let pad_v = n.box_cfg.pad.vert()
+
+    match n.kind {
+        .Text | .Button => {
+            let off = n.text_off.to_u64()
+            let end = off + n.text_len.to_u64()
+            let (tw, th) = measure_bytes(text_buf[off..end], n.box_cfg.style.scale)
+            nodes[idx].meas_w = resolve_dim(n.box_cfg.w, tw + pad_h)
+            nodes[idx].meas_h = resolve_dim(n.box_cfg.h, th + pad_v)
+        },
+        .Rect | .Bar => {
+            nodes[idx].meas_w = resolve_dim(n.box_cfg.w, pad_h)
+            nodes[idx].meas_h = resolve_dim(n.box_cfg.h, pad_v)
+        },
+        .Row => {
+            let sum_w = 0.0f32
+            let max_h = 0.0f32
+            let count = 0u32
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                sum_w += cn.meas_w
+                if cn.meas_h > max_h { max_h = cn.meas_h }
+                count += 1u32
+                c = cn.next_sibling
+            }
+            if count > 1u32 { sum_w += n.box_cfg.gap * (count - 1u32).to_f64().to_f32() }
+            nodes[idx].meas_w = resolve_dim(n.box_cfg.w, sum_w + pad_h)
+            nodes[idx].meas_h = resolve_dim(n.box_cfg.h, max_h + pad_v)
+        },
+        .Col => {
+            let max_w = 0.0f32
+            let sum_h = 0.0f32
+            let count = 0u32
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                if cn.meas_w > max_w { max_w = cn.meas_w }
+                sum_h += cn.meas_h
+                count += 1u32
+                c = cn.next_sibling
+            }
+            if count > 1u32 { sum_h += n.box_cfg.gap * (count - 1u32).to_f64().to_f32() }
+            nodes[idx].meas_w = resolve_dim(n.box_cfg.w, max_w + pad_h)
+            nodes[idx].meas_h = resolve_dim(n.box_cfg.h, sum_h + pad_v)
+        },
+        .AnchorBox | .PinBox | .Overlay | .Root => {
+            let max_w = 0.0f32
+            let max_h = 0.0f32
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                if cn.meas_w > max_w { max_w = cn.meas_w }
+                if cn.meas_h > max_h { max_h = cn.meas_h }
+                c = cn.next_sibling
+            }
+            nodes[idx].meas_w = max_w
+            nodes[idx].meas_h = max_h
+        },
+    }
+}
+
+priv fn place_node(mut nodes: [Node], idx: u64, x: f32, y: f32, w: f32, h: f32, safe: Insets) {
+    nodes[idx].x = x
+    nodes[idx].y = y
+    nodes[idx].w = w
+    nodes[idx].h = h
+
+    let n = nodes[idx]
+    let inner_x = x + n.box_cfg.pad.left
+    let inner_y = y + n.box_cfg.pad.top
+    let inner_w = std.num.max(0.0f32, w - n.box_cfg.pad.horiz())
+    let inner_h = std.num.max(0.0f32, h - n.box_cfg.pad.vert())
+
+    match n.kind {
+        .Root => {
+            let c = n.first_child
+            while c >= 0i32 {
+                place_node(mut nodes, c.to_u64(), x, y, w, h, safe)
+                c = nodes[c.to_u64()].next_sibling
+            }
+        },
+        .AnchorBox => {
+            let sx = x + safe.left + n.box_cfg.pad.left
+            let sy = y + safe.top + n.box_cfg.pad.top
+            let sw = std.num.max(0.0f32, w - safe.horiz() - n.box_cfg.pad.horiz())
+            let sh = std.num.max(0.0f32, h - safe.vert() - n.box_cfg.pad.vert())
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                let cw = match cn.box_cfg.w { .Fill => sw, _ => cn.meas_w }
+                let ch = match cn.box_cfg.h { .Fill => sh, _ => cn.meas_h }
+                let cx = match n.anchor {
+                    .TopLeft | .CenterLeft | .BottomLeft => sx,
+                    .TopCenter | .Center | .BottomCenter => sx + (sw - cw) * 0.5f32,
+                    .TopRight | .CenterRight | .BottomRight => sx + (sw - cw),
+                }
+                let cy = match n.anchor {
+                    .TopLeft | .TopCenter | .TopRight => sy,
+                    .CenterLeft | .Center | .CenterRight => sy + (sh - ch) * 0.5f32,
+                    .BottomLeft | .BottomCenter | .BottomRight => sy + (sh - ch),
+                }
+                place_node(mut nodes, c.to_u64(), cx, cy, cw, ch, safe)
+                c = nodes[c.to_u64()].next_sibling
+            }
+        },
+        .PinBox => {
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                let cx = n.pin_x - cn.meas_w * 0.5f32
+                let cy = n.pin_y - cn.meas_h
+                place_node(mut nodes, c.to_u64(), cx, cy, cn.meas_w, cn.meas_h, safe)
+                c = nodes[c.to_u64()].next_sibling
+            }
+        },
+        .Overlay => {
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                let cw = match cn.box_cfg.w { .Fill => inner_w, _ => cn.meas_w }
+                let ch = match cn.box_cfg.h { .Fill => inner_h, _ => cn.meas_h }
+                let cx = match n.box_cfg.justify {
+                    .Start | .SpaceBetween => inner_x,
+                    .Center => inner_x + (inner_w - cw) * 0.5f32,
+                    .End => inner_x + (inner_w - cw),
+                }
+                let cy = match n.box_cfg.align {
+                    .Start | .Stretch => inner_y,
+                    .Center => inner_y + (inner_h - ch) * 0.5f32,
+                    .End => inner_y + (inner_h - ch),
+                }
+                place_node(mut nodes, c.to_u64(), cx, cy, cw, ch, safe)
+                c = nodes[c.to_u64()].next_sibling
+            }
+        },
+        .Row => {
+            let fixed_w = 0.0f32
+            let fill_count = 0u32
+            let count = 0u32
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                if cn.box_cfg.w is .Fill { fill_count += 1u32 } else { fixed_w += cn.meas_w }
+                count += 1u32
+                c = cn.next_sibling
+            }
+            let total_gap = if count > 1u32 { n.box_cfg.gap * (count - 1u32).to_f64().to_f32() } else { 0.0f32 }
+            let rem = std.num.max(0.0f32, inner_w - fixed_w - total_gap)
+            let fill_w = if fill_count > 0u32 { rem / fill_count.to_f64().to_f32() } else { 0.0f32 }
+            let extra_gap = if fill_count == 0u32 && n.box_cfg.justify == .SpaceBetween && count > 1u32 {
+                rem / (count - 1u32).to_f64().to_f32()
+            } else { 0.0f32 }
+            let cursor_x = if fill_count > 0u32 { inner_x } else {
+                match n.box_cfg.justify {
+                    .Start | .SpaceBetween => inner_x,
+                    .Center => inner_x + rem * 0.5f32,
+                    .End => inner_x + rem,
+                }
+            }
+            c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                let cw = if cn.box_cfg.w is .Fill { fill_w } else { cn.meas_w }
+                let ch = if cn.box_cfg.h is .Fill || n.box_cfg.align == .Stretch { inner_h } else { cn.meas_h }
+                let cy = match n.box_cfg.align {
+                    .Start | .Stretch => inner_y,
+                    .Center => inner_y + (inner_h - ch) * 0.5f32,
+                    .End => inner_y + (inner_h - ch),
+                }
+                place_node(mut nodes, c.to_u64(), cursor_x, cy, cw, ch, safe)
+                cursor_x += cw + n.box_cfg.gap + extra_gap
+                c = nodes[c.to_u64()].next_sibling
+            }
+        },
+        .Col => {
+            let fixed_h = 0.0f32
+            let fill_count = 0u32
+            let count = 0u32
+            let c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                if cn.box_cfg.h is .Fill { fill_count += 1u32 } else { fixed_h += cn.meas_h }
+                count += 1u32
+                c = cn.next_sibling
+            }
+            let total_gap = if count > 1u32 { n.box_cfg.gap * (count - 1u32).to_f64().to_f32() } else { 0.0f32 }
+            let rem = std.num.max(0.0f32, inner_h - fixed_h - total_gap)
+            let fill_h = if fill_count > 0u32 { rem / fill_count.to_f64().to_f32() } else { 0.0f32 }
+            let extra_gap = if fill_count == 0u32 && n.box_cfg.justify == .SpaceBetween && count > 1u32 {
+                rem / (count - 1u32).to_f64().to_f32()
+            } else { 0.0f32 }
+            let cursor_y = if fill_count > 0u32 { inner_y } else {
+                match n.box_cfg.justify {
+                    .Start | .SpaceBetween => inner_y,
+                    .Center => inner_y + rem * 0.5f32,
+                    .End => inner_y + rem,
+                }
+            }
+            c = n.first_child
+            while c >= 0i32 {
+                let cn = nodes[c.to_u64()]
+                let ch = if cn.box_cfg.h is .Fill { fill_h } else { cn.meas_h }
+                let cw = if cn.box_cfg.w is .Fill || n.box_cfg.align == .Stretch { inner_w } else { cn.meas_w }
+                let cx = match n.box_cfg.align {
+                    .Start | .Stretch => inner_x,
+                    .Center => inner_x + (inner_w - cw) * 0.5f32,
+                    .End => inner_x + (inner_w - cw),
+                }
+                place_node(mut nodes, c.to_u64(), cx, cursor_y, cw, ch, safe)
+                cursor_y += ch + n.box_cfg.gap + extra_gap
+                c = nodes[c.to_u64()].next_sibling
+            }
+        },
+        _ => (),
+    }
+}
+
+// --- Multi-seat spatial focus navigation ---
+
+priv fn find_focus_idx<Msg: Copy>(items: [FocusEntry<Msg>], id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    for i in 0..items.len() {
+        if items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn step_spatial_focus<Msg: Copy>(
+    nodes: [Node],
+    items: [FocusEntry<Msg>],
+    cur_idx: u64,
+    dx: f32,
+    dy: f32,
+) -> u64 {
+    let cur = nodes[items[cur_idx].node_idx]
+    let cx = cur.x + cur.w * 0.5f32
+    let cy = cur.y + cur.h * 0.5f32
+
+    let best_idx = cur_idx
+    let best_score = 1e20f32
+    let found = false
+
+    for i in 0..items.len() {
+        if i == cur_idx { continue }
+        let n = nodes[items[i].node_idx]
+        let nx = n.x + n.w * 0.5f32
+        let ny = n.y + n.h * 0.5f32
+        let vx = nx - cx
+        let vy = ny - cy
+        let primary = vx * dx + vy * dy
+        if primary <= 1.0f32 { continue }
+        let secondary = std.f32.abs(vx * dy - vy * dx)
+        let score = primary + secondary * 2.5f32
+        if score < best_score {
+            best_score = score
+            best_idx = i
+            found = true
+        }
+    }
+
+    if found { return best_idx }
+    // Wrap around in list order if nothing lies further in that direction
+    let count = items.len()
+    if count <= 1 { return cur_idx }
+    if dx > 0.0f32 || dy > 0.0f32 { (cur_idx + 1) % count } else { (cur_idx + count - 1) % count }
+}
+
+priv fn is_focused(focus: [u64; 4], id: u64) -> bool {
+    if id == 0u64 { return false }
+    focus[0] == id || focus[1] == id || focus[2] == id || focus[3] == id
+}
+
+priv fn emit_node(
+    nodes: [Node],
+    text_buf: [u8],
+    focus: [u64; 4],
+    hovered: u64,
+    idx: u64,
+    mut out: Vec<platform.UiQuad>,
+) {
+    let n = nodes[idx]
+    let st = n.box_cfg.style
+    let focused = is_focused(focus, n.id) || (n.kind == .Button && hovered == n.id)
+
+    let bg = if n.kind == .Button && focused { st.focus_bg } else { st.bg }
+    let border = if n.kind == .Button && focused { st.focus_border } else { st.border }
+    let bpx = if n.kind == .Button && focused { st.focus_border_px } else { st.border_px }
+
+    if (bg.a > 0.0f32 || bpx > 0.0f32) && n.w > 0.0f32 && n.h > 0.0f32 {
+        out.push(platform.UiQuad {
+            x: n.x, y: n.y, w: n.w, h: n.h,
+            r: bg.r, g: bg.g, b: bg.b, a: bg.a,
+            br: border.r, bg: border.g, bb: border.b, ba: border.a,
+            border_px: bpx,
+            radius: st.radius,
+        })
+    }
+
+    match n.kind {
+        .Bar => {
+            let iw = std.num.max(0.0f32, n.w - n.box_cfg.pad.horiz()) * n.bar_fill
+            let ih = std.num.max(0.0f32, n.h - n.box_cfg.pad.vert())
+            if iw > 0.0f32 && ih > 0.0f32 {
+                out.push(platform.UiQuad {
+                    x: n.x + n.box_cfg.pad.left,
+                    y: n.y + n.box_cfg.pad.top,
+                    w: iw,
+                    h: ih,
+                    r: n.bar_color.r, g: n.bar_color.g, b: n.bar_color.b, a: n.bar_color.a,
+                    radius: std.num.max(0.0f32, st.radius - 1.0f32),
+                })
+            }
+        },
+        .Text | .Button => {
+            let off = n.text_off.to_u64()
+            let end = off + n.text_len.to_u64()
+            let slice = text_buf[off..end]
+            let (tw, th) = measure_bytes(slice, st.scale)
+            let tx = if n.kind == .Button { n.x + (n.w - tw) * 0.5f32 } else { n.x + n.box_cfg.pad.left }
+            let ty = n.y + (n.h - th) * 0.5f32
+            emit_bytes(slice, tx, ty, st.scale, st.color, mut out)
+        },
+        _ => (),
+    }
+
+    let c = n.first_child
+    while c >= 0i32 {
+        emit_node(nodes, text_buf, focus, hovered, c.to_u64(), mut out)
+        c = nodes[c.to_u64()].next_sibling
+    }
+}
+
+/// Finalize layout, resolve multi-seat gamepad/keyboard/mouse focus, dispatch `Msg`s, and emit GPU quads.
+pub fn View.finish<Msg: Copy>(
+    mut v: View<Msg>,
+    seats: [SeatNav],
+    mut msgs: Vec<Msg>,
+    mut out_quads: Vec<platform.UiQuad>,
+) {
+    msgs.clear()
+    out_quads.clear()
+    if v.ctx.nodes.is_empty() { return }
+
+    let ncount = v.ctx.nodes.len()
+    measure_node(mut v.ctx.nodes.slice_mut(0, ncount), v.ctx.text_buf.view_of(), 0u64)
+    place_node(mut v.ctx.nodes.slice_mut(0, ncount), 0u64, 0.0f32, 0.0f32, v.ctx.view_w, v.ctx.view_h, v.ctx.safe)
+
+    // Hover & click check for mouse on seat 0
+    v.ctx.hovered = 0u64
+    let items = v.ctx.focus_items.view_of()
+    let nodes = v.ctx.nodes.view_of()
+    if !seats.is_empty() && seats[0].active {
+        let mx = seats[0].mouse_x
+        let my = seats[0].mouse_y
+        for i in 0..items.len() {
+            let n = nodes[items[i].node_idx]
+            if mx >= n.x && mx <= n.x + n.w && my >= n.y && my <= n.y + n.h {
+                v.ctx.hovered = items[i].id
+                v.ctx.focus[0] = items[i].id
+                if seats[0].mouse_clicked {
+                    let msg = items[i].msg
+                    msgs.push(move msg)
+                }
+                break
+            }
+        }
+    }
+
+    // Per-seat controller / keyboard spatial focus navigation
+    let seat_count = std.num.min(seats.len(), 4u64)
+    if !items.is_empty() {
+        for s in 0..seat_count {
+            if !seats[s].active {
+                v.ctx.focus[s] = 0u64
+                continue
+            }
+            let cur_idx = match find_focus_idx(items, v.ctx.focus[s]) {
+                .Some(idx) => idx,
+                .None => {
+                    v.ctx.focus[s] = items[0].id
+                    0u64
+                }
+            }
+            let nav = seats[s]
+            let dx = if nav.right { 1.0f32 } else if nav.left { -1.0f32 } else { 0.0f32 }
+            let dy = if nav.down { 1.0f32 } else if nav.up { -1.0f32 } else { 0.0f32 }
+            if dx != 0.0f32 || dy != 0.0f32 {
+                cur_idx = step_spatial_focus(nodes, items, cur_idx, dx, dy)
+                v.ctx.focus[s] = items[cur_idx].id
+            }
+            if nav.confirm {
+                let msg = items[cur_idx].msg
+                msgs.push(move msg)
+            }
+        }
+    } else {
+        for s in 0..4 { v.ctx.focus[s] = 0u64 }
+    }
+
+    emit_node(nodes, v.ctx.text_buf.view_of(), v.ctx.focus, v.ctx.hovered, 0u64, mut out_quads)
+}
+
+/// Inspect a placed node rect by hashed key (useful in pure layout unit tests).
+pub fn View.find_rect<Msg: Copy>(v: View<Msg>, key_hash: u64) -> Option<(f32, f32, f32, f32)> {
+    for n in v.ctx.nodes {
+        if n.id == key_hash {
+            return .Some((n.x, n.y, n.w, n.h))
+        }
+    }
+    .None
+}
+
+/// Structured, JSON-serializable UI node snapshot for agentic headless UI observability.
+@derive(std.Json)
+pub struct UiNodeDump {
+    pub id: u64 = 0u64
+    pub kind: str = ""
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub w: f32 = 0.0f32
+    pub h: f32 = 0.0f32
+    pub text: str = ""
+    pub focused_by_seat: i32 = -1i32
+}
+
+@derive(std.Json)
+pub struct UiTreeDump {
+    pub view_w: f32 = 0.0f32
+    pub view_h: f32 = 0.0f32
+    pub nodes: Vec<UiNodeDump> = []
+}
+
+priv fn kind_name(k: NodeKind) -> str {
+    match k {
+        .Root => "root",
+        .Row => "row",
+        .Col => "col",
+        .Overlay => "overlay",
+        .AnchorBox => "anchor",
+        .PinBox => "pin",
+        .Rect => "rect",
+        .Bar => "bar",
+        .Text => "text",
+        .Button => "button",
+    }
+}
+
+/// Export the current laid-out UI tree (rects, text, focus) as structured data for agent inspection.
+pub fn View.dump_tree<Msg: Copy>(v: View<Msg>) -> UiTreeDump {
+    let out = UiTreeDump { view_w: v.ctx.view_w, view_h: v.ctx.view_h }
+    let tb = v.ctx.text_buf.view_of()
+    for n in v.ctx.nodes {
+        let txt = if n.text_len > 0u32 {
+            let off = n.text_off.to_u64()
+            std.text.from_utf8_lossy(tb[off..(off + n.text_len.to_u64())])
+        } else {
+            ""
+        }
+        let fseat = -1i32
+        for s in 0..4 {
+            if n.id != 0u64 && v.ctx.focus[s] == n.id {
+                fseat = s.to_i32()
+                break
+            }
+        }
+        out.nodes.push(UiNodeDump {
+            id: n.id,
+            kind: kind_name(n.kind),
+            x: n.x, y: n.y, w: n.w, h: n.h,
+            text: move txt,
+            focused_by_seat: fseat,
+        })
+    }
+    out
+}
