@@ -136,5 +136,5 @@ vibrato = { hz = 12.0, depth = 0.02 }
 
 ### Open
 - `sausage dev` passes `set_bus_lowpass` and `unload_sound` on since version 3 of the table between `packages/guest` and `packages/runner`.
-- `packages/assets` and `packages/cook` do not know `.sfx.toml` and `.synth.toml` yet. Until then a game gives the bytes to `Bank.add_file` and the text to `read_cue` itself.
+- `.sfx.toml`, `.synth.toml` and `.mix.toml` are assets since [ADR 0036](0036-show-and-data-assets.md). They are checked when saved; the game still gives the text to `read_cue` and the like in `on_reload`. The `Bank` lives in the game's show.
 - `Bank.view` is not in `.sausage/dev/state.json` yet: a game or the runner has to put it there.

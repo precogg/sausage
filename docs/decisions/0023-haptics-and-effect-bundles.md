@@ -144,5 +144,6 @@ clock = "world"
 - **`flash = true`** on a `vfx` entry marks what `reduce_flashes` leaves out.
 
 ### Open
-- `Player.view` and `HapticsMixer.view` are not in `.sausage/dev/state.json` yet, and nothing calls `Player.clear` on a rewind yet: the runner has to do both.
-- `.fx.toml` is not a kind in `packages/assets` yet. Until then a game gives the text to `Player.add_file` itself.
+- `Player.view` and `HapticsMixer.view` are not in `.sausage/dev/state.json` yet.
+- A game keeps its `Player` and `Stage` in its show, and calls `Player.clear` in `on_rewind`: [ADR 0036](0036-show-and-data-assets.md).
+- `.fx.toml` is an asset since [ADR 0036](0036-show-and-data-assets.md). The game gives its text to `Player.add_file` in `on_reload`.

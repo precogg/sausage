@@ -22,7 +22,7 @@ static void tell(void) {
     g_api->set_rumble(g_api->ctx, motors, 4);
 }
 
-uint32_t sausage_game_abi(void) { return 2; }
+uint32_t sausage_game_abi(void) { return 3; }
 uint64_t sausage_game_open(uint64_t api) {
     g_api = (const SausageApi *)(uintptr_t)api;
     g_state = (State){.x = 7};

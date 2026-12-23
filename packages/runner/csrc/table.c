@@ -43,6 +43,7 @@ uint32_t sausage_runner_load_samples(uint64_t, const float *, size_t, uint32_t, 
 float sausage_runner_sound_seconds(uint64_t, uint32_t);
 uint32_t sausage_runner_play_cue(uint64_t, const void *, size_t);
 void sausage_runner_stop_voice(uint64_t, uint32_t, float);
+void sausage_runner_stop_all(uint64_t, float);
 void sausage_runner_adjust_voices(uint64_t, const void *, size_t);
 void sausage_runner_set_bus_gain(uint64_t, uint32_t, float);
 void sausage_runner_set_listeners(uint64_t, const void *, size_t);
@@ -120,6 +121,7 @@ static SausageApi g_api = {
     .sound_seconds = sausage_runner_sound_seconds,
     .play_cue = sausage_runner_play_cue,
     .stop_voice = sausage_runner_stop_voice,
+    .stop_all = sausage_runner_stop_all,
     .adjust_voices = sausage_runner_adjust_voices,
     .set_bus_gain = sausage_runner_set_bus_gain,
     .set_listeners = sausage_runner_set_listeners,

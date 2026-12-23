@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 3u
+#define SAUSAGE_API_VERSION 4u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -89,6 +89,7 @@ typedef struct SausageApi {
     float (*sound_seconds)(uint64_t ctx, uint32_t sound);
     uint32_t (*play_cue)(uint64_t ctx, const void *cue, size_t count);
     void (*stop_voice)(uint64_t ctx, uint32_t voice, float fade);
+    void (*stop_all)(uint64_t ctx, float fade);
     void (*adjust_voices)(uint64_t ctx, const void *changes, size_t count);
     void (*set_bus_gain)(uint64_t ctx, uint32_t bus, float gain);
     void (*set_listeners)(uint64_t ctx, const void *ears, size_t count);

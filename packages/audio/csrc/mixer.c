@@ -837,13 +837,25 @@ static int named(Mixer *m, uint32_t id) {
     return -1;
 }
 
-void sausage_audio_stop(uint64_t h, uint32_t voice, float seconds) {
-    Mixer *m = mixer_of(h);
+static uint32_t fade_frames(Mixer *m, float seconds) {
     static const char *const names[] = { "fade" };
     // A stop is worth more than its fade.
     if (!finite_all(m, &seconds, names, 1)) seconds = 0;
+    return frames_of(within(m, "fade", seconds, 0, MAX_SECONDS));
+}
+
+void sausage_audio_stop(uint64_t h, uint32_t voice, float seconds) {
+    Mixer *m = mixer_of(h);
+    uint32_t frames = fade_frames(m, seconds);
     int i = named(m, voice);
-    if (i >= 0) stop_slot(m, i, frames_of(within(m, "fade", seconds, 0, MAX_SECONDS)));
+    if (i >= 0) stop_slot(m, i, frames);
+}
+
+/* Every voice that has an id. What `restore` cut has none, and goes as quickly as it was going. */
+void sausage_audio_stop_all(uint64_t h, float seconds) {
+    Mixer *m = mixer_of(h);
+    uint32_t frames = fade_frames(m, seconds);
+    for (int i = 0; i < SA_VOICES; ++i) if (m->slots[i].id && sounds_on(m, i)) stop_slot(m, i, frames);
 }
 
 static const char *const CHANGE_FIELDS[] = { "gain", "seconds", "pitch", "pan", "x", "y", "z" };
