@@ -42,6 +42,12 @@ void sausage_runner_adjust_voices(uint64_t, const void *, size_t);
 void sausage_runner_set_bus_gain(uint64_t, uint32_t, float);
 void sausage_runner_set_listeners(uint64_t, const void *, size_t);
 uint64_t sausage_runner_asset(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
+void sausage_runner_text_input(uint64_t, uint32_t, const void *, size_t);
+uint32_t sausage_runner_clipboard_get(uint64_t, uint8_t *, size_t);
+uint32_t sausage_runner_clipboard_set(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_open_url(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_new_files(uint64_t, uint32_t);
+uint32_t sausage_runner_take_file(uint64_t, uint8_t *, size_t);
 
 static SausageApi g_api = {
     .size = sizeof(SausageApi),
@@ -84,6 +90,12 @@ static SausageApi g_api = {
     .set_bus_gain = sausage_runner_set_bus_gain,
     .set_listeners = sausage_runner_set_listeners,
     .asset = sausage_runner_asset,
+    .text_input = sausage_runner_text_input,
+    .clipboard_get = sausage_runner_clipboard_get,
+    .clipboard_set = sausage_runner_clipboard_set,
+    .open_url = sausage_runner_open_url,
+    .new_files = sausage_runner_new_files,
+    .take_file = sausage_runner_take_file,
 };
 
 uint64_t sausage_runner_table(uint64_t ctx) {

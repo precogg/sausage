@@ -100,10 +100,10 @@ sausage/
 │   ├── ARCHITECTURE.md           # This specification
 │   └── decisions/                # ADRs (0001-..., etc.)
 ├── packages/
-│   ├── core/                     # Ring 0: V3, Quat, Transform, Color, Rect, FixedStep, Diagnostics
+│   ├── core/                     # Ring 0: V2, V3, Quat, Transform, Mat4, Color, Rect, rays and shapes, Rng, FixedStep, Diagnostics
 │   ├── world/                    # Ring 0: Standardized Handle<T>, Pool<T> (SlotMap), SparseMap<K, V>, TransformGraph
 │   ├── scene/                    # Ring 1: Typed Blueprints (.bp.toml + Blood DSL), variant patching, Scenes (.scene.toml)
-│   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Render, Physics, Input, Audio, Net, Clock, Tape)
+│   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Render, Physics, Input, Window, Audio, Net, Clock, Tape)
 │   ├── gpu/                      # Ring 1: Low-level Render-Graph API over `platform.Gpu` + cooked shaders
 │   ├── render/                   # Ring 1: Opinionated stylized Forward+ renderer built ON TOP of `gpu` + debug overlay
 │   ├── jolt/                     # Ring 2: JoltPhysics C++17 static lib + batched rigid/articulated C ABI shim

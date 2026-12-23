@@ -13,9 +13,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/decisions/](docs/deci
 
 ```text
 packages/
-  core/       Ring 0: Math (V2, V3, Quat, Transform, Color, Rect, Insets), FixedStep, Postel Diagnostics
+  core/       Ring 0: Math (V2, V3, Quat, Transform, Mat4, Color, Rect), rays and shapes, curves, Rng, FixedStep, Postel Diagnostics
   world/      Ring 0: Standardized Handle<T>, Pool<T> (SlotMap), SparseMap<K, V>, TransformGraph
-  platform/   Ring 1: Football-free algebraic service contracts (Physics, Gpu, Render, Input, Audio, Net, Tape)
+  platform/   Ring 1: Football-free algebraic service contracts (Physics, Gpu, Render, Input, Window, Audio, Net, Tape)
   gpu/        Ring 1: Checked resources, cooked shaders and render graphs over `platform.Gpu`
   render/     Ring 1: The stylised renderer behind `platform.Render`; games add their own surface shaders
   ui/         Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, JSON tree dump
@@ -24,7 +24,7 @@ packages/
   assets/     Ring 1: A game's asset files behind `platform.Assets`, in a folder or in the shipped program
   cook/       Ring 1, stays in the engine: cooks what changed in a game's assets/ (PNG, meshes, HLSL)
   jolt/       Ring 2: JoltPhysics behind `platform.Physics`
-  sdl3/       Ring 2: SDL3 window, input and SDL_GPU behind `platform.Input` and `platform.Gpu`
+  sdl3/       Ring 2: SDL3 window, input and SDL_GPU behind `platform.Input`, `platform.Window` and `platform.Gpu`
   audio/      Ring 2: a mixer over SDL3 behind `platform.Audio`, with WAV, OGG and an offline render
   net/        Ring 2: ENet UDP behind `platform.Net`
   host/       Ring 2, dev only: loads, swaps and rolls back game libraries (hot-reload)

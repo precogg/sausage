@@ -3,7 +3,7 @@
  * table (packages/runner/csrc/table.c); the library gets it when it opens (packages/guest/csrc/guest.c).
  *
  * Every function takes `ctx` first. A slice is a pointer and a count; `void` ones point at the `@repr(C)` type of the
- * same name in packages/platform. Raise SAUSAGE_API_VERSION on a change that keeps the table's size.
+ * same name in packages/platform. Raise SAUSAGE_API_VERSION on a change that keeps the table's size, or changes such a type.
  */
 #ifndef SAUSAGE_API_H
 #define SAUSAGE_API_H
@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 1u
+#define SAUSAGE_API_VERSION 2u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -68,6 +68,13 @@ typedef struct SausageApi {
 
     /* First without `out`: reads the asset and returns its length. Then with it: copies those bytes, once. */
     uint64_t (*asset)(uint64_t ctx, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len);
+
+    void (*text_input)(uint64_t ctx, uint32_t on, const void *area, size_t area_count);
+    uint32_t (*clipboard_get)(uint64_t ctx, uint8_t *out, size_t out_len);
+    uint32_t (*clipboard_set)(uint64_t ctx, const uint8_t *text, size_t len);
+    uint32_t (*open_url)(uint64_t ctx, const uint8_t *url, size_t len);
+    uint32_t (*new_files)(uint64_t ctx, uint32_t most);
+    uint32_t (*take_file)(uint64_t ctx, uint8_t *out, size_t out_len);
 } SausageApi;
 
 #endif
