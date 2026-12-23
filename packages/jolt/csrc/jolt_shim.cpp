@@ -51,6 +51,7 @@ constexpr uint32_t CMD_SLEEP    = 64u;
 constexpr uint kMaxBodies = 2048;
 constexpr uint kMaxJoints = 4096;
 constexpr uint kMaxContacts = 8192;
+constexpr uint kMaxOverlaps = 16384; // before the doubles are taken out
 constexpr uint kMaxBodyPairs = 16384;
 constexpr uint32_t kMaxParts = 64; // of one body
 constexpr uint32_t kNone = ~0u;
@@ -125,11 +126,14 @@ struct BodyContacts {
     float peak_impulse = 0.0f;
 };
 
-// Records every contact of a step. Jolt calls it from its worker threads, in no fixed order. All memory is reserved
+// Records every contact of a step, and apart from them what is inside sensors. Jolt calls it from its worker threads, in no fixed order. All memory is reserved
 // up front, so a step does not allocate here.
 class ContactRecorder final : public ContactListener {
 public:
-    ContactRecorder() : mBodies(kMaxBodies) { mContacts.reserve(kMaxContacts); }
+    ContactRecorder() : mBodies(kMaxBodies) {
+        mContacts.reserve(kMaxContacts);
+        mOverlaps.reserve(kMaxOverlaps);
+    }
 
     void Begin() {
         for (const SgContactObs &c : mContacts) {
@@ -137,7 +141,8 @@ public:
             mBodies[BodyID(c.body_b).GetIndex()] = {};
         }
         mContacts.clear();
-        mDropped = 0;
+        mOverlaps.clear();
+        mDropped = mDroppedOverlaps = 0;
     }
 
     // Sorted, so that the same step reports the same list whatever the threads did.
@@ -152,6 +157,10 @@ public:
                 s.peak_impulse = std::max(s.peak_impulse, c.impulse);
             }
         }
+        // Bodies of several parts touch a sensor more than once.
+        auto key = [](const SgOverlapPair &o) { return uint64_t(o.sensor) << 32 | o.other; };
+        std::sort(mOverlaps.begin(), mOverlaps.end(), [key](const SgOverlapPair &a, const SgOverlapPair &b) { return key(a) < key(b); });
+        mOverlaps.erase(std::unique(mOverlaps.begin(), mOverlaps.end(), [key](const SgOverlapPair &a, const SgOverlapPair &b) { return key(a) == key(b); }), mOverlaps.end());
     }
 
     void OnContactAdded(const Body &b1, const Body &b2, const ContactManifold &manifold, ContactSettings &) override {
@@ -162,28 +171,42 @@ public:
         Record(b1, b2, manifold);
     }
 
-    void Restore(const SgContactObs *contacts, size_t count, uint32_t dropped) {
+    void Restore(const std::vector<SgContactObs> &contacts, uint32_t dropped, const std::vector<SgOverlapPair> &overlaps, uint32_t dropped_overlaps) {
         Begin();
-        mContacts.assign(contacts, contacts + count);
+        mContacts.assign(contacts.begin(), contacts.end());
+        mOverlaps.assign(overlaps.begin(), overlaps.end());
         mDropped = dropped;
+        mDroppedOverlaps = dropped_overlaps;
         End();
     }
 
-    // Drops the contacts of bodies that are gone.
+    // Drops the contacts and overlaps of bodies that are gone.
     template <class Gone> void Forget(Gone gone) {
         std::vector<SgContactObs> kept;
         for (const SgContactObs &c : mContacts)
             if (!gone(c.body_a) && !gone(c.body_b)) kept.push_back(c);
-        if (kept.size() != mContacts.size()) Restore(kept.data(), kept.size(), mDropped);
+        std::vector<SgOverlapPair> inside;
+        for (const SgOverlapPair &o : mOverlaps)
+            if (!gone(o.sensor) && !gone(o.other)) inside.push_back(o);
+        if (kept.size() != mContacts.size() || inside.size() != mOverlaps.size()) Restore(kept, mDropped, inside, mDroppedOverlaps);
     }
 
     const std::vector<SgContactObs> &Contacts() const { return mContacts; }
     BodyContacts Of(BodyID id) const { return mBodies[id.GetIndex()]; }
     uint32_t Dropped() const { return mDropped; }
+    const std::vector<SgOverlapPair> &Overlaps() const { return mOverlaps; }
+    uint32_t DroppedOverlaps() const { return mDroppedOverlaps; }
 
 private:
     // The impulse is an estimate: what it takes to stop the bodies' centres approaching along the normal.
     void Record(const Body &b1, const Body &b2, const ContactManifold &manifold) {
+        if (b1.IsSensor() || b2.IsSensor()) {
+            const uint32_t id1 = b1.GetID().GetIndexAndSequenceNumber(), id2 = b2.GetID().GetIndexAndSequenceNumber();
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (b1.IsSensor()) RecordOverlap({ id1, id2 });
+            if (b2.IsSensor()) RecordOverlap({ id2, id1 });
+            return;
+        }
         Vec3 rel_v = b1.GetLinearVelocity() - b2.GetLinearVelocity();
         float approach = std::fabs(rel_v.Dot(manifold.mWorldSpaceNormal));
         float inv1 = b1.IsDynamic() ? b1.GetMotionProperties()->GetInverseMass() : 0.0f;
@@ -202,10 +225,16 @@ private:
         else mDropped += 1;
     }
 
+    void RecordOverlap(SgOverlapPair o) { // with the lock held
+        if (mOverlaps.size() < kMaxOverlaps) mOverlaps.push_back(o);
+        else mDroppedOverlaps += 1;
+    }
+
     std::mutex mMutex;
     std::vector<SgContactObs> mContacts;
     std::vector<BodyContacts> mBodies; // by body index
-    uint32_t mDropped = 0;
+    std::vector<SgOverlapPair> mOverlaps;
+    uint32_t mDropped = 0, mDroppedOverlaps = 0;
 };
 
 // Reads or writes a snapshot in memory.
@@ -282,6 +311,7 @@ struct BodyRecord {
     uint32_t motion;
     float mass, friction, restitution, linear_damping, angular_damping, gravity;
     uint32_t layer, mask, group;
+    uint32_t is_sensor; // 0 or 1
     uint32_t part_count;
 };
 struct BodyEntry {
@@ -302,7 +332,7 @@ template <class T> bool same_bytes(const T &a, const T &b) { return !std::memcmp
 
 // A snapshot is this and then: the body slots, a BodyRecord for each live one, all their parts, the joint slots, a
 // JointRecord for each joint in Jolt's order, which decides the order they are solved in, the pairs told apart, the
-// contacts of the last step, and Jolt's own state.
+// contacts and overlaps of the last step, and Jolt's own state.
 struct SnapshotHeader {
     uint32_t magic, format;
     uint64_t jolt; // version and build options, which decide what Jolt writes
@@ -310,9 +340,10 @@ struct SnapshotHeader {
     uint32_t body_slots, body_cursor, bodies, parts;
     uint32_t joint_slots, joint_cursor, joints, pairs;
     uint32_t contacts, dropped_contacts;
+    uint32_t overlaps, dropped_overlaps;
 };
 constexpr uint32_t kSnapshotMagic = 0x504a4753; // "SGJP"
-constexpr uint32_t kSnapshotFormat = 2;
+constexpr uint32_t kSnapshotFormat = 3;
 
 uint64_t snapshot_hash(SnapshotHeader h, const uint8_t *body, size_t size) {
     uint64_t hash = 0xcbf29ce484222325u ^ size;
@@ -474,7 +505,7 @@ void apply(World &w, uint32_t index, Body &body) {
     w.filters.of[index] = { r.layer, r.mask, r.group, r.motion == SG_MOTION_FIXED };
     body.SetFriction(r.friction);
     body.SetRestitution(r.restitution);
-    if (body.IsStatic()) return;
+    if (!body.IsDynamic()) return;
     MotionProperties &m = *body.GetMotionProperties();
     m.SetLinearDamping(r.linear_damping);
     m.SetAngularDamping(r.angular_damping);
@@ -492,7 +523,11 @@ bool make_body(World &w, uint32_t index, BodyID id, RVec3 pos, Quat rot) {
     RefConst<Shape> shape = make_shape(e.parts);
     if (!shape) return false;
     w.filters.of[index].fixed = !moving;
-    BodyCreationSettings settings(shape, pos, rot, moving ? EMotionType::Dynamic : EMotionType::Static, (ObjectLayer)index);
+    // Jolt's static sensors lose a body that falls asleep in them. A kinematic one stays awake and keeps it.
+    const bool sensor = e.rec.is_sensor;
+    const EMotionType type = moving ? EMotionType::Dynamic : sensor ? EMotionType::Kinematic : EMotionType::Static;
+    BodyCreationSettings settings(shape, pos, rot, type, (ObjectLayer)index);
+    settings.mIsSensor = sensor;
     if (moving) {
         settings.mAllowedDOFs = dofs_of(e.rec.motion);
         settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
@@ -507,7 +542,7 @@ bool make_body(World &w, uint32_t index, BodyID id, RVec3 pos, Quat rot) {
     Body *body = bi.CreateBodyWithID(id, settings);
     if (!body) return false;
     apply(w, index, *body);
-    bi.AddBody(id, moving ? EActivation::Activate : EActivation::DontActivate);
+    bi.AddBody(id, moving || sensor ? EActivation::Activate : EActivation::DontActivate);
     w.optimize |= !moving;
     return true;
 }
@@ -520,7 +555,7 @@ uint32_t add_body(World &w, const SgBodyDesc &d, const SgShape *parts, size_t pa
     else e.parts.assign(parts + d.first_part, parts + d.first_part + d.part_count);
     for (SgShape &s : e.parts)
         if (uint32_t why = check(s)) return refuse(why);
-    e.rec = { d.motion, d.mass, d.friction, d.restitution, d.linear_damping, d.angular_damping, d.gravity, d.layer, d.mask, d.group, (uint32_t)e.parts.size() };
+    e.rec = { d.motion, d.mass, d.friction, d.restitution, d.linear_damping, d.angular_damping, d.gravity, d.layer, d.mask, d.group, d.is_sensor != 0, (uint32_t)e.parts.size() };
     if (uint32_t why = check(e.rec)) return refuse(why);
     SgQuat rot = d.rot;
     if (!sane(d.pos)) return refuse(SG_REJECT_NOT_FINITE);
@@ -550,8 +585,9 @@ uint32_t add_box(World &w, uint32_t motion, SgV3 pos, SgV3 half, float mass, flo
     return add_body(w, d, nullptr, 0, 0);
 }
 
-// Wakes all that touches the body, as it may be resting on it.
+// Wakes all that touches the body, as it may be resting on it. Nothing rests on a sensor.
 void wake_around(World &w, uint32_t index) {
+    if (w.bodies[index].rec.is_sensor) return;
     AABox box = w.BodyAt(index).GetWorldSpaceBounds();
     box.ExpandBy(Vec3::sReplicate(0.05f));
     w.Interface().ActivateBodiesInAABox(box, BroadPhaseLayerFilter(), ObjectLayerFilter());
@@ -837,6 +873,7 @@ void sausage_jolt_layout(uint32_t *out, size_t out_count) {
         sizeof(SgBodyObs), sizeof(SgContactObs), sizeof(SgBodyCmd), sizeof(SgWorldStats), sizeof(SgShape), sizeof(SgBodyDesc),
         sizeof(SgBodyChange), sizeof(SgPairRule), sizeof(SgJointDesc), sizeof(SgJointDrive), sizeof(SgJointObs),
         sizeof(SgMassObs), sizeof(SgShapeObs), sizeof(SgCast), sizeof(SgCastHit),
+        sizeof(SgOverlapPair),
     };
     for (size_t i = 0; i < out_count && i < std::size(sizes); ++i) out[i] = sizes[i];
 }
@@ -1141,6 +1178,13 @@ uint32_t sausage_jolt_capture_contacts(uint64_t world, SgContactObs *out, size_t
     return (uint32_t)n;
 }
 
+uint32_t sausage_jolt_capture_overlaps(uint64_t world, SgOverlapPair *out, size_t out_count) {
+    const std::vector<SgOverlapPair> &overlaps = world_of(world).contacts.Overlaps();
+    size_t n = std::min(overlaps.size(), out_count);
+    std::copy_n(overlaps.begin(), n, out);
+    return (uint32_t)n;
+}
+
 void sausage_jolt_flush(uint64_t world, const SgBodyCmd *cmds, size_t cmd_count) {
     World &w = world_of(world);
     BodyInterface &bi = w.physics.GetBodyInterface();
@@ -1160,12 +1204,15 @@ void sausage_jolt_flush(uint64_t world, const SgBodyCmd *cmds, size_t cmd_count)
             bi.SetLinearAndAngularVelocity(bid, Vec3::sZero(), Vec3::sZero());
             continue;
         }
+        // To Jolt a fixed sensor is one that could move, and a sleeping one is blind to who sleeps in it.
+        const BodyRecord &r = w.bodies[w.body_slots.Find(c.id)].rec;
+        if (r.is_sensor && r.motion == SG_MOTION_FIXED) continue;
         if (c.flags & CMD_SET_VEL) bi.SetLinearVelocity(bid, linear);
         if (c.flags & CMD_SET_SPIN) bi.SetAngularVelocity(bid, angular);
         if (c.flags & CMD_IMPULSE) bi.AddImpulse(bid, linear);
         if (c.flags & CMD_TORQUE) bi.AddAngularImpulse(bid, angular);
         if (c.flags & CMD_WAKE) bi.ActivateBody(bid);
-        if (c.flags & CMD_SLEEP) bi.DeactivateBody(bid);
+        if (c.flags & CMD_SLEEP && !r.is_sensor) bi.DeactivateBody(bid);
     }
 }
 
@@ -1202,6 +1249,7 @@ uint32_t sausage_jolt_overlap_sphere(
 uint64_t sausage_jolt_save(uint64_t world) {
     World &w = world_of(world);
     const std::vector<SgContactObs> &contacts = w.contacts.Contacts();
+    const std::vector<SgOverlapPair> &overlaps = w.contacts.Overlaps();
     std::vector<BodyRecord> records;
     std::vector<SgShape> parts;
     std::vector<uint32_t> pairs;
@@ -1218,7 +1266,7 @@ uint64_t sausage_jolt_save(uint64_t world) {
         kSnapshotMagic, kSnapshotFormat, JPH_VERSION_ID, 0,
         (uint32_t)w.body_slots.state.size(), w.body_slots.cursor, (uint32_t)records.size(), (uint32_t)parts.size(),
         (uint32_t)w.joint_slots.state.size(), w.joint_slots.cursor, (uint32_t)joints.size(), (uint32_t)pairs.size(),
-        (uint32_t)contacts.size(), w.contacts.Dropped(),
+        (uint32_t)contacts.size(), w.contacts.Dropped(), (uint32_t)overlaps.size(), w.contacts.DroppedOverlaps(),
     };
     w.snapshot.clear();
     SnapshotStream out(w.snapshot);
@@ -1230,6 +1278,7 @@ uint64_t sausage_jolt_save(uint64_t world) {
     out.WriteAll(joints);
     out.WriteAll(pairs);
     out.WriteAll(contacts);
+    out.WriteAll(overlaps);
     w.physics.SaveState(out);
     h.hash = snapshot_hash(h, w.snapshot.data() + sizeof h, w.snapshot.size() - sizeof h);
     std::memcpy(w.snapshot.data(), &h, sizeof h);
@@ -1260,6 +1309,7 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
     std::vector<JointRecord> joints;
     std::vector<uint32_t> pairs;
     std::vector<SgContactObs> contacts;
+    std::vector<SgOverlapPair> overlaps;
     in.ReadAll(body_slots.state, h.body_slots);
     in.ReadAll(records, h.bodies);
     in.ReadAll(parts, h.parts);
@@ -1267,6 +1317,7 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
     in.ReadAll(joints, h.joints);
     in.ReadAll(pairs, h.pairs);
     in.ReadAll(contacts, h.contacts);
+    in.ReadAll(overlaps, h.overlaps);
     if (in.IsFailed()) return SG_RESTORE_DAMAGED;
     body_slots.cursor = h.body_cursor;
     body_slots.live = h.bodies;
@@ -1284,7 +1335,8 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
     }
     auto stays = [&](uint32_t i) {
         return w.body_slots.Live(i) && body_slots.Live(i) && w.body_slots.Id(i) == body_slots.Id(i)
-            && w.bodies[i].rec.motion == wanted[i].rec.motion && w.bodies[i].parts.size() == wanted[i].parts.size()
+            && w.bodies[i].rec.motion == wanted[i].rec.motion && w.bodies[i].rec.is_sensor == wanted[i].rec.is_sensor
+            && w.bodies[i].parts.size() == wanted[i].parts.size()
             && !std::memcmp(w.bodies[i].parts.data(), wanted[i].parts.data(), wanted[i].parts.size() * sizeof(SgShape));
     };
     std::vector<uint32_t> leaving;
@@ -1336,7 +1388,7 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
     w.joint_slots = std::move(joint_slots);
 
     w.physics.RestoreState(in);
-    w.contacts.Restore(contacts.data(), contacts.size(), h.dropped_contacts);
+    w.contacts.Restore(contacts, h.dropped_contacts, overlaps, h.dropped_overlaps);
     return in.IsFailed() ? SG_RESTORE_DAMAGED : SG_RESTORE_OK;
 }
 
@@ -1348,6 +1400,7 @@ void sausage_jolt_stats(uint64_t world, SgWorldStats *out, size_t out_count) {
         (uint32_t)w.contacts.Contacts().size(), w.contacts.Dropped(), w.step_errors,
         w.rejected_bodies, w.rejected_cmds, w.last_reject, w.last_reject_at,
         w.joint_slots.live, kMaxJoints, w.rejected_joints,
+        (uint32_t)w.contacts.Overlaps().size(), w.contacts.DroppedOverlaps(),
     };
 }
 

@@ -58,6 +58,7 @@ typedef struct SgBodyDesc {
     SgQuat rot;
     float mass, friction, restitution, linear_damping, angular_damping, gravity;
     uint32_t layer, mask, group;
+    uint32_t is_sensor; // touches nothing, never sleeps, and reports what overlaps it
 } SgBodyDesc;
 
 enum {
@@ -132,8 +133,10 @@ typedef struct SgCastHit {
     SgV3 point, normal; // on the body that was hit, pointing out of it
 } SgCastHit;
 
+typedef struct SgOverlapPair { uint32_t sensor, other; } SgOverlapPair;
+
 typedef struct SgWorldStats {
-    uint32_t bodies, active_bodies, max_bodies;
+    uint32_t bodies, active_bodies, max_bodies; // sensors are always active, fixed ones too
     uint32_t contacts;         // in the last step
     uint32_t dropped_contacts; // in the last step: over the record limit
     uint32_t step_errors;      // EPhysicsUpdateError bits of every step so far
@@ -141,6 +144,7 @@ typedef struct SgWorldStats {
     uint32_t last_reject; // SG_REJECT_*
     uint32_t last_reject_at; // its place in the batch it came in
     uint32_t joints, max_joints, rejected_joints;
+    uint32_t overlaps, dropped_overlaps; // in the last step, as with contacts
 } SgWorldStats;
 
 enum {
@@ -150,7 +154,7 @@ enum {
 };
 
 // Sizes of the structs above, in this order: BodyObs, ContactObs, BodyCmd, WorldStats, Shape, BodyDesc, BodyChange,
-// PairRule, JointDesc, JointDrive, JointObs, MassObs, ShapeObs, Cast, CastHit.
+// PairRule, JointDesc, JointDrive, JointObs, MassObs, ShapeObs, Cast, CastHit, OverlapPair.
 void sausage_jolt_layout(uint32_t *out, size_t out_count);
 
 uint64_t sausage_jolt_create(void);
@@ -211,6 +215,10 @@ uint32_t sausage_jolt_capture(
 
 // The last step's contacts, ordered by body pair. Returns how many were written.
 uint32_t sausage_jolt_capture_contacts(uint64_t world, SgContactObs *out, size_t out_count);
+
+// What was inside each sensor in the last step, asleep or not: each pair once, ordered by sensor and then by the other.
+// Two sensors in each other make two pairs. Returns how many were written; the stats have how many there are.
+uint32_t sausage_jolt_capture_overlaps(uint64_t world, SgOverlapPair *out, size_t out_count);
 
 void sausage_jolt_flush(uint64_t world, const SgBodyCmd *cmds, size_t cmd_count);
 
