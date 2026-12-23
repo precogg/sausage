@@ -39,3 +39,5 @@ void sausage_guest_flush(const void *cmds, size_t count) { g->flush(g->ctx, cmds
 uint32_t sausage_guest_overlap_sphere(float cx, float cy, float cz, float radius, uint32_t exclude_id, uint32_t *out_ids, size_t out_count) {
     return g->overlap_sphere(g->ctx, cx, cy, cz, radius, exclude_id, out_ids, out_count);
 }
+
+uint64_t sausage_guest_asset(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) { return g->asset(g->ctx, name, name_len, out, out_len); }

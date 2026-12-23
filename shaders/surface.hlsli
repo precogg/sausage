@@ -2,8 +2,9 @@
 //
 //     float4 main(Surface s) : SV_Target0
 //
-// The result is linear, before the display curve. Cook it with tools/build_shaders.py --cook, and hand the bytes to
-// platform.Render.add_surface. The declarations below are the whole interface: add no resources of your own.
+// The result is linear, before the display curve. A file x.frag.hlsl in a game's assets/ is cooked by itself; hand what
+// platform.Assets.read gives to platform.Render.add_surface. The declarations below are the whole interface: add no
+// resources of your own.
 #include "frame.hlsli"
 #include "lighting.hlsli"
 #include "mesh_io.hlsli"

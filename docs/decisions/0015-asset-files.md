@@ -1,0 +1,65 @@
+# ADR 0015: Asset Files
+
+- **Date:** 2026-12-23
+- **Status:** Accepted
+- **Refines:** [ADR 0004](0004-consumer-dependencies-and-sync.md), [ADR 0007](0007-gpu-and-render-as-built.md), [ADR 0008](0008-build-run-dev.md)
+
+## Context
+A game could not load a file. Its art was bytes in its code, so an edit of a picture built and reloaded the code, and a shader had to be cooked by hand first.
+
+## Use
+Files live in the game's `assets/`. `on_reload` reads them by name:
+
+```blood
+pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets } {
+    let picture = platform.Render.load_png(platform.Assets.read("hero.png"), true, true)
+    let glow = platform.Render.add_surface(platform.Assets.read("glow.frag.hlsl"))
+    ...
+}
+```
+
+| File | What the game reads |
+|---|---|
+| `*.png` | the same bytes, once they are seen to be a whole PNG |
+| `*.mesh` | the same bytes, once they are seen to be a mesh in the engine's format |
+| `*.frag.hlsl` | the compiled surface shader. It may include `surface.hlsli`, and `.hlsli` files of its own |
+
+`sausage build`, `run`, `test` and `dev` cook first. `sausage cook` does only that, and lists what there is.
+
+@@TABLE@@
+
+## Decision
+1. **One method, `platform.Assets.read(name) -> bytes`.** The loaders of `platform.Render` already take bytes. `packages/assets` has it for tests and shipped programs, and `packages/guest` for `sausage dev`.
+2. **A shipped program carries its assets in itself.** `sausage build` puts them behind the end of the executable, with an index and a mark at the very end, and `assets.Session.open_own()` reads them from there. So one file still is the whole game: it cannot lose its assets or meet those of another version. Compiled-in arrays would make Blood build again for each picture. Memory holds only the index until a file is read.
+3. **A wrong name shows.** The game gets a pink and black picture, a plain cube or a striped shader, and goes on. A diagnostic has the nearest name. The scaffolded `app/` and tests stop on it.
+4. **Names stay in the folder.** `..`, absolute paths and drive letters are refused, and the cooker refuses links that lead out.
+5. **Cooked files are named by their content** and live in `.sausage/assets/`, next to an index. A file is made under another name and then renamed, and the index comes last, so a crash leaves the old state. Time, size and inode say which files to look at, and a hash of the content says which to cook.
+6. **A cooked shader is also kept next to its source,** as `glow.frag.hlsl.cooked`. Commit it: then only people who edit shaders need shadercross. It holds a hash of the source and all it includes, so an old one is never used.
+7. **One way to compile a shader:** `packages/cook/src/shader.blood`. `tools/build_shaders.py` calls it for the engine's own.
+8. **In `sausage dev`, a new version takes the id of the old one,** whose memory is freed. The runner knows which file each texture, mesh and surface came from. `on_reload` runs again, in the same library, only when a file has nothing under an id: the game made something else of its bytes, or two files had the same content.
+9. **A loop starts again after an edit of an asset,** as after one of the code. `sausage loop wait` answers with a pass only when the runner has confirmed the newest files. Each message has a number for that.
+10. **A broken file keeps the version before it,** in the folder and on the screen, under the amber bar. The state file has it as `stale`. `sausage dev` looks at a broken or missing file once more after 50 ms, as an editor may still be writing it.
+
+## A new kind of asset
+Add a value to `assets.Kind`, its ending and its stand-in (`packages/assets/src/kinds.blood`), and an arm to `make` in `packages/cook/src/kinds.blood`. The compiler names what is missing. To change it in place, add an arm to `show` in `packages/runner/src/assets.blood`; without one, `on_reload` runs again.
+
+## Protocol
+- To the runner: `{"cmd":"assets","id":N,"message":"..."}`. The message says that a file could not be cooked. `--assets DIR` names the folder.
+- From it: `assets` with `swap`: `id`, `ok`, `changed`, `on_reload` and `diagnostics`.
+- `sausage dev --jsonl` adds `cook_failed` with a diagnostic for each broken file.
+
+## Checks
+- `examples/dev_proof -- --assets`: edits of all three kinds, mistakes in both kinds of text and picture, 50 edits of a texture and of a shader with the GPU's counts, eight edits in a loop with a look at the color each pass shows, and the shipped program alone in another folder without a `PATH`.
+- `packages/assets/src/assets_tests.blood`, `packages/cook/src/cook_tests.blood`, `packages/cli/src/assets_tests.blood`.
+- @@MUTATIONS@@
+
+## Limits
+- **Vulkan only.** Shaders are cooked to SPIR-V, as in ADR 0007.
+- **Pictures are decoded when the game starts,** not when they are cooked. Many large ones will need a cooked format.
+- **There is no exporter for meshes.** `tools/make_template_assets.py` shows how to write one by hand.
+- **`read` waits for the disk.** Call it in `on_reload`, not in `tick`. There is no loading in the background.
+- **An asset that the code no longer loads stays on the GPU** until `sausage dev` ends, as does one whose bytes are in the code.
+- **A build of the code holds up an asset** saved during it, for as long as the build takes.
+- **A tool that cuts off or signs the end of the program** loses the pack. `strip` it before `sausage build` adds the assets, not after. The program then says `assets.no_pack`.
+- **An engine update that changes `shaders/surface.hlsli`, or a file it includes,** makes every `.cooked` file old. Whoever updates needs shadercross, and commits the new ones.
+- **The engine's own headers are not watched.** Restart `sausage dev` after an edit in `shaders/`.

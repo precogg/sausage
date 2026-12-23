@@ -22,6 +22,7 @@ uint32_t sausage_runner_capture(uint64_t, const uint32_t *, size_t, void *, size
 uint32_t sausage_runner_capture_contacts(uint64_t, void *, size_t);
 void sausage_runner_flush(uint64_t, const void *, size_t);
 uint32_t sausage_runner_overlap_sphere(uint64_t, float, float, float, float, uint32_t, uint32_t *, size_t);
+uint64_t sausage_runner_asset(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
 
 static SausageApi g_api = {
     .size = sizeof(SausageApi),
@@ -44,6 +45,7 @@ static SausageApi g_api = {
     .capture_contacts = sausage_runner_capture_contacts,
     .flush = sausage_runner_flush,
     .overlap_sphere = sausage_runner_overlap_sphere,
+    .asset = sausage_runner_asset,
 };
 
 uint64_t sausage_runner_table(uint64_t ctx) {

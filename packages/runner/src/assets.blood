@@ -1,0 +1,135 @@
+/// The game's files while it runs. `sausage dev` cooks an edited one and says so; here it changes under the id the game
+/// already has, so that neither the game nor its state notices.
+namespace runner
+
+/// The cooked files, and what the game was given of them.
+pub struct Files {
+    priv library: assets.Library = assets.none()
+    /// By name, what was given last. A file nobody asked for needs nothing done.
+    priv given: Map<str, assets.Content> = Map.new<str, assets.Content>()
+    /// The name, hashed, that last gave this content: how `Memory` knows what a loader is handed.
+    priv origins: Map<assets.Content, u64> = Map.new<assets.Content, u64>()
+    /// The good version of files whose newest one the renderer refused.
+    priv held: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    /// Between the two calls that hand out one file.
+    priv reading: Vec<u8> = []
+}
+
+/// For the state file: which files there are, and which the game uses.
+@derive(std.Json)
+pub struct FilesView { pub files: u64 = 0u64, pub used: Vec<assets.File> = [] }
+
+@derive(std.Json)
+pub struct Swap {
+    pub id: u64 = 0u64
+    /// False when the renderer refused a file. The old one stays, and `diagnostics` says why.
+    pub ok: bool = true
+    /// The names that show something new.
+    pub changed: Vec<str> = []
+    /// Whether one of them could not change in place, so that `on_reload` runs again.
+    pub on_reload: bool = false
+    pub diagnostics: Vec<core.Diagnostic> = []
+}
+
+priv fn origin_of(name: str) -> u64 { std.num.max(1u64, std.hash.wyhash(std.bytes.of_str(name).view_of(), 7u64)) }
+
+pub fn Files.view(f: Files) -> FilesView {
+    let used = [x.clone() for x in f.library.files if f.given.contains_str(x.name)]
+    FilesView { files: f.library.files.len(), used }
+}
+
+pub fn Files.take_problems(mut f: Files) -> Vec<core.Diagnostic> {
+    let out: Vec<core.Diagnostic> = []
+    while f.library.take_problem() is .Some(d) { out.push(d) }
+    out
+}
+
+priv fn Files.give(mut f: Files, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let plain = assets.plain_name(name) ?? name.clone()
+    let bytes = try { f.held.get(plain)? } catch { std.NotFound { .. } => f.library.read(name) }
+    let content = assets.content_of(bytes.view_of())
+    f.origins.insert(content, origin_of(plain))
+    f.given.insert(plain, content)
+    bytes
+}
+
+pub fn open_assets(ctx: u64, folder: str) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let library = assets.Library.open_folder(folder)?
+    let k: Kept = std.hot.box_take(ctx)
+    k.files.library = library
+    std.hot.box_put(ctx, move k)
+}
+
+/// The two halves of `platform.Assets.read` in the game: see packages/guest/csrc/sausage_api.h.
+priv fn hand_out(ctx: u64, name: str, mut out: [u8]) -> u64 needs { std.sys.Fs } {
+    let k: Kept = std.hot.box_take(ctx)
+    if out.is_empty() { k.files.reading = k.files.give(name) }
+    let n = k.files.reading.len()
+    if !out.is_empty() {
+        for i in 0..std.num.min(n, out.len()) { out[i] = k.files.reading[i] }
+        k.files.reading = []
+    }
+    std.hot.box_put(ctx, move k)
+    n
+}
+
+/// Takes over what `sausage cook` left in `folder` since the last time.
+pub fn swap_assets(ctx: u64, view: render.Session, folder: str) -> Swap needs { platform.Render, platform.Gpu, std.sys.Fs } {
+    let out = Swap {}
+    let new = try { assets.Library.open_folder(folder)? } catch { d => { out.ok = false; out.diagnostics.push(d); return out } }
+    let k: Kept = std.hot.box_take(ctx)
+    let names = k.files.given.keys()
+    names.sort()
+    let before = k.files.given.clone()
+    for name in names {
+        let old = before.get(name) ?? assets.Content {}
+        if new.content(name) == old {
+            // Also after an edit that was refused and then undone.
+            let _ = k.files.held.remove(name)
+            continue
+        }
+        let bytes = new.read(name)
+        let content = assets.content_of(bytes.view_of())
+        let mine = [a for a in k.assets.keys() if a.origin == origin_of(name) && a.content == old]
+        let refused: Option<core.Diagnostic> = .None
+        for a in mine {
+            if refused is .None && !show(view, a, k.assets.lookup(a) ?? 0u32, bytes.view_of()) {
+                refused = .Some(core.Diagnostic { path: "assets/${name}", ..view.last_error() ?? core.Diagnostic { code: "assets.refused", message: "the renderer refused the file" } })
+            }
+        }
+        if refused is .Some(d) {
+            if !k.files.held.contains_str(name) { k.files.held.insert(name.clone(), k.files.library.read(name)) }
+            out.ok = false
+            out.diagnostics.push(d)
+            continue
+        }
+        for a in mine {
+            let id = k.assets.lookup(a) ?? 0u32
+            let now = Asset { content, ..a }
+            let _ = k.assets.remove(a)
+            k.assets.insert(now, id)
+            if a.kind == .Surface { k.shaders.insert(id, now) }
+        }
+        // Not loaded as what it is, so only the game knows what to do with it. Or another file had the same content, and
+        // then what was loaded may have been taken for the other's.
+        if mine.is_empty() || names.any({ n => n != name && (before.get(n) ?? assets.Content {}) == old }) { out.on_reload = true }
+        let _ = k.files.held.remove(name)
+        k.files.given.insert(name.clone(), content)
+        k.files.origins.insert(content, origin_of(name))
+        out.changed.push(name.clone())
+    }
+    k.files.library = new
+    std.hot.box_put(ctx, move k)
+    out
+}
+
+/// Puts the new bytes under the id that has the old ones, and frees those.
+priv fn show(view: render.Session, a: Asset, id: u32, bytes: [u8]) -> bool needs { platform.Render, platform.Gpu } {
+    match a.kind {
+        .Png => view.replace_png(platform.TextureId { raw: id }, bytes, a.how & 1u32 != 0u32, a.how & 2u32 != 0u32),
+        .Mesh => view.replace_mesh(platform.MeshId { raw: id }, bytes),
+        .Surface => platform.Render.reload_surface(platform.SurfaceId { raw: id }, bytes),
+        // Never made from a file as it is.
+        .Rgba | .Material => true,
+    }
+}

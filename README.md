@@ -21,13 +21,15 @@ packages/
   ui/         Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, JSON tree dump
   anim/       Ring 1: Skeletons, packed clips, CPU pose blending
   observe/    Ring 1: Game Tape, tape diffing, visual contact sheets / filmstrips, pixel diff heatmaps, oracles
+  assets/     Ring 1: A game's asset files behind `platform.Assets`, in a folder or in the shipped program
+  cook/       Ring 1, stays in the engine: cooks what changed in a game's assets/ (PNG, meshes, HLSL)
   jolt/       Ring 2: JoltPhysics behind `platform.Physics`
   sdl3/       Ring 2: SDL3 window, input and SDL_GPU behind `platform.Input` and `platform.Gpu`
   net/        Ring 2: ENet UDP behind `platform.Net`
   host/       Ring 2, dev only: loads, swaps and rolls back game libraries (hot-reload)
   runner/     Ring 2, dev only: the window, GPU, physics and input that `sausage dev` keeps alive
   guest/      Ring 2, dev only: those services inside a reloadable game library
-  cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, check, test, sync, doctor, guide)
+  cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, cook, check, test, sync, doctor, guide)
 shaders/      Built-in HLSL, compiled into packages/render/src/shaders_gen.blood; surface.hlsli is for games
 examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
               render_proof (a game's own shader, a rendered texture in the UI),
@@ -67,4 +69,4 @@ sausage test
 sausage build --release   # build/my_game, one file
 ```
 
-After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_deps.py --shadercross` once, then `tools/build_shaders.py`. The same script cooks a game's shader: `tools/build_shaders.py --cook glow.frag.hlsl glow.shader`.
+After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_deps.py --shadercross` once, then `tools/build_shaders.py`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.

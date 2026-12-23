@@ -1,0 +1,151 @@
+/// Assets in the commands: `sausage cook`, and cooking before `build`, `run`, `test` and `dev`.
+namespace cli
+
+/// Where this project's assets are, and the engine's tools for them.
+pub fn cook_setup(project: str, engine: str) -> cook.Setup {
+    cook.Setup {
+        source: join_path(project, "assets"), out: join_path(project, assets.FOLDER),
+        headers: "${engine}/shaders", shadercross: "${engine}/vendor/install/bin/shadercross",
+    }
+}
+
+priv fn cook_now(s: cook.Setup) -> cook.Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    try { cook.cook(s)? } catch { std.sys.IoError { path, kind } => fail core.Diagnostic {
+        code: "cook.io_error", path, message: "a file could not be used: ${kind}", fix: "check that the disk has room, and that you may write to .sausage/",
+    } }
+}
+
+/// For commands that need every asset in order. The first problem stands for all.
+priv fn cook_all(s: cook.Setup) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let r = cook_now(s)?
+    if r.ok { return }
+    let more = r.diagnostics.len() - 1
+    let d = r.diagnostics[0].clone()
+    if more > 0 { d.fix = "${d.fix}; `sausage cook` shows ${more} more" }
+    fail d
+}
+
+/// `sausage cook`: cooks what changed and says what there is. `sausage cook --shader IN.hlsl OUT` compiles one shader, which
+/// is how the engine makes its own. Returns the exit code.
+pub fn run_cook(s: cook.Setup, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if args.len() == 3 && args[0] == "--shader" {
+            let made = cook.cook_shader_file(cook.Setup { out: std.path.parent(args[2]) ?? ".", ..s.clone() }, args[1])?
+            std.sys.Fs.write(args[2], made)?
+            return 0u8
+        }
+        if !args.is_empty() {
+            fail core.Diagnostic {
+                code: "cli.unknown_arg", field: "sausage cook", message: "unknown argument '${args[0]}'", expected: "nothing, or --shader IN.hlsl OUT", actual: std.text.join(args.to_vec(), " "),
+                did_you_mean: core.suggest_closest(args[0], ["--shader"]) ?? "", fix: "run `sausage cook`",
+            }
+        }
+        let t = std.sys.Clock.now()
+        let r = cook_now(s)?
+        if json_out { out_line(std.json.encode(r)) } else { out_line(tell_cook(r, (std.sys.Clock.now() - t) / 1_000_000u64)) }
+        if !json_out { for d in r.diagnostics { emit_diag(d, false) } }
+        if r.ok { 0u8 } else { 1u8 }
+    } catch {
+        std.sys.IoError { path, kind } => { emit_diag(core.Diagnostic { code: "cook.io_error", path, message: "a file could not be used: ${kind}", fix: "check that it exists and that you may write there" }, json_out); 1u8 },
+        d => { emit_diag(d, json_out); if d.code.starts_with("cli.") { 2u8 } else { 1u8 } },
+    }
+}
+
+priv fn tell_cook(r: cook.Report, ms: u64) -> str {
+    let out = ""
+    for a in r.assets {
+        let what = match a.outcome { .Unchanged => "         ", .Cooked => "cooked   ", .Failed => "FAILED   " }
+        out.push("${what} ${a.name}  ${(a.bytes + 1023) / 1024} kB\n")
+    }
+    for name in r.skipped { out.push("skipped   ${name}\n") }
+    out.push("${r.assets.len()} assets, ${r.cooked} cooked in ${ms} ms")
+    if !r.skipped.is_empty() { out.push("; files are skipped when they are not ${endings()}") }
+    out
+}
+
+priv fn endings() -> str {
+    let all = [k.ending() for k in assets.KINDS]
+    std.text.join(all, " or ")
+}
+
+/// Changes with the cooked files.
+priv fn content_of_report(r: cook.Report) -> u64 {
+    let h = 1u64
+    for a in r.assets { h = std.hash.mix64(std.hash.fnv1a_from(h, std.bytes.of_str(a.name)) ^ a.hash) }
+    h
+}
+
+/// What the runner did with cooked files; `runner.Swap`.
+@derive(std.Json)
+pub struct DevSwap {
+    pub id: u64 = 0u64
+    pub ok: bool = false
+    pub changed: Vec<str> = []
+    pub on_reload: bool = false
+    pub diagnostics: Vec<core.Diagnostic> = []
+}
+
+/// Assets as `sausage dev` follows them, apart from the code.
+pub struct Art {
+    pub setup: cook.Setup = cook.Setup {}
+    /// `assets/` as it was cooked last, and what came of it.
+    pub seen: u64 = 0u64
+    pub cooked: u64 = 0u64
+    /// The messages the runner was sent, and the last it answered. Until they agree, it may show the old files.
+    pub sent: u64 = 0u64
+    pub answered: u64 = 0u64
+    /// Why the newest files are not what is shown, as an answer to `sausage loop wait`. Empty when they are.
+    pub fault: str = ""
+    pub start: u64 = 0u64
+}
+
+pub fn Dev.art_stamp(d: Dev) -> u64 needs { std.sys.Fs } { source_stamp(d.art.setup.source, 0u64) }
+
+/// Cooks what was edited, and returns what to tell the runner, if anything.
+pub fn Dev.follow_art(mut d: Dev) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let now = d.art_stamp()
+    if now == d.art.seen { return "" }
+    d.art.start = std.sys.Clock.now()
+    d.art.seen = now
+    let r = d.cook_art()
+    if !r.ok || r.removed > 0 {
+        // A file that is half written, or gone while its new version takes its place, is no news yet.
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+        d.art.seen = d.art_stamp()
+        r = d.cook_art()
+    }
+    let content = content_of_report(r)
+    let was_wrong = !d.art.fault.is_empty()
+    if r.ok && !was_wrong && content == d.art.cooked { return "" }
+    d.art.cooked = content
+    d.art.fault = if r.ok { "" } else { refusal(r.diagnostics[0]) }
+    for x in r.diagnostics {
+        d.say("cook_failed", ",\"diagnostic\":${std.json.encode(x)}", x.format_human())?
+    }
+    d.art.sent += 1u64
+    // What the loop did with the old files is no longer the news. What is wrong with the newest code still is.
+    if !d.behind { d.outcome = "" }
+    let message = if r.ok { "" } else { "an asset could not be cooked" }
+    "{\"cmd\":\"assets\",\"id\":${d.art.sent},\"message\":\"${message}\"}\n"
+}
+
+priv fn Dev.cook_art(d: Dev) -> cook.Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try { cook_now(d.art.setup)? } catch { e => cook.Report { ok: false, diagnostics: [e] } }
+}
+
+/// Learns whether the newest files are shown.
+pub fn Dev.note_art(mut d: Dev, s: DevSwap) {
+    d.art.answered = std.num.max(d.art.answered, s.id)
+    if s.id == d.art.sent && !s.ok {
+        d.art.fault = refusal(if s.diagnostics.is_empty() { core.Diagnostic { code: "assets.refused", message: "the game could not take the new files" } } else { s.diagnostics[0].clone() })
+    }
+}
+
+/// Whether the runner may still show files older than the newest.
+pub fn Dev.art_is_old(d: Dev) -> bool { d.art.answered != d.art.sent || !d.art.fault.is_empty() }
+
+pub fn tell_swap(s: DevSwap, ms: u64) -> str {
+    let out = if s.changed.is_empty() { "" } else { "${std.text.join(s.changed, ", ")} changed in ${ms} ms${if s.on_reload { ", with on_reload" } else { "" }}" }
+    for x in s.diagnostics { out.push("${if out.is_empty() { "" } else { "\n" }}${x.format_human()}") }
+    out
+}

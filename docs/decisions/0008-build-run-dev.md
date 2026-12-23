@@ -46,7 +46,7 @@ pub fn tick(mut s: GameState, input: platform.InputFrame)       // 60 per second
 pub fn draw(s: GameState, view: core.Rect) needs { platform.Render } // once per shown frame; `view` is the window in pixels
 ```
 
-`on_reload`, `tick` and `draw` may need any of `platform.Render` and `platform.Physics`, and nothing else.
+`on_reload`, `tick` and `draw` may need any of `platform.Render`, `platform.Physics` and `platform.Assets`, and nothing else.
 
 ## Who owns what in `sausage dev`
 
@@ -71,8 +71,8 @@ Two bridged calls with 1,000 quads cost about 1.5 microseconds, measured before 
 
 One JSON object per line. The runner's arguments are in `packages/runner/src/options.blood`.
 
-- stdin: `{"cmd":"reload","path":"..."}`, `{"cmd":"error","message":"..."}` (the build failed: show it), `{"cmd":"record"}`, `{"cmd":"play"}`, `{"cmd":"stop"}` (see [ADR 0010](0010-record-and-loop.md)), `ask`, `unask` and `key` (see [ADR 0011](0011-ask-the-player.md)), `look` (see [ADR 0013](0013-pictures-of-play.md)), `{"cmd":"quit"}`. End of input quits.
-- stdout: `started`, `reloaded` (with a `host.ReloadReport`), `loop`, `looped`, `asked`, `looked`, `closed`, and three with a `diagnostic`: `trap` (the game stopped), `diagnostic` (the renderer or physics refused something) and `failed` (the runner cannot go on).
+- stdin: `{"cmd":"reload","path":"..."}`, `{"cmd":"error","message":"..."}` (the build failed: show it), `{"cmd":"record"}`, `{"cmd":"play"}`, `{"cmd":"stop"}` (see [ADR 0010](0010-record-and-loop.md)), `ask`, `unask` and `key` (see [ADR 0011](0011-ask-the-player.md)), `look` (see [ADR 0013](0013-pictures-of-play.md)), `assets` (see [ADR 0015](0015-asset-files.md)), `{"cmd":"quit"}`. End of input quits.
+- stdout: `started`, `reloaded` (with a `host.ReloadReport`), `loop`, `looped`, `asked`, `looked`, `assets`, `closed`, and three with a `diagnostic`: `trap` (the game stopped), `diagnostic` (the renderer or physics refused something) and `failed` (the runner cannot go on).
 
 `sausage dev --jsonl` passes these on and adds its own `building`, `build_failed` (with the compiler's words) and `watching`. `failed` also reports why `sausage dev` itself ends early.
 
@@ -95,8 +95,7 @@ Exit codes: 0 when the window closes, 2 for a project that cannot be played, 4 w
 
 ## Limits
 - **Call `add_target` in `on_reload` without a condition.** Behind "only if I have none", a second target of the same size can get the first one's id.
-- **An asset's old version stays on the GPU** after its content changes, until `sausage dev` ends.
-- **No Tier 0 or 1.** An edit to any file in the game's packages rebuilds and reloads the code; assets and shaders have no path of their own until `sausage cook` exists.
+- **An asset whose bytes are in the code stays on the GPU** after they change, until `sausage dev` ends. One from a file in `assets/` is replaced in place, without a build: see [ADR 0015](0015-asset-files.md).
 - **No audio or network in `sausage dev`.** A game cannot ask for them yet.
 - **Edits to the engine need a restart** of `sausage dev`.
 - **The state type must fit ADR 0005's bounds,** or the glue does not compile.

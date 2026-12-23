@@ -1,0 +1,88 @@
+/// How each kind of file is cooked. A new kind needs its variant in packages/assets/src/kinds.blood and one arm in
+/// `make`; finding changes, caching, packing and swapping in `sausage dev` come with it.
+namespace cook
+
+/// Raise it when a kind's cooked form changes, and everything is cooked again.
+priv const COOK_VERSION: u64 = 1u64
+
+/// A file that goes into an asset: itself, or a header it includes. `path` is from the project's folder or absolute.
+pub struct Source { pub path: str = "", pub bytes: Vec<u8> = [] }
+
+/// What the cooked bytes follow from: its own file first, then what that includes.
+priv fn sources_of(s: Setup, kind: assets.Kind, name: str) -> Vec<Source> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let path = "${s.source}/${name}"
+    let own = Source { path: path.clone(), bytes: std.sys.Fs.read(path)? }
+    match kind {
+        .Texture | .Mesh => [own].to_vec(),
+        .Surface => with_headers(own, s.headers)?,
+    }
+}
+
+/// Cooks one file, or says what is wrong with it. `sources` are its own bytes and those of its headers.
+priv fn make(s: Setup, kind: assets.Kind, name: str, sources: [Source]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic, std.sys.IoError } {
+    let own = sources[0]
+    match kind {
+        .Texture => {
+            try { check_png(own.bytes)? } catch { d => fail core.Diagnostic { path: own.path.clone(), ..d } }
+            own.bytes.clone()
+        },
+        .Mesh => {
+            try { render.check_mesh(own.bytes)? } catch { d => fail core.Diagnostic { path: own.path.clone(), ..d } }
+            own.bytes.clone()
+        },
+        .Surface => {
+            let cooked = cook_shader(s, sources)?
+            try { render.check_surface(cooked)? } catch { d => fail core.Diagnostic { path: own.path.clone(), ..d } }
+            cooked
+        },
+    }
+}
+
+priv fn bad_png(message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: "texture.bad_png", message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: "export the image again as PNG" }
+}
+
+priv fn u32_be(b: [u8], i: u64) -> u64 { (b[i].to_u64() << 24u64) | (b[i + 1].to_u64() << 16u64) | (b[i + 2].to_u64() << 8u64) | b[i + 3].to_u64() }
+
+/// Whether the whole image is there and sound, so that no player finds out first.
+priv fn check_png(b: [u8]) fails { core.Diagnostic } {
+    let magic = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if b.len() < 8 || b[0..8] != magic[0..8] { fail bad_png("this is not a PNG file", "a file that starts with the PNG signature", "${b.len()} other bytes") }
+    let at = 8u64
+    let packed = std.bytes.Bytes.new()
+    let size = 0u64
+    loop {
+        if at + 12 > b.len() || u32_be(b, at) > b.len() - at - 12 { fail bad_png("the file ends too early", "an IEND block at the end", "${b.len()} bytes") }
+        let len = u32_be(b, at)
+        let name = std.text.from_utf8_lossy(b[at + 4..at + 8])
+        let body = b[at + 8..at + 8 + len]
+        if std.hash.crc32(b[at + 4..at + 8 + len]).to_u64() != u32_be(b, at + 8 + len) { fail bad_png("the block ${name} at byte ${at} is damaged", "the checksum stored with it", "another one") }
+        if at == 8 {
+            if name != "IHDR" || len != 13 { fail bad_png("the first block is not a header", "IHDR", name) }
+            size = raw_size(body)?
+        }
+        if name == "IDAT" { packed.push_bytes(body) }
+        at += 12 + len
+        if name == "IEND" { break }
+    }
+    let options = std.compress.deflate.Options { max_out: size + 1, max_blocks: 1_000_000_000u64, size_hint: size, ..std.compress.deflate.Options.default() }
+    let found = try { std.compress.deflate.inflate_zlib(packed.view_of(), options)?.len() } catch { _ => fail bad_png("the pixels cannot be unpacked", "${size} bytes of rows", "damaged data") }
+    if found != size { fail bad_png("pixels are missing", "${size} bytes of rows", "${found} bytes") }
+}
+
+/// How many bytes the rows of an image with this header take.
+priv fn raw_size(h: [u8]) -> u64 fails { core.Diagnostic } {
+    let (w, tall) = (u32_be(h, 0), u32_be(h, 4))
+    if w == 0 || tall == 0 || w > 16384 || tall > 16384 { fail bad_png("the image is too large or empty", "1 to 16384 pixels each way", "${w}x${tall}") }
+    let (depth, channels) = (h[8].to_u64(), match h[9] { 0u8 | 3u8 => 1u64, 2u8 => 3u64, 4u8 => 2u64, 6u8 => 4u64, _ => 0u64 })
+    if channels == 0 || !(depth is 1 | 2 | 4 | 8 | 16) || h[12] > 1u8 { fail bad_png("the header makes no sense", "a color type and depth PNG knows", "type ${h[9]}, ${depth} bits") }
+    if h[12] == 0u8 { return rows(w, tall, depth * channels) }
+    // Seven smaller images, each with its own rows.
+    let sum = 0u64
+    for (x0, y0, dx, dy) in [(0u64, 0u64, 8u64, 8u64), (4u64, 0u64, 8u64, 8u64), (0u64, 4u64, 4u64, 8u64), (2u64, 0u64, 4u64, 4u64), (0u64, 2u64, 2u64, 4u64), (1u64, 0u64, 2u64, 2u64), (0u64, 1u64, 1u64, 2u64)] {
+        if w > x0 && tall > y0 { sum += rows((w - x0 + dx - 1) / dx, (tall - y0 + dy - 1) / dy, depth * channels) }
+    }
+    sum
+}
+
+priv fn rows(w: u64, h: u64, bits: u64) -> u64 { h * (1 + (w * bits + 7) / 8) }

@@ -1,0 +1,201 @@
+/// Cooks a game's `assets/` folder: only what changed, each file whole or not at all.
+namespace cook
+
+pub struct Setup {
+    /// The game's folder of assets, and where the cooked ones go.
+    pub source: str = "assets"
+    pub out: str = assets.FOLDER
+    /// The engine's shader headers, and its shader compiler, which may not be there.
+    pub headers: str = ""
+    pub shadercross: str = ""
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Outcome { Unchanged, Cooked, Failed }
+
+/// One asset, for people and tools to look at.
+@derive(std.Json)
+pub struct Line { pub name: str = "", pub kind: assets.Kind = .Texture, pub outcome: Outcome = .Unchanged, pub bytes: u64 = 0u64, pub hash: u64 = 0u64 }
+
+@derive(std.Json)
+pub struct Report {
+    pub ok: bool = true
+    pub cooked: u64 = 0u64
+    pub unchanged: u64 = 0u64
+    pub removed: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub assets: Vec<Line> = []
+    /// Files of no known kind. No game can read them.
+    pub skipped: Vec<str> = []
+    pub diagnostics: Vec<core.Diagnostic> = []
+}
+
+@derive(Eq, std.Json)
+priv struct Input { path: str = "", stamp: u64 = 0u64 }
+
+/// An `assets.File`, and what it was made from.
+@derive(std.Json)
+priv struct Entry { name: str = "", kind: assets.Kind = .Texture, content: assets.Content = assets.Content {}, key: u64 = 0u64, inputs: Vec<Input> = [] }
+
+/// The same file `assets.Library.open_folder` reads; that leaves out what only the cooker needs.
+@derive(std.Json)
+priv struct Record { version: u32 = 0u32, files: Vec<Entry> = [] }
+
+/// Cooks what changed since the last time. A file that cannot be cooked is in `diagnostics`, and keeps its last good
+/// version if it has one.
+pub fn cook(s: Setup) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(s.out)?
+    // `sausage test` may run next to `sausage dev`.
+    std.sys.Fs.with_lock("${s.out}/lock", .Exclusive) { cook_alone(s)? }?
+}
+
+priv fn cook_alone(s: Setup) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let r = Report {}
+    let index = "${s.out}/${assets.INDEX}"
+    let was = std.sys.Fs.read_text(index) ?? ""
+    let old = try { std.json.decode<Record>(was)? } catch { std.json.Bad { .. } => Record {} }
+    if old.version != assets.INDEX_VERSION { old = Record {} }
+    let there: Vec<str> = []
+    find_files(s.source, "", mut there, mut r.diagnostics)?
+    there.sort()
+    let new = Record { version: assets.INDEX_VERSION }
+    for name in there {
+        let .Some(kind) = assets.kind_of(name) else {
+            // Parts of a shader, not assets of their own.
+            if !(name.ends_with(".hlsli") || name.ends_with(".cooked")) { r.skipped.push(name.clone()) }
+            continue
+        }
+        let before = old.files.find { e => e.name == name && e.kind == kind }
+        let line = Line { name: name.clone(), kind }
+        if before is .Some(e) && is_fresh(e) {
+            new.files.push(e.clone())
+            r.unchanged += 1u64
+            line.outcome = .Unchanged
+        } else {
+            let d = try {
+                let (e, changed) = cook_file(s, kind, name, before)?
+                new.files.push(e)
+                if changed { r.cooked += 1u64; line.outcome = .Cooked } else { r.unchanged += 1u64 }
+                Option<core.Diagnostic>.None
+            } catch {
+                std.sys.IoError { path, kind } => .Some(core.Diagnostic { code: "cook.io_error", path, message: "a file could not be used: ${kind}", fix: "check that it can be read, and that the disk has room" }),
+                d => .Some(d),
+            }
+            if d is .Some(x) {
+                r.diagnostics.push(x)
+                line.outcome = .Failed
+                // Without its stamps, so that it is tried again each time.
+                if before is .Some(e) { new.files.push(Entry { inputs: [], ..e.clone() }) }
+            }
+        }
+        if new.files.len() > 0 && new.files[new.files.len() - 1].name == name {
+            let c = new.files[new.files.len() - 1].content
+            line.bytes = c.bytes
+            line.hash = c.hash
+            r.bytes += c.bytes
+        }
+        r.assets.push(line)
+    }
+    for e in old.files { if !new.files.any({ n => n.name == e.name }) { r.removed += 1u64 } }
+    let text = std.json.encode(new)
+    if text != was { put(index, std.bytes.of_str(text).view_of())? }
+    // What the last index named stays one more time, for a game that still reads it.
+    if r.cooked + r.removed > 0u64 {
+        for e in std.sys.Fs.list(s.out)? {
+            if e.name is "index.json" | "lock" || e.kind is .Dir { continue }
+            if !(new.files.any { f => f.content.file() == e.name }) && !(old.files.any { f => f.content.file() == e.name }) { std.sys.Fs.remove("${s.out}/${e.name}") ?? () }
+        }
+    }
+    r.ok = r.diagnostics.is_empty()
+    r
+}
+
+/// The names of all files below `dir`, less hidden ones and what editors leave behind.
+priv fn find_files(root: str, below: str, mut out: Vec<str>, mut problems: Vec<core.Diagnostic>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if below.is_empty() { root.clone() } else { "${root}/${below}" }
+    if !(std.sys.Fs.exists(dir)?) { return }
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".") || e.name.ends_with("~") { continue }
+        let name = if below.is_empty() { e.name.clone() } else { "${below}/${e.name}" }
+        match e.kind {
+            .Dir => find_files(root, name, mut out, mut problems)?,
+            .File => out.push(name),
+            .Symlink => {
+                let real = std.sys.Fs.resolve("${root}/${name}") ?? ""
+                let home = std.sys.Fs.resolve(root)?
+                let is_file = !real.is_empty() && std.sys.Fs.stat(real)?.kind is .File
+                if real.starts_with("${home}/") && is_file { out.push(name) } else {
+                    problems.push(core.Diagnostic {
+                        code: "cook.link_out", path: "${root}/${name}", message: if real.is_empty() { "this link leads nowhere" } else { "this link leads to a folder, or out of assets/" },
+                        expected: "a file in assets/", actual: if real.is_empty() { std.sys.Fs.read_link("${root}/${name}") ?? "" } else { real }, fix: "copy what it points at into assets/",
+                    })
+                }
+            },
+            .Other => (),
+        }
+    }
+}
+
+/// Whether nothing the asset was made from has been touched.
+priv fn is_fresh(e: Entry) -> bool needs { std.sys.Fs } {
+    if e.inputs.is_empty() { return false }
+    for i in e.inputs { if i.stamp == 0u64 || stamp_of(i.path) != i.stamp { return false } }
+    true
+}
+
+/// Differs whenever a file was written, and is 0 when it is not there.
+priv fn stamp_of(path: str) -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return 0u64
+    std.num.max(1u64, std.hash.mix64(s.modified.ns.to_u64()) ^ std.hash.mix64(s.len ^ (s.inode << 20u64)))
+}
+
+/// Reads the file, and cooks it unless this very content was cooked before. Whether the cooked bytes changed comes second.
+priv fn cook_file(s: Setup, kind: assets.Kind, name: str, before: Option<Entry>) -> (Entry, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic, std.sys.IoError } {
+    // The stamps come first: what is written while we read counts as newer.
+    let path = "${s.source}/${name}"
+    let own = settled_stamp(path)
+    let sources = sources_of(s, kind, name)?
+    let key = COOK_VERSION
+    for x in sources { key = std.hash.wyhash(x.bytes.view_of(), key) }
+    let old = if before is .Some(e) { e.content } else { assets.Content {} }
+    let known = before is .Some(e) && e.key == key && file_there("${s.out}/${old.file()}")
+    let cooked = if known && kind != .Surface { [] } else if kind == .Surface {
+        let kept = kept_shader(path, key)
+        let have = if kept is .Some(b) { b.clone() } else if known { std.sys.Fs.read("${s.out}/${old.file()}")? } else { make(s, kind, name, sources.view_of())? }
+        if kept is .None { keep_shader(path, key, have.view_of())? }
+        have
+    } else { make(s, kind, name, sources.view_of())? }
+    let content = if known { old } else { assets.content_of(cooked.view_of()) }
+    if !known && !file_there("${s.out}/${content.file()}") { put("${s.out}/${content.file()}", cooked.view_of())? }
+    let inputs = [Input { path: path.clone(), stamp: own }].to_vec()
+    for x in sources.view_of()[1..] { inputs.push(Input { path: x.path.clone(), stamp: settled_stamp(x.path) }) }
+    if kind == .Surface { inputs.push(Input { path: cooked_name(path), stamp: stamp_of(cooked_name(path)) }) }
+    (Entry { name: name.clone(), kind, content, key, inputs }, content != old)
+}
+
+/// 0 for a file that was written just now: it may be written again without its time showing it. The next look compares its
+/// content then.
+priv fn settled_stamp(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let s = std.sys.Fs.stat(path) ?? return 0u64
+    if std.sys.Clock.wall().ns - s.modified.ns < 100_000_000i64 { 0u64 } else { stamp_of(path) }
+}
+
+priv fn file_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Writes a file beside its place and moves it there, so nobody ever finds half of it. It does not wait for the disk:
+/// after a power cut, `assets.damaged` finds what was lost.
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "${path}.next"
+    {
+        let f = std.sys.Fs.open(next, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move f)
+        std.sys.Fs.write_all(f, bytes)?
+    }
+    std.sys.Fs.rename(next, path)?
+}
+
+priv fn put_changed(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let same = (std.sys.Fs.read(path) ?? []) == bytes.to_vec()
+    if !same { put(path, bytes)? }
+    !same
+}
