@@ -126,3 +126,23 @@ clock = "world"
 - Games get Unity `Feel`-level rapid iteration and Unreal `GameplayCue`-level decoupling (surface switches, shared parameters, hot-reloadable bundles) with zero framework lock-in, full determinism, and native 4-seat multiplayer support.
 - Every subsystem (`sfx`, `vfx`, `haptics`, `time`) remains independently usable and testable in isolation.
 - Bundling VFX + SFX + Haptics + Trauma + Hitstop onto `time.SimTime` and `time.Timeline` closes the loop on Sausage's cohesive time-and-feel architecture.
+
+## As built: `packages/fx`
+
+`packages/fx` is there; the `sdl3` backend for `platform.Haptics` is not part of it. Where the text above left a choice:
+
+- **A tick:** `clocks.step`, `player.step(stage, clocks)`, and then the tick's plays. `Stage` holds the `vfx.World`, the `sfx.Bank`, the `HapticsMixer` and a `time.Trauma` for each seat. Each works alone too, and `Player.step` steps them all.
+- **Assets** are added through the player (`add_vfx`, `add_cue`) under the names that effects have for them. So it knows which parameters a cue reads, and what would never end by itself. `play` ends that with the bundle.
+- **`scale_by`** takes `intensity`, `scale`, or a name the bundle declares (`params = { charge = 0.0 }`), so that a wrong name is found when the file is read.
+- **No named seats** in the `FxContext` means that whoever has a listener near enough feels it. Trauma goes the same way.
+- **Rumble and trauma run in real time**, so that a hitstop is felt. While the world is paused, both hold still, and only `Ui` rumble is felt. `silence_all` ends all rumble at once.
+- **A bare strength** (`low = 0.6`) fades out, and in a `Loop` it stays.
+- **A level rumble is written again every 100 ms**, because a backend may let a motor stop by itself after 150 ms.
+- **Pending entries have no pool of their own.** Each active effect has room for all of its entries (at most 32), so `Limits.active` is the only budget. When it is full, a finished `play` gives way first, and what was started never does.
+- **An emitter cannot change its size.** One that gives off steadily is followed by another when `set_param` takes it a tenth away. One with a burst keeps the size it began with.
+- **A changed file** begins again what was started, under its old handle, but without its trauma, hitstop and decals.
+- **`flash = true`** on a `vfx` entry marks what `reduce_flashes` leaves out.
+
+### Open
+- `Player.view` and `HapticsMixer.view` are not in `.sausage/dev/state.json` yet, and nothing calls `Player.clear` on a rewind yet: the runner has to do both.
+- `.fx.toml` is not a kind in `packages/assets` yet. Until then a game gives the text to `Player.add_file` itself.
