@@ -25,3 +25,4 @@
 | [0021](0021-sound-cues-and-synth.md) | Sound Cues, Mix Snapshots, and Procedural Synth | Accepted |
 | [0022](0022-vfx-particles-trails-decals.md) | VFX — Particles, Trails, Decals, and Budgeting | Accepted |
 | [0023](0023-haptics-and-effect-bundles.md) | Haptics and Unified Effect Bundles | Accepted |
+| [0024](0024-figures-as-text-files.md) | Figures as Text Files | Accepted |

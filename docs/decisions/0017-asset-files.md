@@ -23,6 +23,7 @@ pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets 
 | `*.png` | the same bytes, once they are seen to be a whole PNG |
 | `*.mesh` | the same bytes, once they are seen to be a mesh in the engine's format |
 | `*.ogg`, `*.wav` | the same bytes, once every page or chunk is seen to be whole and of a kind the mixer plays |
+| `*.rig.toml` | the figure for `rig.load`, once it is seen to be one that can stand: [ADR 0024](0024-figures-as-text-files.md) |
 | `*.frag.hlsl` | the compiled surface shader. It may include `surface.hlsli`, and `.hlsli` files of its own |
 
 `sausage build`, `run`, `test` and `dev` cook first. `sausage cook` does only that, and lists what there is.
@@ -39,7 +40,7 @@ This is from before the save until the runner says it has the file; the next fra
 ## Decision
 1. **One method, `platform.Assets.read(name) -> bytes`.** The loaders of `platform.Render` already take bytes. `packages/assets` has it for tests and shipped programs, and `packages/guest` for `sausage dev`.
 2. **A shipped program carries its assets in itself.** `sausage build` puts them behind the end of the executable, with an index and a mark at the very end, and `assets.Session.open_own()` reads them from there. So one file still is the whole game: it cannot lose its assets or meet those of another version. Compiled-in arrays would make Blood build again for each picture. Memory holds only the index until a file is read.
-3. **A wrong name shows.** The game gets a pink and black picture, a plain cube, a striped shader or two flat beeps, and goes on. A diagnostic has the nearest name. The scaffolded `app/` and tests stop on it.
+3. **A wrong name shows.** The game gets a pink and black picture, a plain cube, a striped shader, two flat beeps or a figure that is a box, and goes on. A diagnostic has the nearest name. The scaffolded `app/` and tests stop on it.
 4. **Names stay in the folder.** `..`, absolute paths and drive letters are refused, and the cooker refuses links that lead out.
 5. **Cooked files are named by their content** and live in `.sausage/assets/`, next to an index. A file is made under another name and then renamed, and the index comes last, so a crash leaves the old state. Time, size and inode say which files to look at, and a hash of the content says which to cook.
 6. **A cooked shader is also kept next to its source,** as `glow.frag.hlsl.cooked`. Commit it: then only people who edit shaders need shadercross. It holds a hash of the source and all it includes, so an old one is never used.
@@ -58,7 +59,7 @@ Add a value to `assets.Kind`, its ending and its stand-in (`packages/assets/src/
 - `sausage dev --jsonl` adds `cook_failed` with a diagnostic for each broken file.
 
 ## Checks
-- `examples/dev_proof -- --assets`: edits of all four kinds, a broken picture and a broken shader, 50 edits of a texture and of a shader with the GPU's counts, eight edits in a loop with a look at the color each pass shows, and the shipped program alone in another folder without a `PATH`.
+- `examples/dev_proof -- --assets`: edits of all five kinds, a broken picture and a broken shader, 50 edits of a texture and of a shader with the GPU's counts, eight edits in a loop with a look at the color each pass shows, and the shipped program alone in another folder without a `PATH`.
 - `packages/assets/src/assets_tests.blood`, `packages/cook/src/cook_tests.blood`, `packages/cli/src/assets_tests.blood`.
 - Two faults put in on purpose were found. When the old version of a shader is not freed, the proof counts 63 pipelines in place of 13. When passes with older files count, `assets_tests.blood` fails; the proof does not see that one, as the moment is too short to hit by chance.
 - By hand in a virtual window: the amber bar, and the filmstrip of an edit in a loop.

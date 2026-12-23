@@ -36,7 +36,7 @@
 After ten seconds no joint was more than 1 mm or 0.006 rad off.
 
 ## Checks
-- `examples/sandbox_ragdoll`: a figure stands on its own feet, is pushed, falls and sleeps after 2.6 s. The replay has the same bytes in the same world and in an empty one. The check allows one figure 2 cm and 0.1 rad at any tick; a heap may exceed 0.1 rad in 1% of looks, but not once it has settled.
+- `examples/sandbox_ragdoll`: a figure stands on its own feet, is pushed, falls and sleeps after 2.6 s. The replay has the same bytes in the same world and in an empty one. The check allows one figure 2 cm and 0.1 rad at any tick (limits for a heap: [ADR 0024](0024-figures-as-text-files.md)); a heap may exceed 0.1 rad in 1% of looks, but not once it has settled.
 - `packages/jolt/src/{bodies,joints,figure}_tests.blood`: every rule above, refusals, removal in the middle of a run, and snapshots into worlds with fewer, more and other bodies. Five deliberate faults in the snapshot code each made them fail.
 - `packages/runner/src/runner_tests.blood`: every service method reaches the runner through the table.
 
@@ -47,5 +47,5 @@ After ten seconds no joint was more than 1 mm or 0.006 rad off.
 - **Swing ranges under half a degree are locked.**
 - **An old id means a new body once its place has been reused 255 times.**
 - **Room for 2,048 bodies, 4,096 joints and 64 shapes in a body.** What is over is refused and counted.
-- **No moving platforms (kinematic bodies), no meshes or height fields, and no text blueprints for rigs.**
+- **No moving platforms (kinematic bodies), and no meshes or height fields.** Text files for figures came with [ADR 0024](0024-figures-as-text-files.md).
 - **As in ADR 0009:** the same bytes on one machine and build only, and snapshots are not on `platform.Physics`.

@@ -268,7 +268,7 @@ Ships with the engine and drives the driver game (keeping that game simple while
 
 Built directly on `gamestack`'s proven batched C-ABI pattern (1 capture call + 1 flush call per tick instead of thousands of per-object FFI crossings).
 
-Shapes, layers, joints with motors, removal, casts and debug lines are built, see [ADR 0012](decisions/0012-articulated-physics.md). Meshes, height fields, kinematic bodies and text rig blueprints are still to come.
+Shapes, layers, joints with motors, removal, casts and debug lines are built, see [ADR 0012](decisions/0012-articulated-physics.md). Meshes, height fields and kinematic bodies are still to come.
 
 - **Shapes**: Box, Sphere, Capsule, Compound/Offset local shapes, Static mesh/heightfield.
 - **Articulated Rigs & Constraints**:
@@ -280,7 +280,7 @@ Shapes, layers, joints with motors, removal, casts and debug lines are built, se
   - `capture_contacts(out_contacts)`: detailed per-contact records (`body_a`, `body_b`, world point, normal, impulse magnitude) in a single batched buffer—replacing per-body contact polling.
   - `flush(cmds)`: central impulse, offset impulse (`r × J` torque), torque impulse, set velocity/spin, teleport (respecting exact drain-before-teleport semantics), layer/mass updates.
   - Queries: batched raycasts, sphere/capsule overlaps, swept shape casts.
-- **Text Physics Rig Blueprints**: Declarative `.rig.json`/`.toml` defining parts, shapes, local transforms, mass fractions, joints, limits, and exclusion pairs—validated with Postel diagnostics and cooked into binary rig descriptors.
+- **Text Physics Rig Blueprints** *(built as `packages/rig`, see [ADR 0024](decisions/0024-figures-as-text-files.md))*: `.rig.toml` files with parts, shapes, masses, joints, limits, muscles and pairs that never touch, mirrored from one side, validated with Postel diagnostics, and swapped into a standing figure while the game runs.
 - **Snapshot & Restore** *(built, see [ADR 0009](decisions/0009-physics-snapshots.md) and, for joints, [ADR 0012](decisions/0012-articulated-physics.md))*: Expose Jolt's `SaveState` / `RestoreState` through the shim for deterministic rollback/testing and `sausage dev` warm restart!
 
 ### 6.3 Skeletal Animation: `sausage_anim`
@@ -383,7 +383,7 @@ On every file edit (by you or an AI agent), `sausage dev` picks the fastest safe
 
 | Tier | What Changed | Mechanism | State Preserved |
 |---|---|---|---|
-| **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). *Built for textures, meshes and sounds.* | **100% live.** |
+| **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). *Built for textures, meshes, sounds and figures.* | **100% live.** |
 | **Tier 1: Shaders** | `.hlsl` files | `SDL_shadercross` → `sausage_gpu` rebuilds affected pipelines; compile error keeps old shader live + shows exact HLSL diagnostic (~50–150 ms). *Built.* | **100% live.** |
 | **Tier 2: Exact-Layout Code Swap** | Gameplay logic, AI, physics tuning, UI layout (same `GameState` schema) | Compile-time **`@derive(core.HotState)` structural layout hash matches** → fast binary handoff via Blood `@derive(bind.Pack)` (<1 ms) across the `cdylib` boundary (zero cross-image allocator or static-string lifetime hazards!), then clean `dlclose(old)`. *(Upgradable to zero-copy in-place swap when `--emit dylib --export-rt` ships.)* | **100% live** (exact frame, camera, physics). |
 | **Tier 3: Migrating Code Swap** | **New feature added fields to `GameState`** (or renamed/removed fields) | Layout hash differs → old image exports `GameState` via `@derive(std.Json)` → new image imports it with **Postel's Law schema migration** (new fields initialize to their declared Blood defaults, removed fields drop cleanly with a log note, type-changed fields reset just that field with a warning) + calls `on_reload()` to load any newly referenced assets. | **~99% live!** Ask an agent for a brand-new feature while playtesting and watch it appear mid-play without closing the window. |
@@ -443,7 +443,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 ### Phase 1 — Articulated Active-Ragdoll Physics (`sausage_jolt` + `sausage_anim`) & Live Loop-Tape
 - *(Built, see [ADR 0012](decisions/0012-articulated-physics.md).)* Upgrade `sausage_jolt` with capsules/spheres/compounds, collision layers/masks/pair exceptions, 6DOF/hinge/swing-twist constraints, dynamic mass/layer toggles, inverse inertia capture, detailed batched contact pairs, ray/shape casts, and `SaveState`/`RestoreState`.
 - Wire `Jolt.SaveState` + `GameState` checkpoints into **Live Loop-Tape** (`Record → Loop → Hot-Reload` in `sausage dev` and headless filmstrip comparison).
-- Add declarative text Physics Rig Blueprints to `sausage_cook`.
+- *(Built, see [ADR 0024](decisions/0024-figures-as-text-files.md).)* Add declarative text Physics Rig Blueprints to `sausage_cook`.
 - *(Built as `platform.PhysicsLines`.)* Add `sausage_render` collider/joint/contact-vector debug overlay.
 - **Proof Milestones:**
   1. `examples/sandbox_ragdoll` passes automated active-ragdoll stability + filmstrip checks in `sausage`.
