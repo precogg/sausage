@@ -96,3 +96,12 @@ Games choose their level of customization:
 - **Audio & display live backends:** `platform.Audio` currently has `AudioProbe` (live `packages/audio` is not yet built), and `sdl3.Session` does not yet expose runtime window-mode/vsync changes or raw-key capture; those appliers remain no-ops or probe-only until the Ring 2 hooks land.
 - **Runner ABI bump:** Passing `Bundle<G>` outside `GameState` across `packages/host` / `packages/guest` requires extending `HOT_ABI` and the generated dev glue in `packages/cli` when `sausage dev` integration lands.
 - **No float attributes in `std.meta.AttrValue`:** Float-typed options rely on integer-scaled units or string-parsed bounds until Blood adds float attribute values.
+
+## As Built (Ring 1)
+- **`options.Schema`** flattens a struct into numbered fields: `describe`, `read_field`, `write_field`, `field_count` and `defaults`. Its attribute also has `unit`, `listens`, `seat` and `context`. All but `unit`, together with `scope`, `restart_required` and `confirm_revert_sec`, hold for everything inside a nested struct. A number without `min` and `max` is refused when the code is checked. Fractions are written `min_text: "0.1"`.
+- **`Bundle<G>`** implements `core.HotState` by hand: `game: G` has no default that could be written there, and the deriver asks for one.
+- **Bindings** are a typed struct for each seat, `input.seat_0.keys.south`. A game's named actions are `options.Binding` fields in its own struct, so they take part in rebinding and conflicts. Swaps only happen inside one `context`, so a key may both jump and confirm in a menu. Pad letters (`"Pad:A"`) are refused with a suggestion, because they are not in the same place on every pad.
+- **Unconfirmed changes are never saved.** `to_toml` has the last confirmed value until `confirm_pending`.
+- **`.Dev` options in `.Ship`** are neither applied nor shown, but what the file says about them is written back.
+- **`options_ui`** has its own message type, so a game draws the panel in a `ui.View<options_ui.Msg>` of its own. Blood 0.0.19 refuses a block that captures a local inside a view whose message type is generic. Rows that a game draws itself send `Msg.Custom`.
+- **Open:** the precedence stack is strict, so a shipped `defaults.toml` that sets `video.window_mode` also covers the `.Headless` preset.
