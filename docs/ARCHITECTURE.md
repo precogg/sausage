@@ -37,7 +37,7 @@ Blood's effect system and `allow_ffi` package boundaries enforce strict architec
 ### P2. Text-First, Schema-First, Zero Hidden State
 - No GUI-only inspector state, no `.godot/imported` cache drift, no opaque binary scene files.
 - Rigs, colliders, materials, shaders, palettes, UI themes, input maps, audio mixes, venues/scenes, and test scenarios live in clean text (TOML/JSON/Blood DSL).
-- `sausage cook` compiles source text + raw art (`.glb`, `.png`, `.ttf`, `.wav`/`.ogg`, `.hlsl`) into content-hashed runtime blobs under `build/assets/`. The game runtime **only** reads cooked outputs.
+- `sausage cook` compiles source text + raw art (`.glb`, `.png`, `.ttf`, `.wav`/`.ogg`, `.saus.wgsl`) into content-hashed runtime blobs under `build/assets/`. The game runtime **only** reads cooked outputs.
 
 ### P3. Religiously Follow Postel's Law (With Structured, Actionable Diagnostics)
 Inspired by Blood's parser and compiler ergonomics:
@@ -126,8 +126,8 @@ sausage/
 │   ├── assets/                   # Ring 1: A game's asset files: names, the cooked folder, and the pack in a shipped program
 │   ├── cook/                     # Ring 1: Incremental content-hashed asset & shader cooker (library + CLI)
 │   └── cli/                      # Ring 1: The `sausage` front-door CLI + reusable game-CLI SDK
-├── shaders/                      # Built-in HLSL shaders (shadow, forward/cel, ink, sky, ui, msdf, debug, tonemap)
-├── vendor/                       # Pinned native sources/build scripts (SDL3, SDL_shadercross, JoltPhysics, ENet)
+├── shaders/                      # Built-in WGSL shaders (shadow, forward/cel, ink, sky, ui, msdf, debug, tonemap)
+├── vendor/                       # Pinned native sources/build scripts (SDL3, JoltPhysics, ENet)
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
     ├── sandbox_audio/           # The mixer checked by its samples, and what it costs
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
@@ -153,7 +153,7 @@ my-game/
 ├── editor/                       # Optional (NEVER shipped): Game-specific visual editor build using `sausage_edit`
 │                                 #   (3D gizmos, venue/prop placement, inspector) writing canonical `.scene.toml`/`.bp.toml`
 ├── tests/                        # Pure sim tests + headless/rendered game tests using `sausage_client`
-├── assets/                       # Source text manifests, HLSL game shaders (jersey SDF/palette), GLBs, audio, fonts
+├── assets/                       # Source text manifests, WGSL game shaders (jersey SDF/palette), GLBs, audio, fonts
 └── build/                        # Gitignored: cooked assets, dev binaries, evidence bundles, tapes
 ```
 
@@ -245,7 +245,7 @@ flowchart TB
 #### Tier 1: `sausage_gpu` (Low-Level Render-Graph API)
 A clean, explicit, game-agnostic GPU abstraction over `SDL_GPU`:
 - **Resources**: Typed handles (`BufferId`, `TextureId`, `SamplerId`, `PipelineId`, `ShaderId`), with `linear` or generation-checked lifetimes and explicit transient render-target pooling.
-- **Shaders & Reflection**: HLSL compiled via `SDL_shadercross` during `sausage cook` into SPIR-V (Vulkan), plus DXIL (Windows) and MSL (macOS) when targeting those platforms. Binding counts and uniform layouts come from shader reflection—never hand-duplicated in C structs.
+- **Shaders & Reflection**: WGSL (`.saus.wgsl`, [ADR 0035](decisions/0035-wgsl-shaders.md)) compiled by `bnaga`, in pure Blood, during `sausage cook` into SPIR-V (Vulkan). `bnaga` can also write HLSL and Metal, for when those platforms are targeted. Binding counts and uniform layouts come from shader reflection—never hand-duplicated in C structs.
 - **Render Graph**: A frame is built as a small list of declarative passes (`PassDesc` declaring color/depth attachments, sampled textures, clear/load/store ops, viewport/scissor rects, and draw/compute commands). `sausage_gpu` validates pass edges, manages transitions, executes passes onto `SDL_GPU`, and supports **offscreen texture readback** (for PNG screenshots, contact sheets, and portrait baking).
 
 What exists so far, and the limits, are in [ADR 0007](decisions/0007-gpu-and-render-as-built.md). Compute passes, DXIL and MSL are still to come.
@@ -264,7 +264,7 @@ Ships with the engine and drives the driver game (keeping that game simple while
   4. **2D UI Pass** (quads, rounded rects, textured sprites/icons/portraits, MSDF text, scissor clipping)
   5. **Optional Debug / Agent Overlay Pass** (3D wireframe colliders, joints, contact normals, vectors, meter grid; 2D UI bounding boxes, node IDs, seat focus indicators)
 - **Multi-Viewport Native**: A frame accepts `1..N` `Viewport` specs (e.g., 1–4 split-screen couch panes, each with its own camera, rect, and UI tree, plus offscreen render targets for player portraits or replay thumbnails).
-- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures, four floats and flags per material; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its HLSL surface shaders.
+- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures, four floats and flags per material; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its own surface shaders.
 
 ### 6.2 Batched Articulated Physics: `sausage_jolt`
 
@@ -349,7 +349,7 @@ Different genres require different netcode models (host-authoritative + snapshot
   - **Textures & Atlases**: `.png` → cooked texture/mipmap blobs or packed atlases.
   - **Fonts**: `.ttf`/`.otf` → MSDF atlas + metrics.
   - **Audio**: `.wav`/`.ogg` → normalized runtime audio assets.
-  - **Shaders**: `.hlsl` → `SDL_shadercross` compiled bytecode + JSON reflection manifest.
+  - **Shaders**: `.saus.wgsl` → SPIR-V behind a header with its resource counts.
 - Supports **game-defined cooker hooks** (e.g., the driver game's composite player-body + hands + eyes assembly) cleanly via `dev/` without polluting core `sausage_cook`.
 - Strict **Postel's Law diagnostics**: reports missing bones, mismatched UV channels, invalid shader bindings, or bad JSON paths with exact suggestions.
 
@@ -386,7 +386,7 @@ On every file edit (by you or an AI agent), `sausage dev` picks the fastest safe
 | Tier | What Changed | Mechanism | State Preserved |
 |---|---|---|---|
 | **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). *Built for textures, meshes, sounds and figures.* | **100% live.** |
-| **Tier 1: Shaders** | `.hlsl` files | `SDL_shadercross` → `sausage_gpu` rebuilds affected pipelines; compile error keeps old shader live + shows exact HLSL diagnostic (~50–150 ms). *Built.* | **100% live.** |
+| **Tier 1: Shaders** | `.saus.wgsl` files | `bnaga` → `sausage_gpu` rebuilds affected pipelines; compile error keeps old shader live + shows exact diagnostic (~50–150 ms). *Built.* | **100% live.** |
 | **Tier 2: Exact-Layout Code Swap** | Gameplay logic, AI, physics tuning, UI layout (same `GameState` schema) | Compile-time **`@derive(core.HotState)` structural layout hash matches** → fast binary handoff via Blood `@derive(bind.Pack)` (<1 ms) across the `cdylib` boundary (zero cross-image allocator or static-string lifetime hazards!), then clean `dlclose(old)`. *(Upgradable to zero-copy in-place swap when `--emit dylib --export-rt` ships.)* | **100% live** (exact frame, camera, physics). |
 | **Tier 3: Migrating Code Swap** | **New feature added fields to `GameState`** (or renamed/removed fields) | Layout hash differs → old image exports `GameState` via `@derive(std.Json)` → new image imports it with **Postel's Law schema migration** (new fields initialize to their declared Blood defaults, removed fields drop cleanly with a log note, type-changed fields reset just that field with a warning) + calls `on_reload()` to load any newly referenced assets. | **~99% live!** Ask an agent for a brand-new feature while playtesting and watch it appear mid-play without closing the window. |
 
@@ -437,7 +437,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 
 ### Phase 0 — Bootstrap `precogg/sausage`, Steady-Host Hot-Reload Seam & Agentic Core
 - Initialize `precogg/sausage` workspace with strict Ring 0 / Ring 1 / Ring 2 separation (`core`, `world`, `scene`, `platform`, `gpu`, `render`, `jolt`, `sdl3`, `net`, `anim`, `ui`, `observe`, `bridge`, `client`, `cook`, `cli`).
-- Migrate the proven static-dep build (`SDL3`, `SDL_shadercross`, `JoltPhysics`, `ENet`) and baseline renderer/UI/anim from `gamestack`, stripping out all football-specific structs (`kit`, jersey fields on `DrawMesh`, hardcoded player cooker).
+- Migrate the proven static-dep build (`SDL3`, `JoltPhysics`, `ENet`) and baseline renderer/UI/anim from `gamestack`, stripping out all football-specific structs (`kit`, jersey fields on `DrawMesh`, hardcoded player cooker).
 - **Build the steady-host / reloadable-`cdylib` seam early** (`@derive(core.HotState)` layout fingerprint + Tier 0/1/2/3 hot-reload + trap-rollback) so every subsequent subsystem honors opaque host handles and `HotState` by construction.
 - Stand up the **`sausage` CLI** (`doctor`, `cook`, `check`, `build`, `run`, `test`, `dev`, `lab`, `guide`, `--json`, 3-way build hash) and **`sausage_observe`** (native PNG capture, filmstrip compositor, basic 3D/2D debug overlay, structured state/UI dump).
 - **Proof Milestone:** `examples/sandbox_render_graph` and `examples/sandbox_ui_seats` pass headless + visual filmstrip checks via `sausage test --json`, and live-edit logic + new `GameState` fields without closing the window in `sausage dev`.
@@ -466,7 +466,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 - **Proof Milestone:** Full match parity with the driver game on Sausage—**Godot layer completely retired**.
 
 ### Phase 4 — Horizon & Multi-Game Hardening
-- Cross-platform builds & shaders: Windows x86-64 (DXIL / Vulkan) and macOS (MSL) via `SDL_shadercross`.
+- Cross-platform builds & shaders: Windows x86-64 (DXIL / Vulkan) and macOS (MSL) via `bnaga`.
 - Game-owned visual editor kit (`sausage_edit`: 3D gizmos, ray picking, inspector, comment-preserving TOML writer).
 - Optional `sausage_script` integration wrapping pure-Blood PsychoScript for sandboxed mods, mutators, coroutine sequences, and live dev REPL.
 - Upgrade Tier 2 hot-reload to zero-copy in-place swap once Blood upstream stabilizes `--emit dylib --export-rt`.
@@ -478,6 +478,6 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 ## 8. Open Decisions to Settle Next (First ADRs in `precogg/sausage`)
 
 1. ~~**Consumer Dependency Mechanics in Blood**~~ — **Settled in [ADR 0004](decisions/0004-consumer-dependencies-and-sync.md)**: 100% static linking for ship/console builds + incremental `sausage sync` into gitignored `.sausage/` (explicitly transitional for Blood sources as Blood's package manager matures; permanent cache for per-target static native archives).
-2. ~~**Shader Authoring & Binding Convention**~~ — **Settled in [ADR 0007](decisions/0007-gpu-and-render-as-built.md)**: a game's shader is a surface that includes `shaders/surface.hlsli`, and needs no C changes.
+2. ~~**Shader Authoring & Binding Convention**~~ — **Settled in [ADR 0007](decisions/0007-gpu-and-render-as-built.md)**: a game's shader is a surface that includes `shaders/surface.part.saus.wgsl`, and needs no C changes.
 3. **Physics Determinism & Precision Envelope**: Define the exact Jolt solver settings, fixed-step policy, and cross-machine tolerance contract for golden physics oracles (especially matching the driver game's 15-bone active-ragdoll baseline).
 4. **Game Tape Schema**: Choose the compact binary + NDJSON envelope for `sausage_tape` so engine channels (physics, UI, audio, net) and arbitrary game-specific event payloads compose cleanly without tight coupling.

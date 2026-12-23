@@ -35,3 +35,5 @@
 | [0031](0031-games-in-this-repository.md) | Games in This Repository | Accepted |
 | [0032](0032-core-math-geometry-and-rng.md) | Core Math, Geometry Primitives, Picking, and Deterministic RNG | Accepted |
 | [0033](0033-sdl3-input-and-os-wrappers.md) | SDL3 Input Extensions and Desktop OS Wrappers | Accepted |
+| [0034](0034-windows-as-built.md) | Windows as Built | Accepted |
+| [0035](0035-wgsl-shaders.md) | Shaders in WGSL, Compiled in Blood | Accepted |

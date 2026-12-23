@@ -8,7 +8,7 @@
 Expressive game text—Ace Attorney-style dialogue timelines with audio blips and mid-sentence events, Mario & Luigi-style per-glyph wave/bounce/squash motion and stylized shaders, seat-aware controller/keyboard prompt icons that flip live when a player switches devices or rebinds keys, and real localization—is routinely fragmented across separate plugins in traditional engines. When markup, bindings, typewriter reveal, icons, and shaders do not share one pipeline, words jump lines mid-reveal, prompt icons break baseline alignment, and translations drift out of sync with code.
 
 Sausage already has the right primitives to unify all five layers:
-- `shaders/surface.hlsli` + `Render.add_surface` / `reload_surface` ([ADR 0007](0007-gpu-and-render-as-built.md)) establish the pluggable fragment-shader pattern.
+- `shaders/surface.part.saus.wgsl` + `Render.add_surface` / `reload_surface` ([ADR 0007](0007-gpu-and-render-as-built.md)) establish the pluggable fragment-shader pattern.
 - `packages/ui` already tracks per-seat panes (`v.pane(..., seat, ...)`) and emits batched quads.
 - [ADR 0014](0014-game-options.md) owns live per-seat input bindings and locale selection.
 
@@ -44,13 +44,13 @@ Layout and reveal are strictly separated:
 2. **`text.Typewriter` (pure Ring 1 state machine)** advances deterministically on `dt`, revealing glyphs, honoring `{speed}` and `{pause}`, supporting fast-forward / instant-skip (respecting `{noskip}`), and emitting typed events per tick (`Blip { voice, ch }`, `Event(name)`, `Paused`, `Finished`).
 3. Headless tests and Game Tape can assert exact reveal ticks and emitted dialogue events without rendering a frame.
 
-### 5. Two-Stage Text Effects: CPU Blood Motion + Fragment-Only `text_fx.hlsli`
+### 5. Two-Stage Text Effects: CPU Blood Motion + Fragment-Only `text_fx.part.saus.wgsl`
 - **Stage 1 — Per-glyph CPU motion (pure Blood, 0-alloc):**
   Each visible glyph and inline icon passes through its active effect stack with `GlyphCtx { index, span_index, line, time, age_since_reveal }`, mutating `GlyphState { x, y, scale_x, scale_y, rot_rad, skew_x, color, outline }`. Built-in effects cover classic dialogue and RPG motion; games register custom pure-Blood `fn(mut g: GlyphState, ctx: GlyphCtx, args: FxArgs)` handlers that hot-reload live in `sausage dev`.
-- **Stage 2 — Fragment-only per-glyph MSDF shaders (`text_fx.hlsli`):**
+- **Stage 2 — Fragment-only per-glyph MSDF shaders (`text_fx.part.saus.wgsl`):**
   Upgrades text rendering from the prototype 5×7 bitmap quads in `packages/ui/src/font.blood` to **MSDF (Multi-channel Signed Distance Field) glyph quads** with per-glyph transform (scale/rotation/skew) and attributes (`glyph_uv`, `atlas_uv`, `color`, `outline`, `time`, `age`, `glyph_index`, `p0..p3`).
   - The built-in MSDF fragment shader provides crisp scaling, outline, drop shadow, glow, and vertical gradients in one pass.
-  - Custom pixel effects mirror `shaders/surface.hlsli`: games include `text_fx.hlsli`, implement `float4 main(TextGlyph g) : SV_Target0` (foil shimmer, fire, chromatic glitch, halftone, frost, dissolve), and register/hot-reload via `Render.add_text_fx` / `Render.reload_text_fx`. Vertex geometry stays engine-owned so CPU Blood motion and GPU fragment effects compose cleanly without custom vertex-shader boilerplate.
+  - Custom pixel effects mirror `shaders/surface.part.saus.wgsl`: games include `text_fx.part.saus.wgsl`, implement `@fragment fn main(g: TextGlyph) -> @location(0) vec4f` (foil shimmer, fire, chromatic glitch, halftone, frost, dissolve), and register/hot-reload via `Render.add_text_fx` / `Render.reload_text_fx`. Vertex geometry stays engine-owned so CPU Blood motion and GPU fragment effects compose cleanly without custom vertex-shader boilerplate.
 
 ### 6. Internationalization (`i18n`) & Shaping Seam
 - **Locale bundles:** Keyed TOML files (`locales/en.toml`, `locales/es.toml`, `locales/ja.toml`) with BCP-47 fallback chains (`fr-CA` → `fr` → `en`), typed variable interpolation, and CLDR plural categories (`zero`, `one`, `two`, `few`, `many`, `other`).
@@ -58,15 +58,15 @@ Layout and reveal are strictly separated:
 - **Validation in `sausage check`:** Verifies all locales against the base locale for missing/extra keys, placeholder mismatches, invalid bindings/icons, and malformed markup.
 - **Shaping seam (`platform.TextShaper`):**
   - *Phase 1 (Ring 1, pure Blood):* UTF-8 decoding, kerning pairs, fallback font chains (main font → CJK fallback → icon atlas), and Latin + CJK line-breaking.
-  - *Phase 2 (optional Ring 2):* Static-linked HarfBuzz + BiDi shaper behind the same `TextShaper` contract for Arabic/Hebrew RTL and complex Indic/Thai scripts—without changing markup, typewriter, motion effects, prompts, or `text_fx.hlsli`.
+  - *Phase 2 (optional Ring 2):* Static-linked HarfBuzz + BiDi shaper behind the same `TextShaper` contract for Arabic/Hebrew RTL and complex Indic/Thai scripts—without changing markup, typewriter, motion effects, prompts, or `text_fx.part.saus.wgsl`.
 
 ### 7. Observability
 - `ui.dump_tree()` records the i18n key, resolved plain text, resolved prompt tokens (e.g. `"Press [Pad:South] to present Evidence."`), and typewriter reveal count, allowing deterministic assertions on localized copy and device switching without OCR.
 
 ## Consequences
 - **One coherent text pipeline:** Localization, live seat prompts, custom icons, Ace Attorney timelines, Mario & Luigi motion, and custom MSDF shaders all operate on the same `TextLayout` rather than competing subsystems.
-- **Hot-reload native:** Locale TOML files, pure-Blood glyph motion effects, and `text_fx.hlsli` fragment shaders all reload live during `sausage dev`.
-- **Clean incremental path:** `packages/text` (parser, i18n, pluralization, pseudo-locale, typewriter, CPU motion, headless tests) can ship first against the existing bitmap/quad path, followed by MSDF atlas cooking + `text_fx.hlsli` in `packages/render` and device-family reporting in `packages/sdl3`.
+- **Hot-reload native:** Locale TOML files, pure-Blood glyph motion effects, and `text_fx.part.saus.wgsl` fragment shaders all reload live during `sausage dev`.
+- **Clean incremental path:** `packages/text` (parser, i18n, pluralization, pseudo-locale, typewriter, CPU motion, headless tests) can ship first against the existing bitmap/quad path, followed by MSDF atlas cooking + `text_fx.part.saus.wgsl` in `packages/render` and device-family reporting in `packages/sdl3`.
 
 ## Limits & Open Items
 - **MSDF font & icon cooking:** Requires adding MSDF atlas generation to `sausage cook` (and a fallback strategy or dynamic glyph cache for large CJK character sets).
@@ -76,9 +76,9 @@ Layout and reveal are strictly separated:
 ## As built: Phase 2 in `packages/render` and `packages/cook`
 
 - `platform.GlyphQuad`s come with `set_frame_extras` and are drawn over the UI quads, one draw call for each run with the same texture and effect. A quad slants and then turns about its middle.
-- **`shaders/text_fx.hlsli`** is the whole interface of an effect: one texture and one cbuffer. `plain(g)` is the built-in look. There `p0` is the width of the outline in pixels, `p1` its glow, `p2` the drop shadow and `p3` how much the color darkens toward the foot; all 0 is plain text, outlined when `out_a` is above 0. Results are sRGB, as in the UI.
+- **`shaders/text_fx.part.saus.wgsl`** is the whole interface of an effect: one texture and one uniform buffer. `plain(g)` is the built-in look. There `p0` is the width of the outline in pixels, `p1` its glow, `p2` the drop shadow and `p3` how much the color darkens toward the foot; all 0 is plain text, outlined when `out_a` is above 0. Results are sRGB, as in the UI.
 - **A texture loaded with srgb off is an atlas of distances; one with srgb on is a picture**, such as an icon in color. So both kinds go through the same batch, and an atlas has to be loaded with `load_png(png, false, false)`.
 - Distances go from outside to inside over `render.GLYPH_RANGE`, 8 pixels of the atlas. That is also how far outlines, glows and shadows can reach.
-- **`x.text_fx.hlsl` in `assets/`** is cooked, and kept as `.cooked`, like a surface. In the index it has the kind `Surface`, so `packages/assets` did not have to change; its missing-file stand-in is therefore no shader, `add_text_fx` refuses it with a reason, and text falls back to the built-in look. Under `sausage dev` an edit runs `on_reload` again.
+- **An `x.saus.wgsl` in `assets/` that includes `"text_fx"`** is cooked like a surface ([ADR 0035](0035-wgsl-shaders.md)). The part it includes, not its name, says which of the two it is; one that includes `"surface"` too is refused (`shader.two_kinds`). In the index it has the kind `Surface`, so `packages/assets` did not have to change; its missing-file stand-in is therefore no shader, `add_text_fx` refuses it with a reason, and text falls back to the built-in look. Under `sausage dev` an edit runs `on_reload` again.
 - **`cook.make_atlas`** draws the characters of a TrueType font (`cook.Font.read`) and icons (one filled SVG path each) into one atlas, and gives a `text.Face` and `text.Icon`s with it. It is a function for tools: a `.ttf` in `assets/` is not cooked by itself yet.
 - Not read: PostScript outlines, GPOS kerning (only `kern`), arcs in SVG paths. Each but GPOS is refused with what to do. Glyphs with overlapping loops can have dents where they cross; `kind = .Sdf` does not avoid that either, so merge the loops in a font editor.

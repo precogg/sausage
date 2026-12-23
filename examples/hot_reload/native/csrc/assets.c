@@ -2,7 +2,14 @@
  * A stand-in for a GPU backend. The host owns the meshes and gives the game plain numbers for them;
  * the game reaches the host only through the `HostApi` it is handed when its library opens.
  */
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <pthread.h>
+#endif
+#include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -41,11 +48,35 @@ uint64_t hot_native_requests(void) { return g_requests; }
  * drops across reloads, unloaded libraries left theirs behind, and a thread that exits will crash.
  */
 uint32_t hot_native_free_hooks(void) {
+#ifdef _WIN32
+    static DWORD slots[8192];
+    uint32_t n = 0;
+    while (n < 8192 && (slots[n] = FlsAlloc(NULL)) != FLS_OUT_OF_INDEXES) n++;
+    for (uint32_t i = 0; i < n; i++) FlsFree(slots[i]);
+    return n;
+#else
     static pthread_key_t keys[4096];
     uint32_t n = 0;
     while (n < 4096 && !pthread_key_create(&keys[n], NULL)) n++;
     for (uint32_t i = 0; i < n; i++) pthread_key_delete(keys[i]);
     return n;
+#endif
+}
+
+/* Memory of this process: private bytes on Windows, where the resident part follows what else the machine does. */
+int64_t hot_native_memory_kb(void) {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX m;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m)) return 0;
+    return (int64_t)(m.PrivateUsage / 1024);
+#else
+    long long all, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    if (fscanf(f, "%lld %lld", &all, &resident) != 2) resident = 0;
+    fclose(f);
+    return resident * 4;
+#endif
 }
 
 /* -------- the game library's side: its own copy of these globals -------- */

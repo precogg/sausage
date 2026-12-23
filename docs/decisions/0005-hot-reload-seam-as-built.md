@@ -40,5 +40,5 @@ Each library registers a `pthread` key whose destructor is in the library, and n
 - **NaN and infinities do not survive Tier 3,** as JSON has neither. Those fields reset, with a diagnostic. Tier 2 keeps them.
 - **About 8 kB of memory stays behind per swap.** A plain C library in the same loop leaves almost none, so it comes from the Blood library. Its cause is unknown.
 - **One thread.** Open, tick, reload and close a `Session` on the same thread.
-- **Linux only.** macOS is untested; Windows needs another `image.c`.
+- **macOS is untested.** Windows came with [ADR 0034](0034-windows-as-built.md).
 - **Watching, generated glue and the real renderer** came with `sausage dev` in [ADR 0008](0008-build-run-dev.md). Recorded input came with [ADR 0010](0010-record-and-loop.md).
