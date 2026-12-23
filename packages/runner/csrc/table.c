@@ -49,6 +49,35 @@ uint32_t sausage_runner_open_url(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_new_files(uint64_t, uint32_t);
 uint32_t sausage_runner_take_file(uint64_t, uint8_t *, size_t);
 
+uint32_t sausage_runner_capture_overlaps(uint64_t, void *, size_t);
+void sausage_runner_set_bus_lowpass(uint64_t, uint32_t, float, float);
+void sausage_runner_unload_sound(uint64_t, uint32_t);
+void sausage_runner_release(uint64_t, uint32_t, uint32_t);
+uint32_t sausage_runner_add_text_fx(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_reload_text_fx(uint64_t, uint32_t, const uint8_t *, size_t);
+void sausage_runner_set_frame_extras(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t);
+uint32_t sausage_runner_window_events(uint64_t, void *, size_t);
+uint32_t sausage_runner_displays(uint64_t, void *, size_t);
+void sausage_runner_window_state(uint64_t, void *, size_t);
+uint32_t sausage_runner_set_mode(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
+uint32_t sausage_runner_set_rect(uint64_t, const void *, size_t);
+uint32_t sausage_runner_set_present_mode(uint64_t, uint32_t);
+void sausage_runner_set_cursor_mode(uint64_t, const void *, size_t);
+uint32_t sausage_runner_create_cursor(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t);
+uint32_t sausage_runner_cursor_variant(uint64_t, uint32_t, const uint8_t *, size_t, uint32_t, uint32_t);
+void sausage_runner_set_cursor(uint64_t, uint32_t);
+void sausage_runner_set_system_cursor(uint64_t, uint32_t);
+void sausage_runner_intercept_close(uint64_t, uint32_t);
+void sausage_runner_confirm_close(uint64_t);
+void sausage_runner_flash(uint64_t, uint32_t);
+void sausage_runner_keep_awake(uint64_t, uint32_t);
+void sausage_runner_set_title(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_set_icon(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
+void sausage_runner_set_rumble(uint64_t, const void *, size_t);
+void sausage_runner_telemetry_flush(uint64_t, uint32_t);
+
+static SausageTelemetry g_telemetry;
+
 static SausageApi g_api = {
     .size = sizeof(SausageApi),
     .version = SAUSAGE_API_VERSION,
@@ -96,12 +125,41 @@ static SausageApi g_api = {
     .open_url = sausage_runner_open_url,
     .new_files = sausage_runner_new_files,
     .take_file = sausage_runner_take_file,
+    .capture_overlaps = sausage_runner_capture_overlaps,
+    .set_bus_lowpass = sausage_runner_set_bus_lowpass,
+    .unload_sound = sausage_runner_unload_sound,
+    .release = sausage_runner_release,
+    .add_text_fx = sausage_runner_add_text_fx,
+    .reload_text_fx = sausage_runner_reload_text_fx,
+    .set_frame_extras = sausage_runner_set_frame_extras,
+    .window_events = sausage_runner_window_events,
+    .displays = sausage_runner_displays,
+    .window_state = sausage_runner_window_state,
+    .set_mode = sausage_runner_set_mode,
+    .set_rect = sausage_runner_set_rect,
+    .set_present_mode = sausage_runner_set_present_mode,
+    .set_cursor_mode = sausage_runner_set_cursor_mode,
+    .create_cursor = sausage_runner_create_cursor,
+    .cursor_variant = sausage_runner_cursor_variant,
+    .set_cursor = sausage_runner_set_cursor,
+    .set_system_cursor = sausage_runner_set_system_cursor,
+    .intercept_close = sausage_runner_intercept_close,
+    .confirm_close = sausage_runner_confirm_close,
+    .flash = sausage_runner_flash,
+    .keep_awake = sausage_runner_keep_awake,
+    .set_title = sausage_runner_set_title,
+    .set_icon = sausage_runner_set_icon,
+    .set_rumble = sausage_runner_set_rumble,
+    .telemetry_flush = sausage_runner_telemetry_flush,
+    .telemetry = &g_telemetry,
 };
 
 uint64_t sausage_runner_table(uint64_t ctx) {
     g_api.ctx = ctx;
     return (uint64_t)(uintptr_t)&g_api;
 }
+
+uint64_t sausage_runner_telemetry(void) { return (uint64_t)(uintptr_t)&g_telemetry; }
 
 /* Whether a read from stdin would return at once, also at its end. */
 uint32_t sausage_runner_stdin_ready(void) {

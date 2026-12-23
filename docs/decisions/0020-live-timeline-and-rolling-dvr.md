@@ -77,3 +77,13 @@ When something unexpected happens during live play:
 - **Scrubbing latency:** Seeking to tick `T` replays at most `K - 1` ticks from the nearest prior keyframe (e.g. ≤59 headless ticks, typically a few milliseconds).
 - **Non-state resources do not rewind:** As with [ADR 0010](0010-record-and-loop.md), external assets, render targets, and live audio buffers are not rolled back; audio mutes cleanly while paused/scrubbing.
 - **Cross-version replay:** Exported takes inherit Jolt's snapshot compatibility rules ([ADR 0009](0009-physics-snapshots.md)).
+
+## As built
+- **Where it is.** `packages/runner`: `dvr.blood` (the ring), `scrub.blood` (stand still, go back, branch, export), `timeline_hud.blood` (the strip), `controls.blood` (keys and commands), `sidecars.blood` (the files next to a take). `packages/observe/src/timeline.blood` has the records, `timeline.jsonl`, the lanes as text and JSON, and `diff_timelines`.
+- **How a game tells of things.** `observe.mark`, `cue`, `window`, `area` and `clock` need only `platform.Telemetry`. Each is one line on channel 31, which is always on. `packages/guest` collects them with the spans and hands all over in one call after a tick or a draw. The systems of `packages/time` do not call these by themselves, so a game that wants its clocks and windows on the strip says so.
+- **A tick that is replayed tells nothing.** While the DVR goes to a tick, or runs through a part to export it, the runner drops cues, telemetry, rumble and desktop calls: they are kept from the first time. `loop` replays do record.
+- **Ticks.** `timeline.jsonl`, `perf.jsonl` and `logs.jsonl` have the tick of the game; `at` in `trace.jsonl` counts from the start of the take. A window that began before a take is in its timeline with the tick it began at.
+- **Export.** `sausage dvr export` also takes `--last SECONDS`, and is refused with `dvr.game_stopped` after a trap, as the export would have to run the game; the crash folder of [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md) has that moment. A name that is in use gets a number, and no take is overwritten.
+- **A keyframe of older code** runs `on_reload` of the new code when the DVR goes back to it, as a reload does.
+- **Settings.** `sausage dev --timeline --dvr SECONDS`, `[dev.dvr] seconds` (0 to 600) and `keyframe` (ticks) in `sausage.toml`. With 0 seconds the runner takes its checkpoint once a second as before.
+- **Not built:** the preview to the right of `NOW`, `before.png` in an exported take, hover text with the payload of a bar beyond its name, owner and ticks, and timeline differences in `sausage loop wait` (use `sausage tape timeline DIR --diff DIR2`).

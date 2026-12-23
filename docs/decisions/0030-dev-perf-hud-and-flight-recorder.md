@@ -81,3 +81,15 @@ Rendered in `packages/runner/src/kept.blood` (`present`) via `packages/ui` (`pla
 - Developers and AI agents get one unified perf + logging + timeline + tape workflow ("why did tick 412 hitch or crash?") with zero external profiler setup.
 - Gameplay determinism diffs (`timeline.jsonl`, `trace.jsonl`) stay cleanly separated from machine-dependent timing (`perf.jsonl`, `perf_summary.json`).
 - Ship builds pay ~256 KB static RAM and zero hot-path heap allocations for always-on crash flight recording, while never linking a byte of dev HUD or DVR code.
+
+## As built
+- **The table has version 3.** It also got what earlier decisions had left for one common step: `Physics.capture_overlaps`, `Audio.set_bus_lowpass` and `unload_sound`, `Render.release_*`, `add_text_fx`, `reload_text_fx` and `set_frame_extras`, all of `platform.Window`, and `Haptics`.
+- **`FlightRecorder` is in `packages/observe`, not in `packages/platform`.** It needs `std.sys.Fs` and the formats of the sidecars. So `observe` does ship; it has no FFI and nothing of the HUD or the DVR. `runner`, `guest` and `host` do not ship (`build.dev_in_ship`).
+- **A shipped game wires it itself:** it provides `observe.Flight(box)` as its `platform.Telemetry`, tells it of each frame, and calls `dump(folder, why)` when it fails. The scaffold provides `platform.TelemetryNoop`. A trap ends a shipped program at once, so a dump after a trap would need a handler outside of Blood, and there is none yet.
+- **What is measured.** The runner wraps `game.tick`, `game.draw`, the physics step, captures, flushes, the submit and the overlay. `dt_ms` is the time between frames; `frame_total` is the work in one, without the wait for the next. A tick that several frames show keeps the slowest.
+- **Not recorded:** GPU time, network counters, and the peak of each bus.
+- **Rumble is only shown.** `packages/sdl3` has no rumble yet, so `sausage dev` publishes what the game asked for as `haptics` in `state.json`.
+- **`window` in `state.json`** is now `{"state": ..., "waiting": ...}`: the window as the game sees it, and the counts that were there before.
+- **Settings.** `sausage dev --perf=frame,sim,32=ai`, `[dev.perf] channels`, `sausage perf enable|disable CHANNELS`, `sausage perf hud off|compact|expanded`, or F9.
+- **State file.** `std.sys.Fs.write` waits for the disk. The recorder showed this as 21 ms once a second, so the runner now writes `state.json` without that wait.
+- **Not built:** performance differences in `sausage loop wait`.

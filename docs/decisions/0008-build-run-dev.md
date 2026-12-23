@@ -71,8 +71,8 @@ Two bridged calls with 1,000 quads cost about 1.5 microseconds, measured before 
 
 One JSON object per line. The runner's arguments are in `packages/runner/src/options.blood`.
 
-- stdin: `{"cmd":"reload","path":"..."}`, `{"cmd":"error","message":"..."}` (the build failed: show it), `{"cmd":"record"}`, `{"cmd":"play"}`, `{"cmd":"stop"}` (see [ADR 0010](0010-record-and-loop.md)), `ask`, `unask` and `key` (see [ADR 0011](0011-ask-the-player.md)), `look` (see [ADR 0013](0013-pictures-of-play.md)), `assets` (see [ADR 0017](0017-asset-files.md)), `{"cmd":"quit"}`. End of input quits.
-- stdout: `started`, `reloaded` (with a `host.ReloadReport`), `loop`, `looped`, `asked`, `looked`, `assets`, `closed`, and three with a `diagnostic`: `trap` (the game stopped), `diagnostic` (the renderer or physics refused something) and `failed` (the runner cannot go on).
+- stdin: `{"cmd":"reload","path":"..."}`, `{"cmd":"error","message":"..."}` (the build failed: show it), `{"cmd":"record"}`, `{"cmd":"play"}`, `{"cmd":"stop"}` (see [ADR 0010](0010-record-and-loop.md)), `ask`, `unask` and `key` (see [ADR 0011](0011-ask-the-player.md)), `look` (see [ADR 0013](0013-pictures-of-play.md)), `assets` (see [ADR 0017](0017-asset-files.md)), `export`, `dvr` and `timeline` (see [ADR 0020](0020-live-timeline-and-rolling-dvr.md)), `perf` (see [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md)), `{"cmd":"quit"}`. End of input quits.
+- stdout: `started`, `reloaded` (with a `host.ReloadReport`), `loop`, `looped`, `asked`, `looked`, `assets`, `dvr.saved`, `dvr`, `perf`, `closed`, and three with a `diagnostic`: `trap` (the game stopped), `diagnostic` (the renderer or physics refused something) and `failed` (the runner cannot go on).
 
 `sausage dev --jsonl` passes these on and adds its own `building`, `build_failed` (with the compiler's words) and `watching`. `failed` also reports why `sausage dev` itself ends early.
 

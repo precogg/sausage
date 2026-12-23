@@ -135,6 +135,6 @@ vibrato = { hz = 12.0, depth = 0.02 }
 - **`Bank.save` and `Bank.restore`** go with `audio.save_mixer` and `audio.restore_mixer`. A bank with other cues refuses the state (`sfx.other_bank`).
 
 ### Open
-- `sausage dev` drops `set_bus_lowpass` and `unload_sound`: `packages/guest` has stubs for them, and passing them on needs two more entries in its table and in `packages/runner`.
+- `sausage dev` passes `set_bus_lowpass` and `unload_sound` on since version 3 of the table between `packages/guest` and `packages/runner`.
 - `packages/assets` and `packages/cook` do not know `.sfx.toml` and `.synth.toml` yet. Until then a game gives the bytes to `Bank.add_file` and the text to `read_cue` itself.
 - `Bank.view` is not in `.sausage/dev/state.json` yet: a game or the runner has to put it there.

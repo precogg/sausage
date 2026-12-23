@@ -69,7 +69,7 @@ pub service Window {
 - **Ring 2 (`packages/sdl3`)** fills the frame in one call per poll; there is no call per key. The structs are `@repr(C)`, and a test compares their sizes. Nothing allocates on a quiet frame: `@budget(max_heap_allocs: 0)`.
 - **Tapes** have keys, text and the mouse, on disk too. Takes from before still play.
 - **The desktop is not on a tape.** Text that a tick pastes, or a file it was given, may differ when the moment repeats, and `sausage dev` then says `same: false`. While a moment repeats, no page opens and the clipboard stays as it is, or every pass would open the page again.
-- **Dev only:** `guest.Window` crosses the reload seam, and the table's version is 2. F1 to F12 belong to `sausage dev` and do not reach the game there; in a shipped game they do.
+- **Dev only:** `guest.Window` crosses the reload seam, and the table's version was 2 when this was built (3 since [ADR 0020](0020-live-timeline-and-rolling-dvr.md) and [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md)). F1 to F12 belong to `sausage dev` and do not reach the game there; in a shipped game they do.
 - **`platform.WindowProbe`** is the service without a desktop, with a clipboard in memory and `drop_file`. `sdl3.Session.pretend` does keys, text, clicks, the wheel and dropped files in a headless session, through the same code as real ones. A headless session opens no pages.
 - **To look at:** `window` in `.sausage/dev/state.json` tells whether text input is on, and what waits.
 

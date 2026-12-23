@@ -68,3 +68,31 @@ uint32_t sausage_guest_clipboard_set(const uint8_t *text, size_t len) { return g
 uint32_t sausage_guest_open_url(const uint8_t *url, size_t len) { return g->open_url(g->ctx, url, len); }
 uint32_t sausage_guest_new_files(uint32_t most) { return g->new_files(g->ctx, most); }
 uint32_t sausage_guest_take_file(uint8_t *out, size_t out_len) { return g->take_file(g->ctx, out, out_len); }
+
+uint32_t sausage_guest_capture_overlaps(void *out, size_t out_count) { return g->capture_overlaps(g->ctx, out, out_count); }
+void sausage_guest_set_bus_lowpass(uint32_t bus, float cutoff_hz, float ramp_s) { g->set_bus_lowpass(g->ctx, bus, cutoff_hz, ramp_s); }
+void sausage_guest_unload_sound(uint32_t sound) { g->unload_sound(g->ctx, sound); }
+void sausage_guest_release(uint32_t kind, uint32_t id) { g->release(g->ctx, kind, id); }
+uint32_t sausage_guest_add_text_fx(const uint8_t *cooked, size_t len) { return g->add_text_fx(g->ctx, cooked, len); }
+uint32_t sausage_guest_reload_text_fx(uint32_t fx, const uint8_t *cooked, size_t len) { return g->reload_text_fx(g->ctx, fx, cooked, len); }
+void sausage_guest_set_frame_extras(const void *particles, size_t particle_count, const void *ribbons, size_t ribbon_count, const void *spans, size_t span_count, const void *decals, size_t decal_count, const void *glyphs, size_t glyph_count) { g->set_frame_extras(g->ctx, particles, particle_count, ribbons, ribbon_count, spans, span_count, decals, decal_count, glyphs, glyph_count); }
+uint32_t sausage_guest_window_events(void *out, size_t out_count) { return g->window_events(g->ctx, out, out_count); }
+uint32_t sausage_guest_displays(void *out, size_t out_count) { return g->displays(g->ctx, out, out_count); }
+void sausage_guest_window_state(void *out, size_t out_count) { g->window_state(g->ctx, out, out_count); }
+uint32_t sausage_guest_set_mode(uint32_t mode, uint32_t width, uint32_t height, uint32_t display) { return g->set_mode(g->ctx, mode, width, height, display); }
+uint32_t sausage_guest_set_rect(const void *rect, size_t rect_count) { return g->set_rect(g->ctx, rect, rect_count); }
+uint32_t sausage_guest_set_present_mode(uint32_t mode) { return g->set_present_mode(g->ctx, mode); }
+void sausage_guest_set_cursor_mode(const void *mode, size_t mode_count) { g->set_cursor_mode(g->ctx, mode, mode_count); }
+uint32_t sausage_guest_create_cursor(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y) { return g->create_cursor(g->ctx, rgba, len, width, height, hot_x, hot_y); }
+uint32_t sausage_guest_cursor_variant(uint32_t id, const uint8_t *rgba, size_t len, uint32_t width, uint32_t height) { return g->cursor_variant(g->ctx, id, rgba, len, width, height); }
+void sausage_guest_set_cursor(uint32_t id) { g->set_cursor(g->ctx, id); }
+void sausage_guest_set_system_cursor(uint32_t kind) { g->set_system_cursor(g->ctx, kind); }
+void sausage_guest_intercept_close(uint32_t on) { g->intercept_close(g->ctx, on); }
+void sausage_guest_confirm_close(void) { g->confirm_close(g->ctx); }
+void sausage_guest_flash(uint32_t kind) { g->flash(g->ctx, kind); }
+void sausage_guest_keep_awake(uint32_t on) { g->keep_awake(g->ctx, on); }
+void sausage_guest_set_title(const uint8_t *title, size_t len) { g->set_title(g->ctx, title, len); }
+uint32_t sausage_guest_set_icon(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height) { return g->set_icon(g->ctx, rgba, len, width, height); }
+void sausage_guest_set_rumble(const void *seats, size_t seat_count) { g->set_rumble(g->ctx, seats, seat_count); }
+void sausage_guest_telemetry_flush(uint32_t phase) { g->telemetry_flush(g->ctx, phase); }
+uint64_t sausage_guest_telemetry(void) { return (uint64_t)(uintptr_t)g->telemetry; }
