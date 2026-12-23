@@ -1,4 +1,5 @@
 #include "sdl3_shim.h"
+#include "window.h"
 
 #include <SDL3/SDL.h>
 #include <math.h>
@@ -64,6 +65,7 @@ static const struct {
 typedef struct SgSdl {
     SDL_Window *window; // NULL when headless
     SgGpu *gpu;
+    SgWin win;
     uint32_t function_keys;                      // pressed since last asked for, F1 lowest
     SDL_Gamepad *pads[SG_SEATS];                 // by seat
     SDL_Joystick *virtual_pads[MAX_VIRTUAL_PADS]; // by slot - 1
@@ -86,6 +88,7 @@ typedef struct SgSdl {
 } SgSdl;
 
 static SgSdl *sdl_of(uint64_t ctx) { return (SgSdl *)(uintptr_t)ctx; }
+SgWin *sg_win_of(uint64_t ctx) { return &sdl_of(ctx)->win; }
 
 static char g_error[512], g_printed[512];
 
@@ -115,6 +118,7 @@ void sausage_sdl_layout(uint32_t *out, size_t out_count) {
         sizeof(SgInputFrame), sizeof(SgTextureDesc), sizeof(SgBufferDesc), sizeof(SgSamplerDesc), sizeof(SgShaderDesc),
         sizeof(SgVertexAttr), sizeof(SgPipelineDesc), sizeof(SgBufferWrite), sizeof(SgTextureBind), sizeof(SgPassDesc),
         sizeof(SgDrawCall), sizeof(SgScreenSize), sizeof(SgGpuStats), sizeof(SgWindowStats),
+        sizeof(SgDisplay), sizeof(SgWindowState), sizeof(SgWindowEvent), sizeof(SgCursorMode),
     };
     for (size_t i = 0; i < out_count && i < SDL_arraysize(sizes); ++i) out[i] = sizes[i];
 }
@@ -140,6 +144,8 @@ static void seat_pads(SgSdl *s) {
 uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height, uint32_t headless) {
     if (headless) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     else SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    // The close button asks (SDL_EVENT_WINDOW_CLOSE_REQUESTED), and the game may say no. SDL_EVENT_QUIT is left for Ctrl+C.
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     if (!SDL_InitSubSystem(SUBSYSTEMS)) return sg_fail("gpu.no_display", "%s", SDL_GetError());
 
     SgSdl *s = calloc(1, sizeof(SgSdl));
@@ -149,11 +155,16 @@ uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t wid
         size_t n = SDL_min(title_len, sizeof(name) - 1);
         memcpy(name, title, n);
         name[n] = '\0';
-        s->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE);
+        s->window = SDL_CreateWindow(name, (int)width, (int)height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (!s->window) {
             sg_fail("gpu.no_window", "%s", SDL_GetError());
             sausage_sdl_destroy(ctx);
             return 0;
+        }
+        int w = 0, h = 0;
+        if (SDL_GetWindowSizeInPixels(s->window, &w, &h) && w > 0 && h > 0) {
+            width = (uint32_t)w;
+            height = (uint32_t)h;
         }
     }
     s->gpu = sg_gpu_create(s->window, width, height);
@@ -161,6 +172,7 @@ uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t wid
         sausage_sdl_destroy(ctx);
         return 0;
     }
+    sg_win_open(&s->win, s->window, s->gpu, width, height);
     seat_pads(s);
     return ctx;
 }
@@ -171,6 +183,7 @@ void sausage_sdl_destroy(uint64_t ctx) {
     for (int i = 0; i < SG_SEATS; ++i)
         if (s->pads[i]) SDL_CloseGamepad(s->pads[i]);
     for (uint32_t slot = 1; slot <= MAX_VIRTUAL_PADS; ++slot) sausage_sdl_pad_detach(ctx, slot);
+    sg_win_close(&s->win);
     sg_gpu_destroy(s->gpu);
     if (s->window) SDL_DestroyWindow(s->window);
     for (uint32_t i = 0; i < s->file_count; ++i) SDL_free(s->files[i]);
@@ -307,6 +320,7 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
         case SDL_EVENT_TEXT_INPUT: take_text(s, (const uint8_t *)ev.text.text, strlen(ev.text.text)); break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (ev.button.button <= SDL_BUTTON_X2) s->clicked |= SDL_BUTTON_MASK(ev.button.button);
+            sg_win_click(&s->win);
             break;
         case SDL_EVENT_MOUSE_WHEEL:
             // Also for "natural" scrolling, which the player chose: SDL has turned it round already.
@@ -323,9 +337,10 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
             }
             seat_pads(s); // someone may have been waiting
             break;
-        default: break;
+        default: sg_win_event(&s->win, &ev); break;
         }
     }
+    if (sg_win_take_quit(&s->win)) out->quit = 1;
     read_events(s, out);
 
     SgGpuStats stats = sg_gpu_stats(s->gpu);
@@ -340,7 +355,13 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
             // A key that types does not play too.
             if (!s->text_input) read_keyboard(s, in);
             // SDL's masks are platform.MOUSE_*.
-            if (s->window) in->mouse_buttons = SDL_GetMouseState(&in->mouse_x, &in->mouse_y) & (SDL_BUTTON_LMASK | SDL_BUTTON_MMASK | SDL_BUTTON_RMASK | SDL_BUTTON_X1MASK | SDL_BUTTON_X2MASK);
+            if (s->window) {
+                in->mouse_buttons = SDL_GetMouseState(&in->mouse_x, &in->mouse_y) & (SDL_BUTTON_LMASK | SDL_BUTTON_MMASK | SDL_BUTTON_RMASK | SDL_BUTTON_X1MASK | SDL_BUTTON_X2MASK);
+                // From the units of the window to pixels, in which everything is drawn.
+                const float density = SDL_GetWindowPixelDensity(s->window);
+                in->mouse_x *= density;
+                in->mouse_y *= density;
+            }
             in->mouse_buttons |= s->clicked;
             in->mouse_down = (in->mouse_buttons & SDL_BUTTON_LMASK) != 0;
             in->scroll_x = s->scroll_x;
@@ -358,11 +379,6 @@ uint32_t sausage_sdl_take_function_keys(uint64_t ctx) {
     uint32_t keys = sdl_of(ctx)->function_keys;
     sdl_of(ctx)->function_keys = 0;
     return keys;
-}
-
-void sausage_sdl_flash(uint64_t ctx) {
-    SDL_Window *w = sdl_of(ctx)->window;
-    if (w && !(SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS)) SDL_FlashWindow(w, SDL_FLASH_UNTIL_FOCUSED);
 }
 
 // --- platform.Window ---
@@ -455,7 +471,7 @@ uint32_t sausage_sdl_take_file(uint64_t ctx, uint8_t *out, size_t out_len) {
 
 void sausage_sdl_window_stats(uint64_t ctx, SgWindowStats *out, size_t out_len) {
     const SgSdl *s = sdl_of(ctx);
-    if (out_len) *out = (SgWindowStats){ .text_input = s->text_input, .keys_waiting = s->key_count, .text_waiting = s->text_len, .files_waiting = s->file_count };
+    if (out_len) *out = (SgWindowStats){ .text_input = s->text_input, .keys_waiting = s->key_count, .text_waiting = s->text_len, .files_waiting = s->file_count, .events_waiting = s->win.event_count };
 }
 
 void sausage_sdl_pretend_keys(uint64_t ctx, const SgKeyEvent *keys, size_t count) {
@@ -467,6 +483,7 @@ void sausage_sdl_pretend_text(uint64_t ctx, const uint8_t *text, size_t len) { t
 void sausage_sdl_pretend_mouse(uint64_t ctx, uint32_t button, float scroll_x, float scroll_y) {
     SgSdl *s = sdl_of(ctx);
     s->clicked |= button;
+    if (button) sg_win_click(&s->win);
     s->scroll_x += scroll_x;
     s->scroll_y += scroll_y;
 }

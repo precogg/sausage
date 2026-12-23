@@ -89,6 +89,11 @@ SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height);
 void sg_gpu_destroy(SgGpu *g);
 SgGpuStats sg_gpu_stats(const SgGpu *g);
 
+enum { SG_PRESENT_VSYNC, SG_PRESENT_MAILBOX, SG_PRESENT_IMMEDIATE };
+uint32_t sg_gpu_present_mode(const SgGpu *g);
+// False, and nothing changes, when the driver has no such mode for the window.
+bool sg_gpu_set_present_mode(SgGpu *g, uint32_t mode);
+
 uint32_t sg_gpu_buffer(SgGpu *g, const SgBufferDesc *desc, const uint8_t *data, size_t len);
 uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *desc, const uint8_t *data, size_t len);
 uint32_t sg_gpu_texture_from_png(SgGpu *g, const uint8_t *png, size_t len, bool srgb, bool mipmaps);

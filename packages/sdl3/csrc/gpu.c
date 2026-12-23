@@ -25,6 +25,8 @@ struct SgGpu {
     SDL_Window *window;
     SDL_GPUTextureFormat screen_format;
     uint32_t samples;
+    uint32_t present_mode;
+    bool present_mode_waits; // for the acquired image to be shown
     Table tables[SG_KIND_COUNT];
 
     Texture screen; // headless: a real texture; windowed: the image acquired by begin_screen
@@ -179,6 +181,33 @@ SgGpuStats sg_gpu_stats(const SgGpu *g) {
     s.shaders = g->tables[SG_SHADER].alive;
     s.pipelines = g->tables[SG_PIPELINE].alive;
     return s;
+}
+
+// --- present mode ---
+
+static const SDL_GPUPresentMode PRESENT_MODES[] = { SDL_GPU_PRESENTMODE_VSYNC, SDL_GPU_PRESENTMODE_MAILBOX, SDL_GPU_PRESENTMODE_IMMEDIATE };
+
+static bool apply_present_mode(SgGpu *g) {
+    g->present_mode_waits = false;
+    return SDL_SetGPUSwapchainParameters(g->dev, g->window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, PRESENT_MODES[g->present_mode])
+        || sg_fail("window.no_present_mode", "%s", SDL_GetError());
+}
+
+uint32_t sg_gpu_present_mode(const SgGpu *g) { return g->present_mode; }
+
+bool sg_gpu_set_present_mode(SgGpu *g, uint32_t mode) {
+    static const char *NAMES[] = { "VSync", "Mailbox", "Immediate" };
+    if (!g->window || mode >= SDL_arraysize(PRESENT_MODES)) return false;
+    if (mode == g->present_mode) return true;
+    if (!SDL_WindowSupportsGPUPresentMode(g->dev, g->window, PRESENT_MODES[mode]))
+        return sg_fail("window.no_present_mode", "the driver cannot show frames with %s here, so %s stays", NAMES[mode], NAMES[g->present_mode]);
+    const uint32_t old = g->present_mode;
+    g->present_mode = mode;
+    // This makes a new swapchain, which must not happen while an image of the old one is being drawn to.
+    g->present_mode_waits = g->acquired != NULL;
+    if (g->present_mode_waits || apply_present_mode(g)) return true;
+    g->present_mode = old;
+    return false;
 }
 
 // --- resources ---
@@ -618,6 +647,7 @@ bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     if (g->acquired) {
         g->acquired = NULL;
         g->screen.gpu = NULL;
+        if (g->present_mode_waits) apply_present_mode(g);
     }
     return ok;
 }

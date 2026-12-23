@@ -40,10 +40,34 @@ typedef struct SgInputFrame {
 
 typedef struct SgWindowStats {
     uint32_t text_input;
-    uint32_t keys_waiting, text_waiting, files_waiting;
+    uint32_t keys_waiting, text_waiting, files_waiting, events_waiting;
 } SgWindowStats;
 
 typedef struct SgRect { float x, y, w, h; } SgRect;
+
+enum { SG_MODE_WINDOWED, SG_MODE_BORDERLESS, SG_MODE_EXCLUSIVE };
+enum { SG_FLASH_BRIEF, SG_FLASH_UNTIL_FOCUSED, SG_FLASH_CANCEL };
+enum { SG_CURSOR_NORMAL, SG_CURSOR_HIDDEN, SG_CURSOR_CONFINED, SG_CURSOR_CONFINED_TO, SG_CURSOR_LOCKED };
+typedef struct SgCursorMode { uint32_t kind; SgRect rect; } SgCursorMode;
+
+typedef struct SgDisplay {
+    uint32_t id;
+    SgRect bounds, usable;
+    float refresh_hz, content_scale;
+    uint32_t primary;
+} SgDisplay;
+
+typedef struct SgWindowState {
+    uint32_t pixel_w, pixel_h, logical_w, logical_h;
+    float pixel_density, content_scale;
+    uint32_t focused, minimized, occluded;
+    uint32_t active_display, mode, present_mode, keep_awake;
+    SgCursorMode desired, effective;
+} SgWindowState;
+
+// a and b: the size in pixels, the display, or 1 and 0 for yes and no. x and y: the pixel density and the content scale.
+enum { SG_WINDOW_RESIZED, SG_WINDOW_SCALE, SG_WINDOW_DISPLAY, SG_WINDOW_FOCUS, SG_WINDOW_MINIMIZED, SG_WINDOW_OCCLUDED, SG_WINDOW_CLOSE, SG_WINDOW_EVENTS };
+typedef struct SgWindowEvent { uint32_t kind, a, b; float x, y; } SgWindowEvent;
 
 // Sizes of the structs that cross the boundary, in the order the test lists them.
 void sausage_sdl_layout(uint32_t *out, size_t out_count);
@@ -58,7 +82,6 @@ void sausage_sdl_destroy(uint64_t ctx);
 void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len);
 // A gamepad without hardware, seen by SDL as a real one. Returns its slot, or 0.
 uint32_t sausage_sdl_take_function_keys(uint64_t ctx);
-void sausage_sdl_flash(uint64_t ctx);
 uint32_t sausage_sdl_pad_attach(uint64_t ctx);
 void sausage_sdl_pad_set(uint64_t ctx, uint32_t slot, const SgSeatInput *state, size_t count);
 void sausage_sdl_pad_detach(uint64_t ctx, uint32_t slot);
@@ -77,11 +100,36 @@ uint32_t sausage_sdl_new_files(uint64_t ctx, uint32_t most);
 uint32_t sausage_sdl_take_file(uint64_t ctx, uint8_t *out, size_t out_len);
 void sausage_sdl_window_stats(uint64_t ctx, SgWindowStats *out, size_t out_len);
 
+// platform.Window's displays, modes and cursor; see window.h. What returns uint32_t says 0 when it was refused, and sizes
+// and places of windows are in the desktop's units, which displays have too.
+uint32_t sausage_sdl_displays(uint64_t ctx, SgDisplay *out, size_t out_len); // none when headless
+void sausage_sdl_window_state(uint64_t ctx, SgWindowState *out, size_t out_len);
+uint32_t sausage_sdl_window_events(uint64_t ctx, SgWindowEvent *out, size_t out_len);
+// A width or height of 0 keeps the size, or an exclusive screen's resolution; display 0 is the one the window is on.
+uint32_t sausage_sdl_set_mode(uint64_t ctx, uint32_t mode, uint32_t width, uint32_t height, uint32_t display);
+uint32_t sausage_sdl_set_rect(uint64_t ctx, const SgRect *rect, size_t count);
+uint32_t sausage_sdl_title_bar(uint64_t ctx); // its height
+uint32_t sausage_sdl_set_present_mode(uint64_t ctx, uint32_t mode);
+void sausage_sdl_set_cursor_mode(uint64_t ctx, const SgCursorMode *mode, size_t count);
+void sausage_sdl_hold_cursor(uint64_t ctx, uint32_t held);
+uint32_t sausage_sdl_create_cursor(uint64_t ctx, const uint8_t *rgba, size_t len, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y);
+uint32_t sausage_sdl_cursor_variant(uint64_t ctx, uint32_t id, const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
+void sausage_sdl_set_cursor(uint64_t ctx, uint32_t id);
+void sausage_sdl_set_system_cursor(uint64_t ctx, uint32_t kind);
+uint32_t sausage_sdl_shown_cursor(uint64_t ctx);
+void sausage_sdl_intercept_close(uint64_t ctx, uint32_t on);
+void sausage_sdl_confirm_close(uint64_t ctx);
+void sausage_sdl_flash(uint64_t ctx, uint32_t kind);
+void sausage_sdl_keep_awake(uint64_t ctx, uint32_t on);
+void sausage_sdl_set_title(uint64_t ctx, const uint8_t *title, size_t len);
+uint32_t sausage_sdl_set_icon(uint64_t ctx, const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
+
 // For tests and tools: handles these as if SDL had reported them. `button` is a platform.MOUSE_* mask.
 void sausage_sdl_pretend_keys(uint64_t ctx, const SgKeyEvent *keys, size_t count);
 void sausage_sdl_pretend_text(uint64_t ctx, const uint8_t *text, size_t len);
 void sausage_sdl_pretend_mouse(uint64_t ctx, uint32_t button, float scroll_x, float scroll_y);
 void sausage_sdl_pretend_file(uint64_t ctx, const uint8_t *path, size_t len);
+void sausage_sdl_pretend_window(uint64_t ctx, const SgWindowEvent *events, size_t count);
 
 // platform.Gpu; see gpu.h.
 uint32_t sausage_sdl_gpu_samples(uint64_t ctx);
