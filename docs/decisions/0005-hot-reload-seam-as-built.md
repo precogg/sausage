@@ -36,7 +36,7 @@ Each library registers a `pthread` key whose destructor is in the library, and n
 `packages/host/csrc/image.c` finds the key, confirms it, and deletes it before unloading. If it cannot confirm the key, it leaves the library loaded. The proof fails if a key is left behind. This depends on a Blood internal (the value stored under the key), so check it when upgrading Blood; the right fix is upstream.
 
 ## Not solved here
-- **Effects on the host are not rolled back.** A failed first tick may already have moved a physics body. Jolt `SaveState` (Phase 1) has to join the checkpoint.
+- **Effects on the host** were not rolled back. Physics now is, see [ADR 0009](0009-physics-snapshots.md).
 - **NaN and infinities do not survive Tier 3,** as JSON has neither. Those fields reset, with a diagnostic. Tier 2 keeps them.
 - **About 8 kB of memory stays behind per swap.** A plain C library in the same loop leaves almost none, so it comes from the Blood library. Its cause is unknown.
 - **One thread.** Open, tick, reload and close a `Session` on the same thread.

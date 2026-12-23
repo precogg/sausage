@@ -277,7 +277,7 @@ Built directly on `gamestack`'s proven batched C-ABI pattern (1 capture call + 1
   - `flush(cmds)`: central impulse, offset impulse (`r × J` torque), torque impulse, set velocity/spin, teleport (respecting exact drain-before-teleport semantics), layer/mass updates.
   - Queries: batched raycasts, sphere/capsule overlaps, swept shape casts.
 - **Text Physics Rig Blueprints**: Declarative `.rig.json`/`.toml` defining parts, shapes, local transforms, mass fractions, joints, limits, and exclusion pairs—validated with Postel diagnostics and cooked into binary rig descriptors.
-- **Snapshot & Restore**: Expose Jolt's `SaveState` / `RestoreState` through the shim for deterministic rollback/testing and `sausage dev` warm restart!
+- **Snapshot & Restore** *(built, see [ADR 0009](decisions/0009-physics-snapshots.md))*: Expose Jolt's `SaveState` / `RestoreState` through the shim for deterministic rollback/testing and `sausage dev` warm restart!
 
 ### 6.3 Skeletal Animation: `sausage_anim`
 

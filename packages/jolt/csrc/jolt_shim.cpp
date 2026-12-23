@@ -14,6 +14,7 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/StateRecorder.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
@@ -131,6 +132,13 @@ public:
         Record(b1, b2, manifold);
     }
 
+    void Restore(const SgContactObs *contacts, size_t count, uint32_t dropped) {
+        Begin();
+        mContacts.assign(contacts, contacts + count);
+        mDropped = dropped;
+        End();
+    }
+
     const std::vector<SgContactObs> &Contacts() const { return mContacts; }
     BodyContacts Of(BodyID id) const { return mBodies[id.GetIndex()]; }
     uint32_t Dropped() const { return mDropped; }
@@ -162,6 +170,62 @@ private:
     uint32_t mDropped = 0;
 };
 
+// All it takes to make a body again. Without padding, as snapshots hold it byte for byte.
+struct BoxDesc {
+    float pos[3], half[3];
+    float mass; // 0: static
+    float friction, restitution;
+    uint32_t dofs; // EAllowedDOFs
+};
+
+// Reads or writes a snapshot in memory.
+class SnapshotStream final : public StateRecorder {
+public:
+    explicit SnapshotStream(std::vector<uint8_t> &out) : mOut(&out) {}
+    SnapshotStream(const uint8_t *in, size_t size) : mIn(in), mSize(size) {}
+
+    void WriteBytes(const void *data, size_t size) override {
+        const uint8_t *bytes = static_cast<const uint8_t *>(data);
+        mOut->insert(mOut->end(), bytes, bytes + size);
+    }
+    void ReadBytes(void *data, size_t size) override {
+        mFailed |= size > mSize - mAt;
+        if (mFailed) { std::memset(data, 0, size); return; }
+        std::memcpy(data, mIn + mAt, size);
+        mAt += size;
+    }
+    bool IsEOF() const override { return mAt == mSize; }
+    bool IsFailed() const override { return mFailed; }
+
+private:
+    std::vector<uint8_t> *mOut = nullptr;
+    const uint8_t *mIn = nullptr;
+    size_t mSize = 0, mAt = 0;
+    bool mFailed = false;
+};
+
+// A snapshot is this, the bodies' BoxDescs, the contacts of the last step, and Jolt's own state.
+struct SnapshotHeader {
+    uint32_t magic, format;
+    uint64_t jolt; // version and build options, which decide what Jolt writes
+    uint64_t hash; // of all that follows this header, and of the counts
+    uint32_t bodies, contacts, dropped_contacts, unused;
+};
+constexpr uint32_t kSnapshotMagic = 0x504a4753; // "SGJP"
+constexpr uint32_t kSnapshotFormat = 1;
+
+uint64_t snapshot_hash(const SnapshotHeader &h, const uint8_t *body, size_t size) {
+    uint64_t hash = 0xcbf29ce484222325u;
+    auto mix = [&hash](uint64_t v) { hash = (hash ^ v) * 0x9e3779b97f4a7c15u; hash ^= hash >> 32; };
+    for (uint64_t v : { (uint64_t)h.bodies, (uint64_t)h.contacts, (uint64_t)h.dropped_contacts, (uint64_t)size }) mix(v);
+    for (size_t at = 0; at < size; at += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, body + at, std::min<size_t>(8, size - at));
+        mix(v);
+    }
+    return hash;
+}
+
 struct World {
     TempAllocatorImpl temp_allocator;
     JobSystemThreadPool job_system;
@@ -170,7 +234,9 @@ struct World {
     ObjectLayerPairFilterImpl obj_vs_obj;
     ContactRecorder contacts;
     PhysicsSystem physics;
-    bool statics_added = false; // since the last step
+    std::vector<BoxDesc> bodies; // by body index
+    std::vector<uint8_t> snapshot; // the last one saved
+    bool optimize = false; // the broad phase, before the next step: bodies were added to it one by one
     uint32_t step_errors = 0, rejected_bodies = 0, rejected_cmds = 0, last_reject = SG_REJECT_NONE;
 
     World()
@@ -212,21 +278,18 @@ World &world_of(uint64_t world) { return *reinterpret_cast<World *>(world); }
 
 bool finite3(float x, float y, float z) { return std::isfinite(x) && std::isfinite(y) && std::isfinite(z); }
 
-struct BoxDesc {
-    float pos[3], half[3];
-    float mass; // 0: static
-    float friction, restitution;
-    EAllowedDOFs dofs;
-};
-
 uint32_t reject_body(World &w, uint32_t why) {
     w.rejected_bodies += 1;
     w.last_reject = why;
     return 0;
 }
 
-uint32_t add_box(World &w, const BoxDesc &d) {
-    const bool moving = d.dofs != EAllowedDOFs::None;
+// Bodies are numbered in the order they are added, and not by Jolt: a world that went back to a snapshot has to give the
+// next body the number it gave it the first time.
+BodyID body_id(size_t index) { return BodyID((uint32)index, 1); }
+
+uint32_t make_box(World &w, const BoxDesc &d, BodyID id) {
+    const bool moving = d.dofs != (uint32_t)EAllowedDOFs::None;
     if (!finite3(d.pos[0], d.pos[1], d.pos[2]) || !finite3(d.half[0], d.half[1], d.half[2])
         || !finite3(d.mass, d.friction, d.restitution))
         return reject_body(w, SG_REJECT_NOT_FINITE);
@@ -248,12 +311,19 @@ uint32_t add_box(World &w, const BoxDesc &d) {
         settings.mMassPropertiesOverride.mMass = d.mass;
         settings.mLinearDamping = 0.08f;
         settings.mAngularDamping = 0.25f;
-        settings.mAllowedDOFs = d.dofs;
+        settings.mAllowedDOFs = (EAllowedDOFs)d.dofs;
     }
-    BodyID id = w.physics.GetBodyInterface().CreateAndAddBody(settings, moving ? EActivation::Activate : EActivation::DontActivate);
-    if (id.IsInvalid()) return reject_body(w, SG_REJECT_FULL);
-    w.statics_added |= !moving;
+    BodyInterface &bi = w.physics.GetBodyInterface();
+    if (id.GetIndex() >= kMaxBodies || !bi.CreateBodyWithID(id, settings)) return reject_body(w, SG_REJECT_FULL);
+    bi.AddBody(id, moving ? EActivation::Activate : EActivation::DontActivate);
+    w.optimize |= !moving;
     return id.GetIndexAndSequenceNumber();
+}
+
+uint32_t add_box(World &w, const BoxDesc &d) {
+    uint32_t raw = make_box(w, d, body_id(w.bodies.size()));
+    if (raw != 0) w.bodies.push_back(d);
+    return raw;
 }
 
 } // namespace
@@ -279,26 +349,26 @@ void sausage_jolt_destroy(uint64_t world) {
 
 uint32_t sausage_jolt_add_static_box(
     uint64_t world, float px, float py, float pz, float hx, float hy, float hz, float friction) {
-    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, 0.0f, friction, 0.0f, EAllowedDOFs::None });
+    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, 0.0f, friction, 0.0f, (uint32_t)EAllowedDOFs::None });
 }
 
 uint32_t sausage_jolt_add_dynamic_box(
     uint64_t world, float px, float py, float pz, float hx, float hy, float hz,
     float mass, float friction, float restitution) {
-    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, mass, friction, restitution, EAllowedDOFs::All });
+    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, mass, friction, restitution, (uint32_t)EAllowedDOFs::All });
 }
 
 uint32_t sausage_jolt_add_upright_box(
     uint64_t world, float px, float py, float pz, float hx, float hy, float hz, float mass, float friction) {
     const EAllowedDOFs slide = EAllowedDOFs::TranslationX | EAllowedDOFs::TranslationY | EAllowedDOFs::TranslationZ;
-    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, mass, friction, 0.0f, slide });
+    return add_box(world_of(world), { { px, py, pz }, { hx, hy, hz }, mass, friction, 0.0f, (uint32_t)slide });
 }
 
 void sausage_jolt_step(uint64_t world, float dt) {
     World &w = world_of(world);
-    if (w.statics_added) {
+    if (w.optimize) {
         w.physics.OptimizeBroadPhase();
-        w.statics_added = false;
+        w.optimize = false;
     }
     w.contacts.Begin();
     w.step_errors |= (uint32_t)w.physics.Update(dt, 1, &w.temp_allocator, &w.job_system);
@@ -412,6 +482,68 @@ uint32_t sausage_jolt_overlap_sphere(
         }
     }
     return written;
+}
+
+uint64_t sausage_jolt_save(uint64_t world) {
+    World &w = world_of(world);
+    const std::vector<SgContactObs> &contacts = w.contacts.Contacts();
+    SnapshotHeader h = { kSnapshotMagic, kSnapshotFormat, JPH_VERSION_ID, 0,
+        (uint32_t)w.bodies.size(), (uint32_t)contacts.size(), w.contacts.Dropped(), 0 };
+    w.snapshot.clear();
+    SnapshotStream out(w.snapshot);
+    out.WriteBytes(&h, sizeof h);
+    out.WriteBytes(w.bodies.data(), w.bodies.size() * sizeof(BoxDesc));
+    out.WriteBytes(contacts.data(), contacts.size() * sizeof(SgContactObs));
+    w.physics.SaveState(out);
+    h.hash = snapshot_hash(h, w.snapshot.data() + sizeof h, w.snapshot.size() - sizeof h);
+    std::memcpy(w.snapshot.data(), &h, sizeof h);
+    return w.snapshot.size();
+}
+
+uint64_t sausage_jolt_read_save(uint64_t world, uint8_t *out, size_t out_len) {
+    const std::vector<uint8_t> &s = world_of(world).snapshot;
+    size_t n = std::min(s.size(), out_len);
+    std::copy_n(s.begin(), n, out);
+    return n;
+}
+
+uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t size) {
+    World &w = world_of(world);
+    SnapshotHeader h;
+    if (size < sizeof h) return SG_RESTORE_DAMAGED;
+    std::memcpy(&h, snapshot, sizeof h);
+    if (h.magic != kSnapshotMagic) return SG_RESTORE_DAMAGED;
+    if (h.format != kSnapshotFormat || h.jolt != JPH_VERSION_ID) return SG_RESTORE_VERSION;
+    // From here on the bytes are what `save` wrote, so nothing can fail halfway.
+    if (h.hash != snapshot_hash(h, snapshot + sizeof h, size - sizeof h)) return SG_RESTORE_DAMAGED;
+
+    SnapshotStream in(snapshot + sizeof h, size - sizeof h);
+    std::vector<BoxDesc> bodies(h.bodies);
+    in.ReadBytes(bodies.data(), bodies.size() * sizeof(BoxDesc));
+    std::vector<SgContactObs> contacts(h.contacts);
+    in.ReadBytes(contacts.data(), contacts.size() * sizeof(SgContactObs));
+
+    // Jolt restores how bodies move, but not which bodies there are.
+    BodyInterface &bi = w.physics.GetBodyInterface();
+    auto same = [&](size_t i) {
+        return i < w.bodies.size() && i < bodies.size() && !std::memcmp(&w.bodies[i], &bodies[i], sizeof(BoxDesc));
+    };
+    for (size_t i = 0; i < w.bodies.size(); ++i) {
+        if (same(i)) continue;
+        bi.RemoveBody(body_id(i));
+        bi.DestroyBody(body_id(i));
+    }
+    bool made = false;
+    for (size_t i = 0; i < bodies.size(); ++i) {
+        if (same(i)) continue;
+        make_box(w, bodies[i], body_id(i));
+        made = true;
+    }
+    w.bodies = std::move(bodies);
+    w.physics.RestoreState(in);
+    w.contacts.Restore(contacts.data(), contacts.size(), h.dropped_contacts);
+    w.optimize |= made;
+    return in.IsFailed() ? SG_RESTORE_DAMAGED : SG_RESTORE_OK;
 }
 
 void sausage_jolt_stats(uint64_t world, SgWorldStats *out, size_t out_count) {

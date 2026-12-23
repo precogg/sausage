@@ -91,6 +91,16 @@ uint32_t sausage_jolt_overlap_sphere(
     uint32_t exclude_id,
     uint32_t *out_ids, size_t out_cap);
 
+enum { SG_RESTORE_OK, SG_RESTORE_DAMAGED, SG_RESTORE_VERSION };
+
+// Takes a snapshot of the whole world and returns its size. `read_save` copies the last one out.
+uint64_t sausage_jolt_save(uint64_t world);
+uint64_t sausage_jolt_read_save(uint64_t world, uint8_t *out, size_t out_len);
+
+// Makes the world what it was when the snapshot was taken, in this world or another. Bodies added since are gone.
+// SG_RESTORE_*; anything but OK leaves the world as it was. The refusals counted in the stats are not part of it.
+uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t size);
+
 void sausage_jolt_stats(uint64_t world, SgWorldStats *out, size_t out_count);
 
 #ifdef __cplusplus

@@ -76,7 +76,7 @@ One JSON object per line. The runner's arguments are in `packages/runner/src/opt
 
 `sausage dev --jsonl` passes these on and adds its own `building`, `build_failed` (with the compiler's words) and `watching`. `failed` also reports why `sausage dev` itself ends early.
 
-About once a second, and before the event of any change, the runner writes `.sausage/dev/state.json`: the tick, whether the game is halted, renderer and GPU counts, and the whole state.
+About once a second, and before the event of any change, the runner writes `.sausage/dev/state.json`: the tick, whether the game is halted, renderer, GPU and physics counts, and the whole state.
 
 Exit codes: 0 when the window closes, 2 for a project that cannot be played, 4 when the runner crashed.
 
@@ -96,7 +96,6 @@ Exit codes: 0 when the window closes, 2 for a project that cannot be played, 4 w
 ## Limits
 - **Call `add_target` in `on_reload` without a condition.** Behind "only if I have none", a second target of the same size can get the first one's id.
 - **An asset's old version stays on the GPU** after its content changes, until `sausage dev` ends.
-- **Physics is not rolled back** after a trap or a failed first tick. That waits for Jolt `SaveState` in Phase 1. The bridge's physics is tested through the table, not yet in a reloaded game.
 - **No Tier 0 or 1.** An edit to any file in the game's packages rebuilds and reloads the code; assets and shaders have no path of their own until `sausage cook` exists.
 - **No audio or network in `sausage dev`.** A game cannot ask for them yet.
 - **Edits to the engine need a restart** of `sausage dev`.
