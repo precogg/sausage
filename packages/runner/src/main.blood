@@ -7,7 +7,7 @@ priv const STALE: core.Color = core.Color { r: 0.95f32, g: 0.65f32, b: 0.1f32 }
 priv const SECOND: u64 = 1_000_000_000u64
 
 @derive(std.Json)
-priv struct Command { cmd: str = "", path: str = "", message: str = "" }
+priv struct Command { cmd: str = "", path: str = "", message: str = "", id: u64 = 0u64 }
 
 priv struct Commands { pending: std.bytes.Bytes = std.bytes.Bytes.new(), ended: bool = false }
 
@@ -41,6 +41,9 @@ priv struct Play {
     state_file: str
     /// The last failure of the engine that was reported. One that repeats every frame is reported once.
     reported: str = ""
+    /// Whether the newest code, and the newest assets, are not what is played.
+    stale_code: bool = false
+    stale_assets: bool = false
     tape: Tape = Tape {}
     ask: Ask = Ask {}
     /// Whether the player sent the recording, but its first pass is not over: the pictures are still being taken.
@@ -50,14 +53,19 @@ priv struct Play {
     recorded: str = ""
 }
 
-priv fn set_banner(ctx: u64, banner: Option<core.Color>) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.banner = banner } }
+/// Shows what is wrong, if anything. A stopped game matters more than a refused edit.
+priv fn Play.mark(p: Play) {
+    let banner: Option<core.Color> = if p.game.is_halted() { .Some(TRAPPED) } else if p.stale_code || p.stale_assets { .Some(STALE) } else { .None }
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.banner = banner }
+}
 
 /// Moves the game into another build, or starts it with its first.
 priv fn Play.load(mut p: Play, path: str) -> host.ReloadReport needs { host.Raw, host.Outside } {
     std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.start() }
     let report = p.game.reload(path)
     std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.starting = false }
-    set_banner(p.ctx, if report.ok { .None } else if p.game.is_halted() { .Some(TRAPPED) } else { .Some(STALE) })
+    p.stale_code = !report.ok
+    p.mark()
     p.reported = ""
     if report.ok { p.tape.on_reload(report.tick, std.hot.with_box<Kept, platform.InputFrame>(p.ctx) { k => k.input }) }
     report
@@ -68,6 +76,17 @@ priv fn Play.rewind(mut p: Play) needs { host.Raw, host.Outside } fails { core.D
     std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.start(); k.heard = [] }
     defer std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.starting = false }
     p.tape.rewind(mut p.game)?
+}
+
+/// Runs `on_reload` again in the same build, for assets that could not change in place. A loop does it when it starts over.
+priv fn Play.start_again(mut p: Play) needs { host.Raw, host.Outside } fails { core.Diagnostic } {
+    p.tape.on_new_assets()
+    // A stopped game gets it with its next build.
+    if p.game.is_halted() || p.tape.mode == .Looping { return }
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.start() }
+    defer std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.starting = false }
+    p.game.checkpoint()?
+    p.game.rewind(p.game.last_checkpoint(), true)?
 }
 
 /// Empties the folder for the pictures of a first pass.
@@ -102,7 +121,7 @@ priv fn Play.set_tape(mut p: Play, mode: TapeMode) needs { host.Raw, host.Outsid
             p.tape.play(mut p.game)?
             p.new_pictures(of_recording)?
             p.rewind()?
-            set_banner(p.ctx, .None)
+            p.mark()
         },
     }
     emit("loop", ",\"tape\":${std.json.encode(p.tape.view())}")?
@@ -161,7 +180,7 @@ priv fn Play.answer(mut p: Play, key: AskKey) -> Option<TapeMode> needs { host.R
         (.Again, .Off) => .None,
         (.Again, _) => {
             p.rewind()?
-            set_banner(p.ctx, .None)
+            p.mark()
             .Some(.Off)
         },
         (.Refuse, mode) => {
@@ -198,7 +217,7 @@ priv fn Play.save(p: Play, window: sdl3.Session, view: render.Session, world: jo
     if p.state_file.is_empty() { return }
     let state = p.game.inspect()?
     if state.is_empty() { state = "null" }
-    let text = "{\"tick\":${p.game.tick_count()},\"halted\":${p.game.is_halted()},\"render\":${std.json.encode(view.stats())},\"gpu\":${std.json.encode(window.stats())},\"physics\":${std.json.encode(world.stats())},\"audio\":${std.json.encode(mixer.view())},\"tape\":${std.json.encode(p.tape.view())},\"state\":${state}}\n"
+    let text = "{\"tick\":${p.game.tick_count()},\"halted\":${p.game.is_halted()},\"render\":${std.json.encode(view.stats())},\"gpu\":${std.json.encode(window.stats())},\"physics\":${std.json.encode(world.stats())},\"audio\":${std.json.encode(mixer.view())},\"stale\":{\"code\":${p.stale_code},\"assets\":${p.stale_assets}},\"assets\":${std.json.encode(std.hot.with_box<Kept, FilesView>(p.ctx) { k => k.files.view() })},\"tape\":${std.json.encode(p.tape.view())},\"state\":${state}}\n"
     // Not `write_atomic`: that also waits for the disk, which would show as a stutter.
     let next = "${p.state_file}.next"
     std.sys.write_text(next, text)?
@@ -207,7 +226,10 @@ priv fn Play.save(p: Play, window: sdl3.Session, view: render.Session, world: jo
 
 /// What the renderer, the physics world and the mixer refused since the last call, which the game itself is not told.
 priv fn Play.report_refusals(mut p: Play, view: render.Session, world: jolt.World, mixer: audio.Mixer) needs { jolt.Raw, audio.Raw, std.sys.Stdio } fails { std.sys.IoError } {
-    for found in [view.last_error(), world.diagnose(), mixer.last_error()] {
+    let all = [view.last_error(), world.diagnose(), mixer.last_error()].to_vec()
+    let unread: Vec<core.Diagnostic> = std.hot.with_box_mut(p.ctx) { mut k: Kept => k.files.take_problems() }
+    for d in unread { all.push(.Some(d.clone())) }
+    for found in all {
         if found is .Some(d) {
             let key = "${d.code} ${d.field} ${d.message}\n"
             if !p.reported.contains(key) {
@@ -252,7 +274,20 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
                     // The same seconds again from their start, for the new code to show what it changed.
                     if report.ok && p.tape.mode == .Looping { wanted = .Some(.Looping) }
                 },
-                "error" => { if !p.game.is_halted() { set_banner(ctx, .Some(STALE)) } },
+                "error" => { p.stale_code = true; p.mark() },
+                "assets" => {
+                    p.deliver()?
+                    let swap = swap_assets(ctx, view, o.assets)
+                    swap.id = c.id
+                    p.stale_assets = !swap.ok || !c.message.is_empty()
+                    let trap = try { if swap.on_reload { p.start_again()? }; Option<core.Diagnostic>.None } catch { d => .Some(d) }
+                    p.mark()
+                    p.save(window, view, world, mixer)?
+                    emit("assets", ",\"swap\":${std.json.encode(swap)}")?
+                    if trap is .Some(d) { emit_diagnostic("trap", d)? }
+                    // The same seconds again, to see the new picture in them.
+                    if !p.stale_assets && p.tape.mode == .Looping { wanted = .Some(.Looping) }
+                },
                 "record" => { wanted = .Some(.Recording) },
                 "play" => {
                     try {
@@ -285,7 +320,7 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
                 "key" => { pressed |= match c.message { "F5" => F5, "F6" => F6, "F7" => F7, _ => 0u32 } },
                 "quit" => { why = if commands.ended { "input ended" } else { "quit" } },
                 _ => emit_diagnostic("diagnostic", core.Diagnostic {
-                    code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, error, record, play, stop, ask, unask, look, key or quit",
+                    code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, assets, error, record, play, stop, ask, unask, look, key or quit",
                     actual: if c.cmd.is_empty() { c.message.clone() } else { c.cmd.clone() }, fix: "see docs/decisions/0008-build-run-dev.md",
                 })?,
             }
@@ -314,7 +349,7 @@ priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, w
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
             d => {
                 p.show(input)
-                if p.game.is_halted() { set_banner(ctx, .Some(TRAPPED)) }
+                p.mark()
                 p.save(window, view, world, mixer)?
                 let more = ""
                 if p.game.is_halted() && p.tape.mode == .Looping {
@@ -358,6 +393,7 @@ priv fn run(o: Options) needs { Raw, host.Raw, sdl3.Raw, jolt.Raw, audio.Raw, st
         defer mixer.close()
         let ctx = std.hot.box_new(Kept { handles: Handles { window: window.handle, view: view.handle, world: world.handle, mixer: mixer.handle } })
         defer std.hot.box_drop<Kept>(ctx)
+        if !o.assets.is_empty() { open_assets(ctx, o.assets)? }
         provide { render.Live(view.handle), Going(world.handle, mixer.handle) } { play(o, ctx, window, view, world, mixer)? }
     }
 }

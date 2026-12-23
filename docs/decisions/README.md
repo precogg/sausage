@@ -16,3 +16,4 @@
 | [0012](0012-articulated-physics.md) | Articulated Physics | Accepted |
 | [0013](0013-pictures-of-play.md) | Pictures of Play | Accepted |
 | [0016](0016-audio-as-built.md) | Sound as Built | Accepted |
+| [0017](0017-asset-files.md) | Asset Files | Accepted |

@@ -96,6 +96,8 @@ uint32_t sg_gpu_sampler(SgGpu *g, const SgSamplerDesc *desc);
 uint32_t sg_gpu_shader(SgGpu *g, const SgShaderDesc *desc, const uint8_t *code, size_t len);
 uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *desc, const SgVertexAttr *attrs, size_t attr_count);
 void sg_gpu_release(SgGpu *g, uint32_t kind, uint32_t id);
+// `id` now names what `with` named, and `with` nothing. What `id` named is released.
+bool sg_gpu_replace_texture(SgGpu *g, uint32_t id, uint32_t with);
 
 SgScreenSize sg_gpu_begin_screen(SgGpu *g);
 bool sg_gpu_submit(SgGpu *g, const SgFrame *f);

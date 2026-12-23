@@ -59,3 +59,5 @@ void sausage_guest_stop_voice(uint32_t voice, float fade) { g->stop_voice(g->ctx
 void sausage_guest_adjust_voices(const void *changes, size_t count) { g->adjust_voices(g->ctx, changes, count); }
 void sausage_guest_set_bus_gain(uint32_t bus, float gain) { g->set_bus_gain(g->ctx, bus, gain); }
 void sausage_guest_set_listeners(const void *ears, size_t count) { g->set_listeners(g->ctx, ears, count); }
+
+uint64_t sausage_guest_asset(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) { return g->asset(g->ctx, name, name_len, out, out_len); }

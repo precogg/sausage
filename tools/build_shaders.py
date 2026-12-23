@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""Cook HLSL into the files gpu.Device.shader reads: a small header with its resource counts, then SPIR-V.
+"""Compile the engine's own HLSL, or one shader outside of a game.
 
     build_shaders.py                                          the engine's shaders/, into packages/render/src/shaders_gen.blood
-    build_shaders.py --cook game/skin.frag.hlsl skin.shader   one shader of a game's own; it can include surface.hlsli
+    build_shaders.py --cook game/skin.frag.hlsl skin.shader   one shader; it can include surface.hlsli
 
-SDL_GPU wants the exact number of samplers, storage buffers and uniform buffers of every shader, so those come from
-the compiled code instead of being typed by hand. The results are committed: only people editing shaders need
+A game does not need this: `sausage` cooks what is in its assets/ folder. The compiling itself is `sausage cook --shader`,
+in packages/cook/src/shader.blood; this script only calls it. The results are committed: only people editing shaders need
 shadercross (tools/build_deps.py --shadercross).
 """
 
 import argparse
-import json
-import shutil
-import struct
+import os
 import subprocess
 import sys
 import tempfile
@@ -21,84 +19,33 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "shaders"
 OUT = ROOT / "packages" / "render" / "src" / "shaders_gen.blood"
-SHADERCROSS = ROOT / "vendor" / "install" / "bin" / "shadercross"
-STAGES = {"vert": ("vertex", 0), "frag": ("fragment", 1)}
-MAGIC = 0x31534753  # "SGS1", gpu.SHADER_MAGIC
+SAUSAGE = ROOT / "build" / "sausage-shaders"
 
 
-def shadercross(src: Path, out: Path, stage: str, fmt: str, include: Path) -> None:
-    cmd = [str(SHADERCROSS), str(src), "-s", "HLSL", "-d", fmt, "-t", stage, "-I", str(include), "-o", str(out)]
-    done = subprocess.run(cmd, capture_output=True, text=True)
-    if done.returncode != 0 or not out.exists():
-        sys.exit(f"{src}: {fmt} failed\n{done.stdout}{done.stderr}")
-
-
-def binding_counts(code: bytes) -> dict[int, int]:
-    """Descriptor set -> highest binding + 1. Reflection counts only what the shader uses, but SDL_GPU numbers slots, so
-    a shader that reads texture 3 alone still needs four."""
-    words = struct.unpack(f"<{len(code) // 4}I", code)
-    sets: dict[int, int] = {}
-    bindings: dict[int, int] = {}
-    at = 5
-    while at < len(words):
-        op, size = words[at] & 0xFFFF, words[at] >> 16
-        if op == 71 and words[at + 2] == 34:  # OpDecorate DescriptorSet
-            sets[words[at + 1]] = words[at + 3]
-        elif op == 71 and words[at + 2] == 33:  # OpDecorate Binding
-            bindings[words[at + 1]] = words[at + 3]
-        at += size
-    counts: dict[int, int] = {}
-    for var, binding in bindings.items():
-        counts[sets[var]] = max(counts.get(sets[var], 0), binding + 1)
-    return counts
-
-
-def cook(src: Path) -> bytes:
-    parts = src.name.split(".")
-    if len(parts) != 3 or parts[1] not in STAGES or parts[2] != "hlsl":
-        sys.exit(f"{src}: expected a name like glow.frag.hlsl or wave.vert.hlsl")
-    stage, number = STAGES[parts[1]]
-    with tempfile.TemporaryDirectory() as tmp:
-        spv, refl = Path(tmp) / "out.spv", Path(tmp) / "out.json"
-        # shadercross takes one include folder; a game needs its own headers and the engine's.
-        include = Path(tmp) / "include"
-        include.mkdir()
-        for header in {*SRC.glob("*.hlsli"), *src.resolve().parent.glob("*.hlsli")}:
-            if (include / header.name).exists():
-                sys.exit(f"{src}: {header.name} is also an engine header in {SRC}; rename yours")
-            shutil.copy(header, include)
-        shadercross(src, spv, stage, "SPIRV", include)
-        shadercross(src, refl, stage, "JSON", include)
-        info, code = json.loads(refl.read_text()), spv.read_bytes()
-    used = binding_counts(code)
-    if number == 0:  # SDL_GPU's sets: 0 resources, 1 uniforms
-        unsupported = info["storage_textures"] or info["samplers"]
-        counts = [0, used.get(0, 0), used.get(1, 0)]
-    else:  # 2 resources, 3 uniforms
-        unsupported = info["storage_textures"] or info["storage_buffers"]
-        counts = [used.get(2, 0), 0, used.get(3, 0)]
-    if unsupported:
-        sys.exit(f"{src}: a vertex shader can read uniforms and storage buffers, a fragment shader uniforms and textures")
-    print(f"{src.name}: {len(code)} B, samplers={counts[0]} storage_buffers={counts[1]} uniform_buffers={counts[2]}")
-    return struct.pack("<5I", MAGIC, number, *counts) + code
+def cook(src: Path, out: Path) -> None:
+    env = {**os.environ, "SAUSAGE_HOME": str(ROOT)}
+    if subprocess.run([SAUSAGE, "cook", "--shader", src, out], env=env).returncode != 0:
+        sys.exit(1)
 
 
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--cook", nargs=2, type=Path, metavar=("HLSL", "OUT"))
     opts = args.parse_args()
-    if not SHADERCROSS.exists():
-        sys.exit("shadercross is not built: run python3 tools/build_deps.py --shadercross")
+    SAUSAGE.parent.mkdir(exist_ok=True)
+    if subprocess.run(["blood", "build", "cli.main", "-o", SAUSAGE], cwd=ROOT).returncode != 0:
+        sys.exit(1)
     if opts.cook:
-        src, out = opts.cook
-        out.write_bytes(cook(src))
-        print(f"wrote {out}")
+        cook(*opts.cook)
+        print(f"wrote {opts.cook[1]}")
         return
     lines = ["namespace render", "", "// Generated by tools/build_shaders.py from shaders/. Do not edit.", ""]
-    for src in sorted(SRC.glob("*.hlsl")):
-        name = "_".join(src.name.split(".")[:2]).upper()
-        data = cook(src)
-        lines.append(f"pub const {name}: [u8; {len(data)}] = b\"{''.join(f'{chr(92)}x{b:02x}' for b in data)}\"")
+    with tempfile.TemporaryDirectory() as tmp:
+        for src in sorted(SRC.glob("*.hlsl")):
+            cook(src, Path(tmp) / "out")
+            data = (Path(tmp) / "out").read_bytes()
+            name = "_".join(src.name.split(".")[:2]).upper()
+            lines.append(f"pub const {name}: [u8; {len(data)}] = b\"{''.join(f'{chr(92)}x{b:02x}' for b in data)}\"")
     OUT.write_text("\n".join(lines) + "\n")
     print(f"wrote {OUT.relative_to(ROOT)}")
 

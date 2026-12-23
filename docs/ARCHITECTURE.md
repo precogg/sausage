@@ -121,6 +121,7 @@ sausage/
 │   ├── observe/                  # Ring 1: Game Tape, PNG/filmstrip compositor, visual/semantic diff, oracle harness
 │   ├── bridge/                   # Ring 1: Dev/Test JSON-RPC bridge (step, inspect, snapshot/restore, capture, inject)
 │   ├── client/                   # Ring 1: Typed Blood client to launch & drive games in tests/labs/tools
+│   ├── assets/                   # Ring 1: A game's asset files: names, the cooked folder, and the pack in a shipped program
 │   ├── cook/                     # Ring 1: Incremental content-hashed asset & shader cooker (library + CLI)
 │   └── cli/                      # Ring 1: The `sausage` front-door CLI + reusable game-CLI SDK
 ├── shaders/                      # Built-in HLSL shaders (shadow, forward/cel, ink, sky, ui, msdf, debug, tonemap)
@@ -169,12 +170,12 @@ To get the best of `bloodot`'s frictionless front door **and** support deep, gam
    |---|---|
    | `sausage doctor` | Verifies Blood, Clang/CMake, Vulkan/GPU (or software fallback), and cached static libs. |
    | `sausage new <name>` | Scaffolds a three-ring project (`sim/`, `game/`, `app/`, `dev/`, `tests/`, `sausage.toml`). |
-   | `sausage cook [--watch]` | Incrementally cooks text manifests, meshes, rigs, anims, fonts, audio, and HLSL shaders into `build/assets/`. |
+   | `sausage cook` | Incrementally cooks what is in `assets/`. *(Built so far: textures, meshes and surface shaders, into `.sausage/assets/`; see [ADR 0017](decisions/0017-asset-files.md).)* |
    | `sausage check` | Cooks metadata if stale, runs `blood check`, verifies ring rules (no `allow_ffi` in `sim`/`game`, no dev imports in `app`). |
    | `sausage build [--release]` | Builds the **clean ship binary** (`app/`). Never links `bridge`, `observe` debug UI, or `dev/`. |
    | `sausage run [-- ...]` | Cooks + builds + launches the game. |
    | `sausage test [-k FILTER] [--tag T]` | Builds the **dev binary** (with 3-way build-hash stamp + `bridge`), sets `BLOOD_NO_VERDICT_CACHE=1` for integration tests, and runs all tests (Ring 0 pure + Ring 1 mock + native headless/rendered). |
-   | `sausage dev` | *(Built so far: code reload, see [ADR 0008](decisions/0008-build-run-dev.md), and `sausage loop`, see [ADR 0010](decisions/0010-record-and-loop.md).)* Watches source/assets/shaders; hot-reloads data/shaders in place, or warm-restarts Blood code while snapshotting and restoring both Blood state *and* Jolt physics state over the bridge. |
+   | `sausage dev` | *(Built so far: code reload, see [ADR 0008](decisions/0008-build-run-dev.md), textures, meshes and shaders in place, see [ADR 0017](decisions/0017-asset-files.md), and `sausage loop`, see [ADR 0010](decisions/0010-record-and-loop.md).)* Watches source/assets/shaders; hot-reloads data/shaders in place, or warm-restarts Blood code while snapshotting and restoring both Blood state *and* Jolt physics state over the bridge. |
    | `sausage lab <name> [args]` | Runs a game-registered lab/scenario through the dev binary (with `--headless`, `--ticks`, `--filmstrip`, `--debug-overlay`, `--tape`). |
    | `sausage editor` | Builds and launches the game's optional `editor/` target (never linked into `app/`). |
    | `sausage tape <inspect\|diff\|filmstrip>` | Queries a recorded Game Tape as text/JSON, diffs two runs, or renders a contact sheet from a tick window. |
@@ -339,6 +340,8 @@ Different genres require different netcode models (host-authoritative + snapshot
 
 ### 6.8 Incremental Asset Cooker: `sausage_cook`
 
+*Built so far: PNG textures, cooked meshes and surface shaders, and where they go in a shipped program. See [ADR 0017](decisions/0017-asset-files.md). The rest of this section is the plan.*
+
 - Generalizes `gamestack/cook` from hardcoded `players.json` into a clean, **content-hashed incremental pipeline** driven by text manifests (`sausage.toml` + asset manifests):
   - **Meshes & Rigs**: `.glb` → `.mesh` (vertex/index/skinning/bounds), `.anim` (skeleton + clips + gait metadata), `.physrig` (validated physics rig).
   - **Textures & Atlases**: `.png` → cooked texture/mipmap blobs or packed atlases.
@@ -380,8 +383,8 @@ On every file edit (by you or an AI agent), `sausage dev` picks the fastest safe
 
 | Tier | What Changed | Mechanism | State Preserved |
 |---|---|---|---|
-| **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). | **100% live.** |
-| **Tier 1: Shaders** | `.hlsl` files | `SDL_shadercross` → `sausage_gpu` rebuilds affected pipelines; compile error keeps old shader live + shows exact HLSL diagnostic (~50–150 ms). | **100% live.** |
+| **Tier 0: Data & Assets** | `.bp.toml`, `.scene.toml`, palettes, rigs, meshes, audio | Incremental `cook` → host swaps asset handle in place (~5–30 ms, zero compile). *Built for textures and meshes.* | **100% live.** |
+| **Tier 1: Shaders** | `.hlsl` files | `SDL_shadercross` → `sausage_gpu` rebuilds affected pipelines; compile error keeps old shader live + shows exact HLSL diagnostic (~50–150 ms). *Built.* | **100% live.** |
 | **Tier 2: Exact-Layout Code Swap** | Gameplay logic, AI, physics tuning, UI layout (same `GameState` schema) | Compile-time **`@derive(core.HotState)` structural layout hash matches** → fast binary handoff via Blood `@derive(bind.Pack)` (<1 ms) across the `cdylib` boundary (zero cross-image allocator or static-string lifetime hazards!), then clean `dlclose(old)`. *(Upgradable to zero-copy in-place swap when `--emit dylib --export-rt` ships.)* | **100% live** (exact frame, camera, physics). |
 | **Tier 3: Migrating Code Swap** | **New feature added fields to `GameState`** (or renamed/removed fields) | Layout hash differs → old image exports `GameState` via `@derive(std.Json)` → new image imports it with **Postel's Law schema migration** (new fields initialize to their declared Blood defaults, removed fields drop cleanly with a log note, type-changed fields reset just that field with a warning) + calls `on_reload()` to load any newly referenced assets. | **~99% live!** Ask an agent for a brand-new feature while playtesting and watch it appear mid-play without closing the window. |
 

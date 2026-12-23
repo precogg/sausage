@@ -65,6 +65,9 @@ typedef struct SausageApi {
     void (*adjust_voices)(uint64_t ctx, const void *changes, size_t count);
     void (*set_bus_gain)(uint64_t ctx, uint32_t bus, float gain);
     void (*set_listeners)(uint64_t ctx, const void *ears, size_t count);
+
+    /* First without `out`: reads the asset and returns its length. Then with it: copies those bytes, once. */
+    uint64_t (*asset)(uint64_t ctx, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len);
 } SausageApi;
 
 #endif

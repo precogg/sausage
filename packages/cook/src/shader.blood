@@ -1,0 +1,175 @@
+/// HLSL to the file `gpu.Device.shader` reads: a header with its resource counts, then SPIR-V. The engine's own shaders are
+/// made here too (`sausage cook --shader`, called by tools/build_shaders.py).
+namespace cook
+
+/// What shadercross calls every file it is given.
+priv const ITS_NAME: str = "hlsl.hlsl"
+
+/// The names a source includes.
+priv fn included(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let l = line.trim()
+        if !l.starts_with("#") { continue }
+        let rest = l[1..].trim()
+        if !rest.starts_with("include") { continue }
+        let parts = rest.split("\"")
+        if parts.len() >= 3 { out.push(parts[1].clone()) }
+    }
+    out
+}
+
+/// `own`, and all headers it reaches: those next to it, and the engine's in `engine`. One that is nowhere is left for the
+/// compiler to complain about.
+priv fn with_headers(own: Source, engine: str) -> Vec<Source> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let folder = std.path.parent(own.path) ?? "."
+    let out: Vec<Source> = [Source { path: own.path.clone(), bytes: own.bytes.clone() }]
+    let seen: Vec<str> = []
+    let i = 0u64
+    while i < out.len() {
+        for name in included(std.text.from_utf8_lossy(out[i].bytes.view_of())) {
+            if seen.contains(name) { continue }
+            seen.push(name.clone())
+            let near = "${folder}/${name}"
+            let far = "${engine}/${name}"
+            let has_near = std.sys.Fs.exists(near) ?? false
+            let has_far = std.sys.Fs.exists(far) ?? false
+            if name.contains("/") && (has_near || has_far) {
+                fail core.Diagnostic { code: "shader.header_place", path: out[i].path.clone(), message: "a header has to lie next to its shader", actual: name.clone(), fix: "move it there, and include it by its name alone" }
+            }
+            // The engine's shaders are next to the engine's headers.
+            if has_near && has_far && (std.sys.Fs.resolve(near)? != std.sys.Fs.resolve(far)?) {
+                fail core.Diagnostic { code: "shader.header_name", path: near, message: "the engine has a header with this name too", actual: name.clone(), fix: "rename yours" }
+            }
+            if has_near || has_far {
+                let path = if has_near { near } else { far }
+                let bytes = std.sys.Fs.read(path)?
+                out.push(Source { path, bytes })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Compiles one shader that is no asset. It can include what lies next to it, and the engine's headers.
+pub fn cook_shader_file(s: Setup, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic, std.sys.IoError } {
+    cook_shader(s, with_headers(Source { path: path.clone(), bytes: std.sys.Fs.read(path)? }, s.headers)?.view_of())?
+}
+
+/// Compiles `sources[0]`; the others are its headers.
+priv fn cook_shader(s: Setup, sources: [Source]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic, std.sys.IoError } {
+    let path = sources[0].path.clone()
+    let (stage, number) = if path.ends_with(".frag.hlsl") { ("fragment", 1u32) } else if path.ends_with(".vert.hlsl") { ("vertex", 0u32) } else {
+        fail core.Diagnostic { code: "shader.bad_name", path: path.clone(), message: "the name does not say what kind of shader this is", expected: "a name like glow.frag.hlsl or wave.vert.hlsl", actual: path.clone(), fix: "rename it" }
+    }
+    if !(std.sys.Fs.exists(s.shadercross) ?? false) {
+        fail core.Diagnostic {
+            code: "cook.no_shadercross", path: path.clone(), message: "this shader changed, and the shader compiler is not here to compile it",
+            expected: s.shadercross.clone(), fix: "in the engine's folder, run python3 tools/build_deps.py --shadercross (once, some minutes); or take ${cooked_name(path)} from someone who has it",
+        }
+    }
+    // shadercross takes one folder of headers, and a shader has them in two.
+    let work = "${s.out}/work-${std.sys.Process.pid()}"
+    std.sys.Fs.remove_tree(work)?
+    std.sys.Fs.make_dir_all(work)?
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    for h in sources[1..] { put("${work}/${std.path.file_name(h.path) ?? "header"}", h.bytes.view_of())? }
+    let made = "${work}/out.spv"
+    let cmd = std.sys.command(s.shadercross)
+    cmd.args = [path.clone(), "-s", "HLSL", "-d", "SPIRV", "-t", stage, "-I", work.clone(), "-o", made.clone()]
+    let ran = std.sys.Process.run_status(cmd)?
+    if !(ran.status == .Code { code: 0u8 }) || !(std.sys.Fs.exists(made) ?? false) {
+        fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: compiler_words("${ran.stdout}${ran.stderr}", sources, work), fix: "fix what the compiler names; a running game keeps the old shader until then" }
+    }
+    with_counts(path, number, std.sys.Fs.read(made)?.view_of())?
+}
+
+/// What the compiler said, with the names of the files as their author knows them.
+priv fn compiler_words(said: str, sources: [Source], work: str) -> str {
+    let out = said.trim().clone()
+    for lead in ["ERROR: ", "Failed to compile SPIR-V From HLSL: ", "HLSL compilation failed: "] { if out.starts_with(lead) { out = out[lead.len()..].clone() } }
+    for h in sources[1..] {
+        let name = std.path.file_name(h.path) ?? ""
+        out = out.replace("${work}/${name}:", "${h.path}:").replace("./${name}:", "${h.path}:")
+    }
+    out.replace("${ITS_NAME}:", "${sources[0].path}:")
+}
+
+/// Highest binding + 1 in each of the four descriptor sets SDL_GPU knows, and which kinds of resources there are.
+@derive(Copy)
+priv struct Uses { slots: [u32; 4] = [0u32; 4], storage_buffers: bool = false, storage_textures: bool = false, textures: bool = false }
+
+priv fn word(code: [u8], i: u64) -> u32 { std.bytes.load_u32_le(code, i * 4) }
+
+/// Reads it from the decorations. shadercross's own reflection counts only what a shader reads, but SDL_GPU numbers slots,
+/// so a shader that reads texture 3 alone still needs four.
+priv fn uses(code: [u8]) -> Uses {
+    let u = Uses {}
+    let words = code.len() / 4
+    let sets = Map.new<u32, u32>()
+    let bindings: Vec<(u32, u32)> = []
+    let at = 5u64
+    while at + 1 < words {
+        let head = std.bytes.load_u32_le(code, at * 4)
+        let size = (head >> 16u32).to_u64()
+        if size == 0 || at + size > words { break }
+        match head & 0xffffu32 {
+            // OpDecorate, with DescriptorSet or Binding.
+            71u32 if size >= 4 => {
+                if word(code, at + 2) == 34u32 { sets.insert(word(code, at + 1), word(code, at + 3)) }
+                if word(code, at + 2) == 33u32 { bindings.push((word(code, at + 1), word(code, at + 3))) }
+            },
+            // BufferBlock is how SPIR-V before 1.3 marks a storage buffer; OpVariable's class 12 is how later ones do.
+            71u32 => { if size == 3 && word(code, at + 2) == 3u32 { u.storage_buffers = true } },
+            59u32 => { if word(code, at + 3) == 12u32 { u.storage_buffers = true } },
+            // OpTypeImage: 1 is sampled, 2 is storage.
+            25u32 => { if word(code, at + 7) == 2u32 { u.storage_textures = true } else { u.textures = true } },
+            _ => (),
+        }
+        at += size
+    }
+    for (id, binding) in bindings {
+        let set = (sets.get(id) ?? 0u32).to_u64()
+        if set < 4 { u.slots[set] = std.num.max(u.slots[set], binding + 1u32) }
+    }
+    u
+}
+
+priv fn with_counts(path: str, stage: u32, code: [u8]) -> Vec<u8> fails { core.Diagnostic } {
+    let u = uses(code)
+    // SDL_GPU's sets: for vertex shaders 0 has the resources and 1 the uniforms, for fragment shaders 2 and 3.
+    if u.storage_textures || (if stage == 0u32 { u.textures } else { u.storage_buffers }) {
+        fail core.Diagnostic {
+            code: "shader.unsupported", path: path.clone(), message: "the shader uses a kind of resource its stage cannot have",
+            expected: "uniforms, and storage buffers in a vertex shader or textures in a fragment shader", fix: "take out the other resources",
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let counts = if stage == 0u32 { [0u32, u.slots[0], u.slots[1]] } else { [u.slots[2], 0u32, u.slots[3]] }
+    for x in [gpu.SHADER_MAGIC, stage, counts[0], counts[1], counts[2]] { out.push_u32_le(x) }
+    out.push_bytes(code)
+    out.into_vec()
+}
+
+// A cooked shader is also kept next to its source, to commit: whoever does not touch shaders needs no compiler then.
+
+/// "SGC1", then the key of the sources it was made from, then the cooked shader.
+priv const KEPT_MAGIC: u32 = 0x3143_4753u32
+
+pub fn cooked_name(path: str) -> str { "${path}.cooked" }
+
+/// The cooked shader kept next to `path`, if it was made from just these sources.
+priv fn kept_shader(path: str, key: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(cooked_name(path)) ?? return .None
+    if b.len() < 12 || std.bytes.load_u32_le(b, 0) != KEPT_MAGIC || std.bytes.load_u64_le(b, 4) != key { return .None }
+    .Some(b.view_of()[12..].to_vec())
+}
+
+priv fn keep_shader(path: str, key: u64, cooked: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(KEPT_MAGIC)
+    out.push_u64_le(key)
+    out.push_bytes(cooked)
+    let _ = put_changed(cooked_name(path), out.view_of())?
+}

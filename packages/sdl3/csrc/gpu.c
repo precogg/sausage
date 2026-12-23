@@ -85,6 +85,16 @@ void sg_gpu_release(SgGpu *g, uint32_t kind, uint32_t id) {
     if (s) free_slot(g, kind, s);
 }
 
+bool sg_gpu_replace_texture(SgGpu *g, uint32_t id, uint32_t with) {
+    Slot *old = find(g, SG_TEXTURE, id), *new = find(g, SG_TEXTURE, with);
+    if (!old || !new || old == new) return sg_fail("texture.unknown", "there is no such texture to replace");
+    SDL_ReleaseGPUTexture(g->dev, old->as.texture.gpu); // frames on their way still finish with it
+    old->as = new->as;
+    new->alive = false;
+    g->tables[SG_TEXTURE].alive--;
+    return true;
+}
+
 // --- formats ---
 
 static const char *FORMAT_NAMES[SG_FMT_COUNT] = { "None", "Rgba8", "Rgba8Srgb", "Rgba16Float", "Depth32", "Screen" };

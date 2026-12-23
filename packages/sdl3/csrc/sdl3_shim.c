@@ -331,6 +331,7 @@ uint32_t sausage_sdl_gpu_pipeline(uint64_t ctx, const SgPipelineDesc *desc, size
 }
 
 void sausage_sdl_gpu_release(uint64_t ctx, uint32_t kind, uint32_t id) { sg_gpu_release(gpu_of(ctx), kind, id); }
+uint32_t sausage_sdl_gpu_replace_texture(uint64_t ctx, uint32_t id, uint32_t with) { return sg_gpu_replace_texture(gpu_of(ctx), id, with); }
 
 void sausage_sdl_gpu_begin_screen(uint64_t ctx, SgScreenSize *out, size_t out_len) {
     if (out_len) *out = sg_gpu_begin_screen(gpu_of(ctx));

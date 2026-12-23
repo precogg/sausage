@@ -24,7 +24,7 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
    | `Surface` | position, normal, two uvs, `inst` (4 uints), `param` (4 floats) | the mesh, `DrawMesh` |
 
    A shader may use less. One that asks for more is refused with `shader.interface`.
-6. **Counts come from the compiled code.** `tools/build_shaders.py --cook` stores them in front of the SPIR-V. It counts binding slots, not used resources: shadercross's own reflection says "1" for a shader that reads only slot 4, and SDL_GPU needs 5.
+6. **Counts come from the compiled code.** The cooker (`packages/cook/src/shader.blood`) stores them in front of the SPIR-V. It counts binding slots, not used resources: shadercross's own reflection says "1" for a shader that reads only slot 4, and SDL_GPU needs 5.
 7. **Colors are sRGB everywhere outside shaders**, `core.Color` included. Shaders work in linear light. A target from `add_target` is an sRGB texture, so a material that samples it gets linear light too.
 
 ## Evidence
@@ -39,5 +39,5 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
 - **Surfaces are opaque** and cannot move vertices. Transparency, custom vertex shaders and compute come when a game needs them; `gpu` can already do the first two.
 - **Neighbouring draws merge; distant ones do not.** Sort by mesh and material to get fewer draw calls.
 - **The outline darkens `tex_0`**, whatever the surface shows. A surface that ignores `tex_0` gets a grey outline; `MAT_NO_OUTLINE` turns it off.
-- **Meshes, materials and surfaces are never unloaded** before the session closes.
-- **Watching shader files is not here.** `reload_surface` is the seam; nothing calls it by itself yet.
+- **Meshes, materials and surfaces are never unloaded** before the session closes. `sausage dev` can replace a mesh, a texture or a surface under its id.
+- **Watching shader files is not here.** `reload_surface` is the seam, and `sausage dev` calls it: see [ADR 0017](0017-asset-files.md).

@@ -3,6 +3,7 @@
 - `sausage check` and `sausage test` after every change. `sausage guide` lists the topics; read `project` and `hotreload` first.
 - `sim/` has the state and the rules, `game/` the input, camera and HUD. Never edit `.sausage/`.
 - Sounds: `sausage guide audio`. `.sausage/dev/state.json` and a loop's `trace.jsonl` say what was heard.
+- `assets/` has the pictures, meshes and shaders, by the names `on_reload` reads. Saving one shows it at once, without a build. `sausage guide assets`.
 - While `sausage dev` runs, a saved edit is in the running game within a second. `.sausage/dev/state.json` has the live state.
 
 ## To see something in the game, ask the player

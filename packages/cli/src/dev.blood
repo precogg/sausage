@@ -3,7 +3,9 @@ namespace cli
 priv const LIBS: str = ".sausage/dev/lib"
 priv const RUNNER: str = ".sausage/dev/runner"
 /// How often to look for edits. A build starts once two looks in a row agree, so a save of many files is one build.
-priv const LOOK_NS: u64 = 50_000_000u64
+pub const LOOK_NS: u64 = 50_000_000u64
+/// Assets need no build, so there it is the looking that takes the time.
+priv const ART_LOOK_NS: u64 = 15_000_000u64
 
 @derive(Copy, Eq)
 pub struct DevArgs { json: bool = false, headless: bool = false }
@@ -30,6 +32,7 @@ pub struct RunnerEvent {
     same: Option<bool> = .None
     /// What came of an ask: sent, refused or cancelled.
     answer: str = ""
+    swap: DevSwap = DevSwap {}
     diagnostic: core.Diagnostic = core.Diagnostic {}
 }
 
@@ -48,6 +51,8 @@ pub struct DevReload {
     diagnostics: Vec<core.Diagnostic> = []
 }
 
+pub const UNSENT: u64 = 0xffff_ffff_ffff_ffffu64
+
 pub struct Dev {
     dir: str = "."
     args: DevArgs = DevArgs {}
@@ -60,6 +65,9 @@ pub struct Dev {
     /// The libraries the runner was sent, and how many of them it answered for.
     sent: Vec<str> = []
     answers: u64 = 0u64
+    /// Which of them is the newest code; `UNSENT` while that is being built, or could not be.
+    newest: u64 = 0u64
+    art: Art = Art {}
     /// Who waits for what; see loop.blood.
     waiting: Vec<Request> = []
     mode: TapeMode = .Off
@@ -75,8 +83,8 @@ pub struct Dev {
 }
 
 /// `sausage dev [--jsonl] [--headless]`: runs the game and reloads it on every edit. Returns the exit code.
-pub fn run_dev(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let d = Dev { dir: p.dir.clone(), args: DevArgs { json: json_out } }
+pub fn run_dev(p: Project, setup: cook.Setup, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let d = Dev { dir: p.dir.clone(), args: DevArgs { json: json_out }, art: Art { setup: setup.clone() } }
     let code = try {
         d.args = parse_dev_args(args, json_out)?
         d.run(p)?
@@ -116,11 +124,16 @@ priv fn Dev.run(mut d: Dev, p: Project) -> u8 needs { std.sys.Fs, std.sys.Proces
         }
     }
 
+    let art = d.follow_art()?
+    if d.art.fault.is_empty() { art = ""; d.art.sent = 0u64 }
     let cmd = std.sys.command(std.sys.Fs.resolve(join_path(d.dir, RUNNER))?)
-    cmd.args = ["--lib", first.clone(), "--title", p.name.clone(), "--state-file", join_path(d.dir, ".sausage/dev/state.json")]
+    cmd.args = ["--lib", first.clone(), "--title", p.name.clone(), "--state-file", join_path(d.dir, ".sausage/dev/state.json"), "--assets", d.art.setup.out.clone()]
     if d.args.headless { cmd.args.push("--headless") }
     d.sent.push(first)
+    d.newest = 1u64
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    // It starts with the cooked files. This tells it when some could not be cooked.
+    child.write_all(std.bytes.of_str(art)) ?? ()
     let stopped = try { d.watch(mut child)?; Option<core.Diagnostic>.None } catch {
         std.sys.IoError { path, kind } => .Some(core.Diagnostic { code: "dev.io_error", path, message: "`sausage dev` had to stop: ${kind}", fix: "check the disk and the project's folder, then run it again" }),
     }
@@ -143,7 +156,7 @@ priv fn Dev.run(mut d: Dev, p: Project) -> u8 needs { std.sys.Fs, std.sys.Proces
 priv fn Dev.watch(mut d: Dev, mut runner: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let heard = std.bytes.Bytes.new()
     loop {
-        let ended = try { runner.read_stdout_within(mut heard, LOOK_NS)? == 0u64 } catch { e => if e.kind == .TimedOut { false } else { fail e } }
+        let ended = try { runner.read_stdout_within(mut heard, ART_LOOK_NS)? == 0u64 } catch { e => if e.kind == .TimedOut { false } else { fail e } }
         let text = std.text.from_utf8_lossy(heard.view_of())
         let lines = text.split("\n")
         heard.clear()
@@ -155,11 +168,14 @@ priv fn Dev.watch(mut d: Dev, mut runner: std.sys.IoChild) needs { std.sys.Fs, s
             if !command.is_empty() { runner.write_all(std.bytes.of_str(command)) ?? () }
         }
 
+        // Before the code, which may name a file saved with it.
+        let art = d.follow_art()?
+        if !art.is_empty() { runner.write_all(std.bytes.of_str(art)) ?? () }
         if d.edited() {
             d.say("building", "", "")?
             let lib = d.build()?
             let command = if lib.is_empty() { "{\"cmd\":\"error\",\"message\":\"the build failed\"}\n" } else { "{\"cmd\":\"reload\",\"path\":${std.json.encode(lib)}}\n" }
-            if !lib.is_empty() { d.sent.push(lib) }
+            if !lib.is_empty() { d.sent.push(lib); d.newest = d.sent.len() }
             // It fails when the window was closed meanwhile; the next read says so.
             runner.write_all(std.bytes.of_str(command)) ?? ()
         }
@@ -188,14 +204,14 @@ priv fn game_sources(p: Project) -> Vec<str> needs { std.sys.Process } fails { c
     out
 }
 
-/// Changes with every edit of the file at `path`, or of any file below it outside of build output and hidden files.
+/// Changes with every edit of the file at `path`, or of any file below it outside of build output, cooked shaders and hidden files.
 pub fn source_stamp(path: str, seed: u64) -> u64 needs { std.sys.Fs } {
     // What disappears while we look is an edit in progress: the next look is different again.
     let s = std.sys.Fs.stat(path) ?? return seed
     let stamp = std.hash.fnv1a_from(seed, std.bytes.of_str(path))
     if !(s.kind is .Dir) { return std.hash.mix64(stamp ^ s.modified.ns.to_u64()) ^ std.hash.mix64(s.len ^ (s.inode << 20u64)) }
     for e in std.sys.Fs.list(path) ?? [] {
-        if e.name.starts_with(".") || e.name.ends_with("~") || e.name == "build" { continue }
+        if e.name.starts_with(".") || e.name.ends_with("~") || e.name.ends_with(".cooked") || e.name.ends_with(".cooked.next") || e.name == "build" { continue }
         stamp = source_stamp(join_path(path, e.name), stamp)
     }
     stamp
@@ -209,6 +225,7 @@ priv fn Dev.build(mut d: Dev) -> str needs { std.sys.Fs, std.sys.Process, std.sy
     d.builds += 1u64
     d.outcome = ""
     d.behind = true
+    d.newest = UNSENT
     let lib = std.path.join(std.sys.Fs.resolve(join_path(d.dir, LIBS))?, "game-${d.builds}.so")
     let problem = try {
         let p = load_project(d.dir)?
@@ -238,7 +255,7 @@ priv fn tell_fault(d: core.Diagnostic, json: bool) needs { std.sys.Stdio } {
 priv fn words(r: CommandReport) -> str { "${r.stdout.trim()}\n${r.stderr.trim()}".trim().clone() }
 
 /// One of our own events: a JSON line, or for people a line that may be empty.
-priv fn Dev.say(d: Dev, event: str, fields: str, human: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn Dev.say(d: Dev, event: str, fields: str, human: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if d.args.json {
         std.sys.Stdio.write_out("{\"event\":\"${event}\"${fields}}\n")?
     } else if !human.is_empty() {
@@ -256,7 +273,7 @@ priv fn Dev.on_event(mut d: Dev, line: str) needs { std.sys.Fs, std.sys.Stdio, s
     if e.event == "failed" { d.failed = true }
     d.note(e, line)
     if d.args.json { std.sys.Stdio.write_out("${line}\n")? } else {
-        let text = tell(e, (std.sys.Clock.now() - d.build_start) / 1_000_000u64)
+        let text = tell(e, (std.sys.Clock.now() - (if e.event == "assets" { d.art.start } else { d.build_start })) / 1_000_000u64)
         if !text.is_empty() { std.sys.Stdio.write_out("${text}\n")? }
     }
 }
@@ -277,6 +294,7 @@ priv fn tell(e: RunnerEvent, ms: u64) -> str {
             .Recording => "recording; F5 to repeat",
             .Looping => "repeating ${e.tape.ticks / 60u64}.${e.tape.ticks % 60u64 / 6u64} s; F5 to stop",
         },
+        "assets" => tell_swap(e.swap, ms),
         "looped" => if e.same == .Some(false) { "pass ${e.tape.passes} ended differently without an edit: the game depends on something outside its state" } else { "" },
         "asked" => match e.answer { "sent" => "sent; it goes on repeating, F5 to stop", "refused" => "skipped", _ => "the agent no longer asks" },
         "trap" | "diagnostic" | "failed" => e.diagnostic.format_human(),
