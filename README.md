@@ -23,7 +23,7 @@ packages/
   observe/    Ring 1: Game Tape, tape diffing, visual contact sheets / filmstrips, pixel diff heatmaps, oracles
   save/       Ring 1: Save slots with checksums, backups and migrations over `platform.SaveStore`, and the OS storage paths
   assets/     Ring 1: A game's asset files behind `platform.Assets`, in a folder or in the shipped program
-  cook/       Ring 1, stays in the engine: cooks what changed in a game's assets/ (PNG, meshes, HLSL)
+  cook/       Ring 1, stays in the engine: cooks what changed in a game's assets/ (PNG, meshes, WGSL shaders)
   jolt/       Ring 2: JoltPhysics behind `platform.Physics`
   sdl3/       Ring 2: SDL3 window, input and SDL_GPU behind `platform.Input`, `platform.Window` and `platform.Gpu`
   audio/      Ring 2: a mixer over SDL3 behind `platform.Audio`, with WAV, OGG and an offline render
@@ -32,13 +32,13 @@ packages/
   runner/     Ring 2, dev only: the window, GPU, physics, sound and input that `sausage dev` keeps alive
   guest/      Ring 2, dev only: those services inside a reloadable game library
   cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, cook, check, test, sync, doctor, guide)
-shaders/      Built-in HLSL, compiled into packages/render/src/shaders_gen.blood; surface.hlsli is for games
+shaders/      Built-in shaders (WGSL), compiled into packages/render/src/shaders_gen.blood; surface.part.saus.wgsl is for games
 games/        ragball: ragdolls with jetpacks and a very big ball, a whole game made with `sausage new`
 examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
               sandbox_audio (the mixer by its numbers), render_proof (a game's own shader, a rendered texture in the UI),
               sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen)
 docs/         Architecture specification and ADRs
-tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, stb_vorbis, SDL_shadercross)
+tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, stb_vorbis)
 ```
 
 ## Quick Start
@@ -75,4 +75,4 @@ sausage test
 sausage build --release   # build/my_game, one file
 ```
 
-After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_deps.py --shadercross` once, then `tools/build_shaders.py`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.
+After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_shaders.py`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.

@@ -12,7 +12,7 @@ The engine had only run on Linux. Blood builds native Windows programs for the M
 2. **`packages/host/csrc/image.c` has one half per system,** below one shared protocol.
 3. **The host takes back what a game library leaves behind.** A Blood library allocates a fiber-local slot, whose callback is in the library, and never frees it: the Windows form of the `pthread` key in ADR 0005. It also keeps its heap, about 4.6 MB per reload. The host points the library's imports of `FlsAlloc`, `VirtualAlloc` and `VirtualFree` at functions that take notes, frees the slots before the unload and the heap after it. If it cannot account for a slot, the library stays loaded.
 4. **`vendor/` is copied into a game, not linked,** as Blood has no symbolic links on Windows.
-5. **Shaders have LF line endings everywhere** (`.gitattributes`). A cooked shader is matched to its source by the source's bytes.
+5. ~~Shaders have LF line endings everywhere.~~ No longer needed: [ADR 0035](0035-wgsl-shaders.md) dropped the committed `.cooked` files that were matched to them.
 
 ## Proof
 `examples/hot_reload/proof` makes 200 swaps: every library leaves memory, no slot is left, and the process grows by a few kB. `examples/dev_proof` passes headless and with `--window`.

@@ -13,7 +13,7 @@ Files live in the game's `assets/`. `on_reload` reads them by name:
 ```blood
 pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets } {
     let picture = platform.Render.load_png(platform.Assets.read("hero.png"), true, true)
-    let glow = platform.Render.add_surface(platform.Assets.read("glow.frag.hlsl"))
+    let glow = platform.Render.add_surface(platform.Assets.read("glow.saus.wgsl"))
     ...
 }
 ```
@@ -24,7 +24,7 @@ pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets 
 | `*.mesh` | the same bytes, once they are seen to be a mesh in the engine's format |
 | `*.ogg`, `*.wav` | the same bytes, once every page or chunk is seen to be whole and of a kind the mixer plays |
 | `*.rig.toml` | the figure for `rig.load`, once it is seen to be one that can stand: [ADR 0024](0024-figures-as-text-files.md) |
-| `*.frag.hlsl` | the compiled surface shader. It may include `surface.hlsli`, and `.hlsli` files of its own |
+| `*.saus.wgsl` | the compiled surface shader. It may include `surface`, and `.part.saus.wgsl` files of its own: [ADR 0035](0035-wgsl-shaders.md) |
 
 `sausage build`, `run`, `test` and `dev` cook first. `sausage cook` does only that, and lists what there is.
 
@@ -43,7 +43,7 @@ This is from before the save until the runner says it has the file; the next fra
 3. **A wrong name shows.** The game gets a pink and black picture, a plain cube, a striped shader, two flat beeps or a figure that is a box, and goes on. A diagnostic has the nearest name. The scaffolded `app/` and tests stop on it.
 4. **Names stay in the folder.** `..`, absolute paths and drive letters are refused, and the cooker refuses links that lead out.
 5. **Cooked files are named by their content** and live in `.sausage/assets/`, next to an index. A file is made under another name and then renamed, and the index comes last, so a crash leaves the old state. Time, size and inode say which files to look at, and a hash of the content says which to cook.
-6. **A cooked shader is also kept next to its source,** as `glow.frag.hlsl.cooked`. Commit it: then only people who edit shaders need shadercross. It holds a hash of the source and all it includes, so an old one is never used.
+6. ~~A cooked shader is also kept next to its source.~~ Not since [ADR 0035](0035-wgsl-shaders.md): the shader compiler is a part of `sausage`, so everyone has it.
 7. **One way to compile a shader:** `packages/cook/src/shader.blood`. `tools/build_shaders.py` calls it for the engine's own.
 8. **In `sausage dev`, a new version takes the id of the old one,** whose memory is freed. The runner knows which file each texture, mesh and surface came from. `on_reload` runs again, in the same library, only when a file has nothing under an id: the game made something else of its bytes, or two files had the same content.
    A sound goes on in its new version from where it is. The old samples are freed when the audio thread has let go of them: each sound counts the orders and voices that use it.
@@ -72,5 +72,4 @@ Add a value to `assets.Kind`, its ending and its stand-in (`packages/assets/src/
 - **An asset that the code no longer loads stays on the GPU** until `sausage dev` ends, as does one whose bytes are in the code.
 - **A build of the code holds up an asset** saved during it, for as long as the build takes.
 - **A tool that cuts off or signs the end of the program** loses the pack. `strip` it before `sausage build` adds the assets, not after. The program then says `assets.no_pack`.
-- **An engine update that changes `shaders/surface.hlsli`, or a file it includes,** makes every `.cooked` file old. Whoever updates needs shadercross, and commits the new ones.
-- **The engine's own headers are not watched.** Restart `sausage dev` after an edit in `shaders/`.
+- **The engine's own shader parts are not watched.** Restart `sausage dev` after an edit in `shaders/`.

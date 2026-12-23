@@ -3,7 +3,6 @@
 
     tools/build_deps.py                 SDL3, JoltPhysics, ENet, stb_vorbis and the Jolt shim
     tools/build_deps.py --shim-only     only the Jolt shim, after editing packages/jolt/csrc
-    tools/build_deps.py --shadercross   the shader compiler, needed only to edit shaders/
 
 Sources, builds and installs live in vendor/. Every step is skipped while its pin and flags are unchanged.
 """
@@ -29,8 +28,6 @@ PINS = {
     "JoltPhysics": ("https://github.com/jrouwe/JoltPhysics.git", "cf16769bb0ede9c45d57d06068ff0689e9702f5c"),  # v5.7.0
     "enet": ("https://github.com/lsalzman/enet.git", "dc48f76192d0bf144f507c26625d2c6f4a106108"),  # v1.3.9
     "stb": ("https://github.com/nothings/stb.git", "21866938dc8288aec83f31bb02e655a0d3847cd7"),  # stb_vorbis 1.25, public domain or MIT
-    # HLSL -> SPIR-V/DXIL/MSL. No tagged releases yet.
-    "SDL_shadercross": ("https://github.com/libsdl-org/SDL_shadercross.git", "45ffcfb83004651755c816c196666d0d7456ee63"),
 }
 
 # Blood links against the MSVC ABI on Windows, so MinGW's gcc cannot build these there.
@@ -74,15 +71,6 @@ SDL_FLAGS = [
     "-DSDL_EXAMPLES=OFF",
     "-DSDL_INSTALL_TESTS=OFF",
     "-DSDL_X11_XSCRNSAVER=OFF",
-]
-SHADERCROSS_FLAGS = [
-    "-DSDLSHADERCROSS_VENDORED=ON",
-    "-DSDLSHADERCROSS_SHARED=OFF",
-    "-DSDLSHADERCROSS_STATIC=ON",
-    "-DSDLSHADERCROSS_CLI_STATIC=ON",
-    "-DSDLSHADERCROSS_SPIRVCROSS_SHARED=OFF",
-    "-DSDLSHADERCROSS_INSTALL=OFF",
-    "-DCMAKE_BUILD_RPATH=$ORIGIN/../lib",
 ]
 ENET_FLAGS = [
     "-O2", "-fPIC",
@@ -133,10 +121,10 @@ class Step:
         self.stamp.write_text(self.key)
 
 
-def cmake(src: Path, name: str, flags: list[str], target: str | None = None) -> Path:
+def cmake(src: Path, name: str, flags: list[str]) -> Path:
     bdir = BUILD / name
     run(["cmake", "-S", str(src), "-B", str(bdir), "-G", "Ninja", *flags, f"-DCMAKE_PREFIX_PATH={INSTALL}", f"-DCMAKE_INSTALL_PREFIX={INSTALL}"])
-    run(["cmake", "--build", str(bdir), "--parallel", *(["--target", target] if target else [])])
+    run(["cmake", "--build", str(bdir), "--parallel"])
     return bdir
 
 
@@ -176,40 +164,6 @@ def fetch_stb() -> None:
     if step.fresh():
         return
     shutil.copy2(fetch("stb") / "stb_vorbis.c", step.output)
-    step.done()
-
-
-def add_windows_sdk_to_path() -> None:
-    """DXC's build calls mc.exe, which is on PATH only in a Visual Studio prompt."""
-    if shutil.which("mc"):
-        return
-    kits = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "bin"
-    found = sorted(kits.glob("10.*/x64/mc.exe"), key=lambda p: [int(n) for n in p.parts[-3].split(".")])
-    if not found:
-        sys.exit("mc.exe not found; install a Windows 10 or 11 SDK with the Visual Studio Installer")
-    os.environ["PATH"] += os.pathsep + str(found[-1].parent)
-
-
-def build_shadercross() -> None:
-    """Opt-in: this compiles DXC, a fork of clang."""
-    flags = CMAKE_COMMON + STL_FLAGS + SHADERCROSS_FLAGS
-    exe = INSTALL / "bin" / ("shadercross.exe" if WINDOWS else "shadercross")
-    step = Step("SDL_shadercross", exe, flags)
-    if step.fresh():
-        return
-    if WINDOWS:
-        add_windows_sdk_to_path()
-    src = fetch("SDL_shadercross")
-    run(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=src)
-    bdir = cmake(src, "SDL_shadercross", flags, target="shadercross")
-    exe.parent.mkdir(parents=True, exist_ok=True)
-    dxc = bdir / "external" / "DirectXShaderCompiler"
-    if WINDOWS:  # which looks for libraries next to the program
-        for lib in (dxc / "bin").glob("dx*.dll"):
-            shutil.copy2(lib, exe.parent / lib.name)
-    for lib in (dxc / "lib").glob("libdxcompiler.so*"):
-        shutil.copy2(lib, INSTALL / "lib" / lib.name)
-    shutil.copy2(bdir / exe.name, exe)
     step.done()
 
 
@@ -260,9 +214,7 @@ def stage_audio() -> None:
 
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    only = args.add_mutually_exclusive_group()
-    only.add_argument("--shim-only", action="store_true")
-    only.add_argument("--shadercross", action="store_true")
+    args.add_argument("--shim-only", action="store_true")
     opts = args.parse_args()
 
     if opts.shim_only:
@@ -270,9 +222,6 @@ def main() -> None:
         stage_jolt()
         return
     build_with_cmake("SDL", SDL_LIB, SDL_FLAGS)
-    if opts.shadercross:
-        build_shadercross()
-        return
     build_enet()
     fetch_stb()
     build_with_cmake("JoltPhysics", lib_name("Jolt"), JOLT_FLAGS, subdir="Build")

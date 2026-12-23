@@ -13,18 +13,18 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
 2. **Two layers of checking, for two readers.** `gpu.Graph` finds mistakes in the author's terms, by pass name, and submits nothing: reading what no pass drew, drawing to what is being read, a pipeline for other targets, a wrong number of textures. The C side repeats only what memory safety needs, and leaves out a bad draw. It takes index values on trust; `render` checks them once, when a mesh loads.
 3. **What a pass keeps follows from later passes.** Authors say what a pass starts with. The graph works out whether its result is stored, and pools the textures that live for one frame.
 4. **`platform.Render` is the high-level contract** that `platform.Gpu` used to be. `render.Live` implements it over any `platform.Gpu`, including `gpu.Probe`, which needs no GPU.
-5. **A game's shader is a surface**, a fragment shader for meshes. It includes `shaders/surface.hlsli`, which fixes everything it can see:
+5. **A game's shader is a surface**, a fragment shader for meshes. It includes `shaders/surface.part.saus.wgsl`, which fixes everything it can see:
 
    | Slot | What | From |
    |---|---|---|
-   | `b0` | camera, sun, ambient, sky | the renderer |
-   | `b1` | `p` (four floats), `flags` | `MaterialDesc` |
-   | `t0` | shadow map | the renderer |
-   | `t1`..`t4` | `tex_0`..`tex_3`, white when unset | `MaterialDesc` |
+   | uniform 0 | camera, sun, ambient, sky | the renderer |
+   | uniform 1 | `material.p` (four floats), `material.flags` | `MaterialDesc` |
+   | texture 0 | shadow map | the renderer |
+   | textures 1 to 4 | `tex_0`..`tex_3`, white when unset | `MaterialDesc` |
    | `Surface` | position, normal, two uvs, `inst` (4 uints), `param` (4 floats) | the mesh, `DrawMesh` |
 
    A shader may use less. One that asks for more is refused with `shader.interface`.
-6. **Counts come from the compiled code.** The cooker (`packages/cook/src/shader.blood`) stores them in front of the SPIR-V. It counts binding slots, not used resources: shadercross's own reflection says "1" for a shader that reads only slot 4, and SDL_GPU needs 5.
+6. **Counts come from the compiled code.** The cooker (`packages/cook/src/shader.blood`) stores them in front of the SPIR-V. It counts binding slots, not used resources: a shader that reads only slot 4 needs 5 in SDL_GPU. The language and its compiler are those of [ADR 0035](0035-wgsl-shaders.md).
 7. **Colors are sRGB everywhere outside shaders**, `core.Color` included. Shaders work in linear light. A target from `add_target` is an sRGB texture, so a material that samples it gets linear light too.
 
 ## Evidence
