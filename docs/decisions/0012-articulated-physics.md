@@ -47,5 +47,5 @@ After ten seconds no joint was more than 1 mm or 0.006 rad off.
 - **Swing ranges under half a degree are locked.**
 - **An old id means a new body once its place has been reused 255 times.**
 - **Room for 2,048 bodies, 4,096 joints and 64 shapes in a body.** What is over is refused and counted.
-- **No moving platforms (kinematic bodies), and no meshes or height fields.** Text files for figures came with [ADR 0024](0024-figures-as-text-files.md).
+- **Moving platforms (kinematic bodies), hulls, meshes and height fields** came with [ADR 0040](0040-physics-shapes-kinematic-motion-and-colliders.md). Text files for figures came with [ADR 0024](0024-figures-as-text-files.md).
 - **As in ADR 0009:** the same bytes on one machine and build only, and snapshots are not on `platform.Physics`.
