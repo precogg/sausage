@@ -14,15 +14,18 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/decisions/README.md]
 5. **Dual-parity authoring.** Any text schema (`.bp.toml`, `.scene.toml`, rigs, manifests) maps cleanly to typed Blood structs so code-first construction and hot-reloadable TOML share one canonical representation.
 6. **Observability is built in.** Every new subsystem exposes a structured text/JSON inspection view and (where visual/spatial) a debug-overlay hook or probe layer.
 7. **Ship vs. Dev isolation.** Dev bridges, test harnesses, labs, and editor gizmos never link into a game's production `app/` target.
+8. **Repository scripts are TypeScript run by `bun`,** not Python or `sh`, with no packages to install. Shared parts are in `tools/lib` ([ADR 0053](docs/decisions/0053-scripts-in-bun.md)).
 
 ## Verification
 
 ```sh
-python3 tools/build_deps.py   # once per clone, and after changing packages/jolt/csrc
+bun tools/build_deps.ts   # once per clone, and after changing packages/jolt/csrc
 blood check
 blood test
 blood lint
 (cd games/ragball && ../../build/sausage test)   # after `blood build packages/cli -o build/sausage`
 ```
+
+`bun tools/compat.ts` shows which checks passed on which platform and are still up to date; `run` does what is due on this machine. Give a new proof, native test or platform-dependent feature an entry in `compat/checks.toml` ([ADR 0054](docs/decisions/0054-compatibility-matrix.md)).
 
 Record non-trivial architectural choices as numbered ADRs in `docs/decisions/`.
