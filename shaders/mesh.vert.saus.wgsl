@@ -14,5 +14,5 @@ struct Out {
 @vertex fn main(v: Vertex, i: Instance) -> Out {
     let posed = skin(v, i);
     let world = place(i, posed.pos);
-    return Out(world, rotate(i.rot, posed.normal), v.uv, v.uv2, i.inst, i.param, frame.view_proj * vec4f(world, 1.0));
+    return Out(world, rotate(i.rot, posed.normal), v.uv, v.uv2, i.inst + draw.add, i.param, frame.view_proj * vec4f(world, 1.0));
 }

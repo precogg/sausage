@@ -133,7 +133,7 @@ sausage/
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
     ├── sandbox_audio/           # The mixer checked by its samples, and what it costs
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
-    ├── render_proof/             # The renderer with a game's own surface shaders, glass (`-- --glass`), a full frame (`-- --load`) and an offscreen target
+    ├── render_proof/             # The renderer with a game's own surface shaders, glass (`-- --glass`), a full frame (`-- --load`), batches (`-- --batches`, `-- --batch-bench`) and an offscreen target
     ├── geo_proof/                # A place built by code with `geo`, on one sheet from six sides
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
@@ -268,6 +268,7 @@ Ships with the engine and drives the driver game (keeping that game simple while
   4. **2D UI Pass** (quads, rounded rects, textured sprites/icons/portraits, MSDF text, scissor clipping)
   5. **Optional Debug / Agent Overlay Pass** (3D wireframe colliders, joints, contact normals, vectors, meter grid; 2D UI bounding boxes, node IDs, seat focus indicators)
 - **Multi-Viewport Native**: A frame accepts `1..N` `Viewport` specs (e.g., 1–4 split-screen couch panes, each with its own camera, rect, and UI tree, plus offscreen render targets for player portraits or replay thumbnails).
+- **Kept Meshes and Poses** ([ADR 0047](decisions/0047-kept-meshes-and-poses-on-the-gpu.md)): solid meshes that do not move go to the GPU once, in parts with a mesh, a material and a range of distance. Each pane and shadow map draws the parts it can see. Figures among them play clips from a table of poses that is there too, each at its own moment.
 - **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures with a filter and a wrap mode each, twelve floats and flags per material, solid, see-through or adding light; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its own surface shaders.
 
 ### 6.2 Batched Articulated Physics: `sausage_jolt`

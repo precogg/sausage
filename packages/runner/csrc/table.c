@@ -69,6 +69,9 @@ uint32_t sausage_runner_reload_text_fx(uint64_t, uint32_t, const uint8_t *, size
 void sausage_runner_set_frame_light(uint64_t, const void *, size_t);
 void sausage_runner_set_frame_look(uint64_t, const void *, size_t, const void *, size_t);
 void sausage_runner_set_frame_lights(uint64_t, const void *, size_t);
+uint32_t sausage_runner_keep_poses(uint64_t, const void *, size_t, uint32_t);
+uint32_t sausage_runner_keep_meshes(uint64_t, const void *, size_t, const void *, size_t, uint32_t);
+void sausage_runner_set_frame_kept(uint64_t, const void *, size_t);
 uint32_t sausage_runner_set_quality(uint64_t, const void *, size_t);
 void sausage_runner_graphics_caps(uint64_t, void *, size_t);
 void sausage_runner_set_ui_draws(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const uint32_t *, size_t, const void *, size_t);
@@ -161,6 +164,9 @@ static SausageApi g_api = {
     .set_frame_light = sausage_runner_set_frame_light,
     .set_frame_look = sausage_runner_set_frame_look,
     .set_frame_lights = sausage_runner_set_frame_lights,
+    .keep_poses = sausage_runner_keep_poses,
+    .keep_meshes = sausage_runner_keep_meshes,
+    .set_frame_kept = sausage_runner_set_frame_kept,
     .set_quality = sausage_runner_set_quality,
     .graphics_caps = sausage_runner_graphics_caps,
     .set_ui_draws = sausage_runner_set_ui_draws,
