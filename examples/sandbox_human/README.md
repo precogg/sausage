@@ -18,9 +18,21 @@ The lab rotates the model under fixed lighting. The skeleton overlay projects jo
 
 Run `examples/sandbox_human/motion.sh` from the repository root with FFmpeg installed. Prefix the command with `xvfb-run -a` on headless Linux. The script renders 48 samples per second and writes `build/wobbly-motion.mp4`. It uses about 1 GiB of temporary space.
 
-The sequence shows idle, wave, three walking cycles, four running cycles, jump and landing. The half-metre ground marks move at `clip.stride * clip.cadence` metres per second. Check the toe against a fixed mark as the heel lifts. The lab supplies a gravity arc between `figure.jump.takeoff` seconds into jump and `figure.jump.touchdown` seconds into land. The two clips meet at the apex.
+The sequence starts with an idle wave, moves into a walk with a second wave, accelerates to a run and slows through walk to idle. The final jump and landing are a separate clip study.
+
+Create one controller per actor with `figure.motion()?`. Call `controller.advance(figure, pace, seconds)?` each tick with `.Idle`, `.Walk` or `.Run`. Apply the returned distance in metres along the actor's forward axis and skin `controller.pose`. Call `controller.wave()` to layer a greeting onto the left arm and head. Walk and run share a phase, so a pace change preserves the stepping foot.
+
+The lab moves the half-metre ground marks by the returned distance. Check the toe against a fixed mark as the heel lifts. The lab supplies a gravity arc between `figure.jump.takeoff` seconds into jump and `figure.jump.touchdown` seconds into land. The two clips meet at the apex.
 
 Use `figure.rig.clip(name)` and `figure.rig.sample` for playback. The authored loops include a duplicate endpoint. For each entry in `figure.gaits`, pass elapsed seconds times clip cadence to `gait.contact(phase, right)`. Plant and Roll are the support interval. Keep this metadata alongside the rig when encoding SSA1, which stores stride and cadence only.
+
+## Active ragdoll preview
+
+Run `examples/sandbox_human/motion.sh physics` to write `build/wobbly-physics.mp4`. The lab simulates at 120 Hz. At three seconds it releases the motors and applies a chest impulse. The same simulated bodies drive the skin before and after release.
+
+With a floor and a `platform.Physics` provider, create `actor = figure.stand(rig.Place {})`. For each fixed tick, advance the controller, then call `actor.drive(figure, controller.pose, effort)` for each actor. Step the shared world once. Call `actor.capture(figure, controller.pose)?` before rendering and skin `actor.pose` in world space. Keep the controller pose separate. Call `actor.doll.remove()` before closing the world.
+
+Effort ranges from zero (limp) to one (full drive). The bridge drives relative joint rotations. Standing depends on contact and balance. Walking under physics, recovering balance and getting up require additional control.
 
 ## Elbow comparison
 

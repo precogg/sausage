@@ -261,7 +261,11 @@ Six design targets to verify with calibrated fixtures for `anim.RetargetMap`:
 
 The [Wobbly sculpt](../../packages/human/src/body.blood) is the first fixed design. `human.wobbly()` returns landmarks, a skinned mesh builder and a 22-joint rig with rest, idle, walk, run, wave, jump and land. The figure also carries contact schedules and jump timing outside SSA1. `human.palette()` supplies one RGBA texel per swatch for nearest sampling. `human.inspect(figure)` reports the landmarks, bounds, mesh counts, shell edge errors, joints and clips as JSON. The [lab](../../examples/sandbox_human/README.md) exercises the real renderer, including a four-palette lineup, fitting poses sampled from the clips and a motion capture with a moving ground reference.
 
-The elbow study showed a smoother straight arm with continuous weights and better volume at deep flexion with closed overlapping shells. Wobbly uses the latter at elbows and knees. Sleeve and shorts cuffs help conceal transitions. The trunk blends across the spine and the toe bend runs through both shoe and laces. The lab tests sampled sole vertices at 96 Hz. The preset schema, extended animation library, terrain adaptation and physics blueprint remain planned.
+The elbow study showed a smoother straight arm with continuous weights and better volume at deep flexion with closed overlapping shells. Wobbly uses the latter at elbows and knees. Sleeve and shorts cuffs help conceal transitions. The trunk blends across the spine and the toe bend runs through both shoe and laces. The lab tests sampled sole vertices at 96 Hz.
+
+The [motion controller](../../packages/human/src/motion.blood) blends idle, walk and run with a shared stride phase and corrects supporting toes against accumulated travel. The caller owns forward translation. A masked greeting leaves the stepping legs intact. The run pitches the torso forward and counter-rotates the head.
+
+The [active ragdoll bridge](../../packages/human/src/physics.blood) maps the skeleton to 15 simulated parts. Each tick sends joint targets to the motors before the shared physics step. A separate world-space pose receives the measured transforms, retaining animation on unmapped joints such as the toes. The lab demonstrates standing, waving and releasing the motors under an impulse. Dynamic balance during locomotion, recovery, terrain adaptation, the preset schema and the extended clip library remain planned.
 
 ## Phases
 
