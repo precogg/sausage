@@ -1280,3 +1280,13 @@ void sausage_audio_layout(uint32_t *out, size_t out_count) {
     const uint32_t sizes[] = { sizeof(SaCue), sizeof(SaChange), sizeof(SaListener), sizeof(SaStats), sizeof(SaVoice), sizeof(SaBus), sizeof(SaRack), sizeof(SaMix), sizeof(SaAudition), sizeof(SaStreamDesc), sizeof(SaStreamPlayback), sizeof(SaStreamView) };
     for (size_t i = 0; i < out_count && i < SDL_arraysize(sizes); ++i) out[i] = sizes[i];
 }
+
+/* Tape equality compares controls and issued ids. Rewind additionally needs the device's
+ * active set, source positions and pending deadlines, which can differ on identical ticks. */
+uint64_t sausage_audio_replay_state(const uint8_t *saved, size_t len, uint8_t *out, size_t capacity) {
+    const size_t n = offsetof(Saved, streams);
+    if (len < n || capacity < n) return 0;
+    memcpy(out, saved, n);
+    memset(out + offsetof(Saved, voice_count), 0, sizeof(uint32_t));
+    return n;
+}
