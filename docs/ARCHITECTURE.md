@@ -319,13 +319,11 @@ Evolves directly from `gamestack/ui` (which already outperforms Godot's node-tre
 
 ### 6.6 Observable Multi-Bus Audio: `sausage_audio`
 
-**Built** ([ADR 0016](decisions/0016-audio-as-built.md)): `packages/audio` with 64 voices, five buses with gains, WAV and OGG, places for up to 4 listeners, a limiter, an offline render, and `platform.AudioProbe`. Not yet: streaming, ducking, and effects on buses.
+**Built** in [ADR 0016](decisions/0016-audio-as-built.md), [ADR 0021](decisions/0021-sound-cues-and-synth.md) and [ADR 0050](decisions/0050-audio-bus-graph-dsp-and-streaming.md). The 48 kHz stereo mixer supports 64 resident voices, four listeners and eight concurrent streaming voices. The same mixer renders offline for sample tests.
 
-- Built on `SDL_AudioStream` with a lightweight native mixer:
-  - Named buses (`master`, `sfx`, `crowd`, `music`, `voice`) with gain/ducking/mute.
-  - Polyphonic WAV/OGG playback (streaming for music/crowd loops, decoded buffers for SFX) + simple procedural/DSP hooks (whistles, impacts, synth tones).
-  - Spatial panning/attenuation cues.
-- **Headless Audio Probe (`audio.Probe` layer)**: In headless tests, audio plays through a zero-hardware probe that records every triggered cue (tick, sound ID, bus, gain, pitch, position) to structured JSON/Tape—making audio logic deterministically testable without sound cards.
+- `platform.Audio` controls resident WAV/OGG playback, incremental Vorbis decode from compressed memory, push-PCM streams and sample-accurate scheduling. Device-clock observations stay out of simulation decisions.
+- `sfx.Bank` binds named cues and snapshots to five standard buses and eleven Aux slots. A `.buses.toml` rack or typed `sfx.BusRack` defines the primary routes, parallel sends and DSP. A `.mix.toml` snapshot adjusts them without overriding player volume.
+- `platform.AudioProbe` records calls for device-free tests. The runner exposes routes, meters and per-stream telemetry in `.sausage/dev/state.json`. Use `sausage guide audio` for audition commands and examples.
 
 ### 6.7 Networking & Prediction: `sausage_net` + `sausage_netcode`
 
@@ -465,7 +463,7 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 - **Proof Milestone:** **11v11 Scrimmage** playable locally (1–4 couch seats, menus, play calling, HUD, score replay) natively on Sausage at 60+ Hz, verified by headless scenario + filmstrip + allocation-budget tests.
 
 ### Phase 3 — Audio, Venues/Crowd, Online Net & Native Film Room
-- **Audio (`sausage_audio`)**: Multi-bus mixer (SFX, crowd, music, voice), WAV/OGG + DSP/synth hooks, headless Audio Probe. *Built, but for streaming and effects: [ADR 0016](decisions/0016-audio-as-built.md).*
+- **Audio (`sausage_audio`)**: Routable mixer, bus DSP, streaming, scheduled playback and headless probe. *Built in [ADR 0050](decisions/0050-audio-bus-graph-dsp-and-streaming.md).*
 - **Networking (`sausage_net` + `sausage_netcode`)**: `net.Chaos` fault-injection layer, quantized/delta packing, `SeatRouter`, proxy prediction, host-vs-guest tape diff, and the driver game's match/lobby transport.
 - **Venues & Presentation**: Instanced stadium/crowd/props, offscreen portraits, replay wipes/post-FX.
 - **Game Tape & Film Room**: Engine-native `sausage_tape` powering both the driver game's Film Room and `sausage tape inspect/diff`.

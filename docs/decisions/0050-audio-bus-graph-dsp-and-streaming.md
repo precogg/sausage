@@ -1,7 +1,7 @@
 # ADR 0050: Audio Bus Graph, Bus DSP, Streaming, and Push-PCM Voices
 
 - **Date:** 2026-12-24
-- **Status:** Proposed
+- **Status:** Accepted
 - **Builds on:** [ADR 0014](0014-game-options.md), [ADR 0016](0016-audio-as-built.md), [ADR 0021](0021-sound-cues-and-synth.md), [ADR 0027](0027-scoped-assets-and-transitions.md), [ADR 0043](0043-show-and-data-assets.md)
 
 ## Context
@@ -59,7 +59,7 @@ The compressor detects its stage input by default. With `by`, use the named sour
 #### Memory & Real-Time Discipline
 - **Zero `malloc` on the audio thread:**
   - `Tone`, `Drive`, `Compressor`, and `Limiter` are tiny fixed structs embedded directly in `Mixer` (a few dozen floats per bus).
-  - `Delay` (~768 KB for 2.0 s stereo `float` at 48 kHz) and `Reverb` (budget stereo predelay plus comb/allpass lines) are allocated **once on the game thread** when a bus first enables that effect, passed to the audio thread via the lock-free `Order` ring, and freed only after the audio thread acknowledges release (the exact same `atomic_uint users` / `old` retirement pattern `Sound` already uses in `mixer.c`).
+  - `Delay` (~768 KB for 2.0 s stereo `float` at 48 kHz) and `Reverb` (~232 KB for stereo predelay plus comb/allpass lines) are allocated **once on the game thread** when a bus first enables that effect, passed to the audio thread via the lock-free `Order` ring, and freed only after the audio thread acknowledges release (the exact same `atomic_uint users` / `old` retirement pattern `Sound` already uses in `mixer.c`).
 - **Stability & Postel validation:**
   - Reject `NaN`/infinite values, negative times, `delay_ms > 2000`, `predelay_ms > 250`, `feedback_db >= -0.5` (guarantees a feedback multiplier below unity), invalid EQ frequencies (`< 20 Hz` or `> 20 kHz`), or invalid compressor settings such as ratio below one (`audio.bad_effect`).
   - Flush denormals (`|x| < 1e-15f -> 0`) inside every recursive filter, comb, and feedback loop so silent tails never stall CPU pipelines.
@@ -112,7 +112,7 @@ duck = { by = "pa", threshold_db = -28, ratio = 2.5, attack = "10ms", release = 
 ```
 
 - **Postel's Law:** Accepts either linear `gain` or `gain_db`, `Duration` strings (`"240ms"`) or numeric milliseconds, and a single EQ band or list; rejects unknown keys, cycles, or out-of-range values with `did_you_mean` and `fix`.
-- **Named bus resolution:** `sfx.Bank` maps declared names onto `Aux0..Aux10` (built-in names `master`, `sfx`, `ambience`, `music`, `voice` keep slots `0..4`). `CueDef.bus` accepts either built-in or rack-declared bus names.
+- **Named bus resolution:** `sfx.Bank` maps declared names onto `Aux0..Aux10` (built-in names `master`, `sfx`, `ambience`, `music`, `voice` keep slots `0..4`). TOML cues use `bus`. Blood cues use `CueDef.bus` for a slot or `CueDef.bus_name` for a name. `Bank.add_cue` resolves the name after the rack is loaded. Aux names occupy up to 63 UTF-8 bytes and receive slots in lexical order on first load.
 - **Hot reload** applies the entire candidate rack as one transaction. Resolve all references and reject conflicting forms (such as both `duck` and `compressor`) before publication. Every rejection includes `code`, `path`, `expected`, `actual`, `did_you_mean` and `fix`.
 
 #### Named snapshots (`*.mix.toml`)
@@ -146,6 +146,9 @@ fn push_pcm(stream: StreamId, samples: [f32]) -> u32
 fn stream_room(stream: StreamId) -> u32
 fn set_stream_gain(stream: StreamId, gain: f32, fade_s: f32)
 fn close_stream(stream: StreamId, fade_s: f32)
+fn mix_frame() -> u64
+fn stop_at(voice: VoiceId, fade: f32, stop_frame: u64)
+fn close_stream_at(stream: StreamId, fade_s: f32, stop_frame: u64)
 ```
 
 - `StreamDesc` specifies bus, gain, target queued frames and optional scheduled start. Capacity is a safety margin. Refill toward the target to control latency. A 128 KiB stereo float ring holds 16,384 frames, about 341 ms at 48 kHz. Validate the target against capacity.
@@ -171,6 +174,14 @@ On restore, discard starts and stops submitted since the save and fade out strea
 - Add dev-only bridge controls for mute, solo, per-stage bypass and peak/clip reset. Mute preserves configured gain. Solo keeps the selected input subtree and required output paths audible, including sends. Soloing a return isolates its wet output while keeping feeders and detector dependencies running. Bypass ramps around a stage without losing settings. Keep these overrides separate from authored assets and production controls.
 - Expose per-stream state, sample rate, capacity, target, queued and free frames, consumed source frames and underruns, following [Godot’s generator diagnostics](https://docs.godotengine.org/en/stable/classes/class_audiostreamgeneratorplayback.html). Include aggregate underruns, late events and worst bus DSP time in `audio.MixerStats`.
 - Extend `platform.AudioProbe` to record rack commits, snapshot targets, stream lifecycle, accepted frame counts and scheduled events for device-free tests. Keep dev bridge code out of production targets.
+
+## Implementation notes
+
+- The guest/runner table uses ABI 16. Rebuild the host and guest together. `AudioCue.start_frame` and `StreamDesc.start_frame` use zero for immediate playback. Each scheduled resident start reserves a voice. Each handle supports one pending stop.
+- In `on_reload`, call `bank.reload_bus_rack(path, text)?` before registering named cues or mixes. Code-first callers use `bank.apply_bus_rack(rack)?`. Resolve a stream bus with `bank.bus(name)?`. `Snapshot` now owns named overrides and no longer derives `Copy`. `Snapshot.with_bus` is fallible and handles the five standard slots. Use `NamedMix` for Aux targets.
+- The mixer coalesces snapshot changes separately from the command ring. It applies the newest complete targets for the active rack revision, even under queue pressure. A newly published stream waits for earlier rack commands before consuming PCM.
+- The host limits compressed versions to 128 MiB and decoder memory to 32 MiB per mixer. Compact checkpoints share immutable source versions. Every 60 runner ticks the host releases versions absent from the current checkpoint, DVR, scrub position and tape. Exported takes embed each referenced compressed file once. Tape equality hashes game state, physics, audio controls and issued IDs, excluding device-dependent active sets, playheads and pending delays. Live restore blends from the last output sample over 20 ms. Offline restore is immediate.
+- Run `sausage audio BUS mute|unmute|solo|unsolo|reset` or `sausage audio BUS bypass|enable STAGE` against a running dev session. Stages are `highpass`, `lowpass`, `eq`, `drive`, `delay`, `reverb`, `compressor` and `limiter`. Reset clears the peak and clip counters.
 
 ## Rollout Plan
 
@@ -201,6 +212,17 @@ Ship each step with corresponding offline sample tests and service probe coverag
 5. **B1** — Render continuous pushed PCM across partial writes and wraparound. Check target latency, fractional frame carry, deliberate starvation and recovery, stale handles, rewind and probe counts.
 6. **B2** — Compare streamed and resident OGG within sample tolerance. Test intro loops, crossfade periods, reload during decode, live continuity, offline seek/restore and synchronized events inside and across blocks. Repeat with different render chunk sizes.
 7. **Real-time budget** — In `examples/sandbox_audio`, retain the median below 1 ms per 1024 frames with 64 voices and four fully active DSP buses. Report median, p99 and worst time for actual 256-frame blocks against their 5.33 ms deadline. Stress all 16 buses and eight streams separately. Verify zero callback heap allocations with an allocation hook, separate ASan and TSan runs for lifetime and race checks, and private `@budget(max_heap_allocs: 0)` wrappers for steady-state Blood paths.
+
+Run the following after building native dependencies. The two native harnesses use Linux and Clang. The regular workspace tests also cover the file-to-mixer path and the guest ABI.
+
+```sh
+blood test packages/audio packages/sfx packages/platform packages/runner examples/sandbox_audio
+SDL_AUDIO_DRIVER=dummy blood test packages/audio --asan
+SDL_AUDIO_DRIVER=dummy blood test packages/audio --tsan
+packages/audio/tests/run_rack.sh
+python3 packages/audio/tests/streams.py
+blood run --release examples/sandbox_audio
+```
 
 ## Limits
 
