@@ -360,3 +360,9 @@ The [playable lab](../../examples/sandbox_human/src/play.blood) owns device mapp
 - **No cloth or hair physics simulation:** Capes, hair, and accessories are rigid on their sockets or skinned to existing skeleton joints.
 - **24 fps clips in `SSA1`:** Inherits `anim.FPS` from [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md); incoming 30/60 fps glTF clips are resampled cleanly with quaternion slerp. If slow-motion or sharp 60 fps mocap contacts later need higher native sample rates, per-clip FPS can be added in an `SSA2` revision.
 - **Rigid facial expressions:** Expressions swap modular eye/brow meshes rather than driving a multi-hundred-joint facial rig.
+
+### Game-owned clothing patterns and prints
+
+The starter catalog is optional. Games own item identity and selection. A build can reserve the torso shell and footwear and request covered hair. The landmarks retain those decisions for grip and face swaps. The same fitting functions used by the starter collection accept game-authored shirt sections, shoe layers and cap cuts. Socket-local meshes cover other rigid attachments. Games compose the fitted meshes at load time and own their lifetime.
+
+A printed palette keeps the existing skin weights and adds front artwork through UVs on individual garments. One RGBA image is composited over two fabric colors. The game handles image decoding and texture caching. This keeps file access and rendering out of the figure generator. See the [working collection](../../examples/sandbox_human/src/collection.blood) and [authoring guide](../../examples/sandbox_human/README.md#build-a-game-owned-collection).

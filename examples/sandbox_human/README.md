@@ -465,3 +465,25 @@ actor.capture(f, controller.pose)?
 - Leave direction zero to ride the turn. Give an explicit world direction to steer independently. Jumping retains platform momentum at takeoff.
 - The same hang, release and mantle controls apply. Both hand joints follow the moving body. A removed deck releases the actor into ordinary flight.
 - Use level decks with smooth translation, lift and yaw. A catch still requires both hands to reach the lip. The controller does not predict the future course of a fast platform.
+
+## Build a game-owned collection
+
+Start with [collection.blood](src/collection.blood). It defines three custom builds, a shirt, a cap, two shoe layers and artwork entirely in the sandbox. Copy the recipes you need into your game. Your own IDs, unlocks, file names and combinations can live beside them. The built-in `human.CLOSET` only lists starter items.
+
+```sh
+blood build examples/sandbox_human -o build/sandbox_human
+build/sandbox_human --collection
+build/sandbox_human --collection path/to/crest.png
+```
+
+Each command that runs the lab writes `build/collection.png`. The sheet shows the front, a running pose and the back. Supply a square, non-interlaced 8-bit RGBA PNG with transparent padding. Try 128 or 256 pixels. The atlas reserves the outside pixel for fabric. The example stretches the image into a square, so pad wider designs first.
+
+### Change one thing at a time
+
+1. **Body.** Edit a `human.Spec` or load a `.human.toml` with `human.parse`. Override a preset's dimensions before calling `human.build`. The same landmarks drive clothes, sockets, animation and physics. Check [the supported ranges](../../packages/human/src/presets.blood) before adding a new build.
+2. **Replace only what you own.** Pass `human.CustomParts` to reserve the shirt shell or both shoes. Supply their replacements before drawing. The top choice still controls sleeves and the shoe choice still affects socks and trouser hems. Use `covered_hair` for a custom hat and omit built-in hats from `wearables`. For a new accessory skip the built-in list entirely and call `bind_head` on reference-size geometry or `bind_prop` on already sized socket-local geometry. Use one binding call per mesh.
+3. **Patterns.** In [patterns.blood](../../packages/human/src/patterns.blood), shirt rows run upward from the hips and shoe rows run forward from the heel. Each row ends with the swatch for the next band. Both builders return skinned geometry in bind space. Stack shoe layers for soles, uppers and trim. A cap starts in the unscaled head_top frame. Edit rise, half-width, reach, curvature, tilt, buckle and swatches on a copy from `CapCut.from_style`. Use `decorated = false` to omit the starter badge.
+4. **Print.** Apply `print_uv` once per independent garment before merging. Choose a continuous fabric swatch across the print area. The default atlas places TOP on the left and HAT on the right. For a contrasting trucker front use DETAIL for both the cap projection and the right atlas fabric. Coordinates are metres in the mesh's current frame. The Z threshold separates front and back vertices. Use `plain_uv` once on all remaining palette geometry. Upload `printed_palette` at twice the source width with nearest sampling. It composites one image over two fabrics at load time. Cache it by artwork and colors.
+5. **Animate.** The merged body works with the usual rig. If you swap hands or expressions by rebuilding `landmarks.grip_body(false)`, it remembers the reserved parts. Keep your own fitted layers and merge or draw them again. Remap any separately drawn palette parts with `plain_uv` if they share the printed material. Check both sides in motion and inspect the final merged mesh with `human.inspect`.
+
+These are code-first recipes. A game can keep its own catalog next to its character files. Adding a game ID to the built-in TOML wearable list will produce an unknown-item diagnostic.
