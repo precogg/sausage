@@ -31,7 +31,7 @@ packages/
   host/       Ring 2, dev only: loads, swaps and rolls back game libraries (hot-reload)
   runner/     Ring 2, dev only: the window, GPU, physics, sound and input that `sausage dev` keeps alive
   guest/      Ring 2, dev only: those services inside a reloadable game library
-  cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, cook, check, test, sync, doctor, guide)
+  cli/        Ring 1: `sausage` front-door CLI (new, run, dev, build, cook, check, test, sync, doctor, guide, and `x` for a game's own tools)
 shaders/      Built-in shaders (WGSL), compiled into packages/render/src/shaders_gen.blood; surface.part.saus.wgsl is for games
 games/        ragball: ragdolls with jetpacks and a very big ball, a whole game made with `sausage new`
 examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
@@ -71,6 +71,7 @@ sausage dev               # play; every edit you save reloads the code, and the 
 sausage loop record       # from another terminal, or F5 in the game: then `play` repeats it while you edit, `stop` ends it
 sausage ask "Jump late"   # for agents: whoever plays shows it, and the agent gets the recording, repeating in the game
 sausage look              # a picture of the running game, in .sausage/dev/look.png
+sausage x                 # the game's own tools, from its dev/; `sausage x jump` runs one
 sausage test
 sausage build --release   # build/my_game, one file
 ```
