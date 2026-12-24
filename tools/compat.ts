@@ -66,7 +66,9 @@ const keys = new Map<string, string>();
 function keyOf(check: Check): string {
   let key = keys.get(check.id);
   if (key) return key;
-  const paths = [...check.covers.reduce((seen, path) => closure(path, seen), new Set<string>())].sort();
+  const all = [...check.covers.reduce((seen, path) => closure(path, seen), new Set<string>())].sort();
+  // Of a folder and something in it, only the folder: for both, git would tell about the inner one alone.
+  const paths = all.filter((path) => !all.some((other) => path.startsWith(`${other}/`)));
   const entries = git("ls-tree", "HEAD", "--", ...paths).split("\n");
   const found = new Set(entries.map((line) => line.split("\t")[1]));
   const missing = paths.filter((p) => !found.has(p));
@@ -97,6 +99,7 @@ function unclean(commit: string): string | undefined {
 
 let versions: Record<string, string> | undefined;
 function record(check: Check, commit: string, result: { ok: boolean; by?: string; note?: string }): void {
+  if (keyOf(check).startsWith("uncommitted")) fail(`${check.id} was not recorded: what it covers is not all in the commit (${keyOf(check)})`);
   versions ??= Object.fromEntries(["blood", "clang"].map((t) => [t, capture([t, "--version"])?.split("\n")[0].trim() ?? "missing"]));
   const all = load(HERE); // read again, so that two runs at a time do not undo each other's
   all[check.id] = { ...result, commit: commit.slice(0, 12), key: keyOf(check), date: new Date().toISOString().slice(0, 10), tools: { ...versions, bun: Bun.version } };
