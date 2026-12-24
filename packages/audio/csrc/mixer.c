@@ -1,4 +1,4 @@
-#include "audio.h"
+#include "streams.h"
 
 #if !__has_include(<SDL3/SDL.h>)
 #error "native dependencies are not built: run python3 tools/build_deps.py"
@@ -40,22 +40,27 @@ typedef struct Lowpass {
     float low[2], band[2];
 } Lowpass;
 
+#include "rack_internal.h"
+#include "stream_internal.h"
+
 typedef struct Voice {
     Sound *sound; // NULL when silent
     uint32_t gen, bus;
     bool loop, stopping;
-    uint64_t pos, step;
+    uint64_t pos, step, start_at, stop_at;
+    uint32_t stop_fade;
     Ramp gain, left, right;
 } Voice;
 
-typedef enum OrderKind { START, STOP, GAIN, PITCH, PLACE } OrderKind;
+typedef enum OrderKind { BUS_PLAN, BUS_MIX, START, STOP, GAIN, PITCH, PLACE, STREAM_GAIN, STREAM_CLOSE } OrderKind;
 
 typedef struct Order {
     OrderKind kind;
+    Plan *plan;
     uint32_t slot, gen, bus, frames;
     bool loop;
     float gain, left, right;
-    uint64_t pos, step;
+    uint64_t pos, step, when;
     Sound *sound;
 } Order;
 
@@ -66,6 +71,8 @@ typedef struct Slot {
     uint32_t gen; // tells this use of the slot from the ones before
     bool stopping;
     SaCue cue;
+    uint64_t stop_at;
+    uint32_t stop_fade;
     float left, right;
     uint32_t rate;   // of its sound, which may be unloaded before the voice is over
     uint64_t length; // in frames
@@ -105,14 +112,28 @@ typedef struct Mixer {
     // The audio thread.
     _Alignas(64) Voice voices[SA_VOICES];
     Voice tails[SA_VOICES]; // voices that gave way, for their last 5 ms
-    Ramp bus[SA_BUSES];
     Lowpass lowpass[SA_BUSES];
+    Rack rack;
+    Streams streams;
+    atomic_uint late_events, underruns;
     float limit;
     float mixes[SA_BUSES][BLOCK * 2];
     float out[BLOCK * 2];
 } Mixer;
 
 static Mixer *mixer_of(uint64_t h) { return (Mixer *)(uintptr_t)h; }
+
+static bool bus_enabled(Mixer *m, uint32_t b);
+static bool stream_uses_bus(Mixer *m, uint32_t b);
+static void activate(Mixer *m, Plan *plan);
+static void stream_control(Mixer *m, const Order *order);
+static void mix_streams(Mixer *m, uint64_t now, uint32_t frames);
+static void sweep_streams(Mixer *m);
+static void destroy_streams(Mixer *m);
+
+uint64_t sausage_audio_mix_frame(uint64_t h) {
+    return atomic_load_explicit(&mixer_of(h)->frames, memory_order_relaxed);
+}
 
 // --- mixing ---
 
@@ -273,9 +294,56 @@ static void add_and_let_go(Voice *v, float *out, uint32_t frames) {
     if (!v->sound) let_go(s);
 }
 
+// One start and one stop per reserved slot. Intersect the scheduled
+// interval with this block before touching the source or its gain ramps.
+static void mix_voice(Voice *v, float *out, uint64_t now, uint32_t frames) {
+    if (v->start_at > now) {
+        uint64_t skip = v->start_at - now;
+        if (v->stop_at && v->stop_at < v->start_at && v->stop_at - now < frames) {
+            let_go(v->sound);
+            v->sound = NULL;
+            return;
+        }
+        if (skip >= frames) return;
+        now += skip;
+        frames -= (uint32_t)skip;
+        out += 2 * skip;
+    }
+    v->start_at = 0;
+    if (v->stop_at && (v->stop_at <= now || v->stop_at - now < frames)) {
+        uint32_t before = v->stop_at > now ? (uint32_t)(v->stop_at - now) : 0;
+        if (before) add_and_let_go(v, out, before);
+        if (!v->sound) return;
+        out += 2 * before;
+        frames -= before;
+        v->stop_at = 0;
+        v->stopping = true;
+        ramp_to(&v->gain, 0, v->stop_fade);
+    }
+    add_and_let_go(v, out, frames);
+}
+
 static void obey(Mixer *m, const Order *o) {
+    if (o->when && o->when < atomic_load_explicit(&m->frames, memory_order_relaxed))
+        atomic_fetch_add_explicit(&m->late_events, 1, memory_order_relaxed);
+    if (o->kind == STREAM_GAIN || o->kind == STREAM_CLOSE) {
+        stream_control(m, o);
+        return;
+    }
+    if (o->kind == BUS_PLAN) {
+        activate(m, o->plan);
+        return;
+    }
+    if (o->kind == BUS_MIX) {
+        m->rack.mix = m->rack.updates[o->slot];
+        return;
+    }
     Voice *v = &m->voices[o->slot];
     if (o->kind == START) {
+        if (v->sound && v->start_at) {
+            let_go(v->sound);
+            v->sound = NULL;
+        }
         if (v->sound) {
             int i = 0;
             for (; i < SA_VOICES; ++i) {
@@ -287,7 +355,7 @@ static void obey(Mixer *m, const Order *o) {
             }
             if (i == SA_VOICES) let_go(v->sound);
         }
-        *v = (Voice){ .sound = o->sound, .gen = o->gen, .bus = o->bus, .loop = o->loop, .pos = o->pos, .step = o->step };
+        *v = (Voice){ .sound = o->sound, .gen = o->gen, .bus = o->bus, .loop = o->loop, .pos = o->pos, .step = o->step, .start_at = o->when };
         v->left.now = v->left.to = o->left;
         v->right.now = v->right.to = o->right;
         v->gain.now = v->gain.to = o->gain;
@@ -300,6 +368,18 @@ static void obey(Mixer *m, const Order *o) {
     if (!v->sound || v->gen != o->gen) return;
     switch (o->kind) {
         case STOP:
+            if (o->when > atomic_load_explicit(&m->frames, memory_order_relaxed)) {
+                v->stop_at = o->when;
+                v->stop_fade = o->frames;
+                break;
+            }
+            if (v->start_at > atomic_load_explicit(&m->frames, memory_order_relaxed)) {
+                let_go(v->sound);
+                v->sound = NULL;
+                atomic_store_explicit(&m->ended[o->slot], v->gen, memory_order_release);
+                break;
+            }
+            v->stop_at = 0;
             v->stopping = true;
             ramp_to(&v->gain, 0, o->frames);
             break;
@@ -311,7 +391,7 @@ static void obey(Mixer *m, const Order *o) {
             ramp_to(&v->left, o->left, RAMP);
             ramp_to(&v->right, o->right, RAMP);
             break;
-        case START: break;
+        case BUS_PLAN: case BUS_MIX: case STREAM_CLOSE: case STREAM_GAIN: case START: break;
     }
 }
 
@@ -320,40 +400,32 @@ static void raise_to(_Atomic float *peak, float value) {
     while (value > was && !atomic_compare_exchange_weak_explicit(peak, &was, value, memory_order_relaxed, memory_order_relaxed)) {}
 }
 
-/* `frames` is at most BLOCK. No locks, no memory from the system, no files. */
-static void mix_block(Mixer *m, float *out, uint32_t frames) {
+#include "dsp.inc"
+
+static void obey_orders(Mixer *m) {
     uint32_t head = atomic_load_explicit(&m->head, memory_order_relaxed), tail = atomic_load_explicit(&m->tail, memory_order_acquire);
     for (; head != tail; ++head) obey(m, &m->orders[head % ORDERS]);
     atomic_store_explicit(&m->head, head, memory_order_release);
 
+}
+
+/* `frames` is at most BLOCK. No locks, no memory from the system, no files. */
+static void mix_block(Mixer *m, float *out, uint32_t frames) {
+    obey_orders(m);
+    uint64_t now = atomic_load_explicit(&m->frames, memory_order_relaxed);
     memset(m->mixes, 0, sizeof m->mixes);
     for (int i = 0; i < SA_VOICES; ++i) {
         Voice *v = &m->voices[i];
         if (v->sound) {
-            add_and_let_go(v, m->mixes[v->bus], frames);
+            mix_voice(v, m->mixes[v->bus], now, frames);
             atomic_store_explicit(&m->at[i], v->pos, memory_order_relaxed);
             if (!v->sound) atomic_store_explicit(&m->ended[i], v->gen, memory_order_release);
         }
         if (m->tails[i].sound) add_and_let_go(&m->tails[i], m->mixes[m->tails[i].bus], frames);
     }
 
-    // Bus 0 is the master, which the others flow into.
-    for (int b = SA_BUSES - 1; b >= 0; --b) {
-        Ramp *g = &m->bus[b];
-        float want = atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed), peak = 0;
-        if (want != g->to) ramp_to(g, want, RAMP);
-        lowpass(&m->lowpass[b], atomic_load_explicit(&m->bus_lowpass[b], memory_order_relaxed), m->mixes[b], frames);
-        for (uint32_t i = 0; i < frames; ++i) {
-            for (int c = 0; c < 2; ++c) {
-                float x = m->mixes[b][2 * i + c] * g->now;
-                peak = SDL_max(peak, fabsf(x));
-                if (b) m->mixes[0][2 * i + c] += x;
-                else out[2 * i + c] = x;
-            }
-            ramp_on(g, 1);
-        }
-        raise_to(&m->bus_peak[b], peak);
-    }
+    mix_streams(m, now, frames);
+    run_rack(m, out, frames);
 
     // A peak over the ceiling turns the whole mix down at once, and it comes back slowly.
     uint32_t limited = 0;
@@ -367,6 +439,13 @@ static void mix_block(Mixer *m, float *out, uint32_t frames) {
             m->limit += (1 - m->limit) * RECOVER;
             if (m->limit > 0.999f) m->limit = 1;
         }
+    }
+    if (m->stream) {
+        for (uint32_t i = 0; i < frames && m->rack.transition.left; ++i) {
+            float fade = tick(&m->rack.transition);
+            for (int c = 0; c < 2; ++c) out[2 * i + c] = lerp(m->rack.before[c], out[2 * i + c], fade);
+        }
+        memcpy(m->rack.last, out + 2 * (frames - 1), sizeof m->rack.last);
     }
     if (limited) atomic_fetch_add_explicit(&m->limited, limited, memory_order_relaxed);
     atomic_fetch_add_explicit(&m->frames, frames, memory_order_relaxed);
@@ -452,7 +531,7 @@ static uint32_t free_orders(Mixer *m) {
 
 /* Leaves room for one stop per voice, so that a stop is never lost. */
 static bool give(Mixer *m, Order o) {
-    if (free_orders(m) <= (o.kind == STOP ? 0 : SA_VOICES)) {
+    if (free_orders(m) <= ((o.kind == STOP || o.kind == STREAM_CLOSE) && !o.when ? 0 : SA_VOICES + SA_STREAMS)) {
         m->counts.stalled += 1;
         complain(m, true, "audio.stalled", "", "nothing takes the mixer's orders, so this one was dropped", "a device that plays, or calls to render", "render an offline mixer as the game goes on; else look at the sound device", "%u orders waiting", ORDERS - free_orders(m));
         return false;
@@ -469,6 +548,8 @@ static bool sounds_on(Mixer *m, int slot) {
     return gen && atomic_load_explicit(&m->ended[slot], memory_order_acquire) != gen;
 }
 
+#include "rack.inc"
+
 static int find(Mixer *m, uint32_t id) {
     for (int i = 0; i < SA_VOICES; ++i) if (m->slots[i].id == id && sounds_on(m, i)) return i;
     return -1;
@@ -479,7 +560,7 @@ static uint32_t frames_of(float seconds) { return (uint32_t)SDL_max(seconds * (f
 static uint64_t step_of(uint32_t rate, float pitch) { return (uint64_t)((double)pitch * rate / SA_RATE * (double)ONE); }
 
 static void stop_slot(Mixer *m, int i, uint32_t frames) {
-    if (m->slots[i].stopping && free_orders(m) <= SA_VOICES) return;
+    if (m->slots[i].stopping && free_orders(m) <= SA_VOICES + SA_STREAMS) return;
     if (give(m, (Order){ .kind = STOP, .slot = (uint32_t)i, .gen = m->slots[i].gen, .frames = frames })) m->slots[i].stopping = true;
 }
 
@@ -533,6 +614,7 @@ static int choose_slot(Mixer *m, const SaCue *c, float loud) {
     int least = -1;
     for (int i = 0; i < SA_VOICES; ++i) {
         if (!sounds_on(m, i)) return i;
+        if (m->slots[i].cue.start_frame > atomic_load_explicit(&m->frames, memory_order_relaxed)) continue;
         if (least < 0) {
             least = i;
             continue;
@@ -542,6 +624,7 @@ static int choose_slot(Mixer *m, const SaCue *c, float loud) {
         if (!order) order = compare(&a->cue, a->cue.gain * SDL_max(a->left, a->right), &b->cue, b->cue.gain * SDL_max(b->left, b->right));
         if (order < 0 || (order == 0 && a->id < b->id)) least = i;
     }
+    if (least < 0 || c->start_frame > atomic_load_explicit(&m->frames, memory_order_relaxed)) return -1;
     const Slot *b = &m->slots[least];
     if (!b->stopping && compare(c, loud, &b->cue, b->cue.gain * SDL_max(b->left, b->right)) < 0) return -1;
     return least;
@@ -550,24 +633,26 @@ static int choose_slot(Mixer *m, const SaCue *c, float loud) {
 static uint32_t next_gen(const Slot *s) { return s->gen + 1 ? s->gen + 1 : 1; }
 
 /* Starts a cue that was checked, under that id. */
-static void begin(Mixer *m, uint32_t id, const SaCue *c, float fade_in) {
+static bool begin(Mixer *m, uint32_t id, const SaCue *c, float fade_in) {
     float l, r;
     place(m, c, &l, &r);
     int i = choose_slot(m, c, c->gain * SDL_max(l, r));
     if (i < 0) {
         m->counts.dropped += 1;
-        return;
+        if (c->start_frame) complain(m, true, "audio.schedule_full", "start_frame", "no free slot for the pending voice", "at most 64 simultaneous or pending voices", "stop a voice or schedule fewer starts", "%u reserved", SA_VOICES);
+        return false;
     }
     Slot *s = &m->slots[i];
     Sound *sound = m->sounds[c->sound - 1];
     bool steals = sounds_on(m, i);
     uint32_t gen = next_gen(s);
     Order o = { .kind = START, .slot = (uint32_t)i, .gen = gen, .bus = c->bus, .loop = c->looping != 0, .gain = c->gain, .left = l, .right = r,
-                .frames = fade_in > 0 ? frames_of(fade_in) : 0, .step = step_of(sound->rate, c->pitch), .sound = sound };
-    if (!give(m, o)) return;
+                .when = c->start_frame, .frames = fade_in > 0 ? frames_of(fade_in) : 0, .step = step_of(sound->rate, c->pitch), .sound = sound };
+    if (!give(m, o)) return false;
     if (steals) m->counts.stolen += 1;
     atomic_store_explicit(&m->at[i], 0, memory_order_relaxed);
     *s = (Slot){ .id = id, .gen = gen, .cue = *c, .left = l, .right = r, .rate = sound->rate, .length = sound->frames };
+    return true;
 }
 
 // --- the game's calls ---
@@ -593,11 +678,14 @@ uint64_t sausage_audio_open(uint32_t speakers) {
     memset(m, 0, sizeof *m);
     m->limit = 1;
     for (int b = 0; b < SA_BUSES; ++b) {
-        m->bus[b].now = m->bus[b].to = 1;
         atomic_store(&m->bus_gain[b], 1);
         m->lowpass[b].to_hz = MAX_CUTOFF;
         m->lowpass[b].pitch.now = m->lowpass[b].pitch.to = log2f(MAX_CUTOFF);
         atomic_store(&m->bus_lowpass[b], pack_lowpass(MAX_CUTOFF, RAMP));
+    }
+    if (!open_rack(m)) {
+        SDL_aligned_free(m);
+        return 0;
     }
     SDL_strlcpy(m->driver, "offline", sizeof m->driver);
     if (speakers && !open_device(m)) {
@@ -619,6 +707,7 @@ void sausage_audio_close(uint64_t h) {
         SDL_DestroyAudioStream(m->stream); // waits for the callback
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
+    destroy_streams(m);
     for (uint32_t i = 0; i < m->sound_count; ++i) {
         if (!m->sounds[i]) continue;
         free(m->sounds[i]->data);
@@ -630,6 +719,7 @@ void sausage_audio_close(uint64_t h) {
         free(m->old[i]);
     }
     free(m->old);
+    sweep_rack(m, true);
     SDL_aligned_free(m);
 }
 
@@ -643,6 +733,8 @@ static uint64_t bytes_of(const Sound *s) { return s->frames * s->channels * (s->
 
 /* Frees what was replaced or unloaded and is no longer heard. */
 static void sweep(Mixer *m) {
+    sweep_rack(m, false);
+    sweep_streams(m);
     uint32_t left = 0;
     for (uint32_t i = 0; i < m->old_count; ++i) {
         Sound *s = m->old[i];
@@ -804,7 +896,11 @@ static bool check_cue(Mixer *m, SaCue *c) {
     }
     const float values[] = { c->gain, c->pitch, c->pan, c->fade_in, c->x, c->y, c->z, c->near_by, c->far_off };
     if (!finite_all(m, values, CUE_FIELDS, 9)) return false;
-    if (c->bus >= SA_BUSES) c->bus = 0;
+    if (!bus_enabled(m, c->bus)) {
+        m->counts.refused++;
+        complain(m, true, "audio.bad_bus", "bus", "the bus is unavailable", "an active slot", "declare this bus before playing a cue", "%u", c->bus);
+        return false;
+    }
     c->gain = within(m, "gain", c->gain, 0, MAX_GAIN);
     c->pitch = within(m, "pitch", c->pitch, 1 / MAX_PITCH, MAX_PITCH);
     c->pan = within(m, "pan", c->pan, -1, 1);
@@ -825,7 +921,7 @@ uint32_t sausage_audio_play(uint64_t h, const SaCue *cues, size_t count) {
     SaCue c = cues[0];
     if (!check_cue(m, &c)) return 0;
     m->counts.played += 1;
-    begin(m, ++m->last_id, &c, c.fade_in);
+    if (!begin(m, ++m->last_id, &c, c.fade_in) && c.start_frame) return 0;
     return m->last_id;
 }
 
@@ -851,11 +947,34 @@ void sausage_audio_stop(uint64_t h, uint32_t voice, float seconds) {
     if (i >= 0) stop_slot(m, i, frames);
 }
 
+void sausage_audio_stop_at(uint64_t h, uint32_t voice, float seconds, uint64_t when) {
+    if (!when) return sausage_audio_stop(h, voice, seconds);
+    Mixer *m = mixer_of(h);
+    int i = named(m, voice);
+    if (i < 0) return;
+    Slot *s = &m->slots[i];
+    if (s->stopping || s->stop_at) {
+        complain(m, true, "audio.schedule_full", "stop_frame", "a stop is already pending", "one stop per voice", "use an immediate stop to cancel the deadline", "%u", voice);
+        return;
+    }
+    uint32_t fade = fade_frames(m, seconds);
+    if (give(m, (Order){ .kind = STOP, .slot = (uint32_t)i, .gen = s->gen, .frames = fade, .when = when })) {
+        s->stop_at = when;
+        s->stop_fade = fade;
+    }
+}
+
+#include "streams.inc"
+
 /* Every voice that has an id. What `restore` cut has none, and goes as quickly as it was going. */
 void sausage_audio_stop_all(uint64_t h, float seconds) {
     Mixer *m = mixer_of(h);
     uint32_t frames = fade_frames(m, seconds);
     for (int i = 0; i < SA_VOICES; ++i) if (m->slots[i].id && sounds_on(m, i)) stop_slot(m, i, frames);
+    for (int i = 0; i < SA_STREAMS; ++i) {
+        Stream *s = &m->streams.slots[i];
+        if (atomic_load(&s->state) && !s->closing) sausage_audio_close_stream(h, s->id, seconds, 0);
+    }
 }
 
 static const char *const CHANGE_FIELDS[] = { "gain", "seconds", "pitch", "pan", "x", "y", "z" };
@@ -930,33 +1049,45 @@ void sausage_audio_set_listeners(uint64_t h, const SaListener *ears, size_t coun
 
 // --- going back ---
 
-typedef struct SavedVoice { uint32_t id; SaCue cue; } SavedVoice;
+typedef struct SavedVoice {
+    uint32_t id, stop_fade;
+    uint64_t stop_after;
+    SaCue cue;
+} SavedVoice;
 
 typedef struct Saved {
     uint32_t magic, last_id;
     float bus_gain[SA_BUSES], bus_lowpass[SA_BUSES];
     uint32_t ear_count, voice_count;
     SaListener ears[SA_LISTENERS];
+    SaRack rack;
+    SaMix mix;
+    SavedStream streams[SA_STREAMS];
     SavedVoice voices[SA_VOICES];
 } Saved;
 
-#define SAVED_MAGIC 0x32444E53u /* "SND2": raise it when what is saved changes */
+#define SAVED_MAGIC 0x33444E53u /* "SND3": raise it when what is saved changes */
 
-_Static_assert(sizeof(Saved) <= 4096, "save_mixer in src/mixer.blood has room for 4096");
+_Static_assert(sizeof(Saved) <= 65536, "save_mixer in src/mixer.blood has room for 65536");
 
 static size_t saved_size(uint32_t voices) { return offsetof(Saved, voices) + voices * sizeof(SavedVoice); }
 
 /*
  * What the game changed and would find again: the bus gains and lowpasses, the listeners, the loops it started, and the number of the
- * next voice. Nothing in it depends on the device's clock. Returns the bytes, 0 without room.
+ * next voice. Only pending presentation delays and stream playheads use the mix cursor.
  */
 uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
     Mixer *m = mixer_of(h);
     if (out_len < sizeof(Saved)) return 0;
     Saved s;
     memset(&s, 0, sizeof s);
+    if (m->stream) SDL_LockAudioStream(m->stream);
+    uint64_t now = sausage_audio_mix_frame(h);
+    save_streams(m, s.streams, now);
     s.magic = SAVED_MAGIC;
     s.last_id = m->last_id;
+    s.rack = m->rack.latest->rack;
+    s.mix = m->rack.target;
     s.ear_count = m->ear_count;
     memcpy(s.ears, m->ears, m->ear_count * sizeof *s.ears);
     for (int b = 0; b < SA_BUSES; ++b) {
@@ -967,12 +1098,23 @@ uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
         int next = -1;
         for (int i = 0; i < SA_VOICES; ++i) {
             const Slot *v = &m->slots[i];
-            if (v->id > after && v->cue.looping && !v->stopping && sounds_on(m, i) && (next < 0 || v->id < m->slots[next].id)) next = i;
+            bool save = v->cue.looping || v->cue.start_frame > now || v->stop_at > now;
+            if (v->id > after && save && !v->stopping && (!v->stop_at || v->stop_at > now) &&
+                sounds_on(m, i) && (next < 0 || v->id < m->slots[next].id)) next = i;
         }
         if (next < 0) break;
         after = m->slots[next].id;
-        s.voices[s.voice_count++] = (SavedVoice){ after, m->slots[next].cue };
+        const Slot *v = &m->slots[next];
+        SavedVoice *save = &s.voices[s.voice_count++];
+        save->id = after;
+        save->cue = v->cue;
+        save->cue.start_frame = v->cue.start_frame > now ? v->cue.start_frame - now : 0;
+        if (v->stop_at > now) {
+            save->stop_after = v->stop_at - now;
+            save->stop_fade = v->stop_fade;
+        }
     }
+    if (m->stream) SDL_UnlockAudioStream(m->stream);
     memcpy(out, &s, saved_size(s.voice_count));
     return saved_size(s.voice_count);
 }
@@ -992,13 +1134,28 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
         if (!(s.bus_gain[b] >= 0 && s.bus_gain[b] <= MAX_GAIN) || !(s.bus_lowpass[b] >= MIN_CUTOFF && s.bus_lowpass[b] <= MAX_CUTOFF)) return 0;
     }
 
+    Reopen prepared[SA_STREAMS] = { 0 };
+    if (!prepare_streams(m, &s.rack, s.streams, prepared)) {
+        discard_prepared(prepared);
+        return 0;
+    }
+    if (m->streams.guard) SDL_LockMutex(m->streams.guard);
+    if (m->stream) SDL_LockAudioStream(m->stream);
+    obey_orders(m);
+    if (!publish(m, &s.rack, &s.mix, NULL, 0)) goto restore_failed;
+    uint64_t now = sausage_audio_mix_frame(h);
+    restore_streams(m, s.streams, prepared, now);
     for (int i = 0; i < SA_VOICES; ++i) {
         Slot *v = &m->slots[i];
         if (!sounds_on(m, i) || v->id == 0) continue;
+        m->voices[i].stop_at = 0;
+        v->stop_at = 0;
         const SavedVoice *was = NULL;
         for (uint32_t k = 0; k < s.voice_count; ++k) if (s.voices[k].id == v->id) was = &s.voices[k];
         // A snapshot from an earlier session may have given the number to another sound.
-        bool goes_on = was ? !v->stopping && v->cue.looping && v->cue.sound == was->cue.sound && v->cue.bus == was->cue.bus : v->id <= s.last_id;
+        bool goes_on = was ? !v->stopping && !m->voices[i].stopping && !was->cue.start_frame &&
+                             !m->voices[i].start_at && v->cue.sound == was->cue.sound && v->cue.bus == was->cue.bus
+                           : v->id <= s.last_id;
         if (goes_on) continue;
         stop_slot(m, i, CUT);
         v->id = 0;
@@ -1013,14 +1170,25 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
         SaCue c = s.voices[k].cue;
         uint32_t id = s.voices[k].id;
         if (!id || id > s.last_id) continue;
+        if (c.start_frame) c.start_frame = deadline_after(now, c.start_frame);
         if (find(m, id) >= 0) {
             SaChange back = { .voice = id, .flags = SET_GAIN | SET_PITCH | SET_PAN | SET_POS, .gain = c.gain, .pitch = c.pitch, .pan = c.pan, .x = c.x, .y = c.y, .z = c.z };
             sausage_audio_adjust(h, &back, 1);
-            continue;
+        } else if (check_cue(m, &c)) {
+            begin(m, id, &c, c.start_frame ? c.fade_in : (float)CUT / SA_RATE);
         }
-        if (check_cue(m, &c)) begin(m, id, &c, (float)CUT / SA_RATE);
+        if (s.voices[k].stop_after)
+            sausage_audio_stop_at(h, id, (float)s.voices[k].stop_fade / SA_RATE, deadline_after(now, s.voices[k].stop_after));
     }
-    return 1;
+    bool ok = true;
+    goto restore_done;
+restore_failed:
+    ok = false;
+restore_done:
+    if (m->stream) SDL_UnlockAudioStream(m->stream);
+    if (m->streams.guard) SDL_UnlockMutex(m->streams.guard);
+    discard_prepared(prepared);
+    return ok;
 }
 
 // --- looking ---
@@ -1031,6 +1199,7 @@ uint32_t sausage_audio_render(uint64_t h, float *out, size_t count) {
     if (m->stream) return 0;
     for (size_t frames = count / 2, at = 0; at < frames;) {
         uint32_t n = (uint32_t)SDL_min(frames - at, BLOCK);
+        prime_offline(m, n);
         mix_block(m, out + at * 2, n);
         at += n;
     }
@@ -1043,6 +1212,7 @@ void sausage_audio_skip(uint64_t h, uint32_t frames) {
     if (m->stream) return;
     for (uint32_t n; frames; frames -= n) {
         n = SDL_min(frames, BLOCK);
+        prime_offline(m, n);
         mix_block(m, m->out, n);
     }
 }
@@ -1058,17 +1228,25 @@ void sausage_audio_stats(uint64_t h, SaStats *out, size_t count) {
     for (int i = 0; i < SA_VOICES; ++i) s.voices += sounds_on(m, i);
     s.callbacks = atomic_load_explicit(&m->callbacks, memory_order_relaxed);
     s.worst_us = atomic_load_explicit(&m->worst_us, memory_order_relaxed);
+    s.worst_bus_us = atomic_load_explicit(&m->rack.worst_us, memory_order_relaxed);
+    s.underruns = atomic_load_explicit(&m->underruns, memory_order_relaxed);
+    s.late_events = atomic_load_explicit(&m->late_events, memory_order_relaxed);
+    s.stream_bytes = m->streams.bytes;
+    for (int i = 0; i < SA_STREAMS; ++i) s.decoder_bytes += m->streams.slots[i].decoder_bytes;
     s.limited = atomic_load_explicit(&m->limited, memory_order_relaxed);
     s.frames = atomic_load_explicit(&m->frames, memory_order_relaxed);
     out[0] = s;
+}
+
+void sausage_audio_peek_buses(uint64_t h, SaBus *out, size_t count) {
+    for (uint32_t b = 0; b < SA_BUSES && b < count; ++b) out[b] = inspect_bus(mixer_of(h), b, false);
 }
 
 /* The peaks are those since the last call. */
 void sausage_audio_buses(uint64_t h, SaBus *out, size_t count) {
     Mixer *m = mixer_of(h);
     for (uint32_t b = 0; b < SA_BUSES && b < count; ++b) {
-        out[b] = (SaBus){ b, atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed), atomic_exchange_explicit(&m->bus_peak[b], 0, memory_order_relaxed),
-                           cutoff_of(atomic_load_explicit(&m->bus_lowpass[b], memory_order_relaxed)) };
+        out[b] = inspect_bus(m, b, true);
     }
 }
 
@@ -1087,6 +1265,6 @@ uint32_t sausage_audio_voices(uint64_t h, SaVoice *out, size_t count) {
 }
 
 void sausage_audio_layout(uint32_t *out, size_t out_count) {
-    const uint32_t sizes[] = { sizeof(SaCue), sizeof(SaChange), sizeof(SaListener), sizeof(SaStats), sizeof(SaVoice), sizeof(SaBus) };
+    const uint32_t sizes[] = { sizeof(SaCue), sizeof(SaChange), sizeof(SaListener), sizeof(SaStats), sizeof(SaVoice), sizeof(SaBus), sizeof(SaRack), sizeof(SaMix), sizeof(SaAudition), sizeof(SaStreamDesc), sizeof(SaStreamPlayback), sizeof(SaStreamView) };
     for (size_t i = 0; i < out_count && i < SDL_arraysize(sizes); ++i) out[i] = sizes[i];
 }

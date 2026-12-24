@@ -40,6 +40,7 @@ typedef struct SaRoute {
     uint32_t send_count;
     SaSend sends[2];
     SaEffects effects;
+    char name[64];
 } SaRoute;
 typedef struct SaRack { SaRoute buses[SA_BUSES]; } SaRack;
 typedef struct SaMixTarget { float gain, lowpass_hz, sends[2], reverb_wet_scale; } SaMixTarget;
@@ -52,6 +53,7 @@ typedef struct SaBus {
     SaSend sends[2];
     float trim, snapshot, compressor, limiter;
     uint32_t effects, bypass, clips, mute, solo, tail;
+    char name[64];
 } SaBus;
 
 uint32_t sausage_audio_apply_bus_rack(uint64_t h, const SaRack *rack, size_t count);
