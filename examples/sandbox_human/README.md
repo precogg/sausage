@@ -116,6 +116,39 @@ let pixels = human.palette(figure.landmarks.spec.colors)
 
 Upload the 4×4 RGBA pixels with nearest filtering. A palette swap alone reuses the same geometry. The clothes follow the existing skeleton, with no separate cloth physics.
 
+## Accessories and sockets
+
+Put `wearables` at the top of the character file, before any tables. Try [Trail](trail.human.toml) with `blood run examples/sandbox_human -- --play examples/sandbox_human/trail.human.toml`. The preset run writes portraits, waves and rear strides to `build/accessories.png`.
+
+```toml
+preset = "standard"
+wearables = ["hat:beanie", "glasses", "backpack", "scarf"]
+
+[palette]
+hat = "dc573e"
+gear = "d04d36"
+frame = "30273a"
+```
+
+Each socket accepts one built-in item. The prefix is optional. A single string also works. A hat replaces the upper crown for that build. The `gear` color covers the pack, scarf, bands and goggle rims. The `frame` color covers glasses and straps.
+
+| Socket | Built-in choices |
+|---|---|
+| `head_top` | `hat:beanie`, `hat:bucket`, `hat:chef`, `hat:top_hat` |
+| `face` | `gear:glasses`, `gear:sunglasses`, `gear:goggles` |
+| `chin` | `face:mustache` |
+| `back`, `chest_front` | `gear:backpack`, `gear:scarf` respectively |
+| `left_wrist`, `right_wrist` | `gear:wristband_left`, `gear:wristband_right` respectively |
+
+Games can use any of these sockets plus `waist`, `left_hand` and `right_hand`. Resolve the socket once. For a separate prop, compose its placement with the animated model-space joint each frame and then apply the character's world transform.
+
+```blood
+let socket = figure.socket("right_hand")?
+let placement = model[socket.joint.to_u64()].then_apply(socket.place())
+```
+
+For a skinned mesh, call `figure.landmarks.bind_prop("right_hand", mut mesh)?` once on socket-local geometry in metres. This writes bind positions and rigid skin weights. Applying the animated socket transform again would double the motion. Hand and wrist +Y point toward the elbow. The other sockets use the bind axes. The skeleton view draws X in red, Y in green and Z in blue. Accessories add no colliders or cloth simulation.
+
 ## Play the movement lab
 
 From the repository root with a display available, run
