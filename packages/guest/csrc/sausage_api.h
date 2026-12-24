@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 6u
+#define SAUSAGE_API_VERSION 7u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -27,7 +27,8 @@
  */
 #define SAUSAGE_TELEMETRY_SPANS 128u
 #define SAUSAGE_TELEMETRY_COUNTERS 128u
-#define SAUSAGE_TELEMETRY_LOGS 64u
+#define SAUSAGE_TELEMETRY_LOGS 128u
+#define SAUSAGE_TELEMETRY_KEPT_LOGS 32u /* the last places are for lines of level Info and above */
 #define SAUSAGE_TELEMETRY_DEPTH 16u
 typedef struct SausageTelemetry {
     uint64_t mask; /* the channels that record, set by the runner */
@@ -38,14 +39,15 @@ typedef struct SausageTelemetry {
     uint64_t allocs;                /* what the game's heap had counted when this phase began */
     uint64_t begun[SAUSAGE_TELEMETRY_DEPTH]; /* nanoseconds */
     uint64_t open[SAUSAGE_TELEMETRY_DEPTH];  /* channel << 16 | span */
-    uint64_t spare[24];
+    uint64_t lost_logs;                      /* how many of `dropped` were logs */
+    uint64_t spare[23];
     struct { uint16_t channel, span, depth, pad; uint32_t us; } span[SAUSAGE_TELEMETRY_SPANS];
     struct { uint16_t channel, metric; float value; } counter[SAUSAGE_TELEMETRY_COUNTERS];
-    struct { uint64_t tick; uint32_t level; uint16_t channel, len; uint32_t code; uint8_t msg[128]; } log[SAUSAGE_TELEMETRY_LOGS];
+    struct { uint64_t tick; uint32_t level; uint16_t channel, len; uint32_t code; uint8_t msg[256]; } log[SAUSAGE_TELEMETRY_LOGS];
 } SausageTelemetry;
 _Static_assert(offsetof(SausageTelemetry, span) == 512, "the offsets in telemetry.blood");
 _Static_assert(offsetof(SausageTelemetry, counter) == 2048, "the offsets in telemetry.blood");
-_Static_assert(offsetof(SausageTelemetry, log) == 3072 && sizeof(((SausageTelemetry *)0)->log[0]) == 152, "the offsets in telemetry.blood");
+_Static_assert(offsetof(SausageTelemetry, log) == 3072 && sizeof(((SausageTelemetry *)0)->log[0]) == 280, "the offsets in telemetry.blood");
 
 typedef struct SausageApi {
     uint32_t size; /* sizeof(SausageApi) */
