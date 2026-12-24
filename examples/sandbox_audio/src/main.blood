@@ -12,7 +12,7 @@ priv struct Check { name: str, ok: bool, detail: str = "" }
 
 /// Microseconds to mix one buffer with every voice busy.
 @derive(Copy, std.Json)
-priv struct Cost { voices: u64 = 0u64, buffer_us: f32 = 21333.3f32, median_us: f32 = 0.0f32, worst_us: f32 = 0.0f32, percent: f32 = 0.0f32 }
+priv struct Cost { voices: u64 = 0u64, buffer_us: f32 = 21333.3f32, median_us: f32 = 0.0f32, p99_us: f32 = 0.0f32, worst_us: f32 = 0.0f32, percent: f32 = 0.0f32 }
 
 @derive(std.Json)
 priv struct Report {
@@ -21,6 +21,9 @@ priv struct Report {
     /// Mono sounds at their own speed; and stereo ones, each at another pitch.
     plain: Cost = Cost {}
     bent: Cost = Cost {}
+    dsp: Cost = Cost {}
+    block: Cost = Cost {}
+    stress: Cost = Cost {}
     scene: audio.MixerView = audio.MixerView {}
     fallback: audio.MixerView = audio.MixerView {}
 }
@@ -116,19 +119,49 @@ priv fn once() -> u64 needs { audio.Raw } {
     platform.hash_samples(all.view_of(), 2u32, audio.RATE)
 }
 
-priv fn cost(channels: u32, bend: bool) -> Cost needs { audio.Raw, std.sys.Clock } {
+/// Four fully populated racks for the budget, or sixteen plus all eight PCM streams for stress.
+priv fn rack(count: u64) -> platform.BusRackDesc {
+    let r = platform.BusRackDesc {}
+    for i in 0..count {
+        let slot = if count == 4 { i + 1 } else { i }
+        let fx = platform.BusEffects {
+            mask: 255u32, highpass_hz: 90.0f32, lowpass_hz: 12000.0f32, eq_count: 3u32,
+            eq: [platform.BusBand { hz: 320.0f32, db: -3.0f32 }, platform.BusBand { hz: 1000.0f32, db: 3.0f32 }, platform.BusBand { hz: 3200.0f32, db: 4.0f32 }],
+            delay: platform.BusDelay { tap_count: 2u32, feedback_ms: 700.0f32, feedback_db: -22.0f32, lowpass_hz: 3000.0f32 },
+            compressor: platform.BusCompressor { by: slot.to_u32() },
+        }
+        r.buses[slot] = platform.BusRoute { binding: slot.to_u32() + 1u32, effects: fx }
+    }
+    r
+}
+
+priv fn cost(channels: u32, bend: bool, frames: u64, buses: u64) -> Cost needs { audio.Raw, std.sys.Clock } {
     let m = audio.Mixer.open(.Offline)
     defer m.close()
     let took: Vec<u64> = []
     provide { audio.Live(m.handle) } {
+        if buses > 0 {
+            try { platform.Audio.apply_bus_rack(rack(buses))? } catch { core.Diagnostic { .. } => return Cost {} }
+        }
         let sound = tone(330.0f32, 1.0f32, channels)
         for i in 0..audio.VOICES {
             let pitch = if bend { 0.5f32 + i.to_f32() / 50.0f32 } else { 1.0f32 }
-            let _ = platform.Audio.play(platform.AudioCue { sound, looping: 1u32, gain: 0.02f32, pitch, pan: i.to_f32() / 64.0f32 })
+            let bus = if buses == 0 { platform.AudioBus.Sfx } else { platform.AudioBus.from_index((i % buses + (if buses == 4 { 1 } else { 0 })).to_u32()) }
+            let _ = platform.Audio.play(platform.AudioCue { sound, bus, looping: 1u32, gain: 0.02f32, pitch, pan: i.to_f32() / 64.0f32 })
         }
-        let out = Vec.filled<f32>(BUFFER * 2, 0.0f32)
+        let out = Vec.filled<f32>(frames * 2, 0.0f32)
         let _ = m.render(48_000u64)
+        let ids: Vec<platform.StreamId> = []
+        let pcm = Vec.filled<f32>(frames, 0.001f32)
+        if buses == 16 {
+            for i in 0..8 {
+                let id = platform.Audio.open_pcm_stream(1u32, audio.RATE, platform.StreamDesc { bus: platform.AudioBus.from_index(i.to_u32()), target_frames: frames.to_u32() })
+                if !id.valid() { return Cost {} }
+                ids.push(id)
+            }
+        }
         for _ in 0..2000 {
+            for id in ids { if platform.Audio.push_pcm(id, pcm.view_of()) != frames.to_u32() { return Cost {} } }
             let t = std.sys.Clock.now()
             let _ = m.render_into(mut out.view_of_mut())
             took.push(std.sys.Clock.now() - t)
@@ -136,7 +169,9 @@ priv fn cost(channels: u32, bend: bool) -> Cost needs { audio.Raw, std.sys.Clock
     }
     took.sort()
     let median = took[1000].to_f32() / 1000.0f32
-    Cost { voices: m.stats().voices.to_u64(), median_us: median, worst_us: took[1999].to_f32() / 1000.0f32, percent: median / 213.333f32 }
+    let budget = frames.to_f32() * 1000000.0f32 / audio.RATE.to_f32()
+    Cost { voices: m.stats().voices.to_u64(), buffer_us: budget, median_us: median, p99_us: took[1979].to_f32() / 1000.0f32,
+        worst_us: took[1999].to_f32() / 1000.0f32, percent: median * 100.0f32 / budget }
 }
 
 /// Plays for half a second to the device SDL picks, and says how it went.
@@ -172,8 +207,14 @@ pub fn main() -> u8 {
         r.scene()
         let (a, b) = (once(), once())
         r.check("the same calls give the same samples", a == b, "${a} ${b}")
-        r.plain = cost(1u32, false)
-        r.bent = cost(2u32, true)
+        r.plain = cost(1u32, false, BUFFER, 0u64)
+        r.bent = cost(2u32, true, BUFFER, 0u64)
+        r.dsp = cost(2u32, true, BUFFER, 4u64)
+        r.block = cost(2u32, true, 256u64, 4u64)
+        r.stress = cost(2u32, true, 256u64, 16u64)
+        r.check("four DSP buses stay under 1 ms per 1024 frames", r.dsp.voices == 64u64 && r.dsp.median_us < 1000.0f32, "${r.dsp.median_us} us")
+        r.check("256-frame block p99 meets the device deadline", r.block.voices == 64u64 && r.block.p99_us < r.block.buffer_us, "${r.block.p99_us} us")
+        r.check("all buses and stream slots run together", r.stress.voices == 64u64, "${r.stress.p99_us} us p99")
         r.check("mixing every voice takes a small part of the time there is", r.bent.voices == 64u64 && r.bent.percent < 20.0f32, "${r.bent.median_us} of ${r.bent.buffer_us} us")
         let dummy = child("dummy") ?? Played { warning: "it did not run" }
         r.check("a device's thread plays it to the end", dummy.warning == "" && dummy.view.device == "dummy" && dummy.view.mix.callbacks > 5u32 && dummy.view.voices.is_empty() && near(dummy.view.buses[0].peak, 0.2f32), "${dummy.view.mix.callbacks} callbacks, the longest ${dummy.view.mix.worst_us} us")
