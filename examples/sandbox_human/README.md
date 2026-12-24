@@ -16,7 +16,7 @@ The lab rotates the model under fixed lighting. The skeleton overlay projects jo
 
 ## Character presets
 
-Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`. The other commands launch the interactive lab.
+Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png` and twelve hand close-ups to `build/hands.png`. The other commands launch the interactive lab.
 
 ```sh
 mkdir -p build
@@ -31,6 +31,8 @@ Choose `standard`, `wobbly`, `lean`, `stocky` or `big`. With no argument the lab
 |---|---|
 | `head` | `round`, `oval`, `square` |
 | `hands` | `fingers`, `mittens`, `stumps` |
+| `digits` | 3, 4 or 5 including the thumb. Applies to `fingers` only. |
+| `hand_pose` | `open`, `rounded` (default) or `closed`. Applies to fingers and mittens. |
 | `crown` | `cap`, `crop`, `bare` |
 
 Under `[proportions]`, each number replaces the preset value. A value of 1 means the Wobbly reference dimension.
@@ -48,11 +50,15 @@ Under `[proportions]`, each number replaces the preset value. A value of 1 means
 The same character can be built in Blood.
 
 ```blood
-let spec = human.Spec { hands: .Fingers, head: .Oval, crown: .Crop, ..human.Spec.preset(.Stocky) }
+let spec = human.Spec { hands: .Fingers, digits: 4u32, hand_pose: .Open, head: .Oval, crown: .Crop, ..human.Spec.preset(.Stocky) }
 let figure = human.build(spec)?
 ```
 
-Use `human.parse(text)?` to read a file into the same typed spec. The sheet varies palette colors to distinguish the columns. The playable lab uses the shared default palette. The fingers share the hand bone and cannot curl independently. Shoes and the basic outfit stay common across builds. Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
+Use `human.parse(text)?` to read a file into the same typed spec. The sheet varies palette colors to distinguish the columns. The playable lab uses the shared default palette. Standard starts with four digits and Lean with five. Wobbly and Big wear mittens. Stocky has stumps.
+
+The preset sheet builds separate meshes for the relaxed front view, open wave and closed stride. In the playable lab, both hands retain the authored shape throughout playback. Fingers share the hand bone and cannot curl independently.
+
+Shoes and the basic outfit stay common across builds. Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
 
 ## Play the movement lab
 

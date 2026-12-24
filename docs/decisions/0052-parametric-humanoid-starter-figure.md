@@ -259,7 +259,7 @@ Six design targets to verify with calibrated fixtures for `anim.RetargetMap`:
 
 ## Reference implementation
 
-The [implemented preset subset](../../packages/human/src/presets.blood) resolves Standard, Wobbly, Lean, Stocky and Big to editable values. Typed construction and [TOML](../../packages/human/src/spec_toml.blood) share the same spec and range checks. The [lab guide](../../examples/sandbox_human/README.md#character-presets) lists the shipped keys. The broader wardrobe and clip schema above remains a design target.
+The [implemented preset subset](../../packages/human/src/presets.blood) resolves Standard, Wobbly, Lean, Stocky and Big to editable values. Typed construction and [TOML](../../packages/human/src/spec_toml.blood) share the same spec and range checks. The [lab guide](../../examples/sandbox_human/README.md#character-presets) lists the shipped keys. Hand shape is authored at mesh build time. Fingered hands have three to five digits including the thumb. Fingers and mittens support open, rounded and closed poses. Stumps keep a single rounded cap. All variants retain one joint and one collision sphere per hand. The broader wardrobe and clip schema above remains a design target.
 
 Head, hand and crown choices are independent of build. All use the same 22 joints and 15 rigid parts. Separate finger shells follow a single hand joint, preserving existing wave and grip targets. Landmark distances drive the loft profiles, bind offsets, gait and collision geometry. Body masses, shoes and assisted traversal tuning remain shared. The lab tests all five default builds through standing, walking and running. Mesh closure alone does not guarantee clearance between shells at extreme slider combinations.
 
