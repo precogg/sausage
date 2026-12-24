@@ -2,7 +2,7 @@
 #include "streams.h"
 
 #if !__has_include(<SDL3/SDL.h>)
-#error "native dependencies are not built: run python3 tools/build_deps.py"
+#error "native dependencies are not built: run bun tools/build_deps.ts"
 #endif
 #include <SDL3/SDL.h>
 #include <math.h>

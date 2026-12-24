@@ -48,7 +48,7 @@ This is from before the save until the runner says it has the file; the next fra
 4. **Names stay in the folder.** `..`, absolute paths and drive letters are refused, and the cooker refuses links that lead out.
 5. **Cooked files are named by their content** and live in `.sausage/assets/`, next to an index. A file is made under another name and then renamed, and the index comes last, so a crash leaves the old state. Time, size and inode say which files to look at, and a hash of the content says which to cook.
 6. ~~A cooked shader is also kept next to its source.~~ Not since [ADR 0035](0035-wgsl-shaders.md): the shader compiler is a part of `sausage`, so everyone has it.
-7. **One way to compile a shader:** `packages/cook/src/shader.blood`. `tools/build_shaders.py` calls it for the engine's own.
+7. **One way to compile a shader:** `packages/cook/src/shader.blood`. `tools/build_shaders.ts` calls it for the engine's own.
 8. **In `sausage dev`, a new version takes the id of the old one,** whose memory is freed. The runner knows which file each texture, mesh and surface came from. `on_reload` runs again, in the same library, only when a file has nothing under an id: the game made something else of its bytes, or two files had the same content.
    A sound goes on in its new version from where it is. The old samples are freed when the audio thread has let go of them: each sound counts the orders and voices that use it.
 9. **A loop starts again after an edit of an asset,** as after one of the code. `sausage loop wait` answers with a pass only when the runner has confirmed the newest files. Each message has a number for that.

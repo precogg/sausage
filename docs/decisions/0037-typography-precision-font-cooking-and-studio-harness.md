@@ -28,7 +28,7 @@ It is cooked to one file: `SAT1`, the length of the measures and the measures as
 
 ## Decision: a monospaced font for tools
 - `ui.Mono` writes UTF-8 in cells of whole pixels, so each letter falls on the pixels in the same way. It refuses a font whose letters differ in width. A `View` whose context has one measures and draws with it, so what can be clicked is where it is seen. Without it, everything is as before, and games see no change.
-- The font is OpenMono SemiCondensed Medium, under the SIL Open Font License, whose text is beside it. `tools/make_dev_font.py` makes `packages/runner/font/overlay.font` (110 kB) from a pinned commit, which it checks by its hash. It has ASCII, and arrows, lines, blocks and a few signs.
+- The font is OpenMono SemiCondensed Medium, under the SIL Open Font License, whose text is beside it. `tools/make_dev_font.ts` makes `packages/runner/font/overlay.font` (110 kB) from a pinned commit, which it checks by its hash. It has ASCII, and arrows, lines, blocks and a few signs.
 - Panels write at 8 px a cell, which is about 14 px to an em, or at 7 px when `compact`, both times the display's scale. A button in F9, `sausage dev --text normal|compact|PIXELS`, and this in `sausage.toml` set it:
 ```toml
 [dev.panels]

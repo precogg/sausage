@@ -1,7 +1,7 @@
 #include "enet_shim.h"
 
 #if !__has_include(<enet/enet.h>)
-#error "native dependencies are not built: run python3 tools/build_deps.py"
+#error "native dependencies are not built: run bun tools/build_deps.ts"
 #endif
 #include <enet/enet.h>
 #include <stdbool.h>

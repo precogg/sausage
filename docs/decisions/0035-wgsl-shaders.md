@@ -39,5 +39,5 @@ A shader made different on purpose shows up in the same comparison. A saved shad
 - **SPIR-V only,** as before. `bnaga` can write HLSL and Metal, but `packages/sdl3` asks for a Vulkan device.
 - **Some valid WGSL is refused:** `mix(80.0, 10.0, 0.5)`, where no argument has a type. Give one a type, as in `80.0f`. The diagnostic says so.
 - **The code is not optimised.** The SPIR-V is up to 1.9 times as large as DXC's and leaves that work to the driver. GPU time was not compared.
-- **A new version of `bnaga` needs a new `COOK_VERSION`** in `packages/cook/src/kinds.blood`, or shaders that did not change keep their old code. Run `tools/build_shaders.py`, and again with `--examples`.
+- **A new version of `bnaga` needs a new `COOK_VERSION`** in `packages/cook/src/kinds.blood`, or shaders that did not change keep their old code. Run `tools/build_shaders.ts`, and again with `--examples`.
 - **A shader that nothing touched is not looked at again** when a part with an engine part's name appears next to it. The next edit reports it.

@@ -1,4 +1,4 @@
-/* Run with python3 packages/audio/tests/streams.py. Uses the same mono OGG
+/* Run with bun packages/audio/tests/streams.ts. Uses the same mono OGG
  * fixture as sounds_tests.blood and SDL's dummy audio device for live tests. */
 #include "streams.h"
 #include <SDL3/SDL.h>
@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 uint64_t sausage_audio_open(uint32_t speakers);
 void sausage_audio_close(uint64_t h);
@@ -321,6 +325,9 @@ static void benchmark(void) {
 }
 
 int main(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY); // text mode would end the OGG at its first 0x1A
+#endif
     bytes = fread(tone, 1, sizeof tone, stdin);
     assert(bytes > 0);
     pcm();

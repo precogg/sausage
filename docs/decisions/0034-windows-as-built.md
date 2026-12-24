@@ -8,7 +8,7 @@
 The engine had only run on Linux. Blood builds native Windows programs for the MSVC ABI, and calls that experimental. `sausage build`, `run`, `test` and `dev` now work there, on Windows 11 x86-64 with Blood `0.0.19`, Clang 21 and Visual Studio 2026.
 
 ## Decision
-1. **Native dependencies are built with `clang-cl`,** not MinGW, whose ABI Blood cannot link. `tools/build_deps.py` picks the compiler and the library names. A new Visual Studio's STL refuses older Clang releases, so the C++ parts are built with its documented override.
+1. **Native dependencies are built with `clang-cl`,** not MinGW, whose ABI Blood cannot link. `tools/build_deps.ts` picks the compiler and the library names. A new Visual Studio's STL refuses older Clang releases, so the C++ parts are built with its documented override.
 2. **`packages/host/csrc/image.c` has one half per system,** below one shared protocol.
 3. **The host takes back what a game library leaves behind.** A Blood library allocates a fiber-local slot, whose callback is in the library, and never frees it: the Windows form of the `pthread` key in ADR 0005. It also keeps its heap, about 4.6 MB per reload. The host points the library's imports of `FlsAlloc`, `VirtualAlloc` and `VirtualFree` at functions that take notes, frees the slots before the unload and the heap after it. If it cannot account for a slot, the library stays loaded.
 4. **`vendor/` is copied into a game, not linked,** as Blood has no symbolic links on Windows.
