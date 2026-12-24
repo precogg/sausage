@@ -114,6 +114,12 @@ static void destroy_streams(Mixer *m) {
 
 // Compact rewind saves share pinned versions until the host expires their
 // last checkpoint. A portable take instead carries its own compressed bytes.
+static uint64_t source_key(const uint8_t *file, size_t len) {
+    uint64_t key = 14695981039346656037ull;
+    for (size_t i = 0; i < len; ++i) key = (key ^ file[i]) * 1099511628211ull;
+    return key ? key : 1;
+}
+
 static Source *keep_source(Mixer *m, const uint8_t *file, size_t len) {
     Streams *bank = &m->streams;
     for (Source *p = bank->sources; p; p = p->next)
@@ -123,10 +129,8 @@ static Source *keep_source(Mixer *m, const uint8_t *file, size_t len) {
         complain(m, true, "audio.stream_budget", "file", "no room for this compressed stream", "up to 128 MiB across active and saved sources", "reuse a source or start a fresh session", "%zu bytes", len);
         return NULL;
     }
-    *p = (Source){ .next = bank->sources, .size = len, .key = 14695981039346656037ull };
+    *p = (Source){ .next = bank->sources, .size = len, .key = source_key(file, len) };
     memcpy(p->bytes, file, len);
-    for (size_t i = 0; i < len; ++i) p->key = (p->key ^ file[i]) * 1099511628211ull;
-    if (!p->key) p->key = 1;
     for (Source *old = bank->sources; old; old = old->next) if (old->key == p->key) {
         free(p);
         complain(m, true, "audio.stream_key", "file", "stream source identifier collision", "distinct source identifiers", "export the file again", "%zu bytes", len);

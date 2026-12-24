@@ -21,10 +21,44 @@ static bool first_source(const Saved *s, int i) {
     return true;
 }
 
+// With no mixer, verify a portable save before re-exporting it verbatim.
+// Imported versions remain unpinned until all files, decoders and the rack
+// have passed validation. On rollback the usual sweep releases them.
+static bool import_sources(Mixer *m, const Saved *s, const uint8_t *bytes, size_t len) {
+    if (!len) return true;
+    if (m) sweep_streams(m);
+    size_t remaining = SOURCE_BUDGET;
+    for (int i = 0; i < SA_STREAMS; ++i) {
+        if (!first_source(s, i)) continue;
+        uint32_t header[2];
+        if (len < sizeof header) return false;
+        memcpy(header, bytes, sizeof header);
+        bytes += sizeof header;
+        len -= sizeof header;
+        if (header[0] != OGG_TAG || !header[1] || header[1] > len || header[1] > remaining) return false;
+        if (m) {
+            Source *p = keep_source(m, bytes, header[1]);
+            if (!p || p->key != s->streams[i].source) return false;
+        } else if (source_key(bytes, header[1]) != s->streams[i].source) return false;
+        remaining -= header[1];
+        len -= header[1];
+        bytes += header[1];
+    }
+    return !len;
+}
+
 static uint64_t write_whole(Mixer *m, const uint8_t *bytes, size_t len, uint8_t *out, size_t capacity) {
     Saved saved;
     size_t n = read_saved(&saved, bytes, len);
-    if (!n || n != len) return 0;
+    if (!n) return 0;
+    if (n < len) {
+        if (!import_sources(NULL, &saved, bytes + n, len - n)) return 0;
+        if (out) {
+            if (capacity < len) return 0;
+            memmove(out, bytes, len);
+        }
+        return len;
+    }
     Source *files[SA_STREAMS];
     int count = 0;
     for (int i = 0; i < SA_STREAMS; ++i) {
@@ -55,27 +89,6 @@ uint64_t sausage_audio_whole_size(uint64_t h, const uint8_t *bytes, size_t len) 
 
 uint64_t sausage_audio_whole(uint64_t h, const uint8_t *bytes, size_t len, uint8_t *out, size_t capacity) {
     return out ? write_whole(mixer_of(h), bytes, len, out, capacity) : 0;
-}
-
-// Imported versions remain unpinned until all files, decoders and the rack
-// have passed validation. On rollback the usual sweep releases them.
-static bool import_sources(Mixer *m, const Saved *s, const uint8_t *bytes, size_t len) {
-    if (!len) return true;
-    sweep_streams(m);
-    for (int i = 0; i < SA_STREAMS; ++i) {
-        if (!first_source(s, i)) continue;
-        uint32_t header[2];
-        if (len < sizeof header) return false;
-        memcpy(header, bytes, sizeof header);
-        bytes += sizeof header;
-        len -= sizeof header;
-        if (header[0] != OGG_TAG || !header[1] || header[1] > len || header[1] > SOURCE_BUDGET) return false;
-        Source *p = keep_source(m, bytes, header[1]);
-        if (!p || p->key != s->streams[i].source) return false;
-        len -= header[1];
-        bytes += header[1];
-    }
-    return !len;
 }
 
 uint32_t sausage_audio_source_keys(const uint8_t *bytes, size_t len, uint64_t *out, size_t count) {

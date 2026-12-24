@@ -238,7 +238,13 @@ static void portable(void) {
     h = sausage_audio_open(0);
     assert(!sausage_audio_restore(h, saved, n));
     assert(!sausage_audio_restore(h, whole, total - 1));
+    assert(!sausage_audio_whole_size(h, whole, total - 1));
+    assert(sausage_audio_whole_size(h, whole, total) == total);
+    assert(total < sizeof saved);
+    assert(sausage_audio_whole(h, whole, total, saved, sizeof saved) == total);
+    assert(!memcmp(whole, saved, total) && !stats(h).stream_bytes);
     whole[total - 1] ^= 4;
+    assert(!sausage_audio_whole_size(h, whole, total));
     assert(!sausage_audio_restore(h, whole, total) && !stats(h).stream_bytes);
     whole[total - 1] ^= 4;
     assert(sausage_audio_restore(h, whole, total));
