@@ -58,6 +58,16 @@ uint32_t sausage_guest_play_cue(const void *cue, size_t count) { return g->play_
 void sausage_guest_stop_voice(uint32_t voice, float fade) { g->stop_voice(g->ctx, voice, fade); }
 void sausage_guest_stop_all(float fade) { g->stop_all(g->ctx, fade); }
 void sausage_guest_adjust_voices(const void *changes, size_t count) { g->adjust_voices(g->ctx, changes, count); }
+uint32_t sausage_guest_apply_bus_rack(const void *rack, size_t rack_count) { return g->apply_bus_rack(g->ctx, rack, rack_count); }
+void sausage_guest_apply_bus_mix(const void *mix, size_t mix_count) { g->apply_bus_mix(g->ctx, mix, mix_count); }
+uint64_t sausage_guest_mix_frame(void) { return g->mix_frame(g->ctx); }
+void sausage_guest_stop_at(uint32_t voice, float fade, uint64_t stop_frame) { g->stop_at(g->ctx, voice, fade, stop_frame); }
+uint32_t sausage_guest_open_pcm_stream(uint32_t channels, uint32_t rate, const void *desc, size_t desc_count) { return g->open_pcm_stream(g->ctx, channels, rate, desc, desc_count); }
+uint32_t sausage_guest_open_ogg_stream(const uint8_t *file, size_t file_count, const void *desc, size_t desc_count, const void *playback, size_t playback_count) { return g->open_ogg_stream(g->ctx, file, file_count, desc, desc_count, playback, playback_count); }
+uint32_t sausage_guest_push_pcm(uint32_t stream, const float *samples, size_t samples_count) { return g->push_pcm(g->ctx, stream, samples, samples_count); }
+uint32_t sausage_guest_stream_room(uint32_t stream) { return g->stream_room(g->ctx, stream); }
+void sausage_guest_set_stream_gain(uint32_t stream, float gain, float fade_s) { g->set_stream_gain(g->ctx, stream, gain, fade_s); }
+void sausage_guest_close_stream(uint32_t stream, float fade_s, uint64_t stop_frame) { g->close_stream(g->ctx, stream, fade_s, stop_frame); }
 void sausage_guest_set_bus_gain(uint32_t bus, float gain) { g->set_bus_gain(g->ctx, bus, gain); }
 void sausage_guest_set_listeners(const void *ears, size_t count) { g->set_listeners(g->ctx, ears, count); }
 

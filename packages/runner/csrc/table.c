@@ -45,6 +45,16 @@ uint32_t sausage_runner_play_cue(uint64_t, const void *, size_t);
 void sausage_runner_stop_voice(uint64_t, uint32_t, float);
 void sausage_runner_stop_all(uint64_t, float);
 void sausage_runner_adjust_voices(uint64_t, const void *, size_t);
+uint32_t sausage_runner_apply_bus_rack(uint64_t ctx, const void *rack, size_t rack_count);
+void sausage_runner_apply_bus_mix(uint64_t ctx, const void *mix, size_t mix_count);
+uint64_t sausage_runner_mix_frame(uint64_t ctx);
+void sausage_runner_stop_at(uint64_t ctx, uint32_t voice, float fade, uint64_t stop_frame);
+uint32_t sausage_runner_open_pcm_stream(uint64_t ctx, uint32_t channels, uint32_t rate, const void *desc, size_t desc_count);
+uint32_t sausage_runner_open_ogg_stream(uint64_t ctx, const uint8_t *file, size_t file_count, const void *desc, size_t desc_count, const void *playback, size_t playback_count);
+uint32_t sausage_runner_push_pcm(uint64_t ctx, uint32_t stream, const float *samples, size_t samples_count);
+uint32_t sausage_runner_stream_room(uint64_t ctx, uint32_t stream);
+void sausage_runner_set_stream_gain(uint64_t ctx, uint32_t stream, float gain, float fade_s);
+void sausage_runner_close_stream(uint64_t ctx, uint32_t stream, float fade_s, uint64_t stop_frame);
 void sausage_runner_set_bus_gain(uint64_t, uint32_t, float);
 void sausage_runner_set_listeners(uint64_t, const void *, size_t);
 uint64_t sausage_runner_asset(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
@@ -140,6 +150,16 @@ static SausageApi g_api = {
     .stop_voice = sausage_runner_stop_voice,
     .stop_all = sausage_runner_stop_all,
     .adjust_voices = sausage_runner_adjust_voices,
+    .apply_bus_rack = sausage_runner_apply_bus_rack,
+    .apply_bus_mix = sausage_runner_apply_bus_mix,
+    .mix_frame = sausage_runner_mix_frame,
+    .stop_at = sausage_runner_stop_at,
+    .open_pcm_stream = sausage_runner_open_pcm_stream,
+    .open_ogg_stream = sausage_runner_open_ogg_stream,
+    .push_pcm = sausage_runner_push_pcm,
+    .stream_room = sausage_runner_stream_room,
+    .set_stream_gain = sausage_runner_set_stream_gain,
+    .close_stream = sausage_runner_close_stream,
     .set_bus_gain = sausage_runner_set_bus_gain,
     .set_listeners = sausage_runner_set_listeners,
     .asset = sausage_runner_asset,

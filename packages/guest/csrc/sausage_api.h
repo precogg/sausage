@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 13u
+#define SAUSAGE_API_VERSION 16u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -93,6 +93,16 @@ typedef struct SausageApi {
     void (*stop_voice)(uint64_t ctx, uint32_t voice, float fade);
     void (*stop_all)(uint64_t ctx, float fade);
     void (*adjust_voices)(uint64_t ctx, const void *changes, size_t count);
+    uint32_t (*apply_bus_rack)(uint64_t ctx, const void *rack, size_t rack_count);
+    void (*apply_bus_mix)(uint64_t ctx, const void *mix, size_t mix_count);
+    uint64_t (*mix_frame)(uint64_t ctx);
+    void (*stop_at)(uint64_t ctx, uint32_t voice, float fade, uint64_t stop_frame);
+    uint32_t (*open_pcm_stream)(uint64_t ctx, uint32_t channels, uint32_t rate, const void *desc, size_t desc_count);
+    uint32_t (*open_ogg_stream)(uint64_t ctx, const uint8_t *file, size_t file_count, const void *desc, size_t desc_count, const void *playback, size_t playback_count);
+    uint32_t (*push_pcm)(uint64_t ctx, uint32_t stream, const float *samples, size_t samples_count);
+    uint32_t (*stream_room)(uint64_t ctx, uint32_t stream);
+    void (*set_stream_gain)(uint64_t ctx, uint32_t stream, float gain, float fade_s);
+    void (*close_stream)(uint64_t ctx, uint32_t stream, float fade_s, uint64_t stop_frame);
     void (*set_bus_gain)(uint64_t ctx, uint32_t bus, float gain);
     void (*set_listeners)(uint64_t ctx, const void *ears, size_t count);
 
