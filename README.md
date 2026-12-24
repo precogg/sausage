@@ -15,6 +15,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/decisions/](docs/deci
 packages/
   core/       Ring 0: Math (V2, V3, Quat, Transform, Mat4, Color, Rect), rays and shapes, curves, Rng, FixedStep, Postel Diagnostics
   world/      Ring 0: Standardized Handle<T>, Pool<T> (SlotMap), SparseMap<K, V>, TransformGraph
+  geo/        Ring 0: Meshes made by code (boxes, lathes, sweeps, tubes) as GSM2 bytes, 2D paths, gaps, scatter and placement
   platform/   Ring 1: Football-free algebraic service contracts (Physics, Gpu, Render, Input, Window, Audio, Net, Tape)
   gpu/        Ring 1: Checked resources, cooked shaders and render graphs over `platform.Gpu`
   render/     Ring 1: The stylised renderer behind `platform.Render`; games add their own surface shaders
@@ -36,6 +37,7 @@ shaders/      Built-in shaders (WGSL), compiled into packages/render/src/shaders
 games/        ragball: ragdolls with jetpacks and a very big ball, a whole game made with `sausage new`
 examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
               sandbox_audio (the mixer by its numbers), render_proof (a game's own shader, a rendered texture in the UI),
+              geo_proof (a place built by code with geo, from six sides),
               sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen)
 docs/         Architecture specification and ADRs
 tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, stb_vorbis)

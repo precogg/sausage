@@ -102,6 +102,7 @@ sausage/
 ├── packages/
 │   ├── core/                     # Ring 0: V2, V3, Quat, Transform, Mat4, Color, Rect, rays and shapes, Rng, FixedStep, Diagnostics
 │   ├── world/                    # Ring 0: Standardized Handle<T>, Pool<T> (SlotMap), SparseMap<K, V>, TransformGraph
+│   ├── geo/                      # Ring 0: Meshes made by code to GSM2 bytes, 2D paths and gaps, scatter, placement (ADR 0038)
 │   ├── scene/                    # Ring 1: Typed Blueprints (.bp.toml + Blood DSL), variant patching, Scenes (.scene.toml)
 │   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Render, Physics, Input, Window, Audio, Net, Clock, Tape)
 │   ├── gpu/                      # Ring 1: Low-level Render-Graph API over `platform.Gpu` + cooked shaders
@@ -132,6 +133,7 @@ sausage/
     ├── sandbox_audio/           # The mixer checked by its samples, and what it costs
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
     ├── render_proof/             # The renderer with a game's own surface shader and an offscreen target
+    ├── geo_proof/                # A place built by code with `geo`, on one sheet from six sides
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
     ├── sandbox_ui_seats/         # 4-seat split-screen + focus UI lab
