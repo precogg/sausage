@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 6u
+#define SAUSAGE_API_VERSION 7u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -107,6 +107,13 @@ typedef struct SausageApi {
     uint32_t (*capture_overlaps)(uint64_t ctx, void *out, size_t out_count);
     void (*set_bus_lowpass)(uint64_t ctx, uint32_t bus, float cutoff_hz, float ramp_s);
     void (*unload_sound)(uint64_t ctx, uint32_t sound);
+
+    /* `place` is two vectors: the offset and the scale. */
+    uint32_t (*add_convex_hull)(uint64_t ctx, const void *points, size_t points_count, float convex_radius);
+    uint32_t (*add_triangle_mesh)(uint64_t ctx, const void *vertices, size_t vertices_count, const uint32_t *indices, size_t indices_count);
+    uint32_t (*add_heightfield)(uint64_t ctx, const float *samples, size_t samples_count, uint32_t sample_count, const void *place, size_t place_count);
+    uint32_t (*remove_colliders)(uint64_t ctx, const uint32_t *ids, size_t ids_count);
+    uint32_t (*capture_collider)(uint64_t ctx, uint32_t id, void *out, size_t out_count);
 
     /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material, 4 UI effect. */
     void (*release)(uint64_t ctx, uint32_t kind, uint32_t id);

@@ -1,4 +1,5 @@
 #include "jolt_shim.h"
+#include "colliders.h"
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/Factory.h>
@@ -47,9 +48,12 @@ constexpr uint32_t CMD_TELEPORT = 8u;
 constexpr uint32_t CMD_SET_SPIN = 16u;
 constexpr uint32_t CMD_WAKE     = 32u;
 constexpr uint32_t CMD_SLEEP    = 64u;
+constexpr uint32_t CMD_MOVE_KINEMATIC = 128u;
 
 constexpr uint kMaxBodies = 2048;
 constexpr uint kMaxJoints = 4096;
+constexpr uint kMaxColliders = 256;
+constexpr size_t kMostRetired = 256u << 20; // bytes of colliders that are gone, kept for light snapshots
 constexpr uint kMaxContacts = 8192;
 constexpr uint kMaxOverlaps = 16384; // before the doubles are taken out
 constexpr uint kMaxBodyPairs = 16384;
@@ -136,27 +140,16 @@ public:
     }
 
     void Begin() {
-        for (const SgContactObs &c : mContacts) {
-            mBodies[BodyID(c.body_a).GetIndex()] = {};
-            mBodies[BodyID(c.body_b).GetIndex()] = {};
-        }
+        Uncount();
         mContacts.clear();
         mOverlaps.clear();
         mDropped = mDroppedOverlaps = 0;
     }
 
-    // Sorted, so that the same step reports the same list whatever the threads did.
+    // Sorted, so that the same step reports the same list whatever the threads did. Two that tie are the same to the bit.
     void End() {
-        std::sort(mContacts.begin(), mContacts.end(), [](const SgContactObs &a, const SgContactObs &b) {
-            return std::tie(a.body_a, a.body_b, a.px, a.py, a.pz) < std::tie(b.body_a, b.body_b, b.px, b.py, b.pz);
-        });
-        for (const SgContactObs &c : mContacts) {
-            for (uint32_t raw : { c.body_a, c.body_b }) {
-                BodyContacts &s = mBodies[BodyID(raw).GetIndex()];
-                s.count += 1;
-                s.peak_impulse = std::max(s.peak_impulse, c.impulse);
-            }
-        }
+        std::sort(mContacts.begin(), mContacts.end(), Before);
+        Count();
         // Bodies of several parts touch a sensor more than once.
         auto key = [](const SgOverlapPair &o) { return uint64_t(o.sensor) << 32 | o.other; };
         std::sort(mOverlaps.begin(), mOverlaps.end(), [key](const SgOverlapPair &a, const SgOverlapPair &b) { return key(a) < key(b); });
@@ -180,15 +173,12 @@ public:
         End();
     }
 
-    // Drops the contacts and overlaps of bodies that are gone.
+    // Drops the contacts and overlaps of bodies that are gone, or no longer where they had them.
     template <class Gone> void Forget(Gone gone) {
-        std::vector<SgContactObs> kept;
-        for (const SgContactObs &c : mContacts)
-            if (!gone(c.body_a) && !gone(c.body_b)) kept.push_back(c);
-        std::vector<SgOverlapPair> inside;
-        for (const SgOverlapPair &o : mOverlaps)
-            if (!gone(o.sensor) && !gone(o.other)) inside.push_back(o);
-        if (kept.size() != mContacts.size() || inside.size() != mOverlaps.size()) Restore(kept, mDropped, inside, mDroppedOverlaps);
+        Uncount();
+        mContacts.erase(std::remove_if(mContacts.begin(), mContacts.end(), [&](const SgContactObs &c) { return gone(c.body_a) || gone(c.body_b); }), mContacts.end());
+        mOverlaps.erase(std::remove_if(mOverlaps.begin(), mOverlaps.end(), [&](const SgOverlapPair &o) { return gone(o.sensor) || gone(o.other); }), mOverlaps.end());
+        Count();
     }
 
     const std::vector<SgContactObs> &Contacts() const { return mContacts; }
@@ -198,6 +188,30 @@ public:
     uint32_t DroppedOverlaps() const { return mDroppedOverlaps; }
 
 private:
+    // By bodies and then by all numbers. The bits of a float, with the lower half of the numbers turned over, are in its order.
+    static bool Before(const SgContactObs &a, const SgContactObs &b) {
+        uint32_t x[sizeof(SgContactObs) / 4], y[sizeof(SgContactObs) / 4];
+        std::memcpy(x, &a, sizeof x);
+        std::memcpy(y, &b, sizeof y);
+        for (size_t i = 2; i < std::size(x); ++i)
+            for (uint32_t *n : { &x[i], &y[i] }) *n = *n >> 31 ? ~*n : *n | 0x80000000u;
+        return std::lexicographical_compare(std::begin(x), std::end(x), std::begin(y), std::end(y));
+    }
+
+    void Uncount() {
+        for (const SgContactObs &c : mContacts)
+            for (uint32_t raw : { c.body_a, c.body_b }) mBodies[BodyID(raw).GetIndex()] = {};
+    }
+    void Count() {
+        for (const SgContactObs &c : mContacts) {
+            for (uint32_t raw : { c.body_a, c.body_b }) {
+                BodyContacts &s = mBodies[BodyID(raw).GetIndex()];
+                s.count += 1;
+                s.peak_impulse = std::max(s.peak_impulse, c.impulse);
+            }
+        }
+    }
+
     // The impulse is an estimate: what it takes to stop the bodies' centres approaching along the normal.
     void Record(const Body &b1, const Body &b2, const ContactManifold &manifold) {
         if (b1.IsSensor() || b2.IsSensor()) {
@@ -259,7 +273,12 @@ public:
         std::memcpy(data, mIn + mAt, size);
         mAt += size;
     }
-    bool IsEOF() const override { return mAt == mSize; }
+    void Skip(size_t size) {
+        mFailed |= size > mSize - mAt;
+        if (!mFailed) mAt += size;
+    }
+    // As a file has it: only once something was read past the end.
+    bool IsEOF() const override { return mFailed; }
     bool IsFailed() const override { return mFailed; }
 
 private:
@@ -314,9 +333,30 @@ struct BodyRecord {
     uint32_t is_sensor; // 0 or 1
     uint32_t part_count;
 };
+// Where a kinematic body goes in the next step, or went in the last one.
+struct Goal {
+    enum : uint32_t { None, Ahead, Reached }; // a body that reached its goal stops there, unless it is given another
+    uint32_t state = None;
+    SgV3 pos = {};
+    SgQuat rot = { 0, 0, 0, 1 };
+};
+struct GoalRecord { uint32_t index; Goal goal; };
 struct BodyEntry {
     BodyRecord rec;
     std::vector<SgShape> parts;
+    Goal goal;
+    bool listed = false; // in World::goals
+};
+
+struct ColliderEntry {
+    colliders::FormRef form;
+    uint32_t uses = 0; // parts of bodies
+    uint32_t removed = 0;
+};
+struct ColliderRecord {
+    colliders::Name name;
+    uint32_t kind, removed;
+    uint64_t bytes; // how long the shape itself is at the end of the snapshot; 0 when the snapshot is light
 };
 
 struct JointRecord {
@@ -330,9 +370,10 @@ struct JointEntry {
 
 template <class T> bool same_bytes(const T &a, const T &b) { return !std::memcmp(&a, &b, sizeof(T)); }
 
-// A snapshot is this and then: the body slots, a BodyRecord for each live one, all their parts, the joint slots, a
-// JointRecord for each joint in Jolt's order, which decides the order they are solved in, the pairs told apart, the
-// contacts and overlaps of the last step, and Jolt's own state.
+// A snapshot is this and then: the collider slots and a ColliderRecord for each live one, the body slots, a BodyRecord for
+// each live one, all their parts, the joint slots, a JointRecord for each joint in Jolt's order, which decides the order they
+// are solved in, the pairs told apart, the goals, the contacts and overlaps of the last step, Jolt's own state, and the
+// colliders' shapes as Jolt writes them.
 struct SnapshotHeader {
     uint32_t magic, format;
     uint64_t jolt; // version and build options, which decide what Jolt writes
@@ -341,9 +382,10 @@ struct SnapshotHeader {
     uint32_t joint_slots, joint_cursor, joints, pairs;
     uint32_t contacts, dropped_contacts;
     uint32_t overlaps, dropped_overlaps;
+    uint32_t collider_slots, collider_cursor, colliders, goals;
 };
 constexpr uint32_t kSnapshotMagic = 0x504a4753; // "SGJP"
-constexpr uint32_t kSnapshotFormat = 3;
+constexpr uint32_t kSnapshotFormat = 4;
 
 uint64_t snapshot_hash(SnapshotHeader h, const uint8_t *body, size_t size) {
     uint64_t hash = 0xcbf29ce484222325u ^ size;
@@ -370,17 +412,23 @@ struct World {
     Slots body_slots { kMaxBodies }, joint_slots { kMaxJoints };
     std::vector<BodyEntry> bodies; // by index
     std::vector<JointEntry> joints;
+    Slots collider_slots { kMaxColliders };
+    std::vector<ColliderEntry> colliders; // by index
+    std::vector<colliders::FormRef> retired; // gone, but a light snapshot may name them; oldest first
+    std::vector<uint32_t> goals; // bodies that have one or had one just now
+    std::vector<uint8_t> moved;  // by body index, during a call: its contacts are stale
     std::vector<uint8_t> snapshot; // the last one saved
     bool optimize = false; // the broad phase, before the next step: bodies were added to it one by one
     uint32_t added = 0;    // since the broad phase was last tidied
-    uint32_t step_errors = 0, rejected_bodies = 0, rejected_joints = 0, rejected_cmds = 0;
+    uint32_t step_errors = 0, rejected_bodies = 0, rejected_joints = 0, rejected_cmds = 0, rejected_colliders = 0;
     uint32_t last_reject = SG_REJECT_NONE, last_reject_at = 0;
 
     World()
         : temp_allocator(64 * 1024 * 1024), // memory it never needs is never touched
           job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers,
                      std::max(1, (int)std::thread::hardware_concurrency() - 1)),
-          bodies(kMaxBodies), joints(kMaxJoints) {
+          bodies(kMaxBodies), joints(kMaxJoints), colliders(kMaxColliders), moved(kMaxBodies) {
+        goals.reserve(kMaxBodies);
         const uint cBodyMutexes = 0; // Jolt's default
         physics.Init(kMaxBodies, cBodyMutexes, kMaxBodyPairs, kMaxContacts, filters, filters, filters);
         physics.SetGravity(Vec3(0.0f, -9.81f, 0.0f));
@@ -442,6 +490,21 @@ bool make_unit(SgQuat &q) {
     return true;
 }
 
+// Colliders that are gone, for the light snapshots that name them.
+colliders::FormRef find_retired(const World &w, const colliders::Name &name) {
+    for (const colliders::FormRef &f : w.retired)
+        if (f->name == name) return f;
+    return nullptr;
+}
+
+void retire(World &w, const colliders::FormRef &form) {
+    if (find_retired(w, form->name)) return;
+    w.retired.push_back(form);
+    size_t bytes = 0;
+    for (const colliders::FormRef &f : w.retired) bytes += f->Bytes();
+    for (; bytes > kMostRetired; w.retired.erase(w.retired.begin())) bytes -= w.retired.front()->Bytes();
+}
+
 uint32_t reject(World &w, uint32_t &count, uint32_t why, size_t at) {
     count += 1;
     w.last_reject = why;
@@ -450,8 +513,18 @@ uint32_t reject(World &w, uint32_t &count, uint32_t why, size_t at) {
 }
 
 // These `check` functions put what they are given in one form and return SG_REJECT_*.
-uint32_t check(SgShape &s, bool point = false) {
-    if (s.kind > (point ? SG_SHAPE_POINT : SG_SHAPE_CAPSULE)) return SG_REJECT_KIND;
+uint32_t check(const World &w, SgShape &s, bool cast = false) {
+    if (colliders::is_collider(s.kind)) {
+        if (cast) return SG_REJECT_CAST;
+        const uint32_t i = w.collider_slots.Find(s.collider);
+        if (i == kNone || w.colliders[i].removed || w.colliders[i].form->kind != s.kind) return SG_REJECT_COLLIDER;
+        if (!sane(s.pos)) return SG_REJECT_NOT_FINITE;
+        if (!make_unit(s.rot)) return SG_REJECT_ROTATION;
+        s.size = from(w.colliders[i].form->shape->GetLocalBounds().GetExtent());
+        return SG_REJECT_NONE;
+    }
+    if (s.kind > (cast ? SG_SHAPE_POINT : SG_SHAPE_CAPSULE)) return SG_REJECT_KIND;
+    if (s.collider) return SG_REJECT_COLLIDER;
     if (!sane(s.size) || !sane(s.pos)) return SG_REJECT_NOT_FINITE;
     if (!make_unit(s.rot)) return SG_REJECT_ROTATION;
     if (s.kind == SG_SHAPE_CAPSULE && s.size.y == 0.0f) s.kind = SG_SHAPE_SPHERE;
@@ -464,15 +537,18 @@ uint32_t check(SgShape &s, bool point = false) {
 }
 
 uint32_t check(BodyRecord &r) {
-    if (r.motion > SG_MOTION_UPRIGHT) return SG_REJECT_KIND;
+    if (r.motion > SG_MOTION_KINEMATIC) return SG_REJECT_KIND;
     if (r.motion == SG_MOTION_FIXED) r.mass = 0.0f;
     if (!sane({ r.mass, r.friction, r.restitution, r.linear_damping, r.angular_damping, r.gravity })) return SG_REJECT_NOT_FINITE;
     if (std::min({ r.friction, r.restitution, r.linear_damping, r.angular_damping }) < 0.0f) return SG_REJECT_NOT_FINITE;
+    // Nothing pushes a kinematic body, so it needs a mass only once it is let go.
+    if (r.motion == SG_MOTION_KINEMATIC && r.mass == 0.0f) return SG_REJECT_NONE;
     return r.motion == SG_MOTION_FIXED || r.mass >= 1.0e-6f ? SG_REJECT_NONE : SG_REJECT_MASS;
 }
 
-RefConst<Shape> make_shape(const SgShape &s) {
+RefConst<Shape> make_shape(const World &w, const SgShape &s) {
     switch (s.kind) {
+        case SG_SHAPE_HULL: case SG_SHAPE_MESH: case SG_SHAPE_HEIGHTFIELD: return w.colliders[w.collider_slots.Find(s.collider)].form->shape;
         case SG_SHAPE_SPHERE: return new SphereShape(s.size.x);
         case SG_SHAPE_CAPSULE: return new CapsuleShape(s.size.y, s.size.x);
         default: { // Jolt refuses a box thinner than its rounded edge
@@ -482,14 +558,14 @@ RefConst<Shape> make_shape(const SgShape &s) {
     }
 }
 
-RefConst<Shape> make_shape(const std::vector<SgShape> &parts) {
+RefConst<Shape> make_shape(const World &w, const std::vector<SgShape> &parts) {
     if (parts.size() == 1) {
         const SgShape &s = parts[0];
-        if (vec(s.pos) == Vec3::sZero() && quat(s.rot) == Quat::sIdentity()) return make_shape(s);
-        return new RotatedTranslatedShape(vec(s.pos), quat(s.rot), make_shape(s));
+        if (vec(s.pos) == Vec3::sZero() && quat(s.rot) == Quat::sIdentity()) return make_shape(w, s);
+        return new RotatedTranslatedShape(vec(s.pos), quat(s.rot), make_shape(w, s));
     }
     StaticCompoundShapeSettings all;
-    for (const SgShape &s : parts) all.AddShape(vec(s.pos), quat(s.rot), make_shape(s));
+    for (const SgShape &s : parts) all.AddShape(vec(s.pos), quat(s.rot), make_shape(w, s));
     ShapeSettings::ShapeResult made = all.Create();
     return made.HasError() ? nullptr : made.Get();
 }
@@ -505,33 +581,39 @@ void apply(World &w, uint32_t index, Body &body) {
     w.filters.of[index] = { r.layer, r.mask, r.group, r.motion == SG_MOTION_FIXED };
     body.SetFriction(r.friction);
     body.SetRestitution(r.restitution);
-    if (!body.IsDynamic()) return;
+    if (!body.IsDynamic() && r.motion != SG_MOTION_KINEMATIC) return;
     MotionProperties &m = *body.GetMotionProperties();
     m.SetLinearDamping(r.linear_damping);
     m.SetAngularDamping(r.angular_damping);
     m.SetGravityFactor(r.gravity);
     MassProperties mass = body.GetShape()->GetMassProperties();
-    mass.ScaleToMass(r.mass);
+    mass.ScaleToMass(r.mass > 0.0f ? r.mass : 1.0f);
     mass.mInertia(3, 3) = 1.0f;
     m.SetMassProperties(dofs_of(r.motion), mass);
+}
+
+bool has_surface(const std::vector<SgShape> &parts) {
+    return std::any_of(parts.begin(), parts.end(), [](const SgShape &s) { return colliders::is_surface(s.kind); });
 }
 
 // Makes what `w.bodies[index]` describes, under `id`.
 bool make_body(World &w, uint32_t index, BodyID id, RVec3 pos, Quat rot) {
     const BodyEntry &e = w.bodies[index];
     const bool moving = e.rec.motion != SG_MOTION_FIXED;
-    RefConst<Shape> shape = make_shape(e.parts);
+    RefConst<Shape> shape = make_shape(w, e.parts);
     if (!shape) return false;
     w.filters.of[index].fixed = !moving;
     // Jolt's static sensors lose a body that falls asleep in them. A kinematic one stays awake and keeps it.
     const bool sensor = e.rec.is_sensor;
-    const EMotionType type = moving ? EMotionType::Dynamic : sensor ? EMotionType::Kinematic : EMotionType::Static;
+    const EMotionType type = !moving && !sensor ? EMotionType::Static : e.rec.motion == SG_MOTION_DYNAMIC || e.rec.motion == SG_MOTION_UPRIGHT ? EMotionType::Dynamic : EMotionType::Kinematic;
     BodyCreationSettings settings(shape, pos, rot, type, (ObjectLayer)index);
     settings.mIsSensor = sensor;
+    // Without it, what rolls over a mesh trips over the seams between its triangles.
+    settings.mEnhancedInternalEdgeRemoval = has_surface(e.parts);
     if (moving) {
         settings.mAllowedDOFs = dofs_of(e.rec.motion);
         settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
-        settings.mMassPropertiesOverride.mMass = e.rec.mass;
+        settings.mMassPropertiesOverride.mMass = e.rec.mass > 0.0f ? e.rec.mass : 1.0f;
     }
     // Every body that is added takes a node of the broad phase's tree, which only a step or this gives back.
     if (++w.added >= kMaxBodies / 2) {
@@ -547,14 +629,50 @@ bool make_body(World &w, uint32_t index, BodyID id, RVec3 pos, Quat rot) {
     return true;
 }
 
+void free_collider(World &w, uint32_t i) {
+    colliders::FormRef form = std::move(w.colliders[i].form);
+    w.colliders[i] = {};
+    w.collider_slots.Free(i);
+    if (form->lent) retire(w, form);
+}
+
+// Counts the colliders of these parts as used by one more body, or one less.
+void use(World &w, const std::vector<SgShape> &parts, bool more) {
+    for (const SgShape &s : parts) {
+        if (!s.collider) continue;
+        const uint32_t i = s.collider & 0xffffff;
+        ColliderEntry &c = w.colliders[i];
+        c.uses += more ? 1 : -1;
+        if (c.uses == 0 && c.removed) free_collider(w, i);
+    }
+}
+
+// The collider with that name, or the one that `make` gives.
+template <class Make> uint32_t add_collider(World &w, const colliders::Name &name, uint32_t why, Make make) {
+    for (uint32_t i = 0; i < w.collider_slots.state.size(); ++i) {
+        if (!w.collider_slots.Live(i) || !(w.colliders[i].form->name == name)) continue;
+        w.colliders[i].removed = 0;
+        return w.collider_slots.Id(i);
+    }
+    const uint32_t index = w.collider_slots.Next();
+    if (index == kMaxColliders) return reject(w, w.rejected_colliders, SG_REJECT_COLLIDERS_FULL, 0);
+    colliders::FormRef form = find_retired(w, name);
+    if (!form) form = make();
+    if (!form) return reject(w, w.rejected_colliders, why, 0);
+    w.colliders[index] = { form };
+    return w.collider_slots.Take(index);
+}
+
 uint32_t add_body(World &w, const SgBodyDesc &d, const SgShape *parts, size_t part_count, size_t at) {
     auto refuse = [&](uint32_t why) { return reject(w, w.rejected_bodies, why, at); };
     BodyEntry e;
     if (d.part_count == 0) e.parts = { d.shape };
     else if (d.part_count > kMaxParts || d.first_part > part_count || d.part_count > part_count - d.first_part) return refuse(SG_REJECT_PARTS);
     else e.parts.assign(parts + d.first_part, parts + d.first_part + d.part_count);
-    for (SgShape &s : e.parts)
-        if (uint32_t why = check(s)) return refuse(why);
+    for (SgShape &s : e.parts) {
+        if (uint32_t why = check(w, s)) return refuse(why);
+        if (colliders::is_surface(s.kind) && (d.motion != SG_MOTION_FIXED || d.is_sensor)) return refuse(SG_REJECT_SURFACE);
+    }
     e.rec = { d.motion, d.mass, d.friction, d.restitution, d.linear_damping, d.angular_damping, d.gravity, d.layer, d.mask, d.group, d.is_sensor != 0, (uint32_t)e.parts.size() };
     if (uint32_t why = check(e.rec)) return refuse(why);
     SgQuat rot = d.rot;
@@ -563,15 +681,17 @@ uint32_t add_body(World &w, const SgBodyDesc &d, const SgShape *parts, size_t pa
 
     const uint32_t index = w.body_slots.Next();
     if (index == kMaxBodies) return refuse(SG_REJECT_FULL);
+    e.listed = w.bodies[index].listed;
     w.bodies[index] = std::move(e);
     if (!make_body(w, index, BodyID(w.body_slots.Id(index)), RVec3(vec(d.pos)), quat(rot))) return refuse(SG_REJECT_SIZE);
+    use(w, w.bodies[index].parts, true);
     return w.body_slots.Take(index);
 }
 
 uint32_t add_box(World &w, uint32_t motion, SgV3 pos, SgV3 half, float mass, float friction, float restitution) {
     SgBodyDesc d = {};
     d.motion = motion;
-    d.shape = { SG_SHAPE_BOX, half, {}, { 0, 0, 0, 1 } };
+    d.shape = { SG_SHAPE_BOX, half, {}, { 0, 0, 0, 1 }, 0 };
     d.pos = pos;
     d.rot = { 0, 0, 0, 1 };
     d.mass = mass;
@@ -779,6 +899,44 @@ void drop_body(World &w, uint32_t index) {
     bi.DestroyBody(w.IdOf(index));
     w.filters.apart.Clear(index);
     w.filters.joined.Clear(index);
+    w.bodies[index].goal.state = Goal::None;
+}
+
+void set_goal(World &w, uint32_t index, const Goal &goal) {
+    BodyEntry &e = w.bodies[index];
+    e.goal = goal;
+    if (!e.listed) w.goals.push_back(index);
+    e.listed = true;
+}
+
+// Sends the kinematic bodies on their way, and stops those that arrived and were not told to go on.
+void pursue_goals(World &w, float dt) {
+    BodyInterface &bi = w.Interface();
+    std::sort(w.goals.begin(), w.goals.end()); // the order in which they wake matters
+    size_t kept = 0;
+    for (uint32_t index : w.goals) {
+        Goal &g = w.bodies[index].goal;
+        const bool ahead = g.state == Goal::Ahead;
+        if (g.state != Goal::None) {
+            const Body &body = w.BodyAt(index);
+            // One that is there already may sleep.
+            const Vec3 way = vec(g.pos) - Vec3(body.GetPosition());
+            const Vec3 turn = (quat(g.rot) * body.GetRotation().Conjugated()).GetXYZ();
+            const float close = 1.0e-6f * std::max(1.0f, vec(g.pos).Length());
+            if (ahead && (way.Length() > close || turn.Length() > 1.0e-6f)) bi.MoveKinematic(w.IdOf(index), RVec3(vec(g.pos)), quat(g.rot), dt);
+            else bi.SetLinearAndAngularVelocity(w.IdOf(index), Vec3::sZero(), Vec3::sZero());
+        }
+        g.state = ahead ? Goal::Reached : Goal::None;
+        if (ahead) w.goals[kept++] = index;
+        else w.bodies[index].listed = false;
+    }
+    w.goals.resize(kept);
+}
+
+// Contacts from before a body went elsewhere, or moves in another way, say nothing about it now.
+void forget_moved(World &w) {
+    w.contacts.Forget([&](uint32_t id) { return w.moved[id & 0xffffff] != 0; });
+    std::fill(w.moved.begin(), w.moved.end(), 0);
 }
 
 SgJointObs observe(const World &w, uint32_t index) {
@@ -837,16 +995,19 @@ SgCastHit cast(const World &w, const SgCast &c, const SgShape &shape) {
     const Vec3 start = vec(c.from), way = vec(c.to) - start;
     if (c.kind == SG_SHAPE_POINT) {
         const RRayCast ray { RVec3(start), way };
-        RayCastResult hit;
-        if (!query.CastRay(ray, hit, BroadPhaseLayerFilter(), filter)) return none;
+        ClosestHitCollisionCollector<CastRayCollector> found;
+        query.CastRay(ray, RayCastSettings(), found, BroadPhaseLayerFilter(), filter);
+        if (!found.HadHit()) return none;
+        const RayCastResult &hit = found.mHit;
         const RVec3 at = ray.GetPointOnRay(hit.mFraction);
         const Vec3 normal = w.physics.GetBodyLockInterfaceNoLock().TryGetBody(hit.mBodyID)->GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, at);
         return { hit.mBodyID.GetIndexAndSequenceNumber(), hit.mFraction, from(Vec3(at)), from(normal) };
     }
-    RefConst<Shape> made = make_shape(shape);
+    RefConst<Shape> made = make_shape(w, shape);
     ShapeCastSettings settings;
     settings.mReturnDeepestPoint = true;
-    settings.SetBackFaceMode(EBackFaceMode::CollideWithBackFaces);
+    settings.mBackFaceModeConvex = EBackFaceMode::CollideWithBackFaces;
+    settings.mBackFaceModeTriangles = EBackFaceMode::IgnoreBackFaces; // bodies and rays pass from behind too
     ClosestHitCollisionCollector<CastShapeCollector> hit;
     const RShapeCast moving = RShapeCast::sFromWorldTransform(made, Vec3::sReplicate(1.0f), RMat44::sRotationTranslation(quat(shape.rot), RVec3(start)), way);
     query.CastShape(moving, settings, RVec3(start), hit, BroadPhaseLayerFilter(), filter);
@@ -864,6 +1025,42 @@ std::vector<uint32_t> joint_order(const World &w) {
     return order;
 }
 
+// Adds the shape as Jolt writes it, and returns its length.
+uint64_t write_shape(std::vector<uint8_t> &out, const colliders::Form &form) {
+    const size_t before = out.size();
+    SnapshotStream stream(out);
+    form.shape->SaveBinaryState(stream);
+    return out.size() - before;
+}
+
+// Puts the hash of a finished snapshot into it.
+void seal(std::vector<uint8_t> &snapshot) {
+    SnapshotHeader h;
+    std::memcpy(&h, snapshot.data(), sizeof h);
+    h.hash = snapshot_hash(h, snapshot.data() + sizeof h, snapshot.size() - sizeof h);
+    std::memcpy(snapshot.data(), &h, sizeof h);
+}
+
+// A snapshot's header and its colliders, once it is sure that the bytes are what `save` wrote. SG_RESTORE_*.
+uint32_t read_colliders(SnapshotHeader &h, const uint8_t *snapshot, size_t size, std::vector<uint32_t> &slots, std::vector<ColliderRecord> &colliders) {
+    if (size < sizeof h) return SG_RESTORE_DAMAGED;
+    std::memcpy(&h, snapshot, sizeof h);
+    if (h.magic != kSnapshotMagic) return SG_RESTORE_DAMAGED;
+    if (h.format != kSnapshotFormat || h.jolt != JPH_VERSION_ID) return SG_RESTORE_VERSION;
+    if (h.hash != snapshot_hash(h, snapshot + sizeof h, size - sizeof h)) return SG_RESTORE_DAMAGED;
+    SnapshotStream in(snapshot + sizeof h, size - sizeof h);
+    in.ReadAll(slots, h.collider_slots);
+    in.ReadAll(colliders, h.colliders);
+    return in.IsFailed() ? SG_RESTORE_DAMAGED : SG_RESTORE_OK;
+}
+
+// What this world has or had under that name.
+colliders::FormRef find_form(const World &w, const colliders::Name &name) {
+    for (uint32_t i = 0; i < w.collider_slots.state.size(); ++i)
+        if (w.collider_slots.Live(i) && w.colliders[i].form->name == name) return w.colliders[i].form;
+    return find_retired(w, name);
+}
+
 } // namespace
 
 extern "C" {
@@ -873,7 +1070,7 @@ void sausage_jolt_layout(uint32_t *out, size_t out_count) {
         sizeof(SgBodyObs), sizeof(SgContactObs), sizeof(SgBodyCmd), sizeof(SgWorldStats), sizeof(SgShape), sizeof(SgBodyDesc),
         sizeof(SgBodyChange), sizeof(SgPairRule), sizeof(SgJointDesc), sizeof(SgJointDrive), sizeof(SgJointObs),
         sizeof(SgMassObs), sizeof(SgShapeObs), sizeof(SgCast), sizeof(SgCastHit),
-        sizeof(SgOverlapPair),
+        sizeof(SgOverlapPair), sizeof(SgColliderObs),
     };
     for (size_t i = 0; i < out_count && i < std::size(sizes); ++i) out[i] = sizes[i];
 }
@@ -944,13 +1141,108 @@ uint32_t sausage_jolt_remove_bodies(uint64_t world, const uint32_t *ids, size_t 
         wake_around(w, i);
         drop_body(w, i);
         w.body_slots.Free(i);
+        use(w, w.bodies[i].parts, false);
+        w.bodies[i].parts.clear();
     }
     return removed;
+}
+
+uint32_t sausage_jolt_add_convex_hull(uint64_t world, const SgV3 *points, size_t count, float radius) {
+    World &w = world_of(world);
+    auto refuse = [&](uint32_t why, size_t at) { return reject(w, w.rejected_colliders, why, at); };
+    if (count < 4 || count > colliders::kMaxHullPoints) return refuse(SG_REJECT_HULL, 0);
+    for (size_t i = 0; i < count; ++i)
+        if (!sane(points[i])) return refuse(SG_REJECT_NOT_FINITE, i);
+    if (!sane({ radius }) || radius < 0.0f) return refuse(SG_REJECT_NOT_FINITE, 0);
+    colliders::Name name;
+    const uint32_t kind = SG_SHAPE_HULL;
+    name.Mix(&kind, sizeof kind);
+    name.Mix(&radius, sizeof radius);
+    name.Mix(points, count * sizeof *points);
+    return add_collider(w, name, SG_REJECT_HULL, [&] { return colliders::hull(name, points, count, radius); });
+}
+
+uint32_t sausage_jolt_add_triangle_mesh(uint64_t world, const SgV3 *vertices, size_t vertex_count, const uint32_t *indices, size_t index_count) {
+    World &w = world_of(world);
+    auto refuse = [&](uint32_t why, size_t at) { return reject(w, w.rejected_colliders, why, at); };
+    if (index_count == 0 || index_count % 3 != 0) return refuse(SG_REJECT_MESH, index_count);
+    for (size_t i = 0; i < index_count; ++i)
+        if (indices[i] >= vertex_count) return refuse(SG_REJECT_MESH, i);
+    for (size_t i = 0; i < vertex_count; ++i)
+        if (!sane(vertices[i])) return refuse(SG_REJECT_NOT_FINITE, i);
+    colliders::Name name;
+    const uint32_t kind = SG_SHAPE_MESH;
+    name.Mix(&kind, sizeof kind);
+    name.Mix(vertices, vertex_count * sizeof *vertices);
+    name.Mix(indices, index_count * sizeof *indices);
+    return add_collider(w, name, SG_REJECT_MESH, [&] { return colliders::mesh(name, vertices, vertex_count, indices, index_count); });
+}
+
+uint32_t sausage_jolt_add_heightfield(
+    uint64_t world, const float *samples, size_t count, uint32_t side,
+    float ox, float oy, float oz, float sx, float sy, float sz) {
+    World &w = world_of(world);
+    auto refuse = [&](uint32_t why, size_t at) { return reject(w, w.rejected_colliders, why, at); };
+    if (side < colliders::kMinSamples || uint64_t(side) * side != count) return refuse(SG_REJECT_HEIGHTFIELD, 0);
+    const SgV3 offset = { ox, oy, oz }, scale = { sx, sy, sz };
+    if (!sane(offset) || !sane(scale)) return refuse(SG_REJECT_NOT_FINITE, 0);
+    if (!(std::min({ sx, sy, sz }) > 0.0f)) return refuse(SG_REJECT_HEIGHTFIELD, 0);
+    for (size_t i = 0; i < count; ++i)
+        if (!sane({ samples[i] })) return refuse(SG_REJECT_NOT_FINITE, i);
+    colliders::Name name;
+    const uint32_t kind = SG_SHAPE_HEIGHTFIELD;
+    name.Mix(&kind, sizeof kind);
+    name.Mix(&offset, sizeof offset);
+    name.Mix(&scale, sizeof scale);
+    name.Mix(samples, count * sizeof *samples);
+    return add_collider(w, name, SG_REJECT_HEIGHTFIELD, [&] { return colliders::heightfield(name, samples, side, offset, scale); });
+}
+
+uint32_t sausage_jolt_remove_colliders(uint64_t world, const uint32_t *ids, size_t count) {
+    World &w = world_of(world);
+    uint32_t removed = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (ids[i] == 0) continue;
+        const uint32_t index = w.collider_slots.Find(ids[i]);
+        if (index == kNone || w.colliders[index].removed) { reject(w, w.rejected_cmds, SG_REJECT_COLLIDER, i); continue; }
+        w.colliders[index].removed = 1;
+        if (w.colliders[index].uses == 0) free_collider(w, index);
+        removed += 1;
+    }
+    return removed;
+}
+
+uint32_t sausage_jolt_capture_collider(uint64_t world, uint32_t id, SgV3 *out, size_t out_count) {
+    World &w = world_of(world);
+    const uint32_t index = w.collider_slots.Find(id);
+    if (index == kNone) return 0;
+    const std::vector<SgV3> &wire = colliders::wire(*w.colliders[index].form);
+    std::copy_n(wire.begin(), std::min(wire.size(), out_count), out);
+    return (uint32_t)wire.size();
+}
+
+uint32_t sausage_jolt_view_colliders(uint64_t world, SgColliderObs *out, size_t out_count) {
+    const World &w = world_of(world);
+    size_t n = 0;
+    for (uint32_t i = 0; i < w.collider_slots.state.size(); ++i) {
+        if (!w.collider_slots.Live(i)) continue;
+        if (n < out_count) {
+            const ColliderEntry &c = w.colliders[i];
+            const Shape::Stats stats = c.form->shape->GetStats();
+            const AABox box = c.form->shape->GetLocalBounds();
+            const Vec3 center = c.form->shape->GetCenterOfMass();
+            const uint32_t points = c.form->kind == SG_SHAPE_HULL ? static_cast<const ConvexHullShape &>(*c.form->shape).GetNumPoints() : 0;
+            out[n] = { w.collider_slots.Id(i), c.form->kind, c.uses, c.removed, points, stats.mNumTriangles, (uint32_t)stats.mSizeBytes, from(center + box.mMin), from(center + box.mMax) };
+        }
+        n += 1;
+    }
+    return (uint32_t)n;
 }
 
 void sausage_jolt_change_bodies(uint64_t world, const SgBodyChange *changes, size_t count) {
     World &w = world_of(world);
     BodyInterface &bi = w.Interface();
+    bool moved = false;
     for (size_t i = 0; i < count; ++i) {
         const SgBodyChange &c = changes[i];
         if (c.id == 0) continue;
@@ -960,6 +1252,12 @@ void sausage_jolt_change_bodies(uint64_t world, const SgBodyChange *changes, siz
         if (c.flags & ~(uint32_t)SG_CHANGE_ALL) { refuse(SG_REJECT_KIND); continue; }
         BodyRecord r = w.bodies[index].rec;
         if (c.flags & SG_CHANGE_MASS && r.motion == SG_MOTION_FIXED) { refuse(SG_REJECT_MASS); continue; }
+        const uint32_t before = r.motion;
+        if (c.flags & SG_CHANGE_MOTION) r.motion = c.motion;
+        if (r.motion != before && (r.motion == SG_MOTION_FIXED || before == SG_MOTION_FIXED)) {
+            refuse(has_surface(w.bodies[index].parts) ? SG_REJECT_SURFACE : SG_REJECT_MOTION);
+            continue;
+        }
         if (c.flags & SG_CHANGE_MASS) r.mass = c.mass;
         if (c.flags & SG_CHANGE_SURFACE) { r.friction = c.friction; r.restitution = c.restitution; }
         if (c.flags & SG_CHANGE_DAMPING) { r.linear_damping = c.linear_damping; r.angular_damping = c.angular_damping; }
@@ -974,6 +1272,15 @@ void sausage_jolt_change_bodies(uint64_t world, const SgBodyChange *changes, siz
         // The same change every tick lets a body sleep.
         if (!same_bytes(r, w.bodies[index].rec)) {
             w.bodies[index].rec = r;
+            if (r.motion != before) {
+                const bool held = r.motion == SG_MOTION_KINEMATIC;
+                bi.SetMotionType(BodyID(c.id), held ? EMotionType::Kinematic : EMotionType::Dynamic, EActivation::DontActivate);
+                // Taken in hand it stands still. Let go, it keeps the speed it had there.
+                if (held) bi.SetLinearAndAngularVelocity(BodyID(c.id), Vec3::sZero(), Vec3::sZero());
+                if (r.motion == SG_MOTION_UPRIGHT) bi.SetAngularVelocity(BodyID(c.id), Vec3::sZero());
+                w.bodies[index].goal.state = Goal::None;
+                w.moved[index] = moved = true;
+            }
             apply(w, index, w.BodyAt(index));
             wake_around(w, index);
         }
@@ -981,8 +1288,12 @@ void sausage_jolt_change_bodies(uint64_t world, const SgBodyChange *changes, siz
             wake_around(w, index);
             bi.SetPositionAndRotation(BodyID(c.id), RVec3(vec(c.pos)), quat(rot), EActivation::Activate);
             if (r.motion == SG_MOTION_FIXED) wake_around(w, index);
+            // It is not going anywhere any more.
+            if (w.bodies[index].goal.state == Goal::Ahead) w.bodies[index].goal.state = Goal::Reached;
+            w.moved[index] = moved = true;
         }
     }
+    if (moved) forget_moved(w);
 }
 
 void sausage_jolt_set_pairs(uint64_t world, const SgPairRule *rules, size_t count) {
@@ -1087,7 +1398,7 @@ uint32_t sausage_jolt_capture_shapes(uint64_t world, SgShapeObs *out, size_t out
         const RMat44 to_world = body.GetWorldTransform();
         for (const SgShape &s : w.bodies[i].parts) {
             if (n < out_count)
-                out[n] = { w.body_slots.Id(i), s.kind, w.bodies[i].rec.motion, !body.IsActive(), s.size, from(Vec3(to_world * vec(s.pos))), from(body.GetRotation() * quat(s.rot)) };
+                out[n] = { w.body_slots.Id(i), s.kind, w.bodies[i].rec.motion, !body.IsActive(), s.size, from(Vec3(to_world * vec(s.pos))), from(body.GetRotation() * quat(s.rot)), s.collider };
             n += 1;
         }
     }
@@ -1099,8 +1410,8 @@ uint32_t sausage_jolt_cast(uint64_t world, const SgCast *casts, size_t count, Sg
     uint32_t hits = 0;
     for (size_t i = 0; i < std::min(count, out_count); ++i) {
         SgCast c = casts[i];
-        SgShape shape = { c.kind, c.size, {}, c.rot };
-        uint32_t why = check(shape, true);
+        SgShape shape = { c.kind, c.size, {}, c.rot, 0 };
+        uint32_t why = check(w, shape, true);
         if (!why && (!sane(c.from) || !sane(c.to))) why = SG_REJECT_NOT_FINITE;
         if (why) {
             reject(w, w.rejected_cmds, why, i);
@@ -1116,6 +1427,8 @@ uint32_t sausage_jolt_cast(uint64_t world, const SgCast *casts, size_t count, Sg
 
 void sausage_jolt_step(uint64_t world, float dt) {
     World &w = world_of(world);
+    if (!(dt >= 0.0f && dt <= kMost)) { reject(w, w.rejected_cmds, SG_REJECT_NOT_FINITE, 0); return; }
+    if (dt > 0.0f) pursue_goals(w, dt);
     if (w.optimize) {
         w.physics.OptimizeBroadPhase();
         w.optimize = false;
@@ -1188,25 +1501,45 @@ uint32_t sausage_jolt_capture_overlaps(uint64_t world, SgOverlapPair *out, size_
 void sausage_jolt_flush(uint64_t world, const SgBodyCmd *cmds, size_t cmd_count) {
     World &w = world_of(world);
     BodyInterface &bi = w.physics.GetBodyInterface();
+    bool moved = false;
     for (size_t i = 0; i < cmd_count; ++i) {
         const SgBodyCmd &c = cmds[i];
         if (c.id == 0) continue;
         BodyID bid(c.id);
         // One bad number would spread through every body it touches.
-        const bool finite = sane({ c.ix, c.iy, c.iz, c.tx, c.ty, c.tz });
+        const bool finite = sane({ c.ix, c.iy, c.iz, c.tx, c.ty, c.tz, c.tw });
         if (!finite || w.body_slots.Find(c.id) == kNone) {
             reject(w, w.rejected_cmds, finite ? SG_REJECT_UNKNOWN_BODY : SG_REJECT_NOT_FINITE, i);
             continue;
         }
         Vec3 linear(c.ix, c.iy, c.iz), angular(c.tx, c.ty, c.tz);
+        const uint32_t index = w.body_slots.Find(c.id);
+        Goal &goal = w.bodies[index].goal;
+        if (c.flags & CMD_MOVE_KINEMATIC) {
+            SgQuat rot = { c.tx, c.ty, c.tz, c.tw };
+            const bool as_is = rot.x == 0.0f && rot.y == 0.0f && rot.z == 0.0f && rot.w == 0.0f;
+            const uint32_t numbers = CMD_IMPULSE | CMD_TORQUE | CMD_SET_VEL | CMD_SET_SPIN | CMD_TELEPORT;
+            const uint32_t why = w.bodies[index].rec.motion != SG_MOTION_KINEMATIC ? SG_REJECT_MOTION : c.flags & numbers ? SG_REJECT_KIND : !as_is && !make_unit(rot) ? SG_REJECT_ROTATION : SG_REJECT_NONE;
+            if (why) { reject(w, w.rejected_cmds, why, i); continue; }
+            set_goal(w, index, { Goal::Ahead, from(linear), as_is ? from(w.BodyAt(index).GetRotation()) : rot });
+            continue;
+        }
         if (c.flags & CMD_TELEPORT) {
+            wake_around(w, index);
+            goal.state = Goal::None;
+            w.moved[index] = moved = true;
             bi.SetPositionAndRotation(bid, RVec3(linear), Quat::sIdentity(), EActivation::Activate);
             bi.SetLinearAndAngularVelocity(bid, Vec3::sZero(), Vec3::sZero());
             continue;
         }
         // To Jolt a fixed sensor is one that could move, and a sleeping one is blind to who sleeps in it.
-        const BodyRecord &r = w.bodies[w.body_slots.Find(c.id)].rec;
+        const BodyRecord &r = w.bodies[index].rec;
         if (r.is_sensor && r.motion == SG_MOTION_FIXED) continue;
+        if (c.flags & (CMD_SET_VEL | CMD_SET_SPIN) && goal.state != Goal::None) {
+            // A speed of its own takes the place of the goal's, all of it.
+            bi.SetLinearAndAngularVelocity(bid, Vec3::sZero(), Vec3::sZero());
+            goal.state = Goal::None;
+        }
         if (c.flags & CMD_SET_VEL) bi.SetLinearVelocity(bid, linear);
         if (c.flags & CMD_SET_SPIN) bi.SetAngularVelocity(bid, angular);
         if (c.flags & CMD_IMPULSE) bi.AddImpulse(bid, linear);
@@ -1214,6 +1547,7 @@ void sausage_jolt_flush(uint64_t world, const SgBodyCmd *cmds, size_t cmd_count)
         if (c.flags & CMD_WAKE) bi.ActivateBody(bid);
         if (c.flags & CMD_SLEEP && !r.is_sensor) bi.DeactivateBody(bid);
     }
+    if (moved) forget_moved(w);
 }
 
 uint32_t sausage_jolt_overlap_sphere(
@@ -1222,32 +1556,41 @@ uint32_t sausage_jolt_overlap_sphere(
     float radius,
     uint32_t exclude_id,
     uint32_t *out_ids, size_t out_cap) {
-    auto *w = reinterpret_cast<World *>(world);
+    World &w = world_of(world);
+    if (!sane({ cx, cy, cz, radius }) || !(radius > 0.0f)) {
+        reject(w, w.rejected_cmds, radius <= 0.0f ? SG_REJECT_SIZE : SG_REJECT_NOT_FINITE, 0);
+        return 0;
+    }
     SphereShape sphere(radius);
+    sphere.SetEmbedded();
     AllHitCollisionCollector<CollideShapeCollector> collector;
     CollideShapeSettings settings;
-    RMat44 xform = RMat44::sTranslation(RVec3(cx, cy, cz));
-    w->physics.GetNarrowPhaseQuery().CollideShape(
-        &sphere, Vec3::sReplicate(1.0f), xform, settings, RVec3::sZero(), collector);
+    settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces; // one just under the ground is near it too
+    w.physics.GetNarrowPhaseQuery().CollideShape(
+        &sphere, Vec3::sReplicate(1.0f), RMat44::sTranslation(RVec3(cx, cy, cz)), settings, RVec3::sZero(), collector);
 
-    uint32_t written = 0;
-    for (const CollideShapeResult &hit : collector.mHits) {
-        uint32_t bid = hit.mBodyID2.GetIndexAndSequenceNumber();
-        if (bid == exclude_id) continue;
-        bool dup = false;
-        for (uint32_t k = 0; k < written; ++k) {
-            if (out_ids[k] == bid) { dup = true; break; }
-        }
-        if (dup) continue;
-        if (written < out_cap) {
-            out_ids[written++] = bid;
-        }
-    }
-    return written;
+    // Each body once and by id: Jolt's own order depends on how its tree came to be.
+    std::vector<uint32_t> ids;
+    for (const CollideShapeResult &hit : collector.mHits)
+        if (hit.mBodyID2.GetIndexAndSequenceNumber() != exclude_id) ids.push_back(hit.mBodyID2.GetIndexAndSequenceNumber());
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    const size_t n = std::min(ids.size(), out_cap);
+    std::copy_n(ids.begin(), n, out_ids);
+    return (uint32_t)n;
 }
 
-uint64_t sausage_jolt_save(uint64_t world) {
+uint64_t sausage_jolt_save(uint64_t world, uint32_t light) {
     World &w = world_of(world);
+    std::vector<ColliderRecord> colliders;
+    std::vector<uint8_t> shapes;
+    for (uint32_t i = 0; i < w.collider_slots.state.size(); ++i) {
+        if (!w.collider_slots.Live(i)) continue;
+        const ColliderEntry &c = w.colliders[i];
+        colliders.push_back({ c.form->name, c.form->kind, c.removed, light ? 0 : write_shape(shapes, *c.form) });
+        c.form->lent |= light != 0;
+    }
+    std::vector<GoalRecord> goals;
     const std::vector<SgContactObs> &contacts = w.contacts.Contacts();
     const std::vector<SgOverlapPair> &overlaps = w.contacts.Overlaps();
     std::vector<BodyRecord> records;
@@ -1257,6 +1600,7 @@ uint64_t sausage_jolt_save(uint64_t world) {
         if (!w.body_slots.Live(i)) continue;
         records.push_back(w.bodies[i].rec);
         parts.insert(parts.end(), w.bodies[i].parts.begin(), w.bodies[i].parts.end());
+        if (w.bodies[i].goal.state != Goal::None) goals.push_back({ i, w.bodies[i].goal });
         w.filters.apart.Each(i, [&](uint32_t other) { if (i < other) pairs.push_back(i << 16 | other); });
     }
     std::vector<JointRecord> joints;
@@ -1267,22 +1611,47 @@ uint64_t sausage_jolt_save(uint64_t world) {
         (uint32_t)w.body_slots.state.size(), w.body_slots.cursor, (uint32_t)records.size(), (uint32_t)parts.size(),
         (uint32_t)w.joint_slots.state.size(), w.joint_slots.cursor, (uint32_t)joints.size(), (uint32_t)pairs.size(),
         (uint32_t)contacts.size(), w.contacts.Dropped(), (uint32_t)overlaps.size(), w.contacts.DroppedOverlaps(),
+        (uint32_t)w.collider_slots.state.size(), w.collider_slots.cursor, (uint32_t)colliders.size(), (uint32_t)goals.size(),
     };
     w.snapshot.clear();
     SnapshotStream out(w.snapshot);
     out.WriteBytes(&h, sizeof h);
+    out.WriteAll(w.collider_slots.state);
+    out.WriteAll(colliders);
     out.WriteAll(w.body_slots.state);
     out.WriteAll(records);
     out.WriteAll(parts);
     out.WriteAll(w.joint_slots.state);
     out.WriteAll(joints);
     out.WriteAll(pairs);
+    out.WriteAll(goals);
     out.WriteAll(contacts);
     out.WriteAll(overlaps);
     w.physics.SaveState(out);
-    h.hash = snapshot_hash(h, w.snapshot.data() + sizeof h, w.snapshot.size() - sizeof h);
-    std::memcpy(w.snapshot.data(), &h, sizeof h);
+    out.WriteAll(shapes);
+    seal(w.snapshot);
     return w.snapshot.size();
+}
+
+uint32_t sausage_jolt_make_whole(uint64_t world, const uint8_t *snapshot, size_t size, uint64_t *out_size, size_t out_count) {
+    World &w = world_of(world);
+    SnapshotHeader h;
+    std::vector<uint32_t> slots;
+    std::vector<ColliderRecord> colliders;
+    if (uint32_t why = read_colliders(h, snapshot, size, slots, colliders)) return why;
+    std::vector<uint8_t> shapes;
+    for (ColliderRecord &r : colliders) {
+        if (r.bytes) continue; // a snapshot holds all of them or none
+        const colliders::FormRef form = find_form(w, r.name);
+        if (!form) return SG_RESTORE_LACKS;
+        r.bytes = write_shape(shapes, *form);
+    }
+    w.snapshot.assign(snapshot, snapshot + size);
+    if (!colliders.empty()) std::memcpy(w.snapshot.data() + sizeof h + slots.size() * sizeof(uint32_t), colliders.data(), colliders.size() * sizeof(ColliderRecord));
+    w.snapshot.insert(w.snapshot.end(), shapes.begin(), shapes.end());
+    seal(w.snapshot);
+    if (out_count) *out_size = w.snapshot.size();
+    return SG_RESTORE_OK;
 }
 
 uint64_t sausage_jolt_read_save(uint64_t world, uint8_t *out, size_t out_len) {
@@ -1295,15 +1664,33 @@ uint64_t sausage_jolt_read_save(uint64_t world, uint8_t *out, size_t out_len) {
 uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t size) {
     World &w = world_of(world);
     SnapshotHeader h;
-    if (size < sizeof h) return SG_RESTORE_DAMAGED;
-    std::memcpy(&h, snapshot, sizeof h);
-    if (h.magic != kSnapshotMagic) return SG_RESTORE_DAMAGED;
-    if (h.format != kSnapshotFormat || h.jolt != JPH_VERSION_ID) return SG_RESTORE_VERSION;
-    // From here on the bytes are what `save` wrote, so nothing can fail halfway.
-    if (h.hash != snapshot_hash(h, snapshot + sizeof h, size - sizeof h)) return SG_RESTORE_DAMAGED;
+    Slots body_slots(kMaxBodies), joint_slots(kMaxJoints), collider_slots(kMaxColliders);
+    std::vector<ColliderRecord> named;
+    if (uint32_t why = read_colliders(h, snapshot, size, collider_slots.state, named)) return why;
+    // From here on the bytes are what `save` wrote, so nothing but a missing collider can fail.
+    collider_slots.cursor = h.collider_cursor;
+    collider_slots.live = h.colliders;
+    std::vector<ColliderEntry> colliders(kMaxColliders);
+    size_t shapes = 0;
+    for (const ColliderRecord &r : named) shapes += r.bytes;
+    if (shapes > size - sizeof h) return SG_RESTORE_DAMAGED;
+    size_t collider = 0, at = 0;
+    for (uint32_t i = 0; i < collider_slots.state.size(); ++i) {
+        if (!collider_slots.Live(i)) continue;
+        const ColliderRecord &r = named[collider++];
+        colliders[i].removed = r.removed;
+        colliders[i].form = find_form(w, r.name);
+        if (!colliders[i].form && r.bytes) {
+            SnapshotStream shape(snapshot + size - shapes + at, r.bytes);
+            colliders[i].form = colliders::made(r.kind, r.name, Shape::sRestoreFromBinaryState(shape));
+        }
+        if (!colliders[i].form) return r.bytes ? SG_RESTORE_DAMAGED : SG_RESTORE_LACKS;
+        at += r.bytes;
+    }
 
     SnapshotStream in(snapshot + sizeof h, size - sizeof h);
-    Slots body_slots(kMaxBodies), joint_slots(kMaxJoints);
+    in.Skip(h.collider_slots * sizeof(uint32_t) + named.size() * sizeof(ColliderRecord));
+    std::vector<GoalRecord> goals;
     std::vector<BodyRecord> records;
     std::vector<SgShape> parts;
     std::vector<JointRecord> joints;
@@ -1316,6 +1703,7 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
     in.ReadAll(joint_slots.state, h.joint_slots);
     in.ReadAll(joints, h.joints);
     in.ReadAll(pairs, h.pairs);
+    in.ReadAll(goals, h.goals);
     in.ReadAll(contacts, h.contacts);
     in.ReadAll(overlaps, h.overlaps);
     if (in.IsFailed()) return SG_RESTORE_DAMAGED;
@@ -1337,7 +1725,11 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
         return w.body_slots.Live(i) && body_slots.Live(i) && w.body_slots.Id(i) == body_slots.Id(i)
             && w.bodies[i].rec.motion == wanted[i].rec.motion && w.bodies[i].rec.is_sensor == wanted[i].rec.is_sensor
             && w.bodies[i].parts.size() == wanted[i].parts.size()
-            && !std::memcmp(w.bodies[i].parts.data(), wanted[i].parts.data(), wanted[i].parts.size() * sizeof(SgShape));
+            && !std::memcmp(w.bodies[i].parts.data(), wanted[i].parts.data(), wanted[i].parts.size() * sizeof(SgShape))
+            // The same id may be another collider here.
+            && std::all_of(wanted[i].parts.begin(), wanted[i].parts.end(), [&](const SgShape &s) {
+                   return !s.collider || w.colliders[s.collider & 0xffffff].form->name == colliders[s.collider & 0xffffff].form->name;
+               });
     };
     std::vector<uint32_t> leaving;
     for (uint32_t i = 0; i < w.body_slots.state.size(); ++i)
@@ -1358,10 +1750,24 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
         for (uint32_t i = 0; i < w.body_slots.state.size(); ++i) w.filters.joined.Clear(i);
     }
 
+    std::vector<bool> stayed(wanted.size());
+    for (uint32_t i = 0; i < wanted.size(); ++i) stayed[i] = stays(i);
     for (uint32_t i : leaving) drop_body(w, i);
+
+    for (uint32_t i = 0; i < w.collider_slots.state.size(); ++i) {
+        const colliders::FormRef &was = w.colliders[i].form;
+        if (was && was->lent && std::none_of(named.begin(), named.end(), [&](const ColliderRecord &r) { return r.name == was->name; })) retire(w, was);
+    }
+    w.colliders = std::move(colliders);
+    w.collider_slots = std::move(collider_slots);
+    for (const SgShape &s : parts)
+        if (s.collider) w.colliders[s.collider & 0xffffff].uses += 1;
+
+    for (uint32_t index : w.goals) { w.bodies[index].goal.state = Goal::None; w.bodies[index].listed = false; }
+    w.goals.clear();
     for (uint32_t i = 0; i < wanted.size(); ++i) {
         if (!body_slots.Live(i)) continue;
-        const bool made = w.body_slots.Live(i) && stays(i);
+        const bool made = stayed[i];
         const bool changed = !made || !same_bytes(w.bodies[i].rec, wanted[i].rec);
         if (!changed) continue;
         w.bodies[i] = std::move(wanted[i]);
@@ -1370,6 +1776,7 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
         w.optimize |= !made;
     }
     w.body_slots = std::move(body_slots);
+    for (const GoalRecord &g : goals) set_goal(w, g.index, g.goal);
 
     for (uint32_t i = 0; i < w.body_slots.state.size(); ++i) w.filters.apart.Clear(i);
     for (uint32_t p : pairs) w.filters.apart.Set(p >> 16, p & 0xffff, true);
@@ -1401,6 +1808,7 @@ void sausage_jolt_stats(uint64_t world, SgWorldStats *out, size_t out_count) {
         w.rejected_bodies, w.rejected_cmds, w.last_reject, w.last_reject_at,
         w.joint_slots.live, kMaxJoints, w.rejected_joints,
         (uint32_t)w.contacts.Overlaps().size(), w.contacts.DroppedOverlaps(),
+        w.collider_slots.live, kMaxColliders, w.rejected_colliders,
     };
 }
 
