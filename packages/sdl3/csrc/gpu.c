@@ -295,6 +295,36 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
     return add_slot(g, SG_TEXTURE, (Slot){ .as.texture = t });
 }
 
+uint32_t sg_gpu_copy_texture(SgGpu *g, uint32_t from, bool mipmaps) {
+    const Slot *s = find(g, SG_TEXTURE, from);
+    if (!s) return sg_fail("texture.unknown", "there is no such texture to copy");
+    const Texture source = s->as.texture; // the slots may move when one is added
+    if (source.desc.samples > 1 || source.desc.format == SG_FMT_DEPTH32) return sg_fail("texture.bad_format", "only a plain picture can be copied");
+    SgTextureDesc d = source.desc;
+    d.mipmaps = mipmaps;
+    d.usage = SG_TEX_SAMPLED;
+    const uint32_t id = sg_gpu_texture(g, &d, NULL, 0);
+    if (!id) return 0;
+    SDL_GPUTexture *made = texture_of(g, id)->gpu;
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g->dev);
+    if (!cmd) {
+        sg_fail("gpu.out_of_memory", "%s", SDL_GetError());
+        sg_gpu_release(g, SG_TEXTURE, id);
+        return 0;
+    }
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+    SDL_CopyGPUTextureToTexture(
+        copy, &(SDL_GPUTextureLocation){ .texture = source.gpu }, &(SDL_GPUTextureLocation){ .texture = made }, d.width, d.height, 1, false);
+    SDL_EndGPUCopyPass(copy);
+    if (mipmaps && (d.width > 1 || d.height > 1)) SDL_GenerateMipmapsForGPUTexture(cmd, made);
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) {
+        sg_fail("gpu.failed", "%s", SDL_GetError());
+        sg_gpu_release(g, SG_TEXTURE, id);
+        return 0;
+    }
+    return id;
+}
+
 uint32_t sg_gpu_texture_from_png(SgGpu *g, const uint8_t *png, size_t len, bool srgb, bool mipmaps) {
     SDL_Surface *loaded = SDL_LoadPNG_IO(SDL_IOFromConstMem(png, len), true);
     SDL_Surface *rgba = loaded ? SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32) : NULL;
