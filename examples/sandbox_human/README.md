@@ -56,7 +56,11 @@ let figure = human.build(spec)?
 
 Use `human.parse(text)?` to read a file into the same typed spec. The sheet varies palette colors to distinguish the columns. The playable lab uses the shared default palette. Standard starts with four digits and Lean with five. Wobbly and Big wear mittens. Stocky has stumps.
 
-The preset sheet builds separate meshes for the relaxed front view, open wave and closed stride. In the playable lab, both hands retain the authored shape throughout playback. Fingers share the hand bone and cannot curl independently.
+The playable lab uses `hand_pose` for idle and walking. The hands snap closed when running. A wave opens only the left hand. Both hands open for a reach or vault, close during a hang or pull, and open again for the push onto the ledge. Stumps keep one shape. The wrist and arm continue to animate through each change.
+
+For playback, upload `figure.landmarks.grip_body()?` once and preload `grip_part(hand, pose)?` for each side and pose. The forearm and palm form one surface. Draw the body and two selected parts with the same transform and joint palette. Read `motion.grip(balance.traversal.action)` each frame or use `motion.grip()` without traversal. The single-mesh `figure.body` export retains the authored pose.
+
+Run `examples/sandbox_human/motion.sh motion standard` for a four-digit wave and run in `build/standard-motion.mp4`. Replace `standard` with another preset to compare silhouettes.
 
 Shoes and the basic outfit stay common across builds. Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
 

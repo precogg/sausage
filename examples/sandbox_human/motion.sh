@@ -12,7 +12,13 @@ case "$mode" in
 esac
 flag=$mode
 if [ "$mode" = play ]; then flag=play-demo; fi
-build/sandbox_human "--$flag" "$frames"
+preset=${2:-wobbly}
+if [ "$mode" = motion ]; then
+    build/sandbox_human --motion "$frames" "$preset"
+else
+    build/sandbox_human "--$flag" "$frames"
+    preset=wobbly
+fi
 ffmpeg -loglevel error -y -f image2 -vcodec rawvideo -pixel_format rgba -video_size 768x512 \
     -framerate 48 -i "$frames/%d.rgba" -c:v libx264 -pix_fmt yuv420p -crf 16 \
-    -movflags +faststart "build/wobbly-$mode.mp4"
+    -movflags +faststart "build/$preset-$mode.mp4"
