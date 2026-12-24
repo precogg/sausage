@@ -18,7 +18,7 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
    | Slot | What | From |
    |---|---|---|
    | uniform 0 | camera, sun, ambient, sky | the renderer |
-   | uniform 1 | `material.p` (four floats), `material.flags` | `MaterialDesc` |
+   | uniform 1 | `material.p`, `.q` and `.r` (four floats each), `material.flags` | `MaterialDesc` |
    | texture 0 | shadow map | the renderer |
    | textures 1 to 4 | `tex_0`..`tex_3`, white when unset | `MaterialDesc` |
    | `Surface` | position, normal, two uvs, `inst` (4 uints), `param` (4 floats) | the mesh, `DrawMesh` |
@@ -36,7 +36,7 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
 ## Limits
 - **A NaN from a shader spreads.** With multisampling, a value read just past a triangle's edge can leave its range, turn into NaN in a `pow` or `sqrt`, and grow into black squares when a later pass blurs it. Mark such inputs `centroid` or `saturate` them; the graph cannot see it.
 - **Vulkan and SPIR-V only**, tried on Linux only.
-- **Surfaces are opaque** and cannot move vertices. Transparency, custom vertex shaders and compute come when a game needs them; `gpu` can already do the first two.
+- **Surfaces cannot move vertices.** They can be seen through since [ADR 0041](0041-material-samplers-uniforms-and-transparent-surfaces.md). Custom vertex shaders and compute come when a game needs them; `gpu` can already do the first.
 - **Neighbouring draws merge; distant ones do not.** Sort by mesh and material to get fewer draw calls.
 - **The outline darkens `tex_0`**, whatever the surface shows. A surface that ignores `tex_0` gets a grey outline; `MAT_NO_OUTLINE` turns it off.
 - **Meshes, materials and surfaces are never unloaded** before the session closes. `sausage dev` can replace a mesh, a texture or a surface under its id.

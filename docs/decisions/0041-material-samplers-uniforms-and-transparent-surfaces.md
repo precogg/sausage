@@ -14,122 +14,95 @@
 
 ## Decision
 
-### 1. Per-Texture Sampler Controls on `MaterialDesc`
+### 1. A filter and a wrap mode for each texture
 
-Extend `MaterialDesc.flags` ([types.blood](../../packages/platform/src/types.blood)) with per-slot filter and wrap bits while keeping `MAT_NEAREST` backwards-compatible:
+`MaterialDesc.flags` has one bit for each of the four textures and each of the two choices:
 
-```blood
-// Filter mode per slot (0 = linear, 1 = nearest)
-pub const MAT_TEX0_NEAREST: u32 = 1u32 << 0u32
-pub const MAT_TEX1_NEAREST: u32 = 1u32 << 1u32
-pub const MAT_TEX2_NEAREST: u32 = 1u32 << 2u32
-pub const MAT_TEX3_NEAREST: u32 = 1u32 << 3u32
-/// Backwards-compatible shorthand: nearest filtering on all four slots.
-pub const MAT_NEAREST: u32 = MAT_TEX0_NEAREST | MAT_TEX1_NEAREST | MAT_TEX2_NEAREST | MAT_TEX3_NEAREST
+| Bits | Flags | |
+|---|---|---|
+| 0 to 3 | `MAT_TEX0_NEAREST` .. `MAT_TEX3_NEAREST` | nearest, else linear through the mipmaps. `MAT_NEAREST` is all four |
+| 4 to 7 | `MAT_TEX0_REPEAT` .. `MAT_TEX3_REPEAT` | repeat, else clamp to the edge |
+| 8 | `MAT_NO_OUTLINE` | |
+| 9 | `MAT_NO_SHADOW` | throws no shadow, and still lies in the shadows of others |
+| 10 | `MAT_TRANSPARENT` | |
+| 11 | `MAT_ADDITIVE` | |
+| 12 | `MAT_DOUBLE_SIDED` | |
+| 13 to 15 | | refused, with `material.unknown_flag` |
+| 16 and up | `MAT_GAME` | the game shader's own; it was bit 8 |
 
-// Wrap mode per slot (0 = clamp-to-edge, 1 = repeat)
-pub const MAT_TEX0_REPEAT: u32 = 1u32 << 4u32
-pub const MAT_TEX1_REPEAT: u32 = 1u32 << 5u32
-pub const MAT_TEX2_REPEAT: u32 = 1u32 << 6u32
-pub const MAT_TEX3_REPEAT: u32 = 1u32 << 7u32
+The renderer has a fourth sampler, `nearest_repeat`, and picks one for each texture. The outline samples `tex_0` as the surface does.
 
-// Pipeline & pass behavior flags (bits 8..15)
-pub const MAT_NO_OUTLINE: u32  = 1u32 << 8u32
-pub const MAT_NO_SHADOW: u32   = 1u32 << 9u32
-pub const MAT_TRANSPARENT: u32 = 1u32 << 10u32
-pub const MAT_ADDITIVE: u32    = 1u32 << 11u32
-pub const MAT_DOUBLE_SIDED: u32 = 1u32 << 12u32
+### 2. Twelve numbers
 
-/// Bit 16 and above are reserved for the game shader's own flags.
-pub const MAT_GAME: u32 = 1u32 << 16u32
-```
+`MaterialDesc` has `p0` to `p11`. In a shader they are `material.p`, `material.q` and `material.r`, and `material.flags` comes after them. `material.p` is what it was, so a shader that reads only that needs no change. `surface.part.saus.wgsl` also has `MAT_TRANSPARENT`, `MAT_ADDITIVE`, `MAT_DOUBLE_SIDED` and `MAT_GAME` as names; use them in place of numbers.
 
-*(Note: verify any existing usages of `MAT_NO_OUTLINE` and `MAT_GAME` across `examples/` and `games/` when updating the bit positions—using named constants keeps all call sites source-compatible.)*
+**A shader with a material block of its own is refused** with `shader.own_material`, which names the line and what to read instead. Such a shader compiles, and would read its flags where `p4` now is. The cooker finds a second `Material` or `material`, and anything in uniform slot 1 that does not come from the engine's part.
 
-- `packages/render` creates one additional sampler `nearest_repeat` alongside `nearest`, `linear`, and `repeat` (4 total samplers), selecting each slot's sampler independently from `(nearest_bit, repeat_bit)` when building `TextureBind`s.
+`COOK_VERSION` is 4, so assets are cooked again. `SAUSAGE_API_VERSION` is 7, as `MaterialDesc` goes from the game's library to the runner.
 
-### 2. Expanded Material Uniform Block (`p0..p11` / 3× `vec4f`)
+### 3. See-through and light-adding meshes
 
-Expand `MaterialDesc` and `shaders/surface.part.saus.wgsl` from 4 floats to 12 floats (3 `vec4f` vectors, 64 bytes total with `flags` and padding—clean 16-byte WGSL std140 alignment):
+A surface shader returns linear `vec4f(rgb, alpha)`, with the color **not** multiplied by alpha. The pipeline does the rest: `platform.Blend` has `Alpha`, `Additive` and `Multiply` after `Premultiplied`. Surfaces use the first two. The 2D list, whose shaders give colors times their alpha, adds with `PremultipliedAdditive` ([ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md)).
 
-```blood
-@repr(C) @derive(Copy, std.Json)
-pub struct MaterialDesc {
-    pub surface: u32 = 0u32
-    pub tex_0: u32 = 0u32
-    pub tex_1: u32 = 0u32
-    pub tex_2: u32 = 0u32
-    pub tex_3: u32 = 0u32
-    pub flags: u32 = 0u32
-    pub p0: f32 = 0.0f32
-    pub p1: f32 = 0.0f32
-    pub p2: f32 = 0.0f32
-    pub p3: f32 = 0.0f32
-    pub p4: f32 = 0.0f32
-    pub p5: f32 = 0.0f32
-    pub p6: f32 = 0.0f32
-    pub p7: f32 = 0.0f32
-    pub p8: f32 = 0.0f32
-    pub p9: f32 = 0.0f32
-    pub p10: f32 = 0.0f32
-    pub p11: f32 = 0.0f32
-}
-```
+- **One form for the flags.** `add_material` settles them, and the shader sees the result. `MAT_ADDITIVE` with `MAT_TRANSPARENT` is `MAT_ADDITIVE`: adding light is a kind of see-through. Both also set `MAT_NO_OUTLINE` and `MAT_NO_SHADOW`: an outline is an opaque hull, and would fill the glass with ink. So an additive material that asks for an outline has none.
+- **The built-in surface** takes its alpha from `tex_0` when one of the two is set, and is opaque as before otherwise.
+- **Skinned meshes** need nothing more.
+- **Fog and tone mapping.** The scene is blended in linear HDR and the display curve comes once, at the end, so added light is right without further work. The engine has no fog. A game's own must fade an additive surface by its alpha or toward black; toward the fog's color it would glow. The part file says so.
 
-```wgsl
-// shaders/surface.part.saus.wgsl
-struct Material {
-    p: vec4f,      // p0..p3 (backwards-compatible field name!)
-    q: vec4f,      // p4..p7
-    r: vec4f,      // p8..p11
-    flags: u32,
-}
-```
+**`MAT_DOUBLE_SIDED`** goes with all of them. `Surface` has a new field, `front`, and `seen_normal(s)` gives the normal of the side that is seen; `light()` uses it. A see-through one is drawn twice, its far sides and then its near ones, so a bottle is right from every side. That costs two draw calls for each mesh, and such meshes do not share them. A double-sided solid also throws a shadow with its back to the sun.
 
-- Keeping `material.p` as `vec4f` (`p0..p3`) ensures **100% source compatibility** for every existing `.saus.wgsl` surface shader while giving new shaders `material.q` and `material.r`.
-- Bump `COOK_VERSION` in `packages/cook/src/kinds.blood` so cached shaders re-cook automatically.
+### 4. The order
 
-### 3. Transparent and Additive 3D Surfaces (`packages/render`)
+In each pane:
 
-Support translucent and additive 3D meshes—both static and skinned—using the exact same `surface.part.saus.wgsl` shader contract:
+1. `shadow`: solid things without `MAT_NO_SHADOW`.
+2. `scene`: sky, boxes, solid meshes, outlines.
+3. `depth`, for decals and soft particles: solid things only. So a decal passes through glass, and a soft particle does not thin out in front of it.
+4. `decals`.
+5. `vfx`: see-through meshes, ribbons and particles, with the depth test and without writing depth; then debug lines.
 
-- **Shader return convention:** Just as in `vfx`, a transparent/additive surface returns linear `vec4f(rgb, alpha)`:
-  - For `MAT_TRANSPARENT`: standard alpha blending (`src_alpha` / `one_minus_src_alpha`, or premultiplied inside the pipeline wrapper—using `Premultiplied` blend state with alpha-multiplied RGB or adding `Blend.Alpha` / `Blend.Additive` to `platform.Blend` in `packages/platform/src/gpu.blood` so surface authors simply return `vec4f(linear_rgb, alpha)` cleanly).
-  - Adding `Blend.Alpha` and `Blend.Additive` to `platform.Blend` keeps surface shaders simple and consistent with `UiBlend` ([ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md)).
-- **Pipeline variants per surface:** Each registered `SurfaceId` builds pipelines for the combinations actually used by live materials (lazily or upfront: opaque back-cull, opaque double-sided, transparent back-cull/double-sided, additive back-cull/double-sided), sharing the same compiled WGSL `ShaderId`.
-- **Render order per viewport pane:**
-  1. `shadow` pass — opaque meshes without `MAT_NO_SHADOW` (transparent/additive meshes automatically excluded).
-  2. `scene` pass — sky, boxes, **opaque** meshes + outlines (transparent/additive meshes automatically excluded from outlines).
-  3. `depth` pass (when decals or soft particles are present) — opaque geometry only.
-  4. `decals` pass.
-  5. **`transparent` / `vfx` pass** — transparent & additive 3D meshes (depth-test ON, depth-write OFF, **sorted back-to-front per viewport** by camera-view distance using zero-alloc scratch buffers) alongside ribbons and billboard particles, followed by debug lines.
-- **Hot-reload:** `Render.reload_surface` swaps all active pipeline variants for that `SurfaceId` atomically, keeping the old variants live if compilation fails.
+Within the last pass, for each pane by itself:
 
-### 4. Multi-Viewport Skinning & Batch Headroom Verification
+- **Meshes** go from the farthest to the nearest. The distance is how far ahead of the camera the middle of the mesh's bounding box is. For a skinned mesh, that middle moves with the joint that holds the most weight. Equal distances keep the order of the list.
+- **Ribbons and particles go between them**: a particle by its own place, a ribbon by the middle of its box. At the same distance they come after the mesh.
+- What lies between the same two meshes keeps the rule of [ADR 0022](0022-vfx-particles-trails-decals.md): ribbons as given, then particles by texture. Without see-through meshes, nothing changes.
 
-- Audit and verify `packages/render` dynamic `Stream` buffer growth and `packages/sdl3/csrc/gpu.c` command/bind/pass limits under a realistic high-load stress benchmark:
-  - **4 simultaneous split-screen viewports**
-  - **22+ skinned characters** (30+ joints each = ~660+ `JointMatrix` entries per frame)
-  - **500+ static + transparent meshes**
-  - Verified at **`@budget(max_heap_allocs: 0)`** in steady state and documented in `packages/render/src/render_tests.blood`.
-- Raise any static C-side ceiling in `packages/sdl3/csrc/gpu.c` if the stress benchmark approaches it, and expose `Stats.transparent_meshes` in `render.Stats`.
+The sorted instances are uploaded once for each pane, as particles are. So neighbours in the order with the same mesh and material share a draw call.
+
+### 5. Pipelines are made with the material
+
+A surface can need six pipelines: solid, see-through and additive, each for one side or both; see-through ones for both sides have one for the far sides. `add_surface` makes the solid one, which also shows whether the driver takes the shader. **`add_material` makes what its flags still lack.**
+
+- Making them all up front would be six times the work for each shader, and most shaders are only ever solid.
+- Making them when they are first drawn would make a frame wait for the driver.
+- Materials are loaded with a scene, where waiting is expected, and a failure has a caller to go to.
+
+To do this a surface keeps its compiled shader until it is released. `reload_surface` makes every pipeline that the old version had, and only then lets go of the old ones. If one fails, the new ones are released and the old ones stay.
+
+The code is in `surfaces.blood` and `pass_transparent.blood` of `packages/render`. `render.Stats` has `transparent_meshes` and `transparent_draws`.
+
+## Evidence
+
+- **The full frame** (`blood build examples/render_proof --release -o build/render_proof`, then `build/render_proof --load`): 1920x1080 with 4 samples, four panes, 22 figures of 30 joints and 2,013 vertices, 478 other meshes, 125 of all 500 see-through, 600 particles, 12 ribbons and 40 decals. That is 1,523 draws in 21 passes. On a GeForce RTX 3070 and a Ryzen 9 7950X, a frame takes **1.2 to 2.1 ms** from start to finish, as the mean of 600 frames in each of seven runs; five of them were from 1.3 to 1.5 ms. The CPU is what limits it: its share is the same to within 0.02 ms, so the GPU needs no more than that. Other work kept this machine busy, and single frames took up to 12 ms.
+- Nothing is left out or refused. The same load on `gpu.Probe` allocates nothing in a steady frame (`packages/render/src/transparent_tests.blood`).
+- **No limit in `gpu.c` was near**, so none was raised. Frames are plain arrays of any length there, and its tables take 65,535 of each resource.
+- `examples/render_proof/src/transparent_tests.blood` compares pixels with the blend worked out by hand: order in opposite panes, equal distances, skinned meshes, particles and ribbons between meshes, no shadow or outline, both sides, all blends, and reloading. `build/render_proof --glass` draws them in one picture.
+- The picture of `render_proof` from before this change is the same in every pixel.
 
 ## Consequences
 
-- Stylized materials can freely mix crisp nearest-filtered palette swatches with smooth linear+mipped logos, normal maps, and tiling detail textures in one draw call.
-- Translucent rim-lit characters, volumetric light beams, glass visors, water, and 3D indicators work natively with custom WGSL shaders and full skeletal skinning.
-- Existing shaders and materials remain source-compatible (`material.p` unchanged, `MAT_NEAREST` preserved).
-
-## Checks
-
-- `packages/render` tests (`render_tests`, `extras_tests`):
-  - Per-texture sampler test: verify a single material binding nearest-clamp on `tex_0` and linear-repeat on `tex_1` emits distinct `SamplerId`s in `gpu.Probe` and renders cleanly on Vulkan.
-  - Expanded uniform test: verify `p0..p11` reach `material.p`, `material.q`, `material.r` in a custom `.saus.wgsl` surface shader.
-  - Transparent & additive 3D golden PNG test: render overlapping opaque, transparent (both static and skinned), and additive meshes; verify correct back-to-front sort order, zero shadow cast by transparents, zero outline on transparents, and clean `reload_surface` hot-swap.
-  - Multi-viewport stress test: 4 viewports × 22 skinned meshes (30 joints each) + 500 static/transparent meshes, verifying zero skipped draws and `@budget(max_heap_allocs: 0)` steady state.
+- One draw can mix a crisp palette with smooth logos, normal maps and tiling detail.
+- Ghosts, beams, glass and water work with the shaders and skeletons a game already has.
+- `material.p` and the named flags mean what they did. A shader or a file that has flag bits as bare numbers must change them.
 
 ## Limits
 
-- **Per-object transparency sorting only (not per-triangle or Order-Independent Transparency).** Intersecting or deeply concave single transparent meshes can still self-overlap; games can split intersecting translucent parts or use `MAT_DOUBLE_SIDED` / `MAT_ADDITIVE` where order-independent blending suffices.
-- **Refraction / scene-color copy behind transparents is deferred.** Transparent meshes blend over the HDR scene target directly; grabbing a resolved opaque scene copy for screen-space refraction is deferred until needed.
-- **Custom vertex shaders and retained 10k-instance batches belong in a separate M3 ADR** (keeping `surface.part.saus.wgsl` fragment-only here).
+- **Sorting is by mesh, not by triangle.** Two that cut through each other, or a very large one around a small one, can be in the wrong order. Split them, or use `MAT_ADDITIVE`, whose order does not matter among its own kind.
+- **A folded see-through mesh can cover itself wrongly.** Both sides are right for convex shapes only.
+- **A see-through mesh that is split by distance costs draw calls**: many small ones of different materials between many particles come to about one for each.
+- **A double-sided open sheet has no outline from the front.** The outline is a hull seen from within, and a sheet has no inside.
+- **Adding a material can make a pipeline.** Add those of a scene while it loads, not in the middle of play.
+- **A shader cooked by hand is not cooked again by itself.** `sausage cook --shader` files from before this change that read `material.flags` have to be made again. Only `assets/` has a version. By hand, the cooker also cannot know that a shader without `#include "surface"` will be a surface, so it does not check that one's material block.
+- **No picture of what is behind.** Refraction needs a copy of the solid scene, and waits until a game needs it.
+- **Alpha outside 0 to 1 is not clamped**, as the scene is floating point. Keep it inside.
+- **Custom vertex shaders and kept batches of thousands of instances** are for another ADR.

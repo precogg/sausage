@@ -6,4 +6,5 @@ struct Surface {
     @location(3) uv2: vec2f,
     @location(4) @interpolate(flat) inst: vec4u,  // DrawMesh.inst_0..3
     @location(5) @interpolate(flat) param: vec4f, // DrawMesh.param_0..3
+    @builtin(front_facing) front: bool, // false only on the back of a MAT_DOUBLE_SIDED material
 }
