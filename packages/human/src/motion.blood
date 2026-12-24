@@ -1,0 +1,111 @@
+namespace human
+
+@derive(Copy, Eq, std.Json)
+pub enum Pace { Idle, Walk, Run }
+
+/// Per-actor buffers for the reference skeleton. Advance once per simulation tick.
+/// Phase zero is left touchdown in both gaits. Travel is external to the pose.
+pub struct Motion {
+    pub pose: anim.Pose
+    priv scratch: anim.Pose
+    priv overlay: anim.Pose
+    priv mask: anim.JointMask
+    priv idle: u64
+    priv wave: u64
+    priv phase: f32 = 0.25f32
+    priv clock: f32 = 0.0f32
+    priv level: f32 = 0.0f32
+    priv greeting: f32 = -1.0f32
+    priv locks: [f32; 2] = [0.0f32; 2]
+}
+
+priv fn required_clip(r: anim.Rig, name: str) -> u64 fails { core.Diagnostic } {
+    r.clip(name) ?? fail core.Diagnostic { code: "human.missing_clip", path: "rig.clips", expected: name.clone(),
+        actual: "absent", message: "the motion controller needs this clip", fix: "restore the reference clips before creating a controller" }
+}
+
+pub fn Figure.motion(f: Figure) -> Motion fails { core.Diagnostic } {
+    let idle = required_clip(f.rig, "idle")?
+    let wave = required_clip(f.rig, "wave")?
+    if f.gaits.len() != 2 || f.gaits[0].clip != required_clip(f.rig, "walk")? || f.gaits[1].clip != required_clip(f.rig, "run")? {
+        fail core.Diagnostic { code: "human.bad_gaits", path: "gaits", expected: "walk and run in clip order",
+            actual: "mismatched gait data", message: "gaits and skeleton disagree", fix: "use the gait data baked with this rig" }
+    }
+    let pose = anim.Pose {}
+    f.rig.sample(idle, 0.0f32, mut pose)
+    let mask = anim.JointMask.from_subtree(f.rig, "LeftShoulder", 1.0f32)?
+    mask.set_joint(f.rig, "Head", 0.65f32)?
+    Motion { pose: pose.clone(), scratch: pose.clone(), overlay: pose, mask, idle, wave }
+}
+
+/// Request a single wave without restarting the stride or replacing the lower body.
+pub fn Motion.wave(mut m: Motion) { if m.greeting < 0.0f32 { m.greeting = 0.0f32 } }
+pub fn Motion.phase(m: Motion) -> f32 { m.phase }
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Mix corresponding phases, then track the toe relative to the moving ground.
+/// As the foot leaves support, taper out the correction over the first part of swing.
+priv fn plant(mut m: Motion, f: Figure, side: u64, travel: f32, mix: f32, moving: f32) {
+    let phase = std.f32.rem_euclid(m.phase + side.to_f32() * 0.5f32, 1.0f32)
+    let lift = lerp(f.gaits[0].lift, f.gaits[1].lift, mix)
+    let weight = (1.0f32 - ease((phase - lift) / 0.16f32)) * ease(moving / 0.18f32)
+    let i = 10 + side * 8
+    let leg = leg_geometry(f.landmarks)
+    let upper = m.pose.turns[i]
+    let lower = upper.mul(m.pose.turns[i + 1])
+    let ankle = upper.rotate(f.rig.joints[i + 1].offset).add(lower.rotate(f.rig.joints[i + 2].offset))
+    let foot = lower.mul(m.pose.turns[i + 2])
+    let angle = 2.0f32 * std.f32.atan2(foot.x, foot.w)
+    let pivot = leg.toe.sub(foot.rotate(leg.toe))
+    let z = ankle.z - pivot.z
+    m.locks[side] = lerp(z, m.locks[side] - travel, weight)
+    if weight <= 0.0f32 { return }
+    let y = lerp(m.pose.root.y + ankle.y, leg.ankle_y + pivot.y, weight)
+    let toe = foot.mul(m.pose.turns[i + 3])
+    solve(mut m.pose, leg, i, m.locks[side] + pivot.z, y, angle, (1.0f32 - weight) * 2.0f32 * std.f32.atan2(toe.x, toe.w))
+}
+
+priv fn sample_mix(mut m: Motion, f: Figure, dt: f32, target: f32) -> f32 {
+    let r = f.rig
+    m.level += std.f32.clamp(target - m.level, -dt * 2.4f32, dt * 2.4f32)
+    let moving = ease(m.level)
+    let mix = ease(m.level - 1.0f32)
+    let (walk, run) = (f.gaits[0].clip, f.gaits[1].clip)
+    let rate = lerp(r.clips[walk].cadence, r.clips[run].cadence, mix)
+    let delta = dt * rate
+    let travel = delta * moving * lerp(r.clips[walk].stride, r.clips[run].stride, mix)
+    m.phase = if moving > 0.0f32 { std.f32.rem_euclid(m.phase + delta, 1.0f32) } else { 0.25f32 }
+    m.clock = std.f32.rem_euclid(m.clock + dt, r.clips[m.idle].duration())
+    r.sample(walk, m.phase * r.clips[walk].duration(), mut m.pose)
+    let other = if m.level < 1.0f32 { m.idle } else { run }
+    let time = if other == m.idle { m.clock } else { m.phase * r.clips[run].duration() }
+    r.sample(other, time, mut m.scratch)
+    let t = if other == m.idle { 1.0f32 - moving } else { mix }
+    m.pose.root = m.pose.root.lerp(m.scratch.root, t)
+    for i in 0..m.pose.turns.len() { m.pose.turns[i] = core.Quat.slerp(m.pose.turns[i], m.scratch.turns[i], t) }
+    for side in 0..2u64 { plant(mut m, f, side, travel, mix, moving) }
+    if m.greeting >= 0.0f32 {
+        m.greeting += dt
+        let duration = r.clips[m.wave].duration()
+        let weight = ease(m.greeting / 0.32f32) * ease((duration - m.greeting) / 0.32f32)
+        r.sample(m.wave, m.greeting, mut m.overlay)
+        m.pose.blend_masked(m.overlay, weight, m.mask)
+        if m.greeting >= duration { m.greeting = -1.0f32 }
+    }
+    travel
+}
+
+/// Seconds in, metres forward out. Substep across contact changes even at low display rates.
+pub fn Motion.advance(mut m: Motion, f: Figure, pace: Pace, seconds: f32) -> f32 fails { core.Diagnostic } {
+    if !(seconds >= 0.0f32 && seconds <= 1.0f32) {
+        fail core.Diagnostic { code: "human.bad_step", path: "seconds", expected: "0..1", actual: "${seconds}",
+            message: "invalid simulation step", fix: "pass elapsed seconds, splitting long pauses into smaller updates" }
+    }
+    if seconds == 0.0f32 { return 0.0f32 }
+    let target = match pace { .Idle => 0.0f32, .Walk => 1.0f32, .Run => 2.0f32 }
+    let n = std.f32.ceil(seconds * 120.0f32).to_u64()
+    let travel = 0.0f32
+    for _ in 0..n { travel += sample_mix(mut m, f, seconds / n.to_f32(), target) }
+    travel
+}
