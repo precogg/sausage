@@ -6,11 +6,12 @@
 struct Out {
     @location(0) uv: vec2f,
     @location(1) light: f32,
+    @location(2) color: vec3f,
     @builtin(position) clip: vec4f,
 }
 
 @vertex fn main(v: Vertex, i: Instance) -> Out {
     let posed = skin(v, i);
     let clip = frame.view_proj * vec4f(place(i, posed.pos), 1.0);
-    return Out(v.uv, hull_light(), hull_clip(clip, rotate(i.rot, posed.normal)));
+    return Out(v.uv, hull_light(), v.color.rgb, hull_clip(clip, rotate(i.rot, posed.normal)));
 }

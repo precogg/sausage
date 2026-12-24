@@ -55,6 +55,7 @@ struct Surface {
     @location(5) @interpolate(flat) param: vec4f,
     @location(6) extra_0: vec4f,                   // smoothly interpolated user data
     @location(7) @interpolate(flat) extra_1: vec4f, // flat user data (e.g. per-clump mask/color)
+    // Since ADR 0055 also @location(8) color: vec4f, that of the vertices.
     @builtin(front_facing) front: bool,
 }
 ```

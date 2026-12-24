@@ -105,7 +105,7 @@ doll.drive_pose(plan, map, pose, 1.0f32, effort)
 ## Limits
 
 - **glTF extensions:** one that a file requires is refused (`gltf.unsupported_extension`), such as Draco (`KHR_draco_mesh_compression`) and meshopt, with the advice to export without compression. Only those that touch nothing we take are fine: `KHR_materials_*`, `KHR_texture_*`, `EXT_texture_*`, `KHR_lights_punctual`; and `KHR_mesh_quantization`, which is read. A `KHR_texture_transform` is not applied to the UVs.
-- **Materials, textures and vertex colors are left out.** The report counts the textures. The game reads its pictures as `.png` files and makes the materials, one for each mesh it draws; a model of several materials has one mesh all the same.
+- **Materials and textures are left out.** The report counts the textures. Colors of vertices are kept since [ADR 0055](0055-named-meshes-vertex-colors-and-own-files.md). The game reads its pictures as files of their own and makes the materials, one for each mesh it draws; a model of several materials has one mesh all the same, and each of its objects can be read by name.
 - **24 frames a second only.** `SSA1` has no field for a rate, and `anim.Rig.sample` counts in `anim.FPS`. `fps` in the settings is refused with that reason unless it is 24. Another rate needs a new form of the file in `packages/anim`.
 - **`STEP` keys** are blended over the one frame in which they change, as `sample` blends all frames.
 - **One joint moves on its parent,** the root motion joint. Of others that do, only the turn is taken (`gltf.joint_slides`).

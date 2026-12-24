@@ -13,7 +13,11 @@ struct MeshOut {
     count: u64 = 0u64
     outlined: Vec<u32> = []
     bare: Vec<u32> = []
+    /// One for each vertex. They are kept only when one of them is not white.
+    colors: Vec<[u16; 4]> = []
+    colored: bool = false
 }
+priv const WHITE: [u16; 4] = [65535u16; 4]
 
 /// How a mesh gets into the scene, and what moves it there.
 priv struct Holder {
@@ -33,56 +37,100 @@ struct Corner {
     uv2: core.V2 = core.V2 {}
     joints: [u8; 4] = [0u8; 4]
     weights: [u16; 4] = [0u16; 4]
+    /// Linear, with alpha.
+    color: [u16; 4] = WHITE
 }
 
 fn MeshOut.push(mut m: MeshOut, c: Corner) {
     for x in [c.pos.x, c.pos.y, c.pos.z, c.normal.x, c.normal.y, c.normal.z, c.uv.x, c.uv.y, c.uv2.x, c.uv2.y] { m.vertices.push_u32_le(std.f32.to_bits(x)) }
     for x in c.joints { m.vertices.push_byte(x) }
     for x in c.weights { m.vertices.push_u16_le(x) }
+    m.colors.push(c.color)
+    if c.color != WHITE { m.colored = true }
     m.count += 1
 }
 
 fn MeshOut.cooked(m: MeshOut, joints: u64) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(20 + m.vertices.len() + (m.outlined.len() + m.bare.len()) * 4)
-    for x in [render.MESH_MAGIC, m.count.to_u32(), (m.outlined.len() + m.bare.len()).to_u32(), m.outlined.len().to_u32(), joints.to_u32()] { out.push_u32_le(x) }
-    out.push_bytes(m.vertices.view_of())
+    let out = std.bytes.Bytes.with_capacity(20 + m.vertices.len() + m.colors.len() * 8 + (m.outlined.len() + m.bare.len()) * 4)
+    for x in [if m.colored { render.COLORED_MESH_MAGIC } else { render.MESH_MAGIC }, m.count.to_u32(), (m.outlined.len() + m.bare.len()).to_u32(), m.outlined.len().to_u32(), joints.to_u32()] { out.push_u32_le(x) }
+    if m.colored {
+        let size = render.MESH_VERTEX_BYTES.to_u64()
+        for i in 0..m.count {
+            out.push_bytes(m.vertices.view_of()[i * size..(i + 1) * size])
+            for x in m.colors[i] { out.push_u16_le(x) }
+        }
+    } else { out.push_bytes(m.vertices.view_of()) }
     for i in m.outlined { out.push_u32_le(i) }
     for i in m.bare { out.push_u32_le(i) }
     out.into_vec()
 }
 
-priv fn read_meshes(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, mut warnings: Vec<core.Diagnostic>) -> MeshOut fails { core.Diagnostic } {
+priv fn read_meshes(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, mut told: MeshNotes) -> MeshOut fails { core.Diagnostic } {
     let out = MeshOut {}
-    let told = MeshNotes {}
     for i in t.order {
-        let n = g.doc.nodes[i]
-        let .Some(at) = n.mesh else { continue }
-        let mesh = gltf_index(at, g.doc.meshes.len(), "nodes[${i}].mesh", "mesh")?
-        if !t.shown[i] { continue }
-        let rigid = Holder { place: t.wholes[i] }
-        if !s.nodes.is_empty() {
-            // One that no joint carries stays with the first.
-            rigid.joint = if s.above[i] == NO_JOINT { 0u32 } else { s.above[i] }
-            let j = rigid.joint.to_u64()
-            let back = inverted(s.inverse_bind[j]) ?? fail flat_skin("nodes[${i}]", s.names[j])
-            rigid.place = back.then_apply(s.rest[j].back()).then_apply(t.wholes[i])
-        }
-        let skin: Option<u64> = if n.skin is .Some(k) { .Some(k.to_u64()) } else { .None }
-        for p in 0..g.doc.meshes[mesh].primitives.len() {
-            let x = g.doc.meshes[mesh].primitives[p]
-            let field = "meshes[${mesh}].primitives[${p}]"
-            let is_bare = if x.material is .Some(m) { bare[gltf_index(m, bare.len(), "${field}.material", "material")?] } else { false }
-            // Without joints in the primitive, its skin moves nothing.
-            let holder = if skin is .Some(k) && x.attributes.contains("JOINTS_0") && s.skins[k] is .Some(m) { Holder { place: m, skin } } else { rigid }
-            read_primitive(g, s, x, field, holder, is_bare, mut out, mut told)?
-        }
+        let .Some(at) = g.doc.nodes[i].mesh else { continue }
+        let _ = gltf_index(at, g.doc.meshes.len(), "nodes[${i}].mesh", "mesh")?
+        if t.shown[i] { read_node(g, t, s, bare, i, false, mut out, mut told)? }
     }
-    told.tell(mut warnings)
     out
 }
 
+/// One mesh of the file under its own name.
+struct Named { name: str, mesh: MeshOut }
+
+/// Each mesh that the file shows, by the name of its node, which is what the modelling program calls the object. It is turned
+/// and scaled as it is in the file, and its own origin is at 0. In a file with a skeleton it stays where the bones have it.
+priv fn read_named(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, mut told: MeshNotes, mut warnings: Vec<core.Diagnostic>) -> Vec<Named> fails { core.Diagnostic } {
+    let out: Vec<Named> = []
+    let seen = Map.new<str, u64>()
+    for i in t.order {
+        let .Some(at) = g.doc.nodes[i].mesh else { continue }
+        if !t.shown[i] { continue }
+        let name = if g.doc.nodes[i].name.is_empty() { g.doc.meshes[at.to_u64()].name.clone() } else { g.doc.nodes[i].name.clone() }
+        // Without one nobody can ask for it. It is in the whole.
+        if name.is_empty() { continue }
+        let field = "nodes[${i}].name"
+        if "#${name}" == assets.ANIM_PART || "#${name}" == assets.SOCKETS_PART {
+            warnings.push(gltf_warning("reserved_name", field, "a mesh called ${name} cannot be read by its name, which stands for something else", "give the object another name"))
+            continue
+        }
+        if seen.lookup(name) is .Some(first) {
+            warnings.push(gltf_warning("same_name", field, "nodes[${first}] is called ${name} too, and is the one that is read by this name", "give each object a name of its own"))
+            continue
+        }
+        seen.insert(name.clone(), i)
+        let mesh = MeshOut {}
+        read_node(g, t, s, bare, i, true, mut mesh, mut told)?
+        if mesh.count > 0 { out.push(Named { name, mesh }) }
+    }
+    out
+}
+
+/// The mesh of node `i`, which has one. `alone` puts the node's origin at 0 when no bones hold it.
+priv fn read_node(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, i: u64, alone: bool, mut out: MeshOut, mut told: MeshNotes) fails { core.Diagnostic } {
+    let n = g.doc.nodes[i]
+    let mesh = (n.mesh ?? 0u32).to_u64()
+    let rigid = Holder { place: t.wholes[i] }
+    if !s.nodes.is_empty() {
+        // One that no joint carries stays with the first.
+        rigid.joint = if s.above[i] == NO_JOINT { 0u32 } else { s.above[i] }
+        let j = rigid.joint.to_u64()
+        let back = inverted(s.inverse_bind[j]) ?? fail flat_skin("nodes[${i}]", s.names[j])
+        rigid.place = back.then_apply(s.rest[j].back()).then_apply(t.wholes[i])
+    } else if alone { rigid.place.o = core.V3 {} }
+    let skin: Option<u64> = if n.skin is .Some(k) { .Some(k.to_u64()) } else { .None }
+    for p in 0..g.doc.meshes[mesh].primitives.len() {
+        let x = g.doc.meshes[mesh].primitives[p]
+        let field = "meshes[${mesh}].primitives[${p}]"
+        let is_bare = if x.material is .Some(m) { bare[gltf_index(m, bare.len(), "${field}.material", "material")?] } else { false }
+        // Without joints in the primitive, its skin moves nothing.
+        let holder = if skin is .Some(k) && x.attributes.contains("JOINTS_0") && s.skins[k] is .Some(m) { Holder { place: m, skin } } else { rigid }
+        read_primitive(g, s, x, field, holder, is_bare, mut out, mut told)?
+    }
+}
+
 /// What was made up or left out, told once for the whole file.
-struct MeshNotes { no_normals: Vec<str> = [], no_surface: Vec<str> = [], morphs: Vec<str> = [], more_joints: Vec<str> = [], no_weights: Vec<str> = [] }
+struct MeshNotes { no_normals: Vec<str> = [], no_surface: Vec<str> = [], morphs: Vec<str> = [], more_joints: Vec<str> = [], no_weights: Vec<str> = [], bad_colors: Vec<str> = [] }
 
 fn MeshNotes.tell(n: MeshNotes, mut out: Vec<core.Diagnostic>) {
     let all = [
@@ -90,6 +138,7 @@ fn MeshNotes.tell(n: MeshNotes, mut out: Vec<core.Diagnostic>) {
         (n.no_surface.clone(), "no_surface", "is made of points or lines, which are not drawn", "give it faces, or leave it out of the export"),
         (n.morphs.clone(), "morph_targets", "has shape keys, which are left out", "use bones for what has to move, or apply the shape keys"),
         (n.more_joints.clone(), "many_joints", "has vertices with more than 4 joints; the 4 that pull most are kept", "limit the weights to 4 for each vertex, to see it in the modelling program as it will be"),
+        (n.bad_colors.clone(), "bright_colors", "has vertex colours outside of 0 to 1, which are cut off", "keep the brightness for the light, or for the material's parameters"),
         (n.no_weights.clone(), "no_weights", "has vertices that no joint pulls; they stay with one joint", "give all vertices of the mesh a weight"),
     ]
     for (places, code, what, fix) in all {
@@ -138,6 +187,8 @@ priv fn read_primitive(g: Gltf, s: Skeleton, x: GltfPrimitive, field: str, h: Ho
     let normals = attribute(g, x, field, "NORMAL", ["VEC3"], vertices)?
     let uv = attribute(g, x, field, "TEXCOORD_0", ["VEC2"], vertices)?
     let uv2 = attribute(g, x, field, "TEXCOORD_1", ["VEC2"], vertices)?
+    let colors = attribute(g, x, field, "COLOR_0", ["VEC3", "VEC4"], vertices)?
+    let parts = if vertices > 0 { colors.len() / vertices } else { 0 }
     let flat = normals.is_empty()
     if flat { note(mut told.no_normals, field) }
     let made = if flat { list.len() } else { vertices }
@@ -157,6 +208,11 @@ priv fn read_primitive(g: Gltf, s: Skeleton, x: GltfPrimitive, field: str, h: Ho
         if !flat { c.normal = direction_or_up(upright.dir(three_at(normals, i).normalized())) }
         if !uv.is_empty() { c.uv = core.V2 { x: uv[i * 2], y: uv[i * 2 + 1] } }
         if !uv2.is_empty() { c.uv2 = core.V2 { x: uv2[i * 2], y: uv2[i * 2 + 1] } }
+        for k in 0..parts {
+            let v = colors[i * parts + k]
+            if v < 0.0f32 || v > 1.0f32 { note(mut told.bad_colors, field) }
+            c.color[k] = (std.num.clamp(v, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u16()
+        }
         if !s.nodes.is_empty() { c.joints[0] = h.joint.to_u8(); c.weights[0] = 65535u16 }
         whole.push(c)
     }

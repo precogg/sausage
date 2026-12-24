@@ -10,10 +10,11 @@ struct VertOut {
     @location(5) @interpolate(flat) param: vec4f,
     @location(6) extra_0: vec4f,
     @location(7) @interpolate(flat) extra_1: vec4f,
+    @location(8) color: vec4f,
     @builtin(position) clip: vec4f,
 }
 
 fn mesh_vertex(v: Vertex, i: Instance) -> VertOut {
     let posed = skin(v, i);
-    return VertOut(place(i, posed.pos), rotate(i.rot, posed.normal), v.uv, v.uv2, i.inst + draw.add, i.param, vec4f(0.0), vec4f(0.0), vec4f(0.0));
+    return VertOut(place(i, posed.pos), rotate(i.rot, posed.normal), v.uv, v.uv2, i.inst + draw.add, i.param, vec4f(0.0), vec4f(0.0), v.color, vec4f(0.0));
 }

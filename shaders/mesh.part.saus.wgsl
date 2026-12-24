@@ -27,6 +27,7 @@ struct Vertex {
     @location(3) uv2: vec2f, // free for a game's own shader
     @location(4) joints: vec4u,
     @location(5) weights: vec4f,
+    @location(13) color: vec4f, // linear, and white for a mesh without colors
 }
 struct Instance {
     @location(6) pos: vec3f,

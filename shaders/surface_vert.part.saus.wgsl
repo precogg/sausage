@@ -37,6 +37,7 @@ fn project_vertex(vertex: VertOut) -> VertOut {
     return out;
 }
 
+// The color is white: give the result `.color = v.color` to keep the mesh's own.
 fn vertex_out(world: vec3f, normal: vec3f, uv: vec2f, uv2: vec2f, inst: vec4u, param: vec4f, extra_0: vec4f, extra_1: vec4f) -> VertOut {
-    return project_vertex(VertOut(world, normal, uv, uv2, inst, param, extra_0, extra_1, vec4f(0.0)));
+    return project_vertex(VertOut(world, normal, uv, uv2, inst, param, extra_0, extra_1, vec4f(1.0), vec4f(0.0)));
 }

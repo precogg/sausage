@@ -37,7 +37,7 @@ Blood's effect system and `allow_ffi` package boundaries enforce strict architec
 ### P2. Text-First, Schema-First, Zero Hidden State
 - No GUI-only inspector state, no `.godot/imported` cache drift, no opaque binary scene files.
 - Rigs, colliders, materials, shaders, palettes, UI themes, input maps, audio mixes, venues/scenes, and test scenarios live in clean text (TOML/JSON/Blood DSL).
-- `sausage cook` compiles source text + raw art (`.glb`, `.png`, `.ttf`, `.wav`/`.ogg`, `.saus.wgsl`) into content-hashed runtime blobs under `build/assets/`. The game runtime **only** reads cooked outputs.
+- `sausage cook` compiles source text + raw art (`.glb`, `.png`, `.jpg`, `.ttf`, `.wav`/`.ogg`, `.saus.wgsl`) into content-hashed runtime blobs under `build/assets/`. The game runtime **only** reads cooked outputs.
 
 ### P3. Religiously Follow Postel's Law (With Structured, Actionable Diagnostics)
 Inspired by Blood's parser and compiler ergonomics:

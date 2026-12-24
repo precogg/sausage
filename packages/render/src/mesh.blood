@@ -5,8 +5,14 @@ namespace render
 /// The outlined surfaces come first in the index list and also cast shadows; the bare ones after them, such as a face
 /// under a visor, do neither. A vertex is position, normal, uv, uv2 (floats), four joint bytes and four u16 weights.
 /// Vertices of a mesh with joints are in the rig's bind pose.
+///
+/// "GSM3" is the same with a color behind the weights of each vertex: four u16, linear, with alpha. It is written only for a
+/// mesh that has colors. On the GPU every mesh has them, so that one set of pipelines draws all, and white changes nothing.
 pub const MESH_MAGIC: u32 = 0x324d_5347u32
 pub const MESH_VERTEX_BYTES: u32 = 52u32
+pub const COLORED_MESH_MAGIC: u32 = 0x334d_5347u32
+/// The size of a vertex in "GSM3", and of every vertex on the GPU.
+pub const COLORED_VERTEX_BYTES: u32 = 60u32
 priv const MESH_HEADER: u64 = 20
 priv const MESH_JOINTS_AT: u64 = 40
 
@@ -28,15 +34,23 @@ priv fn bad_mesh(message: str, expected: str, actual: str) -> core.Diagnostic {
     core.Diagnostic { code: "mesh.bad_format", message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: "cook the mesh again" }
 }
 
+/// How far it is from one vertex to the next, or 0 when this is no cooked mesh.
+priv fn stride_of(b: [u8]) -> u64 {
+    if b.len() < MESH_HEADER { return 0 }
+    let magic = std.bytes.load_u32_le(b, 0)
+    if magic == MESH_MAGIC { MESH_VERTEX_BYTES.to_u64() } else if magic == COLORED_MESH_MAGIC { COLORED_VERTEX_BYTES.to_u64() } else { 0 }
+}
+
 /// Whether `load_mesh` would take these bytes.
 pub fn check_mesh(cooked: [u8]) fails { core.Diagnostic } { let _ = read_mesh(cooked)? }
 
 /// The counts, once every index and joint in the file has been seen to stay inside them.
 priv fn read_mesh(b: [u8]) -> Mesh fails { core.Diagnostic } {
-    if b.len() < MESH_HEADER || std.bytes.load_u32_le(b, 0) != MESH_MAGIC { fail bad_mesh("not a cooked mesh", "a file that starts with GSM2", "${b.len()} other bytes") }
+    let stride = stride_of(b)
+    if stride == 0 { fail bad_mesh("not a cooked mesh", "a file that starts with GSM2 or GSM3", "${b.len()} other bytes") }
     let vertices = std.bytes.load_u32_le(b, 4)
     let m = Mesh { index_count: std.bytes.load_u32_le(b, 8), outlined: std.bytes.load_u32_le(b, 12), joints: std.bytes.load_u32_le(b, 16) }
-    let indices_at = MESH_HEADER + vertices.to_u64() * MESH_VERTEX_BYTES.to_u64()
+    let indices_at = MESH_HEADER + vertices.to_u64() * stride
     let bytes = indices_at + m.index_count.to_u64() * 4
     if vertices == 0u32 || m.index_count == 0u32 || m.index_count % 3u32 != 0u32 || m.outlined > m.index_count || b.len() != bytes {
         fail bad_mesh("the sizes do not add up", "${bytes} bytes for ${vertices} vertices and ${m.index_count} indices, ${m.outlined} of them outlined", "${b.len()} bytes")
@@ -48,7 +62,7 @@ priv fn read_mesh(b: [u8]) -> Mesh fails { core.Diagnostic } {
     if m.joints > 0u32 {
         for i in 0..vertices.to_u64() {
             for k in 0..4 {
-                let joint = b[MESH_HEADER + i * MESH_VERTEX_BYTES.to_u64() + MESH_JOINTS_AT + k].to_u32()
+                let joint = b[MESH_HEADER + i * stride + MESH_JOINTS_AT + k].to_u32()
                 if joint >= m.joints { fail bad_mesh("vertex ${i} names a joint that is not there", "less than ${m.joints}", "${joint}") }
             }
         }
@@ -59,19 +73,35 @@ priv fn read_mesh(b: [u8]) -> Mesh fails { core.Diagnostic } {
 priv fn load_mesh(mut d: gpu.Device, cooked: [u8]) -> Mesh needs { platform.Gpu } fails { core.Diagnostic } {
     let m = read_mesh(cooked)?
     let at = cooked.len() - m.index_count.to_u64() * 4
-    let vertices = d.buffer(platform.BufferDesc { bytes: (at - MESH_HEADER).to_u32(), usage: platform.BUF_VERTEX }, cooked[MESH_HEADER..at])?
+    let plain = cooked[MESH_HEADER..at]
+    let whitened = if stride_of(cooked) == COLORED_VERTEX_BYTES.to_u64() { std.bytes.Bytes.new() } else { with_white(plain) }
+    let all = if whitened.len() > 0 { whitened.view_of() } else { plain }
+    let vertices = d.buffer(platform.BufferDesc { bytes: all.len().to_u32(), usage: platform.BUF_VERTEX }, all)?
     errdefer d.release_buffer(vertices)
     let indices = d.buffer(platform.BufferDesc { bytes: m.index_count * 4u32, usage: platform.BUF_INDEX }, cooked[at..cooked.len()])?
-    let (middle, radius, rides) = weigh(cooked[MESH_HEADER..at], m.joints)
+    let (middle, radius, rides) = weigh(all, m.joints)
     Mesh { vertices, indices, middle, radius, rides, ..m }
+}
+
+/// The vertices of a mesh without colors as the GPU takes them.
+priv fn with_white(vertices: [u8]) -> std.bytes.Bytes {
+    let size = MESH_VERTEX_BYTES.to_u64()
+    let count = vertices.len() / size
+    let out = std.bytes.Bytes.with_capacity(count * COLORED_VERTEX_BYTES.to_u64())
+    for i in 0..count {
+        out.push_bytes(vertices[i * size..(i + 1) * size])
+        out.push_u32_le(0xffff_ffffu32)
+        out.push_u32_le(0xffff_ffffu32)
+    }
+    out
 }
 
 /// Where the middle of these vertices is, how far they reach from it, and which joint holds the most of them.
 priv fn weigh(vertices: [u8], joints: u32) -> (core.V3, f32, u32) {
     let (low, high) = ([3.0e38f32; 3], [-3.0e38f32; 3])
     let held = [0u64; 256]
-    for i in 0..vertices.len() / MESH_VERTEX_BYTES.to_u64() {
-        let at = i * MESH_VERTEX_BYTES.to_u64()
+    for i in 0..vertices.len() / COLORED_VERTEX_BYTES.to_u64() {
+        let at = i * COLORED_VERTEX_BYTES.to_u64()
         for k in 0..3 {
             let x = std.f32.from_bits(std.bytes.load_u32_le(vertices, at + k * 4))
             if x < low[k] { low[k] = x }

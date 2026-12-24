@@ -21,8 +21,10 @@ pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets 
 | File | What the game reads |
 |---|---|
 | `*.png` | the same bytes, once they are seen to be a whole PNG |
+| `*.jpg`, `*.jpeg` | the picture as a PNG: [ADR 0055](0055-named-meshes-vertex-colors-and-own-files.md) |
+| `*.data.*` | a file of the game's own, byte for byte: [ADR 0055](0055-named-meshes-vertex-colors-and-own-files.md) |
 | `*.mesh` | the same bytes, once they are seen to be a mesh in the engine's format |
-| `*.glb`, `*.gltf` | the mesh by the file's name, the skeleton with its clips as `hero.glb#anim`, the sockets as `hero.glb#sockets`: [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md) |
+| `*.glb`, `*.gltf` | the mesh by the file's name, the skeleton with its clips as `hero.glb#anim`, the sockets as `hero.glb#sockets`: [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md). One mesh alone is `hero.glb#NAME`: [ADR 0055](0055-named-meshes-vertex-colors-and-own-files.md) |
 | `*.ogg`, `*.wav` | the same bytes, once every page or chunk is seen to be whole and of a kind the mixer plays |
 | `*.vfx.toml`, `*.fx.toml`, `*.sfx.toml`, `*.synth.toml`, `*.mix.toml`, `*.cam.toml`, `*.theme.toml`, `*.face.json` | the file itself, once its package has read it without a mistake: [ADR 0043](0043-show-and-data-assets.md) |
 | `*.font.toml` | the measures and the atlas of the font it names, as one file; see [ADR 0037](0037-typography-precision-font-cooking-and-studio-harness.md) |
