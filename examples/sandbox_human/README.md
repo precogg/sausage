@@ -155,12 +155,12 @@ let probe = actor.steer(f, mut controller, .Run, human.Steering {
 }, dt)?
 ```
 
-Keep the actor on layer 1. Reserve the traversal layer for static, flat-topped solids with vertical faces. Use a separate layer for ordinary blockers. With traversal disabled (the default), steering retains its existing behavior.
+Keep the actor on layer 1. Reserve the traversal layer for fixed or kinematic flat-topped solids with vertical faces. Use a separate layer for ordinary blockers. With traversal disabled (the default), steering retains its existing behavior.
 
 - Inspect `probe.traversal` for the action, lip, approach distance and grip anchors. A vault or reach is a candidate until takeoff. Check `probe.leap.impulse` for launch.
 - Wobbly walks onto low treads up to 15 cm. Running straight at a thin obstacle up to 40 cm high can trigger a tucked vault if the landing and overhead space are clear.
 - A running approach to a 1.55–1.80 m ledge can trigger a reach. Only a successful two-hand catch enters `Hang`. Reserve two spare physics joints per hanging actor. Keep calling `steer` with the traversal layer enabled to hold on.
-- Call `actor.release_ledge()` to drop. Removing support, disabling traversal or calling `actor.knock_down()` also releases the joints. Use static supports throughout the climb.
+- Call `actor.release_ledge()` to drop. Removing support, disabling traversal or calling `actor.knock_down()` also releases the joints.
 
 ## Climbing out of a hang
 
@@ -178,3 +178,21 @@ if climb_pressed && probe.traversal.action == .Hang && probe.traversal.can_mantl
 - `Pull` keeps both hands attached. `Transfer` releases them once the hips clear the edge. `Plant` settles the feet and fades lift assistance. Inspect `probe.elapsed` for seconds in the current climb phase.
 - Steering resumes with the current pace and direction. Submit `.Idle` to stop on top. Jump requests are ignored during the climb.
 - If the landing becomes obstructed during `Pull`, the actor returns to `Hang`. After the grips release, interrupted motion uses the ordinary flight and landing controller. A fresh climb request requires a clear hang.
+
+## Moving platforms and ledges
+
+Run `examples/sandbox_human/motion.sh platforms` for `build/wobbly-platforms.mp4`. Wobbly catches a suspended deck, hangs as it turns and rises, climbs onto it and walks forward. Floor stripes stay fixed. The yellow markings follow the deck's simulated pose.
+
+Use a centred box with `motion: .Kinematic`. Put a walkable deck on the terrain layer or a grabbable deck on the traversal layer. Keep the floor beneath it on the terrain layer. Submit the platform target once per fixed step, steer all passengers, step the world once and capture their poses.
+
+```blood
+platform.Physics.flush([platform.BodyCmd.move_to(platform.BodyId { raw: deck }, next.pos, next.rot)])
+let probe = actor.steer(f, mut controller, pace, goal, dt)?
+platform.Physics.step(dt)
+actor.capture(f, controller.pose)?
+```
+
+- `probe.velocity` is world velocity. `probe.ground.velocity` accounts for translation and rotation at the sampled point. `probe.relative_velocity` reports motion relative to that point.
+- Leave direction zero to ride the turn. Give an explicit world direction to steer independently. Jumping retains platform momentum at takeoff.
+- The same hang, release and mantle controls apply. Both hand joints follow the moving body. A removed deck releases the actor into ordinary flight.
+- Use level decks with smooth translation, lift and yaw. A catch still requires both hands to reach the lip. The controller does not predict the future course of a fast platform.
