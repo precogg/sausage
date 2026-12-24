@@ -25,7 +25,8 @@ typedef struct SgContactObs {
     uint32_t body_a, body_b;
     float px, py, pz;
     float nx, ny, nz;
-    float impulse;
+    float impulse;    // N s along the normal in the last step
+    float fx, fy, fz; // N s of friction on body_b
 } SgContactObs;
 
 typedef struct SgBodyCmd {

@@ -135,15 +135,29 @@ struct BodyContacts {
 class ContactRecorder final : public ContactListener {
 public:
     ContactRecorder() : mBodies(kMaxBodies) {
+        mTouches.reserve(kMaxContacts);
         mContacts.reserve(kMaxContacts);
         mOverlaps.reserve(kMaxOverlaps);
     }
 
     void Begin() {
         Uncount();
+        mTouches.clear();
         mContacts.clear();
         mOverlaps.clear();
         mDropped = mDroppedOverlaps = 0;
+    }
+
+    // After a step: what the solver did in each contact, in place of the estimates.
+    void Solved(const PhysicsSystem &physics) {
+        if (!mTouches.empty()) {
+            // The swept ones come after the others, so of two with one key the first is the one that was solved.
+            std::stable_sort(mTouches.begin(), mTouches.end(), [](const Touch &a, const Touch &b) { return a.key < b.key; });
+            SolvedImpulses solved(mTouches);
+            physics.SaveState(solved, EStateRecorderState::Contacts);
+        }
+        for (const Touch &t : mTouches) mContacts.push_back(t.obs);
+        End();
     }
 
     // Sorted, so that the same step reports the same list whatever the threads did. Two that tie are the same to the bit.
@@ -188,6 +202,100 @@ public:
     uint32_t DroppedOverlaps() const { return mDroppedOverlaps; }
 
 private:
+    struct Touch {
+        SubShapeIDPair key;
+        SgContactObs obs;
+    };
+
+    // Jolt keeps what it solved with for the next step to begin from, and has no other way to ask for it than to save it.
+    // This takes that apart as it is written: ContactConstraintManager::ManifoldCache::SaveState. The tests of
+    // contact_tests.blood tell when a new Jolt writes something else.
+    class SolvedImpulses final : public StateRecorder {
+    public:
+        explicit SolvedImpulses(std::vector<Touch> &touches) : mTouches(touches) {}
+
+        void WriteBytes(const void *data, size_t size) override {
+            const uint8_t *from = static_cast<const uint8_t *>(data);
+            while (size > 0 && mNext != Done) {
+                const size_t n = std::min(size, Size(mNext) - mHave);
+                std::memcpy(mPart + mHave, from, n);
+                mHave += n;
+                from += n;
+                size -= n;
+                if (mHave == Size(mNext)) { mHave = 0; Take(); }
+            }
+        }
+        void ReadBytes(void *data, size_t size) override { std::memset(data, 0, size); }
+        bool IsEOF() const override { return false; }
+        bool IsFailed() const override { return false; }
+
+    private:
+        enum Part { What, Pairs, Pair, Manifolds, Manifold, Point, Done };
+        // key, points, normal, friction and its twist; the place on each body, impulse
+        static constexpr size_t kManifoldBytes = 16 + 2 + 12 + 8 + 4, kPointBytes = 12 + 12 + 4;
+
+        static size_t Size(Part p) {
+            switch (p) {
+            case What: return sizeof(EStateRecorderState);
+            case Pairs: case Manifolds: return 4;
+            case Pair: return 8 + 12 + 12; // the bodies, and how they lay to each other
+            case Manifold: return kManifoldBytes;
+            default: return kPointBytes;
+            }
+        }
+
+        void Take() {
+            switch (mNext) {
+            case What: mNext = Pairs; break;
+            case Pairs: std::memcpy(&mPairs, mPart, 4); NextPair(); break;
+            case Pair: mNext = Manifolds; break;
+            case Manifolds: std::memcpy(&mManifolds, mPart, 4); NextManifold(); break;
+            case Manifold: {
+                std::memcpy(&mKey, mPart, 16);
+                uint16_t points;
+                std::memcpy(&points, mPart + 16, 2);
+                mPoints = points;
+                std::memcpy(mFriction, mPart + 30, 8);
+                mSum = 0.0f;
+                NextPoint();
+                break;
+            }
+            case Point: {
+                float push;
+                std::memcpy(&push, mPart + 24, 4);
+                mSum += push;
+                NextPoint();
+                break;
+            }
+            case Done: break;
+            }
+        }
+        void NextPair() { mNext = mPairs-- > 0 ? Pair : Done; }
+        void NextManifold() { if (mManifolds-- > 0) mNext = Manifold; else NextPair(); }
+        void NextPoint() {
+            if (mPoints-- > 0) { mNext = Point; return; }
+            auto t = std::lower_bound(mTouches.begin(), mTouches.end(), mKey, [](const Touch &a, const SubShapeIDPair &key) { return a.key < key; });
+            if (t != mTouches.end() && t->key == mKey) {
+                // The two ways friction works in, as ContactConstraintManager chooses them.
+                const Vec3 n(t->obs.nx, t->obs.ny, t->obs.nz), along = n.GetNormalizedPerpendicular();
+                const Vec3 f = along * mFriction[0] + n.Cross(along) * mFriction[1];
+                t->obs.impulse = mSum;
+                t->obs.fx = f.GetX();
+                t->obs.fy = f.GetY();
+                t->obs.fz = f.GetZ();
+            }
+            NextManifold();
+        }
+
+        std::vector<Touch> &mTouches; // by key
+        Part mNext = What;
+        uint8_t mPart[64];
+        size_t mHave = 0;
+        uint32_t mPairs = 0, mManifolds = 0, mPoints = 0;
+        SubShapeIDPair mKey;
+        float mFriction[2] = {}, mSum = 0.0f;
+    };
+
     // By bodies and then by all numbers. The bits of a float, with the lower half of the numbers turned over, are in its order.
     static bool Before(const SgContactObs &a, const SgContactObs &b) {
         uint32_t x[sizeof(SgContactObs) / 4], y[sizeof(SgContactObs) / 4];
@@ -212,7 +320,8 @@ private:
         }
     }
 
-    // The impulse is an estimate: what it takes to stop the bodies' centres approaching along the normal.
+    // The impulse is an estimate, which stays for swept contacts: what it takes to stop the bodies' centres approaching
+    // along the normal. Solved puts the true one in for all others.
     void Record(const Body &b1, const Body &b2, const ContactManifold &manifold) {
         if (b1.IsSensor() || b2.IsSensor()) {
             const uint32_t id1 = b1.GetID().GetIndexAndSequenceNumber(), id2 = b2.GetID().GetIndexAndSequenceNumber();
@@ -232,10 +341,10 @@ private:
             b1.GetID().GetIndexAndSequenceNumber(), b2.GetID().GetIndexAndSequenceNumber(),
             (float)p.GetX(), (float)p.GetY(), (float)p.GetZ(),
             n.GetX(), n.GetY(), n.GetZ(),
-            denom > 1e-6f ? approach / denom : 0.0f,
+            denom > 1e-6f ? approach / denom : 0.0f, 0.0f, 0.0f, 0.0f,
         };
         std::lock_guard<std::mutex> lock(mMutex);
-        if (mContacts.size() < kMaxContacts) mContacts.push_back(c);
+        if (mTouches.size() < kMaxContacts) mTouches.push_back({ SubShapeIDPair(b1.GetID(), manifold.mSubShapeID1, b2.GetID(), manifold.mSubShapeID2), c });
         else mDropped += 1;
     }
 
@@ -245,6 +354,7 @@ private:
     }
 
     std::mutex mMutex;
+    std::vector<Touch> mTouches; // of the step that runs
     std::vector<SgContactObs> mContacts;
     std::vector<BodyContacts> mBodies; // by body index
     std::vector<SgOverlapPair> mOverlaps;
@@ -386,7 +496,7 @@ struct SnapshotHeader {
     uint32_t collider_slots, collider_cursor, colliders, goals;
 };
 constexpr uint32_t kSnapshotMagic = 0x504a4753; // "SGJP"
-constexpr uint32_t kSnapshotFormat = 5;
+constexpr uint32_t kSnapshotFormat = 6;
 
 uint64_t snapshot_hash(SnapshotHeader h, const uint8_t *body, size_t size) {
     uint64_t hash = 0xcbf29ce484222325u ^ size;
@@ -1438,7 +1548,7 @@ void sausage_jolt_step(uint64_t world, float dt) {
     w.added = 0;
     w.contacts.Begin();
     w.step_errors |= (uint32_t)w.physics.Update(dt, 1, &w.temp_allocator, &w.job_system);
-    w.contacts.End();
+    w.contacts.Solved(w.physics);
 }
 
 uint32_t sausage_jolt_capture(
