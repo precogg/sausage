@@ -31,7 +31,7 @@ Options go to `options.toml` in this machine's folder for settings, and the care
 - `game/src/show.blood`: everything that is only seen, heard or felt: effects, camera, words, crowd. The rules never read it.
 - `shell/`: around a match. Seats, menus, options, the career, and what the window does.
 - `assets/fx/`: what happens at a kick, a goal and so on, as text. They name the particles in `assets/vfx/`, the sounds in `assets/sfx/`, and the rumble. `assets/cam/` has the cameras, and `assets/look/` the shadows, the fog and the colors of each arena. Try them while `sausage dev` runs.
-- `assets/player.rig.toml`: the player's body. Try a bigger head while `sausage dev` runs.
+- `assets/player.rig.toml` defines the collision bodies and joints. `game/src/people.blood` maps them to a human skeleton and builds the fans. `game/src/uniform.blood` makes the jumpsuit, inflatable pads and wrestling headgear.
 - `tools/make_sounds.ts` made the sounds, and `tools/make_pictures.ts` what is behind the stands. Any other file by the same name will do. The big letters are Lato, made with `sausage font` (`licenses/Lato-OFL.txt`).
 - `sausage x --release balance`: bots play whole matches in seconds. A line for each says how it went, and the last whether one side has better chances. `--matches N`, `--seconds N`, `--idle` and seeds choose what is played; it is in `dev/balance/`.
 - `sausage x --release shots FOLDER`: pictures of every arena, a goal and the menus, without a window.
