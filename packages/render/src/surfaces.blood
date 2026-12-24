@@ -1,0 +1,163 @@
+/// A surface shader and the pipelines it is drawn with (ADR 0041). Whether something is seen through, adds light or shows its
+/// back is part of a pipeline, so one shader needs several. The solid one is made with the surface, which also shows whether
+/// the driver takes the shader; the others when the first material asks for them. So a frame never makes one, and a shader
+/// that is only ever solid costs one.
+namespace render
+
+/// Places in `Surface.coats`.
+priv const SOLID: u64 = 0
+priv const SOLID_BOTH: u64 = 1
+priv const GLASS: u64 = 2
+/// The far sides, which are drawn before the near ones.
+priv const GLASS_INSIDE: u64 = 3
+priv const GLOW: u64 = 4
+priv const GLOW_BOTH: u64 = 5
+priv const COATS: u64 = 6
+
+@derive(Copy)
+priv struct Surface {
+    /// Kept for the pipelines that are still to come.
+    shader: platform.ShaderId = platform.ShaderId {}
+    coats: [platform.PipelineId; 6] = [platform.PipelineId {}; 6]
+}
+
+pub fn see_through(flags: u32) -> bool { flags & (platform.MAT_TRANSPARENT | platform.MAT_ADDITIVE) != 0u32 }
+
+priv fn has_inside(flags: u32) -> bool { flags & platform.MAT_TRANSPARENT != 0u32 && flags & platform.MAT_DOUBLE_SIDED != 0u32 }
+
+/// What a material of these flags is drawn with, last or only.
+priv fn coat_of(flags: u32) -> u64 {
+    let both = flags & platform.MAT_DOUBLE_SIDED != 0u32
+    if flags & platform.MAT_ADDITIVE != 0u32 { if both { GLOW_BOTH } else { GLOW } }
+    else if flags & platform.MAT_TRANSPARENT != 0u32 { GLASS }
+    else if both { SOLID_BOTH } else { SOLID }
+}
+
+/// The flags in their one form: adding light is a kind of see-through, and nothing see-through has an outline or a shadow.
+priv fn settled(flags: u32) -> u32 {
+    let out = if flags & platform.MAT_ADDITIVE != 0u32 { flags & ~platform.MAT_TRANSPARENT } else { flags }
+    if see_through(out) { out | platform.MAT_NO_OUTLINE | platform.MAT_NO_SHADOW } else { out }
+}
+
+/// Everything shaders/surface.part.saus.wgsl declares. A shader may use less.
+priv const SURFACE: platform.ShaderDesc = platform.ShaderDesc { stage: .Fragment, samplers: 5u32, storage_buffers: 0u32, uniform_buffers: 2u32 }
+
+/// Whether a cooked shader keeps to what shaders/surface.part.saus.wgsl offers. The driver may still refuse its code.
+pub fn check_surface(cooked: [u8]) fails { core.Diagnostic } { gpu.check_interface(SURFACE, gpu.shader_desc(cooked)?)? }
+
+priv fn build_coat(mut d: gpu.Device, shader: platform.ShaderId, coat: u64) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
+    let v = d.shader(MESH_VERT)?
+    defer d.release_shader(v)
+    let desc = platform.PipelineDesc { vertex: v, fragment: shader, strides: [MESH_VERTEX_BYTES, MESH_WORDS * 4u32], per_instance: [0u32, 1u32], ..scene(d.caps.samples) }
+    if coat >= GLASS { desc.depth_write = 0u32 }
+    match coat {
+        SOLID_BOTH => { desc.cull = .None }
+        GLASS => { desc.blend = .Alpha }
+        GLASS_INSIDE => { desc.blend = .Alpha; desc.cull = .Front }
+        GLOW => { desc.blend = .Additive }
+        GLOW_BOTH => { desc.blend = .Additive; desc.cull = .None }
+        _ => {}
+    }
+    d.pipeline(desc, mesh_attrs())?
+}
+
+/// With all the pipelines that `old` has, or none at all.
+priv fn build_surface(mut d: gpu.Device, cooked: [u8], old: Surface = Surface {}) -> Surface needs { platform.Gpu } fails { core.Diagnostic } {
+    let made = Surface { shader: d.shader_as(SURFACE, cooked)? }
+    errdefer drop_surface(mut d, made)
+    for i in 0..COATS { if i == SOLID || old.coats[i].valid() { made.coats[i] = build_coat(mut d, made.shader, i)? } }
+    made
+}
+
+priv fn drop_surface(mut d: gpu.Device, s: Surface) needs { platform.Gpu } {
+    for p in s.coats { d.release_pipeline(p) }
+    d.release_shader(s.shader)
+}
+
+/// Makes what a material of these flags still lacks.
+priv fn Renderer.prepare_coats(mut r: Renderer, surface: u64, flags: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    for i in [coat_of(flags), if has_inside(flags) { GLASS_INSIDE } else { coat_of(flags) }] {
+        if r.surfaces[surface] is .Some(s) && !s.coats[i].valid() {
+            s.coats[i] = build_coat(mut r.device, s.shader, i)?
+            r.surfaces[surface] = .Some(s)
+        }
+    }
+}
+
+pub fn Renderer.add_surface(mut r: Renderer, cooked: [u8]) -> platform.SurfaceId needs { platform.Gpu } fails { core.Diagnostic } {
+    r.surfaces.push(.Some(build_surface(mut r.device, cooked)?))
+    platform.SurfaceId { raw: (r.surfaces.len() - 1).to_u32() }
+}
+
+/// A surface of the game's own.
+priv fn Renderer.surface(r: Renderer, raw: u32) -> Surface fails { core.Diagnostic } {
+    let i = raw.to_u64()
+    if i > 0 && i < r.surfaces.len() && r.surfaces[i] is .Some(s) { return s }
+    fail gone("surface", raw, i > 0 && i < r.surfaces.len(), "add_surface")
+}
+
+pub fn Renderer.reload_surface(mut r: Renderer, surface: platform.SurfaceId, cooked: [u8]) needs { platform.Gpu } fails { core.Diagnostic } {
+    let old = r.surface(surface.raw)?
+    let made = build_surface(mut r.device, cooked, old)?
+    drop_surface(mut r.device, old)
+    r.surfaces[surface.raw.to_u64()] = .Some(made)
+}
+
+pub fn Renderer.release_surface(mut r: Renderer, id: platform.SurfaceId) needs { platform.Gpu } fails { core.Diagnostic } {
+    drop_surface(mut r.device, r.surface(id.raw)?)
+    r.surfaces[id.raw.to_u64()] = .None
+}
+
+/// The sampler of one of a material's textures.
+pub fn Renderer.sampler_of(r: Renderer, flags: u32, slot: u32) -> platform.SamplerId {
+    let nearest = flags & (platform.MAT_TEX0_NEAREST << slot) != 0u32
+    let repeats = flags & (platform.MAT_TEX0_REPEAT << slot) != 0u32
+    if nearest { if repeats { r.nearest_repeat } else { r.nearest } } else if repeats { r.repeat } else { r.linear }
+}
+
+pub fn Renderer.add_material(mut r: Renderer, m: platform.MaterialDesc) -> platform.MaterialId needs { platform.Gpu } fails { core.Diagnostic } {
+    if m.surface.to_u64() >= r.surfaces.len() || r.surfaces[m.surface.to_u64()] is .None {
+        fail core.Diagnostic {
+            code: "material.unknown_surface", field: "surface", message: "no such surface", expected: "0, or an id from add_surface",
+            actual: "${m.surface}", fix: "add the surface first, or use 0 for the built-in one",
+        }
+    }
+    for (i, tex) in [(0u64, m.tex_0), (1u64, m.tex_1), (2u64, m.tex_2), (3u64, m.tex_3)] {
+        if tex != 0u32 && !r.has_texture(tex) {
+            fail core.Diagnostic {
+                code: "material.unknown_texture", field: "tex_${i}", message: "tex_${i} is not a loaded texture", expected: "0, or a texture's id",
+                actual: "${tex}", fix: "load the texture first, or use 0 for plain white",
+            }
+        }
+        if m.surface == 0u32 && i > 0 && tex != 0u32 { fail unused_slot("tex_${i}") }
+    }
+    let params = [m.p0, m.p1, m.p2, m.p3, m.p4, m.p5, m.p6, m.p7, m.p8, m.p9, m.p10, m.p11]
+    for i in 0..12 {
+        if !(params[i] >= -3.0e38f32 && params[i] <= 3.0e38f32) {
+            fail core.Diagnostic { code: "material.out_of_range", field: "p${i}", message: "p${i} is not a finite number", expected: "a number", actual: "${params[i]}", fix: "set p${i} to a number" }
+        }
+        if m.surface == 0u32 && i > 0 && params[i] != 0.0f32 { fail unused_slot("p${i}") }
+    }
+    if m.surface == 0u32 && !(m.p0 >= 0.0f32 && m.p0 <= 1.0f32) {
+        fail core.Diagnostic { code: "material.out_of_range", field: "p0", message: "p0 is shine", expected: "0 to 1", actual: "${m.p0}", fix: "set p0 between 0 and 1" }
+    }
+    let known = (platform.MAT_DOUBLE_SIDED << 1u32) - 1u32
+    let reserved = platform.MAT_GAME - 1u32
+    if (m.flags & reserved & ~known) != 0u32 || (m.surface == 0u32 && m.flags > known) {
+        fail core.Diagnostic {
+            code: "material.unknown_flag", field: "flags", message: "a flag means nothing here", expected: "the engine's MAT_ flags, and with a surface of the game's own, MAT_GAME and up",
+            actual: "${m.flags}", fix: "clear the other bits",
+        }
+    }
+    let flags = settled(m.flags)
+    r.prepare_coats(m.surface.to_u64(), flags)?
+    r.materials.push(.Some(platform.MaterialDesc { flags, ..m }))
+    platform.MaterialId { raw: r.materials.len().to_u32() }
+}
+
+priv fn unused_slot(field: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "material.unused_slot", message: "the built-in surface does not read ${field}", expected: "only tex_0 and p0",
+        actual: "${field} is set", fix: "leave it at its default, or bring a surface that reads it", field: field.clone(),
+    }
+}
