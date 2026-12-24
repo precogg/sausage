@@ -69,6 +69,12 @@ Use `.Idle`, `.Walk` or `.Run`. This call advances the motion controller, applie
 
 The heading starts along the placement's local +Z. After a fall the actor resumes along its recovered heading. Ground contact permits forward assistance and vertical damping. Hip torque stabilizes orientation through flight. Use `locomote` for straight-line travel on a level floor.
 
+## Sprint response
+
+Run `examples/sandbox_human/motion.sh response` to write `build/wobbly-response.mp4`. The actor starts from rest, reverses at 2.5 seconds, takes a lateral chest impulse at 5.5 seconds and brakes at eight seconds. The half-metre marks help measure how far the actor carries on before turning.
+
+The controller reports signed `load` for acceleration and braking, `reversing` during a sharp change of direction and a `Stumbling` phase for a lateral loss of balance in motion. Keep sending the desired pace and bearing. The controller handles the temporary drop to a walk and accelerates again if the run request persists.
+
 ## Steering and terrain
 
 Run `examples/sandbox_human/motion.sh terrain` to write `build/wobbly-terrain.mp4`. Wobbly pivots in place, walks onto a 16% grade, accelerates uphill, turns across the upper landing and runs back down. The yellow lines mark the ends of the slope. The course rises 64 cm over four horizontal metres.
