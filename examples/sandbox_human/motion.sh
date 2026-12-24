@@ -10,7 +10,9 @@ case "$mode" in
     motion|physics|recovery|locomotion|terrain|response|jump|air|navigation|traversal|mantle|platforms|play) ;;
     *) echo 'usage: motion.sh [motion|physics|recovery|locomotion|terrain|response|jump|air|navigation|traversal|mantle|platforms|play]' >&2; exit 2 ;;
 esac
-build/sandbox_human "--$mode" "$frames"
+flag=$mode
+if [ "$mode" = play ]; then flag=play-demo; fi
+build/sandbox_human "--$flag" "$frames"
 ffmpeg -loglevel error -y -f image2 -vcodec rawvideo -pixel_format rgba -video_size 768x512 \
     -framerate 48 -i "$frames/%d.rgba" -c:v libx264 -pix_fmt yuv420p -crf 16 \
     -movflags +faststart "build/wobbly-$mode.mp4"
