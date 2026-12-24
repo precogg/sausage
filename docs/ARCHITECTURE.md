@@ -116,7 +116,7 @@ sausage/
 │   ├── net/                      # Ring 2: ENet static lib + UDP transport + in-process `net.Chaos` fault injection
 │   ├── netcode/                  # Ring 1: Quantized packing, delta compression, SeatRouter, interpolation & prediction
 │   ├── anim/                     # Ring 1: Skeletons, packed clips, CPU pose blending, active-ragdoll pose sampling
-│   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, MSDF fonts, tree dump
+│   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, stages, transforms, canvases, masks, controls, themes, tree dump
 │   ├── text/                    # Ring 1: Rich-text markup, locales, seat prompts, line breaking, typewriter and glyph motion (ADR 0015)
 │   ├── script/                   # Ring 1 (optional): Sandboxed TS/JS modding & coroutines via pure-Blood PsychoScript
 │   ├── edit/                     # Ring 1 (dev/editor only): Reusable editor kit (3D gizmos, picking, fly-cam, TOML writer)
@@ -137,6 +137,7 @@ sausage/
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
     ├── sandbox_ui_seats/         # 4-seat split-screen + focus UI lab
+    ├── sandbox_ui_stage/         # Stages, canvases, masks, controls and a theme, by the GPU and without one
     └── sandbox_net_chaos/        # Loopback ENet + simulated 100 ms RTT / 2% drop test
 ```
 

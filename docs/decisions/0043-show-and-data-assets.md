@@ -34,7 +34,7 @@ Every field of the show needs a default, as `Show {}` makes it. Without the key,
 `HOT_ABI` is 3.
 
 ## Decision: the asset kind `Data`
-`*.vfx.toml`, `*.fx.toml`, `*.sfx.toml`, `*.synth.toml`, `*.mix.toml`, `*.cam.toml` and `*.face.json` are one kind. The cooked file is the file itself: `platform.Assets.read("fx/hit.fx.toml")` gives its bytes. `packages/cook` reads it first with the package it belongs to, at 60 ticks a second, so a mistake is told when the file is saved, and the version before it stays. For an `.fx.toml` every problem counts, also one that `Player.add_file` would leave out. Whether the files it names exist is not checked. A name that is not there gives no bytes.
+`*.vfx.toml`, `*.fx.toml`, `*.sfx.toml`, `*.synth.toml`, `*.mix.toml`, `*.cam.toml`, `*.theme.toml` ([ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md)) and `*.face.json` are one kind. The cooked file is the file itself: `platform.Assets.read("fx/hit.fx.toml")` gives its bytes. `packages/cook` reads it first with the package it belongs to, at 60 ticks a second, so a mistake is told when the file is saved, and the version before it stays. For an `.fx.toml` every problem counts, also one that `Player.add_file` would leave out. Whether the files it names exist is not checked. A name that is not there gives no bytes.
 
 A saved one runs `on_reload` again, as a rig does: the runner cannot know what the bytes became.
 

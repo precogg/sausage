@@ -19,7 +19,7 @@ packages/
   platform/   Ring 1: Football-free algebraic service contracts (Physics, Gpu, Render, Input, Window, Audio, Net, Tape)
   gpu/        Ring 1: Checked resources, cooked shaders and render graphs over `platform.Gpu`
   render/     Ring 1: The stylised renderer behind `platform.Render`; games add their own surface shaders
-  ui/         Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, JSON tree dump
+  ui/         Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, stages, transforms, canvases, masks, controls and themes, JSON tree dump
   anim/       Ring 1: Skeletons, packed clips, CPU pose blending
   observe/    Ring 1: Game Tape, tape diffing, visual contact sheets / filmstrips, pixel diff heatmaps, oracles
   save/       Ring 1: Save slots with checksums, backups and migrations over `platform.SaveStore`, and the OS storage paths
@@ -38,7 +38,8 @@ games/        ragball: ragdolls with jetpacks and a very big ball, a whole game 
 examples/     dev_proof (a game edited while `sausage dev` plays it), hot_reload (live code swap), native_backends (physics, network and GPU in one binary),
               sandbox_audio (the mixer by its numbers), render_proof (a game's own shader, a rendered texture in the UI),
               geo_proof (a place built by code with geo, from six sides),
-              sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen)
+              sandbox_render_graph (a look of its own on gpu alone), sandbox_ui_seats (four seats, one screen),
+              sandbox_ui_stage (turned cards, canvases, masks, controls and a theme)
 docs/         Architecture specification and ADRs
 tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics, ENet, stb_vorbis)
 ```

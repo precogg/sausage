@@ -1,0 +1,315 @@
+/// Who has the focus, what the pointer is on, and which messages come of it. Four seats at once, each with its own focus; the
+/// mouse is seat 0's. Directions and distances are those on the target, whatever stage or transform a widget is in.
+namespace ui
+
+@derive(Copy, Eq)
+pub enum Dir { Up, Down, Left, Right }
+
+/// Something a seat can focus, and what it does. The parts are nodes, 0 for none.
+@derive(Copy)
+priv struct FocusEntry<Msg: Copy> {
+    id: u64
+    node_idx: u64
+    seat: Option<u32>
+    /// By confirm or a click; `confirm` is by the first alone.
+    press: Option<Msg> = .None
+    confirm: Option<Msg> = .None
+    /// Instead of moving the focus on.
+    left: Option<Msg> = .None
+    right: Option<Msg> = .None
+    less: u32 = 0u32
+    more: u32 = 0u32
+    /// Where a value is dragged along.
+    track: u32 = 0u32
+    edits: bool = false
+    /// Left and right never lead away, also where there is no message for them.
+    holds: bool = false
+    /// In a space that is flat: nobody can reach it.
+    gone: bool = false
+}
+
+priv fn open_to<Msg: Copy>(e: FocusEntry<Msg>, seat: u64) -> bool {
+    !e.gone && match e.seat { .Some(s) => s.to_u64() == seat, .None => true }
+}
+
+@derive(Copy)
+priv struct FocusLink { from: u64, dir: Dir, to: u64 }
+
+/// How far a scroll was when it was declared, and where it is now. The next frame hands the difference to its owner.
+@derive(Copy)
+priv struct ScrollRec { id: u64, node: u64, from_x: f32 = 0.0f32, from_y: f32 = 0.0f32, to_x: f32 = 0.0f32, to_y: f32 = 0.0f32, max_x: f32 = 0.0f32, max_y: f32 = 0.0f32 }
+
+/// Pixels of content, in its own units, to a notch of the wheel.
+priv const WHEEL_STEP: f32 = 60.0f32
+
+priv fn find_focus_idx<Msg: Copy>(items: [FocusEntry<Msg>], id: u64, seat: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    for i in 0..items.len() {
+        if items[i].id == id && open_to(items[i], seat) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn first_open<Msg: Copy>(items: [FocusEntry<Msg>], seat: u64) -> Option<u64> {
+    for i in 0..items.len() {
+        if open_to(items[i], seat) { return .Some(i) }
+    }
+    .None
+}
+
+/// A node's box on the target, upright.
+priv fn target_box(nodes: [Node], spaces: [Space], idx: u64) -> core.Rect { let n = nodes[idx]; bounds_through(spaces[n.space.to_u64()].to_target, node_rect(n)) }
+
+/// The gap between two stretches of a line, 0 where they lie beside each other.
+priv fn gap_between(a: f32, a_size: f32, b: f32, b_size: f32) -> f32 { std.f32.max(0.0f32, std.f32.max(a - b - b_size, b - a - a_size)) }
+
+/// The nearest that way. What is straight ahead comes before what is off to the side, and a wide row is ahead of all that is
+/// above and below it.
+priv fn step_spatial_focus<Msg: Copy>(
+    nodes: [Node],
+    spaces: [Space],
+    items: [FocusEntry<Msg>],
+    cur_idx: u64,
+    seat: u64,
+    dx: f32,
+    dy: f32,
+) -> u64 {
+    let from = target_box(nodes, spaces, items[cur_idx].node_idx)
+    let best_idx = cur_idx
+    let best_score = 1e20f32
+    let found = false
+
+    for i in 0..items.len() {
+        if i == cur_idx || !open_to(items[i], seat) { continue }
+        let to = target_box(nodes, spaces, items[i].node_idx)
+        let (off_x, off_y) = (to.x + to.w * 0.5f32 - from.x - from.w * 0.5f32, to.y + to.h * 0.5f32 - from.y - from.h * 0.5f32)
+        let primary = off_x * dx + off_y * dy
+        if primary <= 1.0f32 { continue }
+        let (beside, gap) = if dx != 0.0f32 { (std.f32.abs(off_y), gap_between(from.y, from.h, to.y, to.h)) } else { (std.f32.abs(off_x), gap_between(from.x, from.w, to.x, to.w)) }
+        let score = primary + gap * 2.5f32 + beside * 0.05f32
+        if score < best_score {
+            best_score = score
+            best_idx = i
+            found = true
+        }
+    }
+
+    if found { return best_idx }
+    // Wrap around in list order if nothing lies further in that direction
+    let count = items.len()
+    let step = if dx > 0.0f32 || dy > 0.0f32 { 1 } else { count - 1 }
+    let next = (cur_idx + step) % count
+    while !open_to(items[next], seat) { next = (next + step) % count }
+    next
+}
+
+/// Whether the pointer is on a node, where it shows: inside its clips and in the shapes of its masks.
+priv fn is_under<Msg: Copy>(ctx: Context<Msg>, idx: u64, p: core.V2) -> bool {
+    let n = ctx.nodes[idx]
+    if !is_inside_clip(ctx, n.clip, p) { return false }
+    let .Some(at) = into_space(ctx.spaces, n.space, p) else { return false }
+    node_rect(n).contains(at.x, at.y)
+}
+
+priv fn is_inside_clip<Msg: Copy>(ctx: Context<Msg>, clip: u32, p: core.V2) -> bool {
+    if clip == 0u32 { return true }
+    let .Some(r) = ctx.clips[clip.to_u64()].left else { return false }
+    if !r.contains(p.x, p.y) { return false }
+    let at = clip
+    while at > 0u32 {
+        let c = ctx.clips[at.to_u64()]
+        if c.canvas > 0u32 {
+            let n = ctx.nodes[c.node.to_u64()]
+            let k = ctx.pen.done[c.canvas.to_u64() - 1]
+            let .Some(q) = into_space(ctx.spaces, n.space, p) else { return false }
+            if !drawing_covers(ctx.pen, k, core.V2.new((q.x - n.x) * share(k.w, n.w), (q.y - n.y) * share(k.h, n.h))) { return false }
+        }
+        at = c.parent
+    }
+    true
+}
+
+/// `a` to `b`, or 1 when that makes no sense.
+priv fn share(a: f32, b: f32) -> f32 { let s = a / b; if std.f32.is_finite(s) && s > 0.0f32 { s } else { 1.0f32 } }
+
+priv fn resolve<Msg: Copy>(mut ctx: Context<Msg>) {
+    resolve_spaces(ctx.nodes.view_of(), mut ctx.spaces, mut ctx.clips, ctx.view_w, ctx.view_h)
+}
+
+/// Moves the content of a scroll by so much, as far as it goes. False when it is there already.
+priv fn scroll_by<Msg: Copy>(mut ctx: Context<Msg>, node: u64, dx: f32, dy: f32) -> bool {
+    let (room_x, room_y) = scroll_room(ctx.nodes.view_of(), node)
+    let n = ctx.nodes[node]
+    let (x, y) = (std.f32.clamp(n.pin_x + dx, 0.0f32, room_x), std.f32.clamp(n.pin_y + dy, 0.0f32, room_y))
+    let (by_x, by_y) = (n.pin_x - x, n.pin_y - y)
+    if by_x == 0.0f32 && by_y == 0.0f32 { return false }
+    ctx.nodes[node].pin_x = x
+    ctx.nodes[node].pin_y = y
+    let count = ctx.nodes.len()
+    shift_children(mut ctx.nodes.slice_mut(0, count), node, by_x, by_y)
+    resolve(mut ctx)
+    true
+}
+
+/// The innermost scroll under the pointer that can still go that way takes the wheel.
+priv fn turn_wheel<Msg: Copy>(mut ctx: Context<Msg>, nav: SeatNav) {
+    let (wx, wy) = (nav.scroll_x, nav.scroll_y)
+    if wx == 0.0f32 && wy == 0.0f32 || !std.f32.is_finite(wx + wy) { return }
+    let k = ctx.scrolls.len()
+    while k > 0 {
+        k -= 1
+        let node = ctx.scrolls[k].node
+        if !is_under(ctx, node, core.V2.new(nav.mouse_x, nav.mouse_y)) { continue }
+        // A list that lies on its side turns with the ordinary wheel.
+        let (room_x, room_y) = scroll_room(ctx.nodes.view_of(), node)
+        let (dx, dy) = if room_y <= 0.0f32 && room_x > 0.0f32 { (wx - wy, 0.0f32) } else { (wx, 0.0f32 - wy) }
+        if scroll_by(mut ctx, node, dx * WHEEL_STEP, dy * WHEEL_STEP) { return }
+    }
+}
+
+/// Scrolls until a node that got the focus can be seen, in every scroll around it.
+priv fn reveal<Msg: Copy>(mut ctx: Context<Msg>, idx: u64) {
+    let at = ctx.nodes[idx].parent
+    while at >= 0i32 {
+        let s = ctx.nodes[at.to_u64()]
+        let up = s.parent
+        if s.kind == .Scroll && ctx.spaces[s.space.to_u64()].from_target is .Some(back) {
+            let r = bounds_through(back.mul(ctx.spaces[ctx.nodes[idx].space.to_u64()].to_target), node_rect(ctx.nodes[idx]))
+            let pad = s.box_cfg.pad
+            let dx = needed(r.x, r.w, s.x + pad.left, s.w - pad.horiz())
+            let dy = needed(r.y, r.h, s.y + pad.top, s.h - pad.vert())
+            let _ = scroll_by(mut ctx, at.to_u64(), dx, dy)
+        }
+        at = up
+    }
+}
+
+/// How far to go for `at .. at + size` to be in `from .. from + room`. What is too large shows its beginning.
+priv fn needed(at: f32, size: f32, from: f32, room: f32) -> f32 {
+    if at < from || size > room { at - from } else if at + size > from + room { at + size - from - room } else { 0.0f32 }
+}
+
+/// Where the pointer is along a slider, 0 to 1.
+priv fn dragged_to<Msg: Copy>(ctx: Context<Msg>, e: FocusEntry<Msg>, p: core.V2) -> Option<f32> {
+    let n = ctx.nodes[e.track.to_u64()]
+    let at = into_space(ctx.spaces, n.space, p)?
+    if n.w > 0.0f32 { .Some(std.f32.clamp((at.x - n.x) / n.w, 0.0f32, 1.0f32)) } else { .None }
+}
+
+priv fn use_mouse<Msg: Copy>(mut ctx: Context<Msg>, nav: SeatNav, mut msgs: Vec<Msg>) {
+    let p = core.V2.new(nav.mouse_x, nav.mouse_y)
+    let moved = nav.mouse_x != ctx.mouse_x || nav.mouse_y != ctx.mouse_y
+    ctx.mouse_x = nav.mouse_x
+    ctx.mouse_y = nav.mouse_y
+    if !nav.mouse_down { ctx.grabbed = 0u64 }
+    if ctx.grabbed != 0u64 {
+        ctx.hovered = ctx.grabbed
+        let .Some(i) = find_focus_idx(ctx.focus_items, ctx.grabbed, 0) else { ctx.grabbed = 0u64; return }
+        if dragged_to(ctx, ctx.focus_items[i], p) is .Some(t) { ctx.dragged = .Some((ctx.grabbed, t)) }
+        return
+    }
+    if nav.mouse_clicked { ctx.editing[0] = 0u64 }
+    // The last one declared is on top.
+    let i = ctx.focus_items.len()
+    while i > 0 {
+        i -= 1
+        let e = ctx.focus_items[i]
+        if !open_to(e, 0) || !is_under(ctx, e.node_idx, p) { continue }
+        ctx.hovered = e.id
+        if moved || nav.mouse_clicked { ctx.focus[0] = e.id }
+        if !nav.mouse_clicked { return }
+        if e.press is .Some(m) { msgs.push(m.clone()) }
+        if e.less > 0u32 && is_under(ctx, e.less.to_u64(), p) { if e.left is .Some(m) { msgs.push(m.clone()) } }
+        if e.more > 0u32 && is_under(ctx, e.more.to_u64(), p) { if e.right is .Some(m) { msgs.push(m.clone()) } }
+        if e.track > 0u32 {
+            let n = ctx.nodes[e.track.to_u64()]
+            if into_space(ctx.spaces, n.space, p) is .Some(q) {
+                if q.x >= n.x - n.h && q.x <= n.x + n.w + n.h && dragged_to(ctx, e, p) is .Some(t) {
+                    ctx.grabbed = if nav.mouse_down { e.id } else { 0u64 }
+                    ctx.dragged = .Some((e.id, t))
+                }
+            }
+        }
+        if e.edits && ctx.typing == .Some(0u32) {
+            ctx.editing[0] = e.id
+            if into_space(ctx.spaces, ctx.nodes[e.node_idx].space, p) is .Some(q) { let n = ctx.nodes[e.node_idx]; ctx.pointed = .Some((e.id, q.x - n.x, n.w)) }
+        }
+        return
+    }
+}
+
+/// A seat's pad or keyboard.
+priv fn use_pad<Msg: Copy>(mut ctx: Context<Msg>, s: u64, nav: SeatNav, mut msgs: Vec<Msg>) {
+    let .Some(start) = first_open(ctx.focus_items, s) else {
+        ctx.focus[s] = 0u64
+        ctx.editing[s] = 0u64
+        return
+    }
+    let before = ctx.focus[s]
+    let cur = find_focus_idx(ctx.focus_items, before, s) ?? start
+    ctx.focus[s] = ctx.focus_items[cur].id
+    // Keys that a text box takes are no moves. Those that ended it are not either.
+    let typed = ctx.swallow[s] || ctx.editing[s] != 0u64 && ctx.editing[s] == ctx.focus[s]
+    if typed && nav.cancel || ctx.editing[s] != ctx.focus[s] { ctx.editing[s] = 0u64 }
+    if !typed {
+        let e = ctx.focus_items[cur]
+        let dir: Option<Dir> = if nav.right { .Some(.Right) } else if nav.left { .Some(.Left) } else if nav.down { .Some(.Down) } else if nav.up { .Some(.Up) } else { .None }
+        if dir is .Some(d) {
+            let own: Option<Msg> = match d { .Left => e.left, .Right => e.right, .Up | .Down => .None }
+            if own is .Some(m) { msgs.push(m.clone()) } else if !(e.holds && (d == .Left || d == .Right)) {
+                cur = next_focus(ctx, cur, s, d, nav)
+                ctx.focus[s] = ctx.focus_items[cur].id
+            }
+        }
+        if nav.confirm {
+            let now = ctx.focus_items[cur]
+            if now.press is .Some(m) { msgs.push(m.clone()) } else if now.confirm is .Some(m) { msgs.push(m.clone()) }
+            if now.edits && ctx.typing == .Some(s.to_u32()) { ctx.editing[s] = now.id }
+        }
+    }
+    if ctx.focus[s] != before { reveal(mut ctx, ctx.focus_items[cur].node_idx) }
+}
+
+priv fn next_focus<Msg: Copy>(ctx: Context<Msg>, cur: u64, seat: u64, d: Dir, nav: SeatNav) -> u64 {
+    for l in ctx.links { if l.from == ctx.focus_items[cur].id && l.dir == d { if find_focus_idx(ctx.focus_items, l.to, seat) is .Some(i) { return i } } }
+    let dx = if nav.right { 1.0f32 } else if nav.left { -1.0f32 } else { 0.0f32 }
+    let dy = if nav.down { 1.0f32 } else if nav.up { -1.0f32 } else { 0.0f32 }
+    step_spatial_focus(ctx.nodes, ctx.spaces, ctx.focus_items, cur, seat, dx, dy)
+}
+
+/// Layout, and then everything that the seats did in it.
+priv fn settle<Msg: Copy>(mut ctx: Context<Msg>, seats: [SeatNav], mut msgs: Vec<Msg>) {
+    let count = ctx.nodes.len()
+    measure_node(mut ctx.nodes.slice_mut(0, count), ctx.text_buf.view_of(), ctx.mono, ctx.fonts, 0u64)
+    place_node(mut ctx.nodes.slice_mut(0, count), 0u64, 0.0f32, 0.0f32, ctx.view_w, ctx.view_h, ctx.safe)
+    resolve(mut ctx)
+    for m in ctx.queued { msgs.push(m.clone()) }
+    ctx.queued.clear()
+    for i in 0..ctx.focus_items.len() {
+        ctx.focus_items[i].gone = ctx.spaces[ctx.nodes[ctx.focus_items[i].node_idx].space.to_u64()].from_target is .None
+    }
+
+    // The mouse belongs to seat 0. At rest it leaves the focus to that seat's pad or keyboard.
+    ctx.hovered = 0u64
+    ctx.dragged = .None
+    ctx.pointed = .None
+    if !seats.is_empty() && seats[0].active {
+        turn_wheel(mut ctx, seats[0])
+        use_mouse(mut ctx, seats[0], mut msgs)
+    }
+    for s in 0..4 {
+        if s < seats.len() && seats[s].active { use_pad(mut ctx, s, seats[s], mut msgs) } else {
+            ctx.focus[s] = 0u64
+            ctx.editing[s] = 0u64
+        }
+    }
+    for i in 0..ctx.scrolls.len() {
+        let node = ctx.scrolls[i].node
+        let (max_x, max_y) = scroll_room(ctx.nodes, node)
+        ctx.scrolls[i] = ScrollRec { to_x: ctx.nodes[node].pin_x, to_y: ctx.nodes[node].pin_y, max_x, max_y, ..ctx.scrolls[i] }
+    }
+    ctx.typing = .None
+    ctx.key_count = 0u64
+    ctx.typed_len = 0u64
+    ctx.swallow = [false; 4]
+}
