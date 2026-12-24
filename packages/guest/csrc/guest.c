@@ -75,6 +75,10 @@ void sausage_guest_set_bus_gain(uint32_t bus, float gain) { g->set_bus_gain(g->c
 void sausage_guest_set_listeners(const void *ears, size_t count) { g->set_listeners(g->ctx, ears, count); }
 
 uint64_t sausage_guest_asset(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) { return g->asset(g->ctx, name, name_len, out, out_len); }
+uint64_t sausage_guest_load_ask(const uint8_t *name, size_t name_len) { return g->load_ask(g->ctx, name, name_len); }
+uint32_t sausage_guest_load_next(void *head, size_t head_count) { return g->load_next(g->ctx, head, head_count); }
+void sausage_guest_load_take(uint8_t *out, size_t out_len) { g->load_take(g->ctx, out, out_len); }
+void sausage_guest_load_cancel(uint64_t token) { g->load_cancel(g->ctx, token); }
 
 void sausage_guest_text_input(uint32_t on, const void *area, size_t area_count) { g->text_input(g->ctx, on, area, area_count); }
 uint32_t sausage_guest_clipboard_get(uint8_t *out, size_t out_len) { return g->clipboard_get(g->ctx, out, out_len); }

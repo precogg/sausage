@@ -159,7 +159,7 @@ This is a fast machine. The weakest one we support, and drivers other than NVIDI
 - A UI effect asked to draw glyphs is refused as `pipeline.bad_shape`. Gone ids and unknown flags are refused as they are when drawing.
 - `SAUSAGE_API_VERSION` is 17. A step that a game's library does not know is read as `Refused`, so a loop over `More` always ends.
 - The `fix` of `render.pipeline_late` named `platform.Render.prepare_pipeline`, until phase 3.
-- No game calls it. `AssetStore.pump` does since phase 3, and Ragball will in phase 5.
+- No game calls it. `AssetStore.pump` does since phase 3.
 
 A caller must treat `Pending` as a reason to leave the loop, not to spin. `PrepareStep.settled` tells whether there is nothing to come back for.
 
@@ -186,6 +186,17 @@ A caller must treat `Pending` as a reason to leave the loop, not to spin. `Prepa
 - `SAUSAGE_API_VERSION` is 19.
 
 One slow pipeline can still hold up a frame. The lit surfaces are the slowest, at up to 97 ms in the measurements above.
+
+## As built: phase 5
+
+- **The program that ships** opens a `sdl3.Loader` next to its `assets.Session` and provides `sdl3.AssetLoader`. So does the program that `sausage new` writes.
+- **`sausage dev`** gives the game's library a `guest.AssetLoader`, in `on_reload` and in `tick`. The runner has no threads for it: it reads a file when the game polls, in the order of the requests, so a tape gets each file in the same tick on every disk. It hands the file out undecoded, whatever the request says, because the runner finds a file's textures and sounds by its bytes, and only so can an edit change them in place. What this costs is a hitch in development, where decoding stays on the main thread.
+- `SAUSAGE_API_VERSION` is 20, for `load_ask`, `load_next`, `load_take` and `load_cancel`.
+- **Ragball** asks for the next arena with `switch_scope` when a match is over, a few seconds before the curtain shuts, and pumps one file in each tick. It does not preload during play, since nothing is gained before the match has ended. `assets.Transition` begins with the curtain shut, as the curtain belongs to the match and is in its state. When the arena is there it swaps in the same tick, and nobody sees the second curtain. When it is not, that one stays shut.
+- **State does not wait for a disk.** What was loaded is not in `GameState`, so in `sausage dev` the match goes on behind the curtain. The program that ships leaves out the match's ticks until the arena is there, so that nobody misses a kickoff.
+- **The first arena, a reload and a jump in time** load at once with `assets.SyncLoader`, without a curtain. Otherwise each edit in `sausage dev` would be followed by one.
+- `assets.Transition` had no way to be made outside its package. `Transition.new()` is that.
+- **No late pipeline:** Ragball's `--smoke` lists them in `late` and fails if there is one, and `sausage x shots` fails too, which also draws the menus. A run of 16,000 ticks through a change of arena had none, and never waited for the disk. Ragball declares no uses, as nothing it draws needs one that the engine or `add_material` does not make ahead.
 
 ## Consequences
 

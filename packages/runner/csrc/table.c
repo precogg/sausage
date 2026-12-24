@@ -61,6 +61,10 @@ void sausage_runner_close_stream(uint64_t ctx, uint32_t stream, float fade_s, ui
 void sausage_runner_set_bus_gain(uint64_t, uint32_t, float);
 void sausage_runner_set_listeners(uint64_t, const void *, size_t);
 uint64_t sausage_runner_asset(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
+uint64_t sausage_runner_load_ask(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_load_next(uint64_t, void *, size_t);
+void sausage_runner_load_take(uint64_t, uint8_t *, size_t);
+void sausage_runner_load_cancel(uint64_t, uint64_t);
 void sausage_runner_text_input(uint64_t, uint32_t, const void *, size_t);
 uint32_t sausage_runner_clipboard_get(uint64_t, uint8_t *, size_t);
 uint32_t sausage_runner_clipboard_set(uint64_t, const uint8_t *, size_t);
@@ -171,6 +175,10 @@ static SausageApi g_api = {
     .set_bus_gain = sausage_runner_set_bus_gain,
     .set_listeners = sausage_runner_set_listeners,
     .asset = sausage_runner_asset,
+    .load_ask = sausage_runner_load_ask,
+    .load_next = sausage_runner_load_next,
+    .load_take = sausage_runner_load_take,
+    .load_cancel = sausage_runner_load_cancel,
     .text_input = sausage_runner_text_input,
     .clipboard_get = sausage_runner_clipboard_get,
     .clipboard_set = sausage_runner_clipboard_set,
