@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 19u
+#define SAUSAGE_API_VERSION 20u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -111,6 +111,12 @@ typedef struct SausageApi {
 
     /* First without `out`: reads the asset and returns its length. Then with it: copies those bytes, once. */
     uint64_t (*asset)(uint64_t ctx, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len);
+    /* `platform.AssetLoader`. `load_next` reads the next file that was asked for: 0 when there is none, or 1 and a LoadHead.
+     * `load_take` then copies its bytes, once. */
+    uint64_t (*load_ask)(uint64_t ctx, const uint8_t *name, size_t name_len);
+    uint32_t (*load_next)(uint64_t ctx, void *head, size_t head_count);
+    void (*load_take)(uint64_t ctx, uint8_t *out, size_t out_len);
+    void (*load_cancel)(uint64_t ctx, uint64_t token);
 
     void (*text_input)(uint64_t ctx, uint32_t on, const void *area, size_t area_count);
     uint32_t (*clipboard_get)(uint64_t ctx, uint8_t *out, size_t out_len);
