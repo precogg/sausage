@@ -21,38 +21,35 @@ Stylized game interfaces, HUDs, motion graphics, multi-theme menus, and broadcas
 
 ### 1. Unified Ordered 2D Draw Stream (`platform` + `packages/render`)
 
-Replace the split "all `UiQuad`s, then all `GlyphQuad`s" model with a lightweight, zero-allocation **ordered 2D draw list** (`platform.UiDrawList` / `set_ui_draws`) that interleaves four primitive streams and two clip commands in exact submission order:
+*As built.* `platform.Render.set_ui_draws(cmds, quads, verts, indices, glyphs)` gives the next frame an **ordered 2D draw list**: each command draws over the ones before it. The types are in `packages/platform/src/ui_draw.blood`:
 
 ```blood
-@repr(C, u32) @derive(Copy, Eq, std.Json)
-pub enum UiBlend { Alpha, Premultiplied, Additive, Multiply }
+pub enum UiBlend { Alpha, Additive, Multiply }
 
-@repr(C, u32) @derive(Copy, Eq, std.Json)
 pub enum UiCmdKind {
-    QuadBatch      // range into UiQuad2 slice (affine-transformed rounded/shadowed/ui_fx quads)
-    PolyBatch      // range into UiVert2 + u32 index slices (2D vector canvas triangles)
-    GlyphBatch     // range into GlyphQuad slice (MSDF text + inline icons)
-    SetScissor     // pixel rect [x, y, w, h]; all-zero restores full target/pane
-    PushMask       // draws following PolyBatch/QuadBatch into 8-bit stencil, incrementing mask depth
-    PopMask        // decrements stencil mask depth (clearing stencil band cleanly)
+    Quads      // count of the UiQuad2, from first: boxes with a transform, round corners, a border and a hard shadow
+    Triangles  // count of the indices, from first: canvas geometry of UiVert2, already in px of the target
+    Glyphs     // count of the GlyphQuad, from first; their own tex and fx are used
+    Clip       // nothing is drawn outside clip from here on; all zero is the whole target
+    PushMask   // the next count commands are a shape; what follows is drawn only inside it
+    PopMask
 }
 
-@repr(C) @derive(Copy)
 pub struct UiCmd {
-    pub kind: UiCmdKind = .QuadBatch
-    pub first: u32 = 0u32
-    pub count: u32 = 0u32
-    pub tex: u32 = 0u32
-    pub tex_1: u32 = 0u32
-    pub fx: u32 = 0u32          // UiFxId or TextFxId (0 = built-in)
-    pub blend: UiBlend = .Premultiplied
-    pub clip: [u32; 4] = [0u32; 4]
+    kind, first, count, tex,
+    tex_1, fx,                      // only for a UI effect
+    blend, clip,
+    params: [f32; 8], time, reduced_motion,   // only for a UI effect, and each command has its own
 }
 ```
 
-- **Backwards compatibility:** Existing `Render.render_frame(..., ui_quads)` and `set_frame_extras(..., glyph_quads)` continue to work unchanged (the renderer converts non-empty legacy slices into trailing `QuadBatch` and `GlyphBatch` commands when no explicit `UiCmd` stream is provided).
-- **Adjacent batch coalescing:** `packages/ui` emits commands directly into pre-allocated flat `Vec` arenas; `packages/render` merges consecutive draws that share kind, texture(s), effect, blend mode, and clip state into single GPU draw calls.
-- **Zero-allocation steady state:** Arena buffers are cleared and reused every frame (`@budget(max_heap_allocs: 0)`).
+- **Where it is drawn.** Over the frame's own `ui_quads` and `set_frame_extras` glyphs, which work as before, and under the layers of the dev overlay. On the screen and in `render_to` alike. The list belongs to the next frame only, whether that is drawn or refused.
+- **Colors** are sRGB with straight alpha, and shaders give back colors that are multiplied by their alpha. So `UiBlend` needs no `Premultiplied`: `Alpha` is that. `Additive` adds the color times its alpha, and `Multiply` darkens by it; where alpha is 0, none of them changes anything.
+- **A clip replaces the one before it.** Who makes the list keeps the stack. The renderer cuts each to the target, for a clip that reaches beyond it is an error of the GPU; what is wholly outside is not drawn, and that is no fault. The clip goes to `DrawCall.clip`, and holds for the shape of a mask too.
+- **Fewer calls.** Neighbours that agree in kind, textures, effect, its numbers, blend, clip and mask become one draw call, also when their quads or indices are not next to each other in the lists. `Stats` has `ui_cmds`, `ui_masks`, `ui_runs` (the draw calls), `ui_quads`, `ui_triangles` and `skipped_ui_cmds`.
+- **Quads are drawn as they are given,** each as one instance with its transform; the vertex shader places it, and a little more for the smooth edge. The fragment shader measures how many px of the box make one of the screen (`dpdx`, `dpdy`), so corners, borders and shadows have an edge one pixel wide however the box is turned, slanted or pulled. A square box that is not turned has hard edges instead, on the same rule as the GPU's own: half see-through neighbours show no seam and no double line. Borders are inside, around or outside of the edge, and a see-through one shows no fill under it.
+- **Broken input** never reaches the GPU. A command with a value that is no number, a range past the end, a count that makes no whole triangles, an index without a vertex, or a texture or effect that is not there is left out whole and counted in `skipped_ui_cmds`. The first one of a frame is told in `last_error`, with its number in `path`: `ui_draw.bad_range`, `not_finite`, `unknown_texture`, `unknown_fx`, `bad_glyph`, `bad_count`, `bad_index`, and for masks `mask_depth`, `nested_shape` and `no_mask`.
+- **No allocation** in the steady state: the lists are copied into vectors that keep their room (`@budget(max_heap_allocs: 0)`).
 
 ### 2. Virtual Design-Space `Stage` Container (`packages/ui`)
 
@@ -94,42 +91,45 @@ Composable inside any UI slot via `v.canvas(key, box) { mut c => ... }`, tessell
 
 ### 5. Scissor Clipping, Scroll Containers, and Stencil Shape Masks
 
-- **Scissor clipping:** `v.clip_rect(key, box) { ... }` and `v.scroll(key, box, mut scroll_state) { ... }` intersect the active pixel scissor rect (accounting for `Stage` transform) and emit `UiCmdKind.SetScissor`, routed directly to `platform.DrawCall.clip`.
-- **Stencil shape masks:** `v.clip_shape(key, box, |mut mask| { ... }) { ... }` emits `PushMask` → mask geometry (`PolyBatch`/`QuadBatch`) → clipped children → `PopMask`.
-  - Extend `platform.PixelFormat` with `Depth24Stencil8` (or `Stencil8` dedicated 2D mask attachment for the UI pass) and add compact stencil test/op fields to `platform.PipelineDesc` in `packages/platform/src/gpu.blood` and `packages/sdl3/csrc/gpu.c`.
-  - Supports nested mask stack up to depth 8 (increment on push, compare `== depth`, decrement on pop), enabling slanted full-screen curtain wipes, angled logo crops, and circular portrait masks with zero extra render targets.
+- **Scissor clipping:** `v.clip_rect(key, box) { ... }` and `v.scroll(key, box, mut scroll_state) { ... }` intersect the active pixel scissor rect (accounting for `Stage` transform) and emit `UiCmdKind.Clip`, routed directly to `platform.DrawCall.clip`.
+- **Stencil shape masks:** `v.clip_shape(key, box, |mut mask| { ... }) { ... }` emits `PushMask` → the shape → clipped children → `PopMask`.
+
+*As built in the renderer:*
+
+- `PushMask` has `count`: the commands after it that are its shape. They can be quads, triangles and glyphs, with clips between them. They are not seen, their blend and effect do not count, and a pixel belongs to the shape where what would be drawn there is at least half opaque: round corners, the holes of a picture and the outline of a glyph all cut. Shapes that overlap are one shape. A mask in the shape of another is refused.
+- `platform.PixelFormat.DepthStencil` is D24S8 or D32FS8, whichever SDL_GPU says that the device has; Vulkan promises one of the two. `PipelineDesc.stencil` is `Off`, `Inside`, `Push` or `Pop`, and `DrawCall.stencil_ref` is what each compares with: `Push` counts up where the stencil equals it, `Inside` draws there, and `Pop` counts down again with one triangle over the whole target. So the stencil never has to be cleared between masks.
+- **Only a frame with a mask pays.** Its list is drawn in a pass of its own, `ui`, with a stencil that is thrown away after it. All other frames draw the list at the end of the `output` pass and have no stencil.
+- Masks nest to depth 8 (`platform.UI_MASK_DEPTH`). The ninth is left out with its shape, its `PopMask` is matched to it, and what it holds is drawn inside the eight. A mask without a `PopMask` ends with the frame.
 
 ### 6. Custom 2D UI Surface Shaders (`shaders/ui_fx.part.saus.wgsl`)
 
-Mirror `shaders/surface.part.saus.wgsl` and `shaders/text_fx.part.saus.wgsl` under [ADR 0035](0035-wgsl-shaders.md):
+*As built.* A UI effect is a fragment shader over `shaders/ui_fx.part.saus.wgsl`, as a surface is over `surface` and a text effect over `text_fx` ([ADR 0035](0035-wgsl-shaders.md)):
 
 ```wgsl
-// shaders/ui_fx.part.saus.wgsl
-struct UiFxParams {
-    p0: vec4f,         // custom floats 0..3
-    p1: vec4f,         // custom floats 4..7
-    time: f32,
-    reduced_motion: u32,
-    tex0_is_linear: u32,
-    tex1_is_linear: u32,
+#include "ui_fx"
+
+@fragment fn main(f: UiFrag) -> @location(0) vec4f {
+    let shine = saturate(1.0 - abs(f.corner.x - fract(ui_fx.time)) * 8.0);
+    return dress(f, vec4f(ui_fx.p0.rgb, shine));
 }
-struct UiFrag {
-    @location(0) local: vec2f,      // design/px offset from quad center
-    @location(1) uv: vec2f,         // [0..1] across quad or UV sub-rect
-    @location(2) @interpolate(flat) half_size: vec2f,
-    @location(3) @interpolate(flat) color: vec4f,
-    @location(4) @interpolate(flat) shape: vec2f, // border_px, radius
-}
-@slot(0) var<uniform> ui_fx: UiFxParams;
-@slot(0) var tex_0: texture_2d<f32>;
-@slot(0) var smp_0: sampler;
-@slot(1) var tex_1: texture_2d<f32>;
-@slot(1) var smp_1: sampler;
 ```
 
-- **Cooking & hot-reload:** Any `.saus.wgsl` in `assets/` that includes `"ui_fx"` is automatically validated by `packages/cook` (refusing multi-kind includes with `shader.two_kinds`), registered via `platform.Render.add_ui_fx` / `reload_ui_fx` / `release_ui_fx`, and hot-reloaded in place under `sausage dev`.
-- **Blend modes:** Each `UiFx` compiles pipelines for `Premultiplied`, `Additive`, and `Multiply` (or lazily creates on first use), and automatically forwards the user's `reduced_motion` accessibility flag from [ADR 0014](0014-game-options.md).
-- Attachable to any `ui` box, `image`, or `ui.Canvas` batch.
+```wgsl
+struct UiFxParams { p0: vec4f, p1: vec4f, time: f32, reduced_motion: u32, tex_0_is_linear: u32, tex_1_is_linear: u32 }
+struct UiFrag {
+    local: vec2f,     // px from the middle of the box, before its transform; on a triangle px of the target
+    corner: vec2f,    // 0 to 1 across the box; on a triangle uv
+    uv: vec2f,
+    color: vec4f,
+    cell, half_size, border, shadow, shape, shadow_at   // flat: what `dress` needs
+}
+```
+
+- **`dress(f, fill)`** puts round corners, border and shadow of the box around the effect's own fill, and gives back the fill alone on a triangle, so one effect works on both. `plain(f)` is the built-in look, `texel(f)` and `texel_1(uv)` read the textures as sRGB, and `paint(color, alpha)` multiplies.
+- **The numbers come from the command:** `params`, `time` and `reduced_motion` of each `UiCmd`. The renderer has no clock and no settings of its own; `packages/ui` passes on what the player set ([ADR 0014](0014-game-options.md)).
+- **Loading** is `platform.Render.add_ui_fx`, `reload_ui_fx` and `release_ui_fx`. `add` and `reload` make the pipelines for `Alpha` on quads at once, so that code the driver refuses is refused there and the old effect stays. Those for triangles, other blends and masks are made when first drawn, and all go with the effect. `Stats.loaded_ui_fx` counts them.
+- **Cooking:** a `.saus.wgsl` in `assets/` that includes `ui_fx` is checked against that part (`shader.interface`), and including two of `surface`, `text_fx` and `ui_fx` is refused (`shader.two_kinds`). It is still an asset of the kind `Surface`, as text effects are, so it is read by name and is not in a scope.
+- **Hot reload:** `sausage dev` puts a saved effect under the id that the game has. For a file that is not there the game gets the missing surface, which a box cannot show; the renderer draws the same stripes with `ui_missing.frag` instead.
 
 ### 7. Standard Controls and Token-Driven Themes (`packages/ui`)
 
@@ -164,11 +164,15 @@ struct UiFrag {
   - `ui.Canvas` triangulation (convex + concave polygons), polyline join/cap/progress `0..1` tessellation, radial arcs, and `@budget(max_heap_allocs: 0)` on a complex 200-widget + vector-canvas frame.
   - All new widgets (`image`, `stepper`, `slider`, `toggle`, `tabs`, `grid`, `scroll`, `text_input`) with 4-seat focus navigation.
 - `packages/render` & `packages/cook` tests:
-  - Interleaved `Quad → Poly → Glyph → Additive ui_fx → Quad` golden PNG proof verifying exact z-order, scissor clipping, and nested slanted stencil masking.
-  - `ui_fx.part.saus.wgsl` compile, invalid-interface diagnostic (`shader.interface`, `shader.two_kinds`), and live reload under `examples/dev_proof`.
+  - On a probe (`ui_tests.blood`): order and joining, clips, blends, masks to depth 8 and the ninth, every kind of broken command, an effect's life with nothing left on the GPU, and `@budget(max_heap_allocs: 0)`.
+  - On real pixels, on the screen and in a target (`examples/render_proof/src/ui_gpu_tests.blood`): quad, triangles, glyph, additive effect and quad in order; clip; every blend; nested slanted masks and turned boxes with a border and a shadow, each pixel compared with the geometry; seams; effects with their numbers, clock and textures. `blood run examples/render_proof` leaves `/tmp/sausage_ui_proof.png` to look at.
+  - `ui_fx` in the cooker (`shader.interface`, `shader.two_kinds`), and a saved effect that changes under its id (`packages/runner`).
 
 ## Limits
 
 - **No arbitrary vector SVG runtime parser in `packages/ui`.** Complex vector illustrations are cooked into icon/texture atlases ([ADR 0044](0044-icon-sheets-turntables-and-baked-portraits.md)); `ui.Canvas` targets procedural and dynamic 2D geometry (polygons, polylines, arcs, charts, strokes, wipes).
 - **No GPU blur/backdrop-filter pass in v1.** Frosted glass / multi-pass Kawase blur behind UI panels is deferred until a game needs it (`ui_fx` can sample an already-captured `TextureId` from `Render.render_to` when needed).
-- **Stencil mask nesting capped at depth 8.** Deeper nesting emits a `ui.mask_overflow` diagnostic and skips the excess mask cleanly.
+- **Stencil mask nesting capped at depth 8.** Deeper nesting gives `ui_draw.mask_depth` and leaves out the excess mask cleanly.
+- **The edge of a mask is hard.** 2D is drawn with one sample per pixel, and a stencil is yes or no, so a slanted mask shows steps. Draw a border over its edge where that matters.
+- **Canvas triangles have no smooth edge of their own.** `ui.Canvas` adds a fringe that fades out.
+- **A broken value costs the whole command,** and with it all quads or glyphs that `packages/ui` put into it.

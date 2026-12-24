@@ -42,7 +42,7 @@ The renderer has a fourth sampler, `nearest_repeat`, and picks one for each text
 
 ### 3. See-through and light-adding meshes
 
-A surface shader returns linear `vec4f(rgb, alpha)`, with the color **not** multiplied by alpha. The pipeline does the rest: `platform.Blend` has `Alpha`, `Additive` and `Multiply` after `Premultiplied`. Surfaces use the first two.
+A surface shader returns linear `vec4f(rgb, alpha)`, with the color **not** multiplied by alpha. The pipeline does the rest: `platform.Blend` has `Alpha`, `Additive` and `Multiply` after `Premultiplied`. Surfaces use the first two. The 2D list, whose shaders give colors times their alpha, adds with `PremultipliedAdditive` ([ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md)).
 
 - **One form for the flags.** `add_material` settles them, and the shader sees the result. `MAT_ADDITIVE` with `MAT_TRANSPARENT` is `MAT_ADDITIVE`: adding light is a kind of see-through. Both also set `MAT_NO_OUTLINE` and `MAT_NO_SHADOW`: an outline is an opaque hull, and would fill the glass with ink. So an additive material that asks for an outline has none.
 - **The built-in surface** takes its alpha from `tex_0` when one of the two is set, and is opaque as before otherwise.
