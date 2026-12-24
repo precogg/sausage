@@ -77,7 +77,17 @@ Call `actor.jump()` once on the press edge before `actor.steer` or `actor.locomo
 
 Keep advancing, stepping and capturing as for walking. Inspect `probe.leap.phase` for `Waiting`, `Crouch`, `Flight`, `Landing` and `Ready`. The launch tick reports `impulse` in N·s. During landing, `impact` records downward speed in m/s from the last tick before contact. A drop can go directly to flight with zero launch impulse. A knockdown cancels the jump.
 
-The controller holds the bearing during flight. Hip torque helps maintain posture. Horizontal travel comes from the existing momentum. Landing depth and recovery time vary with impact speed. The obstacle demo uses timed input and requires no automatic obstacle detection.
+Hip torque helps maintain posture. Landing depth and recovery time vary with impact speed. The obstacle demo uses timed input and requires no automatic obstacle detection.
+
+## Jump height and air steering
+
+Run `examples/sandbox_human/motion.sh air` for `build/wobbly-air.mp4`. Playback is at 40% speed. In the first jump, purple holds for full height, red releases 0.10 seconds after takeoff and teal taps. In the running jump the outer actors steer away from their lane markings while red coasts.
+
+Call `actor.release_jump()` on the release edge before the next physics tick. A release during the input buffer or crouch requests the shortest hop. A release on ascent increases downward acceleration until upward motion stops. Repeated releases do not stack. Releasing after the apex leaves the descent alone. Omitting the release preserves the full jump.
+
+During flight, keep passing world-space direction and pace to `actor.steer`. A nonzero direction turns the actor at up to 1.15 rad/s. A moving gait also adjusts horizontal velocity toward the requested direction at up to 2.6 m/s². For a standing takeoff, request walk or run in the air to move toward a landing spot. A zero direction coasts. Ground braking and pivoting resume after contact.
+
+`probe.leap.released` reports an early release. `probe.leap.adjustment` is the world-space change in velocity applied this tick in m/s, separate from the initial takeoff impulse.
 
 ## Sprint response
 

@@ -281,6 +281,8 @@ For physical locomotion, `Active.locomote` advances the shared gait and uses tra
 
 The [physical jump controller](../../packages/human/src/jump.blood) buffers a press through brief gaps in stride support. On takeoff it distributes a single vertical impulse across the doll in proportion to part mass, retaining horizontal velocity. The clip supplies joint targets while Jolt determines displacement. The free leg leads a moving jump and the opposite arm swings forward. Descent follows measured vertical velocity. The first descending foot contact triggers landing compression scaled by pre-contact speed. Unpowered drops share the landing response, and knockdown takes priority over jumping.
 
+Jump height follows the release edge. The existing one-shot request retains full height. Releasing early consumes upward velocity at up to 15 m/s² in addition to gravity, capped at the remaining upward speed. The descending arc stays gravity-driven. Air steering limits yaw and horizontal acceleration independently of the grounded controller. Zero direction preserves momentum. Both adjustments share one mass-proportional impulse batch per tick, preserving relative motion between parts.
+
 ## Phases
 
 | Phase | Deliverable |
