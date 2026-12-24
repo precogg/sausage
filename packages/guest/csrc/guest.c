@@ -103,6 +103,7 @@ uint32_t sausage_guest_keep_meshes(const void *meshes, size_t mesh_count, const 
 void sausage_guest_set_frame_kept(const void *draws, size_t draw_count) { g->set_frame_kept(g->ctx, draws, draw_count); }
 uint32_t sausage_guest_set_quality(const void *quality, size_t quality_count) { return g->set_quality(g->ctx, quality, quality_count); }
 uint32_t sausage_guest_prepare_pipeline(const void *use, size_t use_count) { return g->prepare_pipeline(g->ctx, use, use_count); }
+uint32_t sausage_guest_prepare_quality(const void *quality, size_t quality_count) { return g->prepare_quality(g->ctx, quality, quality_count); }
 void sausage_guest_graphics_caps(void *out, size_t out_count) { g->graphics_caps(g->ctx, out, out_count); }
 void sausage_guest_set_ui_draws(const void *cmds, size_t cmd_count, const void *quads, size_t quad_count, const void *verts, size_t vert_count, const uint32_t *indices, size_t index_count, const void *glyphs, size_t glyph_count) { g->set_ui_draws(g->ctx, cmds, cmd_count, quads, quad_count, verts, vert_count, indices, index_count, glyphs, glyph_count); }
 uint32_t sausage_guest_add_ui_fx(const uint8_t *cooked, size_t len) { return g->add_ui_fx(g->ctx, cooked, len); }

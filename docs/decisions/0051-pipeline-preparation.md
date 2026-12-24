@@ -175,6 +175,18 @@ A caller must treat `Pending` as a reason to leave the loop, not to spin. `Prepa
 - **The `fix` of `render.pipeline_late`** is the line to add, for all that the engine makes late. A test puts those lines into a manifest and sees no late pipeline. For an effect of the game it cannot name the file, only the use.
 - A pair names both files. A vertex shader with the engine's own look still needs `add_surface_pair` with an empty fragment shader.
 
+## As built: phase 4
+
+- `packages/render/src/quality.blood` makes the second set next to the first, in the order of opening the renderer. Only pipelines that draw into the scene depend on the number of samples: 13 of the engine's own, the coats of each surface, and the batch and ink passes of one with a vertex shader. `set_quality` now remakes only those too; shadows, depth, the UI and the final picture keep theirs.
+- What a surface lacks is worked out anew in each call, so a material added halfway is not left out. Reloading or releasing a surface drops what was made for it.
+- Qualities with the same number of samples share a set. A render scale or FXAA in place of no smoothing has nothing to prepare.
+- A refusal of `prepare_quality` keeps what was made, so that it can be tried again. A refusal of `set_quality` drops it.
+- `Stats.samples_next` is the number of samples being prepared, or 0.
+- `platform.QualityChange` does both calls for a game: `follow(wanted)` once a frame says `Same`, `Preparing`, `Changed` or `Refused`, the last of these once. The first quality is set at once, as there is no picture to keep. Ragball uses it.
+- `SAUSAGE_API_VERSION` is 19.
+
+One slow pipeline can still hold up a frame. The lit surfaces are the slowest, at up to 97 ms in the measurements above.
+
 ## Consequences
 
 - Making pipelines becomes part of loading: it has a budget, shows in the progress bar and hides behind the transition.
