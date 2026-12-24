@@ -60,7 +60,7 @@ An agent should never be blind inside a running game:
 Raw screenshots alone hide subtle timing, physics, and layout defects. The engine natively produces **agent-legible visual artifacts**:
 - **PNG everywhere** (replacing raw PPM so multimodal agents and tools inspect outputs directly).
 - **Contact Sheets / Filmstrips**: N keyframes of an action (tackle, jump, pass, menu flow) composited into one annotated grid image with tick numbers, timestamps, and state tags.
-- **Multi-Angle / Orthographic Turntables**: Front, side, top, and 3/4 views of any rig, prop, or scene in one image.
+- **Multi-Angle / Orthographic Turntables**: Front, side, top, and 3/4 views of any rig, prop, or scene in one image. *(Built with perspective cameras: `observe.turntable_cameras`, [ADR 0044](decisions/0044-icon-sheets-turntables-and-baked-portraits.md).)*
 - **Semantic Debug Overlays** (toggleable via CLI/bridge): Colliders, joint limits/axes, contact normals/impulses, velocity vectors, world-space meter grids, camera frustums, and UI node bounding boxes + IDs + per-seat focus rings.
 - **Dual Visual + Semantic Oracles**: Pair pixel diff heatmaps with structured text diffs (*"pixel diff 3.1%; pelvis Y −4.2 cm at tick 86; `resume` button shifted +12 px Y"*).
 
@@ -102,6 +102,7 @@ sausage/
 ├── packages/
 │   ├── core/                     # Ring 0: V2, V3, Quat, Transform, Mat4, Color, Rect, rays and shapes, Rng, FixedStep, Diagnostics
 │   ├── world/                    # Ring 0: Standardized Handle<T>, Pool<T> (SlotMap), SparseMap<K, V>, TransformGraph
+│   ├── geo/                      # Ring 0: Meshes made by code to GSM2 bytes, 2D paths and gaps, scatter, placement (ADR 0038)
 │   ├── scene/                    # Ring 1: Typed Blueprints (.bp.toml + Blood DSL), variant patching, Scenes (.scene.toml)
 │   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Render, Physics, Input, Window, Audio, Net, Clock, Tape)
 │   ├── gpu/                      # Ring 1: Low-level Render-Graph API over `platform.Gpu` + cooked shaders
@@ -115,7 +116,7 @@ sausage/
 │   ├── net/                      # Ring 2: ENet static lib + UDP transport + in-process `net.Chaos` fault injection
 │   ├── netcode/                  # Ring 1: Quantized packing, delta compression, SeatRouter, interpolation & prediction
 │   ├── anim/                     # Ring 1: Skeletons, packed clips, CPU pose blending, active-ragdoll pose sampling
-│   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, world pins, MSDF fonts, tree dump
+│   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, stages, transforms, canvases, masks, controls, themes, tree dump
 │   ├── text/                    # Ring 1: Rich-text markup, locales, seat prompts, line breaking, typewriter and glyph motion (ADR 0015)
 │   ├── script/                   # Ring 1 (optional): Sandboxed TS/JS modding & coroutines via pure-Blood PsychoScript
 │   ├── edit/                     # Ring 1 (dev/editor only): Reusable editor kit (3D gizmos, picking, fly-cam, TOML writer)
@@ -131,10 +132,12 @@ sausage/
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
     ├── sandbox_audio/           # The mixer checked by its samples, and what it costs
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
-    ├── render_proof/             # The renderer with a game's own surface shader and an offscreen target
+    ├── render_proof/             # The renderer with a game's own surface shaders, glass (`-- --glass`), a full frame (`-- --load`) and an offscreen target
+    ├── geo_proof/                # A place built by code with `geo`, on one sheet from six sides
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
     ├── sandbox_ui_seats/         # 4-seat split-screen + focus UI lab
+    ├── sandbox_ui_stage/         # Stages, canvases, masks, controls and a theme, by the GPU and without one
     └── sandbox_net_chaos/        # Loopback ENet + simulated 100 ms RTT / 2% drop test
 ```
 
@@ -181,7 +184,7 @@ To get the best of `bloodot`'s frictionless front door **and** support deep, gam
    | `sausage lab <name> [args]` | Runs a game-registered lab/scenario through the dev binary (with `--headless`, `--ticks`, `--filmstrip`, `--debug-overlay`, `--tape`). |
    | `sausage editor` | Builds and launches the game's optional `editor/` target (never linked into `app/`). |
    | `sausage tape <inspect\|diff\|filmstrip>` | Queries a recorded Game Tape as text/JSON, diffs two runs, or renders a contact sheet from a tick window. |
-   | `sausage x <verb> [args]` | Dispatches to a **game-owned CLI tool** declared in `sausage.toml` (compiled from `dev/`). |
+   | `sausage x <verb> [args]` | Dispatches to a **game-owned CLI tool** declared in `sausage.toml` (compiled from `dev/`). *(Built, see [ADR 0042](decisions/0042-game-dev-commands-and-domain-tape-records.md).)* |
    | `sausage guide [topic]` | Prints concise, agent-readable reference topics (`json`, `rigs`, `render`, `ui`, `testing`, `tape`, `diagnostics`). |
 
 2. **Game-Owned Dev CLI (`dev/` + `sausage_cli` SDK)**
@@ -264,13 +267,13 @@ Ships with the engine and drives the driver game (keeping that game simple while
   4. **2D UI Pass** (quads, rounded rects, textured sprites/icons/portraits, MSDF text, scissor clipping)
   5. **Optional Debug / Agent Overlay Pass** (3D wireframe colliders, joints, contact normals, vectors, meter grid; 2D UI bounding boxes, node IDs, seat focus indicators)
 - **Multi-Viewport Native**: A frame accepts `1..N` `Viewport` specs (e.g., 1–4 split-screen couch panes, each with its own camera, rect, and UI tree, plus offscreen render targets for player portraits or replay thumbnails).
-- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures, four floats and flags per material; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its own surface shaders.
+- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures with a filter and a wrap mode each, twelve floats and flags per material, solid, see-through or adding light; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its own surface shaders.
 
 ### 6.2 Batched Articulated Physics: `sausage_jolt`
 
 Built directly on `gamestack`'s proven batched C-ABI pattern (1 capture call + 1 flush call per tick instead of thousands of per-object FFI crossings).
 
-Shapes, layers, joints with motors, removal, casts and debug lines are built, see [ADR 0012](decisions/0012-articulated-physics.md). Meshes, height fields and kinematic bodies are still to come.
+Shapes, layers, joints with motors, removal, casts and debug lines are built, see [ADR 0012](decisions/0012-articulated-physics.md). Hulls, meshes, height fields and kinematic bodies are built too, see [ADR 0040](decisions/0040-physics-shapes-kinematic-motion-and-colliders.md).
 
 - **Shapes**: Box, Sphere, Capsule, Compound/Offset local shapes, Static mesh/heightfield.
 - **Articulated Rigs & Constraints**:
@@ -282,7 +285,7 @@ Shapes, layers, joints with motors, removal, casts and debug lines are built, se
   - `capture_contacts(out_contacts)`: detailed per-contact records (`body_a`, `body_b`, world point, normal, impulse magnitude) in a single batched buffer—replacing per-body contact polling.
   - `flush(cmds)`: central impulse, offset impulse (`r × J` torque), torque impulse, set velocity/spin, teleport (respecting exact drain-before-teleport semantics), layer/mass updates.
   - Queries: batched raycasts, sphere/capsule overlaps, swept shape casts.
-- **Text Physics Rig Blueprints** *(built as `packages/rig`, see [ADR 0024](decisions/0024-figures-as-text-files.md))*: `.rig.toml` files with parts, shapes, masses, joints, limits, muscles and pairs that never touch, mirrored from one side, validated with Postel diagnostics, and swapped into a standing figure while the game runs.
+- **Text Physics Rig Blueprints** *(built as `packages/rig`, see [ADR 0024](decisions/0024-figures-as-text-files.md))*: `.rig.toml` files with parts, shapes, masses, joints, limits, muscles and pairs that never touch, mirrored from one side, validated with Postel diagnostics, and swapped into a standing figure while the game runs. A figure follows a clip of `packages/anim` through `rig.PoseMap`, with an effort for each part ([ADR 0039](decisions/0039-gltf-cooking-and-anim-rig-bridge.md)).
 - **Snapshot & Restore** *(built, see [ADR 0009](decisions/0009-physics-snapshots.md) and, for joints, [ADR 0012](decisions/0012-articulated-physics.md))*: Expose Jolt's `SaveState` / `RestoreState` through the shim for deterministic rollback/testing and `sausage dev` warm restart!
 
 ### 6.3 Skeletal Animation: `sausage_anim`
@@ -342,12 +345,13 @@ Different genres require different netcode models (host-authoritative + snapshot
 
 ### 6.8 Incremental Asset Cooker: `sausage_cook`
 
-*Built so far: PNG textures, cooked meshes, surface shaders, and WAV and OGG sounds, and where they go in a shipped program. See [ADR 0017](decisions/0017-asset-files.md). The rest of this section is the plan.*
+*Built so far: PNG textures, cooked meshes, glTF models with their skeletons, clips and sockets ([ADR 0039](decisions/0039-gltf-cooking-and-anim-rig-bridge.md)), surface shaders, and WAV and OGG sounds, and where they go in a shipped program. See [ADR 0017](decisions/0017-asset-files.md). The rest of this section is the plan.*
 
 - Generalizes `gamestack/cook` from hardcoded `players.json` into a clean, **content-hashed incremental pipeline** driven by text manifests (`sausage.toml` + asset manifests):
   - **Meshes & Rigs**: `.glb` → `.mesh` (vertex/index/skinning/bounds), `.anim` (skeleton + clips + gait metadata), `.physrig` (validated physics rig).
   - **Textures & Atlases**: `.png` → cooked texture/mipmap blobs or packed atlases.
   - **Fonts**: `.ttf`/`.otf` → MSDF atlas + metrics.
+  - **Icons**: `.svg`/`.png` named in an `.icons.toml` → one color or MSDF sheet + metrics (built, [ADR 0044](decisions/0044-icon-sheets-turntables-and-baked-portraits.md)).
   - **Audio**: `.wav`/`.ogg` → normalized runtime audio assets.
   - **Shaders**: `.saus.wgsl` → SPIR-V behind a header with its resource counts.
 - Supports **game-defined cooker hooks** (e.g., the driver game's composite player-body + hands + eyes assembly) cleanly via `dev/` without polluting core `sausage_cook`.
@@ -478,6 +482,6 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 ## 8. Open Decisions to Settle Next (First ADRs in `precogg/sausage`)
 
 1. ~~**Consumer Dependency Mechanics in Blood**~~ — **Settled in [ADR 0004](decisions/0004-consumer-dependencies-and-sync.md)**: 100% static linking for ship/console builds + incremental `sausage sync` into gitignored `.sausage/` (explicitly transitional for Blood sources as Blood's package manager matures; permanent cache for per-target static native archives).
-2. ~~**Shader Authoring & Binding Convention**~~ — **Settled in [ADR 0007](decisions/0007-gpu-and-render-as-built.md)**: a game's shader is a surface that includes `shaders/surface.part.saus.wgsl`, and needs no C changes.
+2. ~~**Shader Authoring & Binding Convention**~~ — **Settled in [ADR 0007](decisions/0007-gpu-and-render-as-built.md)**: a game's shader is a surface that includes `shaders/surface.part.saus.wgsl`, and needs no C changes. Effects for text and for the 2D draw list include `text_fx` or `ui_fx` instead ([ADR 0015](decisions/0015-rich-text-prompts-and-i18n.md), [ADR 0036](decisions/0036-ui-stage-transforms-canvas-and-fx.md)).
 3. **Physics Determinism & Precision Envelope**: Define the exact Jolt solver settings, fixed-step policy, and cross-machine tolerance contract for golden physics oracles (especially matching the driver game's 15-bone active-ragdoll baseline).
 4. **Game Tape Schema**: Choose the compact binary + NDJSON envelope for `sausage_tape` so engine channels (physics, UI, audio, net) and arbitrary game-specific event payloads compose cleanly without tight coupling.

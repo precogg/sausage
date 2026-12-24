@@ -1,0 +1,233 @@
+/// All meshes of a glTF scene as one cooked mesh, each where its node has it.
+///
+/// Vertices are in the scene's space, or for a file with a skeleton in its bind pose. A mesh without a skin that hangs
+/// from a joint, such as a helmet, goes with that joint. What a transform mirrors keeps its outside outside.
+namespace cook
+
+priv const MOST_VERTICES: u64 = 8_000_000u64
+priv const MOST_CORNERS: u64 = 30_000_000u64
+
+/// The cooked mesh as it grows. The bare triangles go behind all others in the end.
+struct MeshOut {
+    vertices: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0u64
+    outlined: Vec<u32> = []
+    bare: Vec<u32> = []
+}
+
+/// How a mesh gets into the scene, and what moves it there.
+priv struct Holder {
+    place: anim.Affine = anim.Affine {}
+    /// The skin whose joints the vertices name.
+    skin: Option<u64> = .None
+    /// The joint for vertices that name none.
+    joint: u32 = 0u32
+}
+
+/// What a vertex is before it is packed.
+@derive(Copy)
+struct Corner {
+    pos: core.V3 = core.V3 {}
+    normal: core.V3 = core.V3 {}
+    uv: core.V2 = core.V2 {}
+    uv2: core.V2 = core.V2 {}
+    joints: [u8; 4] = [0u8; 4]
+    weights: [u16; 4] = [0u16; 4]
+}
+
+fn MeshOut.push(mut m: MeshOut, c: Corner) {
+    for x in [c.pos.x, c.pos.y, c.pos.z, c.normal.x, c.normal.y, c.normal.z, c.uv.x, c.uv.y, c.uv2.x, c.uv2.y] { m.vertices.push_u32_le(std.f32.to_bits(x)) }
+    for x in c.joints { m.vertices.push_byte(x) }
+    for x in c.weights { m.vertices.push_u16_le(x) }
+    m.count += 1
+}
+
+fn MeshOut.cooked(m: MeshOut, joints: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20 + m.vertices.len() + (m.outlined.len() + m.bare.len()) * 4)
+    for x in [render.MESH_MAGIC, m.count.to_u32(), (m.outlined.len() + m.bare.len()).to_u32(), m.outlined.len().to_u32(), joints.to_u32()] { out.push_u32_le(x) }
+    out.push_bytes(m.vertices.view_of())
+    for i in m.outlined { out.push_u32_le(i) }
+    for i in m.bare { out.push_u32_le(i) }
+    out.into_vec()
+}
+
+priv fn read_meshes(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, mut warnings: Vec<core.Diagnostic>) -> MeshOut fails { core.Diagnostic } {
+    let out = MeshOut {}
+    let told = MeshNotes {}
+    for i in t.order {
+        let n = g.doc.nodes[i]
+        let .Some(at) = n.mesh else { continue }
+        let mesh = gltf_index(at, g.doc.meshes.len(), "nodes[${i}].mesh", "mesh")?
+        if !t.shown[i] { continue }
+        let rigid = Holder { place: t.wholes[i] }
+        if !s.nodes.is_empty() {
+            // One that no joint carries stays with the first.
+            rigid.joint = if s.above[i] == NO_JOINT { 0u32 } else { s.above[i] }
+            let j = rigid.joint.to_u64()
+            let back = inverted(s.inverse_bind[j]) ?? fail flat_skin("nodes[${i}]", s.names[j])
+            rigid.place = back.then_apply(s.rest[j].back()).then_apply(t.wholes[i])
+        }
+        let skin: Option<u64> = if n.skin is .Some(k) { .Some(k.to_u64()) } else { .None }
+        for p in 0..g.doc.meshes[mesh].primitives.len() {
+            let x = g.doc.meshes[mesh].primitives[p]
+            let field = "meshes[${mesh}].primitives[${p}]"
+            let is_bare = if x.material is .Some(m) { bare[gltf_index(m, bare.len(), "${field}.material", "material")?] } else { false }
+            // Without joints in the primitive, its skin moves nothing.
+            let holder = if skin is .Some(k) && x.attributes.contains("JOINTS_0") && s.skins[k] is .Some(m) { Holder { place: m, skin } } else { rigid }
+            read_primitive(g, s, x, field, holder, is_bare, mut out, mut told)?
+        }
+    }
+    told.tell(mut warnings)
+    out
+}
+
+/// What was made up or left out, told once for the whole file.
+struct MeshNotes { no_normals: Vec<str> = [], no_surface: Vec<str> = [], morphs: Vec<str> = [], more_joints: Vec<str> = [], no_weights: Vec<str> = [] }
+
+fn MeshNotes.tell(n: MeshNotes, mut out: Vec<core.Diagnostic>) {
+    let all = [
+        (n.no_normals.clone(), "no_normals", "has no normals, so each triangle is flat", "tick Data > Mesh > Normals in the exporter"),
+        (n.no_surface.clone(), "no_surface", "is made of points or lines, which are not drawn", "give it faces, or leave it out of the export"),
+        (n.morphs.clone(), "morph_targets", "has shape keys, which are left out", "use bones for what has to move, or apply the shape keys"),
+        (n.more_joints.clone(), "many_joints", "has vertices with more than 4 joints; the 4 that pull most are kept", "limit the weights to 4 for each vertex, to see it in the modelling program as it will be"),
+        (n.no_weights.clone(), "no_weights", "has vertices that no joint pulls; they stay with one joint", "give all vertices of the mesh a weight"),
+    ]
+    for (places, code, what, fix) in all {
+        if places.is_empty() { continue }
+        let more = if places.len() > 1 { ", and ${places.len() - 1} more," } else { "" }
+        out.push(gltf_warning(code, places[0], "this${more} ${what}", fix))
+    }
+}
+priv fn note(mut places: Vec<str>, field: str) { if !places.contains(field) { places.push(field.clone()) } }
+
+/// The corners of all triangles, three for each.
+priv fn corners(g: Gltf, x: GltfPrimitive, field: str, vertices: u64) -> Vec<u32> fails { core.Diagnostic } {
+    let list: Vec<u32> = if x.indices is .Some(a) { g.wholes(a, "${field}.indices", ["SCALAR"], [5121u32, 5123u32, 5125u32])? } else { [i.to_u32() for i in 0..vertices] }
+    for k in 0..list.len() { if list[k].to_u64() >= vertices { fail bad_gltf("bad_index", "${field}.indices", "index ${k} names a vertex that is not there", "less than ${vertices}", "${list[k]}", EXPORT_AGAIN) } }
+    if list.len() < 3 || (x.mode == 4u32 && list.len() % 3 != 0) { fail bad_gltf("bad_index", "${field}.indices", "these make no triangles", if x.mode == 4u32 { "3 for each triangle" } else { "3 or more" }, "${list.len()}", EXPORT_AGAIN) }
+    if x.mode == 4u32 { return list }
+    let out: Vec<u32> = []
+    for k in 2..list.len() {
+        // A fan turns about its first corner, and each second triangle of a strip goes the other way round.
+        let (a, b) = if x.mode == 6u32 { (list[0], list[k - 1]) } else if k % 2 == 0 { (list[k - 2], list[k - 1]) } else { (list[k - 1], list[k - 2]) }
+        for v in [a, b, list[k]] { out.push(v) }
+    }
+    out
+}
+
+/// Numbers of one attribute for each vertex, or none when the primitive does not have it.
+priv fn attribute(g: Gltf, x: GltfPrimitive, field: str, name: str, types: [str], vertices: u64) -> Vec<f32> fails { core.Diagnostic } {
+    let .Some(a) = x.attributes.lookup(name) else { return [] }
+    let place = "${field}.attributes.${name}"
+    let out = g.reals(a, place, types)?
+    let count = g.doc.accessors[a.to_u64()].count.to_u64()
+    if count != vertices { fail uneven_attribute(place, vertices, count) }
+    out
+}
+
+priv fn uneven_attribute(place: str, vertices: u64, count: u64) -> core.Diagnostic { bad_gltf("bad_accessor", place, "there is not one for each vertex", "${vertices}", "${count}", EXPORT_AGAIN) }
+
+priv fn read_primitive(g: Gltf, s: Skeleton, x: GltfPrimitive, field: str, h: Holder, is_bare: bool, mut out: MeshOut, mut told: MeshNotes) fails { core.Diagnostic } {
+    if x.mode < 4u32 { note(mut told.no_surface, field); return }
+    if x.mode > 6u32 { fail bad_gltf("bad_mesh", "${field}.mode", "there is no such kind of surface", "0 to 6", "${x.mode}", EXPORT_AGAIN) }
+    if !x.targets.is_empty() { note(mut told.morphs, field) }
+    let .Some(a) = x.attributes.lookup("POSITION") else { fail bad_gltf("missing_positions", "${field}.attributes", "this mesh does not say where its vertices are", "POSITION", "${x.attributes.len()} other attributes", EXPORT_AGAIN) }
+    let at = g.reals(a, "${field}.attributes.POSITION", ["VEC3"])?
+    let vertices = at.len() / 3
+    let list = corners(g, x, field, vertices)?
+    let normals = attribute(g, x, field, "NORMAL", ["VEC3"], vertices)?
+    let uv = attribute(g, x, field, "TEXCOORD_0", ["VEC2"], vertices)?
+    let uv2 = attribute(g, x, field, "TEXCOORD_1", ["VEC2"], vertices)?
+    let flat = normals.is_empty()
+    if flat { note(mut told.no_normals, field) }
+    let made = if flat { list.len() } else { vertices }
+    if out.count + made > MOST_VERTICES || out.outlined.len() + out.bare.len() + list.len() > MOST_CORNERS {
+        fail bad_gltf("too_large", field, "the file has too many vertices or triangles", "at most ${MOST_VERTICES} vertices and ${MOST_CORNERS / 3} triangles", "more", "split the model, or make it simpler")
+    }
+
+    let m = h.place
+    let mirrored = determinant(m) < 0.0f32
+    // What keeps a normal upright on a surface that is stretched.
+    let sign = if mirrored { -1.0f32 } else { 1.0f32 }
+    let upright = anim.Affine { x: m.y.cross(m.z).scale(sign), y: m.z.cross(m.x).scale(sign), z: m.x.cross(m.y).scale(sign) }
+    let whole: Vec<Corner> = []
+    for i in 0..vertices {
+        let c = Corner { pos: m.point(three_at(at, i)) }
+        if !is_near(c.pos) { fail bad_gltf("not_finite", "${field}.attributes.POSITION", "vertex ${i} is too far away", "less than ${FAR} metres", "more", "look at the scale of the objects, and export the model again") }
+        if !flat { c.normal = direction_or_up(upright.dir(three_at(normals, i).normalized())) }
+        if !uv.is_empty() { c.uv = core.V2 { x: uv[i * 2], y: uv[i * 2 + 1] } }
+        if !uv2.is_empty() { c.uv2 = core.V2 { x: uv2[i * 2], y: uv2[i * 2 + 1] } }
+        if !s.nodes.is_empty() { c.joints[0] = h.joint.to_u8(); c.weights[0] = 65535u16 }
+        whole.push(c)
+    }
+    if h.skin is .Some(k) { read_weights(g, s, x, field, k, mut whole, mut told)? }
+
+    let base = out.count.to_u32()
+    let into: Vec<u32> = []
+    for k in 0..list.len() / 3 {
+        let (a, b, c) = (list[k * 3], if mirrored { list[k * 3 + 2] } else { list[k * 3 + 1] }, if mirrored { list[k * 3 + 1] } else { list[k * 3 + 2] })
+        if !flat { for v in [a, b, c] { into.push(base + v) }; continue }
+        let (p, q, r) = (whole[a.to_u64()].pos, whole[b.to_u64()].pos, whole[c.to_u64()].pos)
+        let normal = direction_or_up(q.sub(p).normalized().cross(r.sub(p).normalized()))
+        for v in [a, b, c] { into.push(out.count.to_u32()); out.push(Corner { normal, ..whole[v.to_u64()] }) }
+    }
+    if !flat { for c in whole { out.push(c) } }
+    if is_bare { out.bare.append_move(move into) } else { out.outlined.append_move(move into) }
+}
+
+priv fn direction_or_up(v: core.V3) -> core.V3 { let n = v.normalized(); if n == core.V3.zero() { core.V3 { y: 1.0f32 } } else { n } }
+
+/// Up to 8 joints for each vertex, of which the 4 that pull most are kept.
+priv fn read_weights(g: Gltf, s: Skeleton, x: GltfPrimitive, field: str, skin: u64, mut whole: Vec<Corner>, mut told: MeshNotes) fails { core.Diagnostic } {
+    let joints = g.doc.skins[skin].joints
+    let names: Vec<Vec<u32>> = []
+    let pulls: Vec<Vec<f32>> = []
+    for set in 0..2u64 {
+        let .Some(a) = x.attributes.lookup("JOINTS_${set}") else { break }
+        let place = "${field}.attributes.JOINTS_${set}"
+        let own = g.wholes(a, place, ["VEC4"], [5121u32, 5123u32])?
+        if own.len() / 4 != whole.len() { fail uneven_attribute(place, whole.len(), own.len() / 4) }
+        let w = attribute(g, x, field, "WEIGHTS_${set}", ["VEC4"], whole.len())?
+        if w.is_empty() { fail bad_gltf("bad_skin", "${field}.attributes", "it has joints but no weights", "WEIGHTS_${set}", "nothing", EXPORT_AGAIN) }
+        names.push(own)
+        pulls.push(w)
+    }
+    for i in 0..whole.len() {
+        let best: Vec<(u32, f32)> = []
+        for set in 0..names.len() {
+            for k in 0..4u64 {
+                let w = pulls[set][i * 4 + k]
+                if w < 0.0f32 { fail bad_gltf("bad_skin", "${field}.attributes.WEIGHTS_${set}", "a joint pushes vertex ${i}", "a weight of 0 or more", "${w}", EXPORT_AGAIN) }
+                if w == 0.0f32 { continue }
+                let j = names[set][i * 4 + k]
+                if j.to_u64() >= joints.len() { fail bad_gltf("bad_index", "${field}.attributes.JOINTS_${set}", "vertex ${i} names a joint that is not there", "less than ${joints.len()}", "${j}", EXPORT_AGAIN) }
+                best.push((s.above[joints[j.to_u64()].to_u64()], w))
+            }
+        }
+        best.sort_by({ (a: (u32, f32), b: (u32, f32)) -> std.Ordering => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } })
+        if best.len() > 4 { note(mut told.more_joints, field); best.truncate(4) }
+        let sum = 0.0f64
+        for (_, w) in best { sum += w.to_f64() }
+        if best.is_empty() {
+            // The skin's own first joint, in the skeleton's order.
+            let first = NO_JOINT
+            for j in joints { first = std.num.min(first, s.above[j.to_u64()]) }
+            note(mut told.no_weights, field)
+            whole[i].joints = [first.to_u8(), 0u8, 0u8, 0u8]
+            whole[i].weights = [65535u16, 0u16, 0u16, 0u16]
+            continue
+        }
+        let left = 65535u64
+        whole[i].joints = [0u8; 4]
+        whole[i].weights = [0u16; 4]
+        for k in 0..best.len() {
+            let share = std.num.min((best[k].1.to_f64() / sum * 65535.0f64).to_u64(), left)
+            left -= share
+            if share == 0 && k > 0 { continue }
+            whole[i].joints[k] = best[k].0.to_u8()
+            whole[i].weights[k] = share.to_u16()
+        }
+        // What rounding left over, so that they are 1 together.
+        whole[i].weights[0] = (whole[i].weights[0].to_u64() + left).to_u16()
+    }
+}

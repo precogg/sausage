@@ -12,17 +12,21 @@ priv const LOGS: u64 = 4u64
 priv const DROPPED: u64 = 5u64
 priv const DEPTH: u64 = 6u64
 priv const OPEN: u64 = 24u64
+priv const LOST_LOGS: u64 = 40u64
 priv const DEEPEST: u64 = 16u64
 priv const SPANS_AT: u64 = 512u64
 priv const COUNTERS_AT: u64 = 2048u64
 priv const LOGS_AT: u64 = 3072u64
 priv const MOST: u64 = 128u64
-priv const MOST_LOGS: u64 = 64u64
+priv const MOST_LOGS: u64 = 128u64
 
 priv const PHASE_DRAW: u32 = 1u32
 
 priv const LOG_LINES: u64 = 4096u64
 priv const TIMELINE_LINES: u64 = 8192u64
+/// Events of the game for each tick that is kept, and the most of all: 36 MB, which are only used when they are filled.
+priv const EVENTS_A_TICK: u64 = 32u64
+priv const EVENT_LINES: u64 = 131_072u64
 /// Different spans, and different counters, of one tick.
 priv const KINDS: u64 = 32u64
 
@@ -32,6 +36,8 @@ priv struct PerfTick {
     tick: u64 = 0u64
     spans: u32 = 0u32
     counters: u32 = 0u32
+    /// How many events the game told of.
+    events: u32 = 0u32
     /// Whether a draw was counted. A tick may be shown in many frames.
     drawn: bool = false
     span: [platform.SpanSample; 32] = [platform.SpanSample {}; 32]
@@ -55,6 +61,7 @@ pub fn PerfRing.start(mut r: PerfRing, tick: u64) {
     r.slots[i].tick = tick
     r.slots[i].spans = 0u32
     r.slots[i].counters = 0u32
+    r.slots[i].events = 0u32
     r.slots[i].drawn = false
 }
 
@@ -93,6 +100,9 @@ pub fn PerfRing.value(r: PerfRing, tick: u64, channel: u16, metric: u16) -> Opti
     .None
 }
 
+pub fn PerfRing.events(r: PerfRing, tick: u64) -> u32 { let i = r.place(tick) ?? return 0u32; r.slots[i].events }
+priv fn PerfRing.add_event(mut r: PerfRing, tick: u64) { let i = r.place(tick) ?? return; r.slots[i].events += 1u32 }
+
 /// None for a tick that is not kept, or in which no channel recorded.
 pub fn PerfRing.line(r: PerfRing, tick: u64, channels: observe.Channels) -> Option<observe.PerfLine> {
     let i = r.place(tick) ?? return .None
@@ -119,6 +129,8 @@ pub struct Told {
     pub perf: PerfRing = PerfRing {}
     pub logs: observe.Ring<platform.LogEntry>
     pub timeline: observe.Ring<platform.LogEntry>
+    /// The events of the timeline, apart: a game may tell of dozens in every tick, and they must not push out the marks.
+    pub events: observe.Ring<platform.LogEntry>
     /// Samples that did not fit.
     pub dropped: u64 = 0u64
     /// Counts what was added to or taken from the timeline, for those who keep a drawing of it.
@@ -129,10 +141,11 @@ pub fn Told.new(at: u64, channels: observe.Channels, ticks: u64) -> Told {
     Told {
         at, channels: channels.twin(), perf: PerfRing.new(std.num.max(ticks, 60u64)),
         logs: observe.Ring.new<platform.LogEntry>(LOG_LINES), timeline: observe.Ring.new<platform.LogEntry>(TIMELINE_LINES),
+        events: observe.Ring.new<platform.LogEntry>(std.num.min(EVENT_LINES, std.num.max(ticks, 60u64) * EVENTS_A_TICK)),
     }
 }
 /// Hears nothing.
-pub fn Told.none() -> Told { Told { logs: observe.Ring.new<platform.LogEntry>(1u64), timeline: observe.Ring.new<platform.LogEntry>(1u64) } }
+pub fn Told.none() -> Told { Told { logs: observe.Ring.new<platform.LogEntry>(1u64), timeline: observe.Ring.new<platform.LogEntry>(1u64), events: observe.Ring.new<platform.LogEntry>(1u64) } }
 
 priv fn read(at: u64, word: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read_at(word) }
 priv fn write(at: u64, word: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write_at(word, value) }
@@ -182,8 +195,10 @@ pub fn drain(ctx: u64, phase: u32) -> Vec<str> needs { std.Unsafe } {
             let logs = std.ffi.MutPtr.from_raw<platform.LogEntry>(at + LOGS_AT)
             for i in 0..std.num.min(read(at, LOGS), MOST_LOGS) { k.told.log(logs.read_at(i)) }
             k.told.dropped += read(at, DROPPED)
+            // On the timeline too, where whoever counts events looks.
+            if read(at, LOST_LOGS) > 0u64 { k.told.note(tick, "mark:lost ${read(at, LOST_LOGS)} lines, more than fit in this tick") }
         }
-        for word in [SPANS, COUNTERS, LOGS, DROPPED, DEPTH] { write(at, word, 0u64) }
+        for word in [SPANS, COUNTERS, LOGS, DROPPED, DEPTH, LOST_LOGS] { write(at, word, 0u64) }
     }
     std.hot.box_put(ctx, move k)
     inside
@@ -199,7 +214,10 @@ priv fn PerfRing.is_drawn(mut r: PerfRing, tick: u64) -> bool {
 
 /// Puts a line where it belongs: the timeline has a channel of its own.
 pub fn Told.log(mut t: Told, e: platform.LogEntry) {
-    if e.channel_id == observe.CHAN_TIMELINE {
+    if e.channel_id == observe.CHAN_TIMELINE && observe.is_event(e.message()) {
+        t.events.push(e)
+        t.perf.add_event(e.tick)
+    } else if e.channel_id == observe.CHAN_TIMELINE {
         t.timeline.push(e)
         t.edition += 1u64
     } else { t.logs.push(e) }
@@ -216,23 +234,54 @@ pub fn Told.cut(mut t: Told, tick: u64) {
     t.edition += 1u64
     t.logs.keep_oldest(count_to(t.logs, tick))
     t.timeline.keep_oldest(count_to(t.timeline, tick))
+    t.events.keep_oldest(count_to(t.events, tick))
 }
 
 /// How many of the entries, which are in order, are not after `tick`.
 priv fn count_to(r: observe.Ring<platform.LogEntry>, tick: u64) -> u64 {
-    let n = r.len()
-    while n > 0u64 && r.at(n - 1u64).tick > tick { n -= 1u64 }
-    n
+    let (lo, hi) = (0u64, r.len())
+    while lo < hi { let mid = (lo + hi) / 2u64; if r.at(mid).tick <= tick { lo = mid + 1u64 } else { hi = mid } }
+    lo
+}
+/// The part of a ring's entries that is of those ticks.
+priv fn read_part(r: observe.Ring<platform.LogEntry>, from: u64, to: u64) -> Vec<observe.TimelineRecord> {
+    let first = if from == 0u64 { 0u64 } else { count_to(r, from - 1u64) }
+    [record_of(r.at(i)) for i in first..std.num.max(first, count_to(r, to))]
 }
 
-pub fn Told.records(t: Told, from: u64, to: u64) -> Vec<observe.TimelineRecord> {
+/// What happened in those ticks, both included, without the events.
+pub fn Told.records(t: Told, from: u64, to: u64) -> Vec<observe.TimelineRecord> { read_part(t.timeline, from, to) }
+
+/// The first `most` events of those ticks.
+pub fn Told.events_of(t: Told, from: u64, to: u64, most: u64) -> Vec<observe.TimelineRecord> {
     let out: Vec<observe.TimelineRecord> = []
-    for i in 0..t.timeline.len() {
-        let e = t.timeline.at(i)
-        if e.tick >= from && e.tick <= to { out.push(observe.read_record(e.tick, e.code, std.text.from_utf8_lossy(e.message()))) }
-    }
+    let i = if from == 0u64 { 0u64 } else { count_to(t.events, from - 1u64) }
+    while i < t.events.len() && out.len() < most && t.events.at(i).tick <= to { out.push(record_of(t.events.at(i))); i += 1u64 }
     out
 }
+
+/// All of it in order: in a tick, the events come last. What is no longer kept of those ticks is told of at their start.
+pub fn Told.all(t: Told, from: u64, to: u64) -> Vec<observe.TimelineRecord> {
+    let out: Vec<observe.TimelineRecord> = []
+    if lost(t.timeline, "marks, windows and clocks", from) is .Some(r) { out.push(r) }
+    if lost(t.events, "events", from) is .Some(r) { out.push(r) }
+    let events = t.events_of(from, to, t.events.len())
+    let next = 0u64
+    for r in t.records(from, to) {
+        while next < events.len() && events[next].tick < r.tick { out.push(events[next].clone()); next += 1u64 }
+        out.push(r.clone())
+    }
+    for e in events[next..] { out.push(e.clone()) }
+    out
+}
+
+/// Says that older ones were pushed out, if some of them may be from `from` on.
+priv fn lost(r: observe.Ring<platform.LogEntry>, what: str, from: u64) -> Option<observe.TimelineRecord> {
+    if r.lost == 0u64 || r.is_empty() || from > r.at(0u64).tick { return .None }
+    .Some(observe.TimelineRecord { tick: from, name: "lost ${what} up to tick ${r.at(0u64).tick}, more than are kept" })
+}
+
+priv fn record_of(e: platform.LogEntry) -> observe.TimelineRecord { observe.read_record(e.tick, e.code, std.text.from_utf8_lossy(e.message())) }
 
 pub fn Told.log_lines(t: Told, from: u64, to: u64) -> Vec<observe.LogLine> {
     let out: Vec<observe.LogLine> = []
@@ -274,13 +323,13 @@ priv fn note_counters(ctx: u64, tick: u64, channel_id: u16, values: [(u16, f32)]
 }
 priv fn is_recording(ctx: u64, channel: u16) -> bool { std.hot.with_box<Kept, bool>(ctx) { k => k.told.at != 0u64 && !k.replaying && k.told.channels.is_on(channel) } }
 
-/// For state.json.
+/// For state.json. `dropped` did not fit into one tick, and `lost_events` were pushed out by newer ones.
 @derive(std.Json)
-pub struct PerfView { pub channels: Vec<str> = [], pub hud: HudMode = .Off, pub dropped: u64 = 0u64, pub logs: u64 = 0u64, pub tick: observe.PerfLine = observe.PerfLine {} }
+pub struct PerfView { pub channels: Vec<str> = [], pub hud: HudMode = .Off, pub dropped: u64 = 0u64, pub logs: u64 = 0u64, pub events: u64 = 0u64, pub lost_events: u64 = 0u64, pub tick: observe.PerfLine = observe.PerfLine {} }
 
 pub fn Told.view(t: Told, tick: u64, hud: HudMode) -> PerfView {
     PerfView {
-        channels: t.channels.enabled(), hud, dropped: t.dropped, logs: t.logs.len(),
+        channels: t.channels.enabled(), hud, dropped: t.dropped, logs: t.logs.len(), events: t.events.len(), lost_events: t.events.lost,
         tick: t.perf.line(tick, t.channels) ?? observe.PerfLine { tick },
     }
 }

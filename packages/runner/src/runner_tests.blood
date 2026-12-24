@@ -51,6 +51,47 @@ test "fifty reloads that load everything again create nothing new" {
     }
 }
 
+test "what on_reload bakes keeps its id, shows the new picture, and fills no memory" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        let ctx = std.hot.box_new(Kept { handles: Handles { view: view.handle } })
+        defer std.hot.box_drop<Kept>(ctx)
+        provide { render.Live(view.handle), Memory(ctx) } {
+            let first: Vec<u32> = []
+            let alive = 0u32
+            for i in 0..50 {
+                std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.start() }
+                let ids: Vec<u32> = []
+                // The target goes as soon as it is baked, so that each reload makes another.
+                for (w, mipmaps) in [(64u32, false), (64u32, false), (64u32, true), (32u32, false)] {
+                    let target = platform.Render.add_target(w, 32u32)
+                    assert target.valid()
+                    ids.push(platform.Render.bake_target(target, mipmaps).raw)
+                    platform.Render.release_texture(target)
+                }
+                std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.starting = false }
+                if i == 0 { first = ids.clone(); alive = std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.alive[1] } }
+                assert ids == first && std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.alive[1] } == alive
+            }
+            for i in 0..4 { for j in 0..i { assert first[i] != first[j] } }
+            assert view.stats().loaded_textures == 4u32 && view.stats().loaded_targets == 0u32 && view.last_error() is .None
+
+            // While playing, each is new, and none is remembered.
+            let target = platform.Render.add_target(64u32, 32u32)
+            let (a, b) = (platform.Render.bake_target(target, false), platform.Render.bake_target(target, false))
+            assert a != b && !first.contains(a.raw) && !first.contains(b.raw)
+            // A released one is not handed out again, and what is no target gives nothing, also during a reload.
+            platform.Render.release_texture(platform.TextureId { raw: first[0] })
+            std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.start() }
+            assert !platform.Render.bake_target(a, false).valid() && (view.last_error() ?? core.Diagnostic {}).code == "render.unknown_target"
+            assert platform.Render.bake_target(target, false).raw == first[1] && !first.contains(platform.Render.bake_target(target, false).raw)
+        }
+    }
+}
+
 test "a surface that was changed gets its shader back when the game adds it again" {
     let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
     defer std.hot.box_drop<gpu.ProbeState>(probe)
@@ -69,6 +110,67 @@ test "a surface that was changed gets its shader back when the game adds it agai
             let changed = std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.made }
             assert platform.Render.add_surface(render.LIT_FRAG) == id && std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.made } > changed
             assert view.stats().loaded_surfaces == 1u32
+        }
+    }
+}
+
+/// What `sausage cook` leaves for two shaders.
+priv fn cook_two(glow: [u8], foil: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index = assets.Index { version: assets.INDEX_VERSION }
+    std.sys.Fs.make_dir_all("c")?
+    for (name, bytes) in [("glow.saus.wgsl", glow), ("foil.saus.wgsl", foil)] {
+        let content = assets.content_of(bytes)
+        std.sys.Fs.write("c/${content.file()}", bytes.to_vec())?
+        index.files.push(assets.File { name: name.clone(), kind: .Surface, content })
+    }
+    std.sys.write_text("c/${assets.INDEX}", std.json.encode(index))?
+}
+
+priv fn read_by_game(ctx: u64, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let none: [u8; 0] = []
+    let bytes = Vec.filled<u8>(hand_out(ctx, name, mut none), 0u8)
+    let _ = hand_out(ctx, name, mut bytes)
+    bytes
+}
+
+priv fn pipelines_of(probe: u64) -> u32 { std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.alive[4] } }
+
+/// As the game does in `on_reload`.
+priv fn effects_of(ctx: u64) -> (platform.UiFxId, platform.TextFxId) needs { platform.Render, platform.Gpu, std.sys.Fs } {
+    provide { Memory(ctx) } { (platform.Render.add_ui_fx(read_by_game(ctx, "glow.saus.wgsl").view_of()), platform.Render.add_text_fx(read_by_game(ctx, "foil.saus.wgsl").view_of())) }
+}
+
+test "a saved UI effect and a saved text effect change under the ids that the game has" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    let ctx = std.hot.box_new(Kept {})
+    defer std.hot.box_drop<Kept>(ctx)
+    provide { gpu.Probe(probe), audio.Raw, std.sys.MemFs } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        let mixer = audio.Mixer.open(.Offline)
+        defer mixer.close()
+        provide { render.Live(view.handle) } {
+            cook_two(render.UI_DRAW_FRAG, render.GLYPH_FRAG)?
+            open_assets(ctx, "c")?
+            let ids = effects_of(ctx)
+            assert ids.0.valid() && ids.1.valid()
+            let pipelines = pipelines_of(probe)
+            // One byte of code that nobody runs here.
+            let (glow, foil) = (render.UI_DRAW_FRAG.to_vec(), render.GLYPH_FRAG.to_vec())
+            glow[glow.len() - 1] = 7u8
+            foil[foil.len() - 1] = 7u8
+            cook_two(glow.view_of(), foil.view_of())?
+            let swap = swap_assets(ctx, view, mixer, "c")
+            assert swap.ok && !swap.on_reload && swap.changed == ["foil.saus.wgsl", "glow.saus.wgsl"].to_vec() && pipelines_of(probe) == pipelines
+            // The next `on_reload` finds them as they are, and makes nothing.
+            let made = std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.made }
+            assert effects_of(ctx) == ids && std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.made } == made
+            // One that is refused keeps the old one, and says which file it is.
+            cook_two(render.LIT_FRAG, foil.view_of())?
+            swap = swap_assets(ctx, view, mixer, "c")
+            assert !swap.ok && swap.changed.is_empty() && swap.diagnostics[0].code == "shader.interface" && swap.diagnostics[0].path == "assets/glow.saus.wgsl"
+            assert view.stats().loaded_ui_fx == 1u32 && view.stats().loaded_text_fx == 1u32 && pipelines_of(probe) == pipelines
         }
     }
 }
@@ -94,6 +196,25 @@ priv fn measured_tick() needs { guest.Table, std.Unsafe } {
         platform.Telemetry.log(.Warn, 32u16, 9u32, [108u8, 111u8, 115u8, 116u8])
         observe.window("active", "hero", true)
         platform.Telemetry.span_end(platform.CHAN_SIM, 1u16)
+    }
+    guest.end(at, .Tick)
+}
+
+/// What each of 22 actors decided, and a mark.
+@budget(max_heap_allocs: 0)
+priv fn telling_tick() needs { guest.Table, std.Unsafe } {
+    let at = guest.begin()
+    provide { guest.Telemetry(at) } {
+        for actor in 1u32..=22u32 { observe.event("ai", actor, "state=pursue target=4 dist=3.2") }
+        observe.mark("tick")
+    }
+    guest.end(at, .Tick)
+}
+priv fn flooding_tick() needs { guest.Table, std.Unsafe } {
+    let at = guest.begin()
+    provide { guest.Telemetry(at) } {
+        for actor in 1u32..=200u32 { observe.event("ai", actor, "state=pursue") }
+        observe.mark("last")
     }
     guest.end(at, .Tick)
 }
@@ -135,6 +256,10 @@ test "every service method reaches the runner through the table" {
                 let whole = platform.Viewport { rect: core.Rect.new(0.0f32, 0.0f32, 64.0f32, 64.0f32) }
                 let draw = platform.DrawMesh { mesh: mesh.raw, material: material.raw }
                 assert platform.Render.render_to(target, [platform.Viewport { rect: core.Rect.new(0.0f32, 0.0f32, 16.0f32, 8.0f32) }], [], [draw], [platform.JointMatrix {}], [], [])
+                let baked = platform.Render.bake_target(target, true)
+                assert baked.valid() && baked != target && !platform.Render.bake_target(red, false).valid() && view.stats().loaded_textures == 3u32
+                platform.Render.release_texture(baked)
+                assert view.stats().loaded_textures == 2u32
                 assert platform.Render.render_frame([whole], [platform.DrawBox {}, platform.DrawBox {}], [draw, draw, draw], [platform.JointMatrix {}], [platform.DebugLine {}],
                     [platform.UiQuad { w: 64.0f32, h: 64.0f32, tex: red.raw }, platform.UiQuad { x: 32.0f32, w: 32.0f32, h: 64.0f32, tex: dot.raw }])
                 let s = view.stats()
@@ -160,8 +285,15 @@ test "every service method reaches the runner through the table" {
                 assert std.hot.with_box<Kept, bool>(ctx) { k => k.frame.extras.particles.len() == 1 && k.frame.extras.particles[0].size == 3.0f32 && k.frame.extras.glyphs.len() == 2 && (k.frame.extras.light ?? platform.SceneLight {}).sky.g == 0.0f32 && k.extras.light is .None && k.extras.glyphs.is_empty() }
                 assert platform.Render.render_frame([whole], [], [], [], [], [])
                 assert std.hot.with_box<Kept, bool>(ctx) { k => k.frame.extras.particles.is_empty() && k.frame.extras.light is .None && k.frame.extras.glyphs.is_empty() }
+                platform.Render.set_ui_draws([platform.UiCmd { count: 1u32, params: [2.0f32; 8] }], [platform.UiQuad2 { radius: 5.0f32 }], [platform.UiVert2 {}], [0u32, 0u32, 0u32], [platform.GlyphQuad {}])
+                assert platform.Render.render_frame([whole], [], [], [], [], [])
+                assert std.hot.with_box<Kept, bool>(ctx) { k => { let u = k.frame.extras.ui; u.cmds.len() == 1 && u.cmds[0].params[7] == 2.0f32 && u.quads[0].radius == 5.0f32 && u.verts.len() == 1 && u.indices.len() == 3 && u.glyphs.len() == 1 && k.extras.ui.cmds.is_empty() } }
                 // The renderer has no text effects yet, and says so.
                 assert !platform.Render.add_text_fx([1u8]).valid() && !platform.Render.reload_text_fx(platform.TextFxId { raw: 1u32 }, [1u8])
+                let fx = platform.Render.add_ui_fx(render.UI_DRAW_FRAG)
+                assert fx.valid() && platform.Render.add_ui_fx(render.UI_DRAW_FRAG) == fx && platform.Render.reload_ui_fx(fx, render.UI_MISSING_FRAG) && !platform.Render.reload_ui_fx(fx, [1u8]) && view.stats().loaded_ui_fx == 1u32
+                platform.Render.release_ui_fx(fx)
+                assert view.stats().loaded_ui_fx == 0u32 && std.hot.with_box<Kept, bool>(ctx) { k => !k.assets.keys().any({ a => a.kind == .UiFx }) }
 
                 // What was released is loaded anew.
                 platform.Render.release_mesh(mesh)
@@ -273,6 +405,26 @@ test "every service method reaches the runner through the table" {
                 assert platform.Physics.cast([platform.Cast { from: core.V3.new(8.0f32, 3.0f32, 8.0f32), to: core.V3.new(8.0f32, -3.0f32, 8.0f32) }], mut hits) == 1u32 && hits[0].body == ground.raw
                 assert platform.Physics.remove_joints(joints) == 1u32 && platform.Physics.remove_bodies(pair) == 2u32
                 assert world.stats().joints == 0u32 && world.stats().bodies == 3u32 && world.diagnose() is .None
+
+                let square = [core.V3 {}, core.V3 { z: 1.0f32 }, core.V3 { x: 1.0f32, z: 1.0f32 }, core.V3 { x: 1.0f32 }, core.V3 { y: 1.0f32 }]
+                let hull = platform.Physics.add_convex_hull(square, 0.0f32)
+                let mesh = platform.Physics.add_triangle_mesh(square, [0u32, 1u32, 2u32, 0u32, 2u32, 3u32])
+                let field = platform.Physics.add_heightfield([2.0f32; 16], 4u32, core.V3 { x: 20.0f32 }, core.V3.new(1.0f32, 1.5f32, 2.0f32))
+                assert hull.valid() && mesh.valid() && field.valid() && world.stats().colliders == 3u32
+                let wire = [core.V3 {}; 32]
+                assert platform.Physics.capture_collider(hull, mut wire) == 16u32
+                let made = [0u32; 3]
+                assert platform.Physics.add_bodies([
+                    platform.BodyDesc { motion: .Kinematic, shape: platform.Shape.hull(hull), pos: core.V3 { x: 40.0f32 } }, platform.BodyDesc { motion: .Fixed, shape: platform.Shape.mesh(mesh) },
+                    platform.BodyDesc { motion: .Fixed, shape: platform.Shape.heightfield(field) },
+                ], [], mut made) == 3u32
+                assert platform.Physics.cast([platform.Cast { from: core.V3.new(22.5f32, 9.0f32, 5.0f32), to: core.V3.new(22.5f32, -9.0f32, 5.0f32) }], mut hits) == 1u32
+                assert hits[0].body == made[2] && std.f32.abs(hits[0].point.y - 3.0f32) < 0.001f32
+                platform.Physics.flush([platform.BodyCmd.move_to(platform.BodyId { raw: made[0] }, core.V3 { x: 41.0f32 }, core.Quat { y: 1.0f32, w: 0.0f32 })])
+                platform.Physics.step(1.0f32 / 60.0f32)
+                assert platform.Physics.capture([made[0]], mut seen) == 1u32 && std.f32.abs(seen[0].pos_x - 41.0f32) < 0.001f32 && std.f32.abs(seen[0].rot_y) > 0.999f32
+                assert platform.Physics.remove_bodies(made) == 3u32 && platform.Physics.remove_colliders([hull.raw, mesh.raw, field.raw]) == 3u32
+                assert world.stats().colliders == 0u32 && world.diagnose() is .None
             }
 
             provide { guest.Audio } {
@@ -348,13 +500,27 @@ test "every service method reaches the runner through the table" {
                 }
                 guest.end(at, .Tick)
                 let (dropped, logged) = std.hot.with_box<Kept, (u64, u64)>(ctx) { k => (k.told.dropped, k.told.logs.len()) }
-                assert dropped > 400u64 && logged == 65u64
+                assert dropped > 400u64 && logged == 129u64
+
+                // Half a minute of a game in which each of 22 actors says something in every tick: all of it is there.
+                std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.told = Told.new(Raw.telemetry(), k.told.channels, 1860u64) }
+                for tick in 7u64..1807u64 { begin_tick(ctx, tick); telling_tick() }
+                let made = gather(ctx, 7u64, 1806u64)
+                let back = observe.TimelineIndex.read(observe.to_lines<observe.TimelineRecord>(made.timeline))?
+                assert std.hot.with_box<Kept, u64>(ctx) { k => k.told.dropped } == 0u64 && back.records.len() == 1800u64 * 23u64
+                for actor in 1u32..=22u32 { assert back.of_actor(actor, 0u64, 9999u64).len() == 1800 }
+                // More in one tick than a tick can have: the mark that comes last is there, and so is the count of what is not.
+                begin_tick(ctx, 1807u64)
+                flooding_tick()
+                let flood = std.hot.with_box<Kept, Vec<observe.TimelineRecord>>(ctx) { k => k.told.all(1807u64, 1807u64) }
+                assert [r.show() for r in flood if r.kind == .Mark] == ["mark:last", "mark:lost 104 lines, more than fit in this tick"] && flood.len() == 98
+                std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.told.cut(6u64) }
 
                 // While ticks run again, nothing is news.
                 std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.replaying = true }
                 begin_tick(ctx, 5u64)
                 measured_tick()
-                assert std.hot.with_box<Kept, u64>(ctx) { k => k.told.log_lines(0u64, 99u64).len() } == 65u64
+                assert std.hot.with_box<Kept, u64>(ctx) { k => k.told.log_lines(0u64, 99u64).len() } == 0u64
             }
         }
     }
@@ -462,6 +628,19 @@ test "physics and sound go back together, and a take from before there was sound
                 mixer.skip(2400u32)
                 assert world.stats().bodies == 1u32 && mixer.voices().len() == 1 && host.Outside.save() == saved
             }
+            // What is kept in memory names the colliders, and what goes to a file has them.
+            let hull = platform.Physics.add_convex_hull([core.V3 {}, core.V3 { x: 1.0f32 }, core.V3 { y: 1.0f32 }, core.V3 { z: 1.0f32 }], 0.0f32)
+            let (kept, filed) = (host.Outside.save(), host.Outside.whole(host.Outside.save().view_of())?)
+            assert filed.len() > kept.len() && host.Outside.whole(filed.view_of())? == filed && filed[0..split(filed.view_of()).0] == jolt.save_world(world.handle).view_of()
+            assert host.Outside.whole(jolt.save_world_light(world.handle).view_of())? == jolt.save_world(world.handle)
+            let next = jolt.World.open()
+            defer next.close()
+            provide { Going(next.handle, mixer.handle) } {
+                assert (try { host.Outside.restore(kept.view_of())?; "" } catch { d => d.code.clone() }) == "physics.snapshot_incomplete"
+                host.Outside.restore(filed.view_of())?
+                assert next.stats().colliders == 1u32 && host.Outside.save() == kept
+            }
+            assert platform.Physics.remove_colliders([hull.raw]) == 1u32
             let _ = platform.Audio.play(platform.AudioCue { sound, looping: 1u32 })
             host.Outside.restore(jolt.save_world(world.handle).view_of())?
             mixer.skip(2400u32)

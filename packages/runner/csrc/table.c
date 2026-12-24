@@ -58,10 +58,19 @@ uint32_t sausage_runner_take_file(uint64_t, uint8_t *, size_t);
 uint32_t sausage_runner_capture_overlaps(uint64_t, void *, size_t);
 void sausage_runner_set_bus_lowpass(uint64_t, uint32_t, float, float);
 void sausage_runner_unload_sound(uint64_t, uint32_t);
+uint32_t sausage_runner_add_convex_hull(uint64_t, const void *, size_t, float);
+uint32_t sausage_runner_add_triangle_mesh(uint64_t, const void *, size_t, const uint32_t *, size_t);
+uint32_t sausage_runner_add_heightfield(uint64_t, const float *, size_t, uint32_t, const void *, size_t);
+uint32_t sausage_runner_remove_colliders(uint64_t, const uint32_t *, size_t);
+uint32_t sausage_runner_capture_collider(uint64_t, uint32_t, void *, size_t);
 void sausage_runner_release(uint64_t, uint32_t, uint32_t);
 uint32_t sausage_runner_add_text_fx(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_reload_text_fx(uint64_t, uint32_t, const uint8_t *, size_t);
 void sausage_runner_set_frame_light(uint64_t, const void *, size_t);
+void sausage_runner_set_ui_draws(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const uint32_t *, size_t, const void *, size_t);
+uint32_t sausage_runner_add_ui_fx(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_reload_ui_fx(uint64_t, uint32_t, const uint8_t *, size_t);
+uint32_t sausage_runner_bake_target(uint64_t, uint32_t, uint32_t);
 void sausage_runner_set_frame_extras(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t);
 uint32_t sausage_runner_window_events(uint64_t, void *, size_t);
 uint32_t sausage_runner_displays(uint64_t, void *, size_t);
@@ -136,11 +145,20 @@ static SausageApi g_api = {
     .capture_overlaps = sausage_runner_capture_overlaps,
     .set_bus_lowpass = sausage_runner_set_bus_lowpass,
     .unload_sound = sausage_runner_unload_sound,
+    .add_convex_hull = sausage_runner_add_convex_hull,
+    .add_triangle_mesh = sausage_runner_add_triangle_mesh,
+    .add_heightfield = sausage_runner_add_heightfield,
+    .remove_colliders = sausage_runner_remove_colliders,
+    .capture_collider = sausage_runner_capture_collider,
     .release = sausage_runner_release,
     .add_text_fx = sausage_runner_add_text_fx,
     .reload_text_fx = sausage_runner_reload_text_fx,
     .set_frame_extras = sausage_runner_set_frame_extras,
     .set_frame_light = sausage_runner_set_frame_light,
+    .set_ui_draws = sausage_runner_set_ui_draws,
+    .add_ui_fx = sausage_runner_add_ui_fx,
+    .reload_ui_fx = sausage_runner_reload_ui_fx,
+    .bake_target = sausage_runner_bake_target,
     .window_events = sausage_runner_window_events,
     .displays = sausage_runner_displays,
     .window_state = sausage_runner_window_state,
