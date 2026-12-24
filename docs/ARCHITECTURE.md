@@ -133,7 +133,7 @@ sausage/
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
     ├── sandbox_audio/           # The mixer checked by its samples, and what it costs
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
-    ├── render_proof/             # The renderer with a game's own surface shaders, glass (`-- --glass`), a full frame (`-- --load`) and an offscreen target
+    ├── render_proof/             # The renderer with a game's own surface shaders, glass (`-- --glass`), a full frame (`-- --load`), batches (`-- --batches`, `-- --batch-bench`) and an offscreen target
     ├── geo_proof/                # A place built by code with `geo`, on one sheet from six sides
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo

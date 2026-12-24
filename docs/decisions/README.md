@@ -47,3 +47,4 @@
 | [0043](0043-show-and-data-assets.md) | The Show, and the Text Files of Effects | Accepted |
 | [0044](0044-icon-sheets-turntables-and-baked-portraits.md) | Icon Sheets, Turntables and Baked Portraits | Accepted |
 | [0045](0045-render-look-post-processing-and-quality.md) | The Look of a Frame: Sky, Fog, Shadows, Occlusion, Post-Processing, and Render Quality | Accepted |
+| [0046](0046-opaque-mesh-batching.md) | Opaque Meshes Share Draw Calls in Any Order | Accepted |

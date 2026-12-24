@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 11u
+#define SAUSAGE_API_VERSION 12u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \

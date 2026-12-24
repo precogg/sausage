@@ -11,8 +11,16 @@ pub struct Stats {
     pub transparent_meshes: u32 = 0u32
     /// Draw calls for these, of all panes together: each has its own order.
     pub transparent_draws: u32 = 0u32
-    /// Draw calls per pane for the other meshes. Neighbours with the same mesh and material share one.
+    /// Batches of the other meshes: those with the same mesh and material share a draw call in each pass.
     pub mesh_runs: u32 = 0u32
+    /// How many there would be if only neighbours in the game's list shared one.
+    pub mesh_neighbours: u32 = 0u32
+    /// Meshes in the largest batch.
+    pub mesh_run_max: u32 = 0u32
+    /// What the instances of all meshes take on their way to the GPU: once for the opaque ones, once per pane for the others.
+    pub mesh_bytes: u32 = 0u32
+    /// Draw calls of every kind, in all passes. `Session.describe` has them for each pass.
+    pub draws: u32 = 0u32
     pub lines: u32 = 0u32
     /// Those of the draw list too.
     pub ui_quads: u32 = 0u32
@@ -53,10 +61,6 @@ pub struct Stats {
 /// A buffer refilled every frame, grown as needed.
 @derive(Copy)
 priv struct Stream { buffer: platform.BufferId = platform.BufferId {}, bytes: u32 = 0u32 }
-
-/// Neighbouring draws of one mesh with one material.
-@derive(Copy)
-priv struct Run { mesh: u64 = 0, material: u64 = 0, first: u32 = 0u32, count: u32 = 0u32 }
 
 @derive(Copy)
 priv struct Pane {
@@ -122,6 +126,7 @@ pub struct Renderer {
     glass: Glass = Glass {}
     casters: Casters = Casters {}
     runs: Vec<Run> = []
+    batcher: Batcher = Batcher {}
     panes: Vec<Pane> = []
     stats: Stats = Stats {}
     error: Option<core.Diagnostic> = .None
@@ -180,17 +185,20 @@ priv fn push_draw(mut g: gpu.Graph, d: platform.DrawMesh) {
     for x in [d.param_0, d.param_1, d.param_2, d.param_3] { g.push(x) }
 }
 
-/// Keeps the draws that refer to things that exist, and groups neighbours that can share a draw call. Those that are seen
-/// through wait for `prepare_glass`.
+/// Keeps the draws that refer to things that exist, and puts those that can share a draw call next to each other. Those that
+/// are seen through wait for `prepare_glass`.
 pub fn Renderer.push_meshes(mut r: Renderer, meshes: [platform.DrawMesh], joints: [platform.JointMatrix]) {
     r.runs.clear()
+    r.batcher.clear()
     r.glass.draws.clear()
     r.glass.middles.clear()
-    let first = 0u32
+    let at = 0u32
     let clear = false
     let checked = 0u64
     let good = false
     for d in meshes {
+        let place = at
+        at += 1u32
         let mesh = d.mesh.to_u64()
         let material = d.material.to_u64()
         if material != checked {
@@ -210,14 +218,10 @@ pub fn Renderer.push_meshes(mut r: Renderer, meshes: [platform.DrawMesh], joints
             r.stats.skipped_meshes += 1u32
             continue
         }
-        let last = r.runs.len()
-        if last > 0 && r.runs[last - 1].mesh == mesh - 1 && r.runs[last - 1].material == material - 1 { r.runs[last - 1].count += 1u32 }
-        else { r.runs.push(Run { mesh: mesh - 1, material: material - 1, first, count: 1u32 }) }
-        first += 1u32
+        r.keep_draw(place, d)
         r.stats.meshes += 1u32
-        push_draw(mut r.graph, d)
-        if r.casters.on && r.meshes[mesh - 1] is .Some(m) { r.casters.meshes.push(ball_of(m, d, joints)) }
     }
+    r.push_batches(meshes, joints)
 }
 
 pub fn Renderer.texture_or_white(r: Renderer, raw: u32) -> platform.TextureId { if raw == 0u32 { r.white } else { platform.TextureId { raw } } }
@@ -251,6 +255,11 @@ pub fn Renderer.draw_run(mut r: Renderer, what: MeshPass, run: Run, from: u64, v
             draw.pipeline = r.pipelines.ink
             draw.first_bind = r.graph.bind([platform.TextureBind { texture: r.texture_or_white(m.tex_0), sampler: r.sampler_of(m.flags, 0u32) }])
             draw.bind_count = 1u32
+        }
+        .Batch(color) => {
+            draw.pipeline = r.pipelines.batch[both]
+            draw.count = mesh.index_count
+            draw.fragment_data = [color, platform.Words {}]
         }
         .Surface => {
             let coats = (r.surfaces[m.surface.to_u64()] ?? Surface {}).coats
@@ -289,7 +298,15 @@ pub fn Renderer.draw_run(mut r: Renderer, what: MeshPass, run: Run, from: u64, v
 @derive(Copy)
 priv struct Maps { shadow: platform.TextureId, occlusion: platform.TextureId, sky: platform.TextureId }
 
-@derive(Copy, Eq) priv enum MeshPass { Shadow, Surface, Ink, Depth }
+@derive(Copy)
+priv enum MeshPass {
+    Shadow
+    Surface
+    Ink
+    Depth
+    /// In one color, which is four floats.
+    Batch(platform.Words)
+}
 
 priv const BOXES: u64 = 0
 priv const MESHES: u64 = 1
@@ -376,6 +393,7 @@ pub fn Renderer.render(
     at = r.graph.data.len()
     r.begin_casters(boxes)
     r.push_meshes(meshes, joints)
+    r.stats.mesh_bytes = r.graph.since(at).count * 4u32
     let _ = r.fill(MESHES, platform.BUF_VERTEX, at)?
     at = r.graph.data.len()
     for j in joints { for x in [j.xx, j.xy, j.xz, j.xo, j.yx, j.yy, j.yz, j.yo, j.zx, j.zy, j.zz, j.zo] { r.graph.push(x) } }
@@ -421,7 +439,6 @@ pub fn Renderer.render(
     r.prepare_ui(width, height)?
     r.prepare_glyphs()?
     r.stats.viewports = r.panes.len().to_u32()
-    r.stats.mesh_runs = r.runs.len().to_u32()
 
     // A target gets its image in one last copy, so that its own old image can be shown inside it.
     let image = if on_screen { target } else { r.graph.transient(platform.TextureDesc { width, height, format: .Rgba8 }) }
@@ -446,6 +463,7 @@ pub fn Renderer.render(
             pipeline: r.pipelines.copy, first_bind: r.graph.bind([platform.TextureBind { texture: image, sampler: r.nearest }]), bind_count: 1u32, count: 3u32,
         })
     }
+    r.stats.draws = r.graph.draw_count()
     r.graph.submit(mut r.device)?
     r.sky_done(target)
 }
@@ -523,11 +541,13 @@ priv fn Renderer.draw_scene(mut r: Renderer, image: platform.TextureId, kind: u6
                 pipeline: r.pipelines.box, vertex_data: [pane.camera, platform.Words {}], fragment_data: [pane.camera, pane.camera], first_bind: r.bind_lit(maps), bind_count: SURFACE.samplers, ..r.boxes_call()
             })
         }
-        r.draw_meshes(.Surface, pane.camera, maps, skinned)
+        let batches = r.post_of(pane.at).view == .Batches
+        if batches { r.draw_batches(pane.camera, maps, skinned) } else { r.draw_meshes(.Surface, pane.camera, maps, skinned) }
         r.draw_creases(pane, flat)
         if r.world().outlines.width_px > 0.0f32 { r.draw_meshes(.Ink, pane.camera, maps, skinned) }
         if r.stats.decals > 0u32 { r.draw_decals(pane, flat) }
-        r.draw_fog(pane, flat)
+        // Fog would make far batches look alike.
+        if !batches { r.draw_fog(pane, flat) }
         // Last, as it takes back what those three did to samples of the sky at the edges of things.
         r.draw_sky(pane)
         r.draw_transparent(i, maps, flat, skinned)

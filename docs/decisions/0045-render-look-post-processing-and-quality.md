@@ -92,7 +92,7 @@ Up to four cascades lie in one texture, as tiles of 2048. `Shadows.distance` tur
 
 ### 9. Seeing what it does
 
-`PostProcess.view` shows depth, normals, occlusion, contact shadows, cascades, bloom or clipping instead of the picture. `Session.describe()` lists the passes, and `render.Stats` has the samples per pixel that the GPU gave.
+`PostProcess.view` shows depth, normals, occlusion, contact shadows, cascades, bloom, clipping or, since [ADR 0046](0046-opaque-mesh-batching.md), batches instead of the picture. `Session.describe()` lists the passes, and `render.Stats` has the samples per pixel that the GPU gave.
 
 ## Evidence
 

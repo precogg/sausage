@@ -37,7 +37,7 @@ After ADR 0006 the whole look of the engine (passes, lights, outlines, UI) was 9
 - **A NaN from a shader spreads.** With multisampling, a value read just past a triangle's edge can leave its range, turn into NaN in a `pow` or `sqrt`, and grow into black squares when a later pass blurs it. Mark such inputs `centroid` or `saturate` them; the graph cannot see it.
 - **Vulkan and SPIR-V only**, tried on Linux only.
 - **Surfaces cannot move vertices.** They can be seen through since [ADR 0041](0041-material-samplers-uniforms-and-transparent-surfaces.md). Custom vertex shaders and compute come when a game needs them; `gpu` can already do the first.
-- **Neighbouring draws merge; distant ones do not.** Sort by mesh and material to get fewer draw calls.
+- ~~**Neighbouring draws merge; distant ones do not.**~~ Opaque meshes share a draw call wherever they are in the list since [ADR 0046](0046-opaque-mesh-batching.md).
 - **The outline darkens `tex_0`**, whatever the surface shows. A surface that ignores `tex_0` gets a grey outline; `MAT_NO_OUTLINE` turns it off.
 - **Meshes, materials and surfaces are never unloaded** before the session closes. `sausage dev` can replace a mesh, a texture or a surface under its id.
 - **Watching shader files is not here.** `reload_surface` is the seam, and `sausage dev` calls it: see [ADR 0017](0017-asset-files.md).
