@@ -251,6 +251,7 @@ static bool bus_busy(Mixer *m, uint32_t b) {
 static const SaMixTarget unity_mix = { 1, MAX_CUTOFF, { 1, 1 }, 1 };
 
 static bool open_rack(Mixer *m) {
+    (void)SDL_GetTicksNS(); // SDL initializes the clock lazily, before the first callback.
     Plan *p = calloc(1, sizeof *p);
     if (!p) return false;
     for (uint32_t b = 0; b < SA_BUSES; ++b) {
@@ -357,7 +358,7 @@ void sausage_audio_apply_bus_mix(uint64_t h, const SaMix *mix, size_t count) {
     if (count != 1 || !validate_mix(m, mix)) return;
     if (!memcmp(&m->rack.target, mix, sizeof *mix)) return;
     uint32_t slot = atomic_load_explicit(&m->tail, memory_order_relaxed) % ORDERS;
-    if (free_orders(m) <= SA_VOICES) {
+    if (free_orders(m) <= SA_VOICES + SA_STREAMS) {
         m->counts.stalled++;
         rack_error(m, "audio.stalled", 0, "mix", "room in the mixer queue", free_orders(m));
         return;

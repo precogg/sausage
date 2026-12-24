@@ -5,7 +5,7 @@ static inline float lerp(float x, float y, float t) { return x + (y - x) * t; }
 static inline float stereo_peak(const float *x) { return SDL_max(fabsf(x[0]), fabsf(x[1])); }
 
 static inline void target(Ramp *r, float value, bool immediate) {
-    if (immediate) *r = (Ramp){ .now = value, .to = value };
+    if (immediate || r->now == value) *r = (Ramp){ .now = value, .to = value };
     else if (r->to != value) ramp_to(r, value, RAMP);
 }
 
@@ -336,7 +336,7 @@ static float dynamics(BusState *s, const float *detector) {
     float peak = stereo_peak(detector);
     float want = peak > p->threshold ? powf(peak / p->threshold, p->exponent) : 1;
     float speed = want < s->compressor ? p->attack : p->release;
-    s->compressor = lerp(s->compressor, want, speed);
+    s->compressor += (want - s->compressor) * speed;
     if (want == 1 && s->compressor > 0.99999f) s->compressor = 1;
     return lerp(1, s->compressor * p->makeup, tick(&s->stages[6]));
 }

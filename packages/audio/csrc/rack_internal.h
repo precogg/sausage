@@ -53,7 +53,8 @@ typedef struct BusState {
     Ramp stages[8], delay_dry, tap_level[2][2], room_dry, room_wet;
     Lowpass highpass;
     float eq[3][2][2], hf[2];
-    float compressor, limiter;
+    double compressor;
+    float limiter;
     Parameters params;
     SaEffects effects;
     DelayLine *delay;
