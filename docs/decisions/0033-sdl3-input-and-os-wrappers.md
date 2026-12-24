@@ -16,6 +16,7 @@ What the player does goes into `platform.InputFrame`. What the desktop does is `
 
 - `mouse_buttons: u32` of `MOUSE_LEFT`, `MOUSE_MIDDLE`, `MOUSE_RIGHT`, `MOUSE_X1`, `MOUSE_X2`. A click shorter than a frame still shows in one. `mouse_down` stays, as the left button.
 - `scroll_x`, `scroll_y`: notches since the last tick, +y away from the player, with parts of one from a touchpad. The player's own choice of "natural" scrolling holds.
+- `mouse_dx`, `mouse_dy` (2026-12-24, planned in ADR 0029): pixels since the last tick while the cursor is `LockedRelative`, +x to the right and +y down. They add up between ticks as the wheel does. So a game under `sausage dev` can turn a camera with the mouse, and a tape has it.
 
 ### 2. `InputFrame`: keys and text
 

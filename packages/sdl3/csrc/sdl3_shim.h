@@ -19,6 +19,7 @@ typedef struct SgSeatInput {
     uint32_t mouse_down;
     uint32_t mouse_buttons;
     float scroll_x, scroll_y;
+    float mouse_dx, mouse_dy;
 } SgSeatInput;
 
 typedef struct SgKeyEvent {
