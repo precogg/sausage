@@ -115,7 +115,27 @@ actor.capture(figure, controller.pose)?
 - Supply a world-space direction every tick. Only X and Z set the bearing. A zero vector keeps the current heading. A nonzero direction with `.Idle` turns in place. Pace controls speed.
 - Leave `terrain_mask` at zero for a level floor. For uneven ground select walkable layers only. The controller rejects a mask that includes the actor's layer. The first tick uses `floor` until a physics capture is available.
 - Inspect `heading`, `turn_rate` in radians per second and `ground` in the JSON probe. The centre hit supplies the height reference. Left and right hits sample the animated ankle targets. A zero body indicates no usable hit. Missing centre hits use `floor`. Missing ankle hits leave the gait unchanged on that side.
-- The tests cover forward and cross slopes, turning, a 6 cm step and a split stance. This is local foot placement. It does not plan paths around walls or stop at cliffs.
+- The tests cover forward and cross slopes, turning, a 6 cm step and a split stance.
+
+## Obstacle avoidance and cliff detection
+
+Run `examples/sandbox_human/motion.sh navigation` for `build/wobbly-navigation.mp4`. The actor receives a continuous run request. It passes the orange block on the side with room, brakes at the far edge, then turns and runs toward the second edge. The yellow markings are visual guides. The controller queries Jolt collision shapes.
+
+```blood
+let goal = human.Steering {
+    direction: core.V3 { z: 1.0f32 },
+    terrain_mask: 2u32,
+    obstacle_mask: 4u32,
+    guard_edges: true,
+}
+let probe = actor.steer(figure, mut controller, .Run, goal, dt)?
+```
+
+Put the actor on layer 1, walkable surfaces on layer 2 and solid obstacles on layer 4 for this example. Keep the floor out of the obstacle mask. Enable either feature independently. The edge guard requires a nonzero terrain mask.
+
+Inspect `probe.path.action` and `probe.path.direction` each tick. `Clear` follows the requested bearing. `Detour` walks around a blocker and returns to the original bearing when clear. `Approach` slows to a walk. `Blocked` and `Edge` brake to a stop. `obstacle` contains the forward sweep hit and `unsafe_at` marks the first unsafe ground sample at the previous support height.
+
+The guard samples at 22 cm intervals out to 1.32 m, so very narrow gaps can fall between samples. It treats a drop greater than 16 cm between samples as unsafe. It cannot guarantee a stop after an external shove or a late direction change. Explicit jumps bypass the guard until landing. For a route around a large wall, supply new bearings from a higher-level planner.
 
 ## Elbow comparison
 
