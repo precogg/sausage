@@ -16,7 +16,7 @@ The lab rotates the model under fixed lighting. The skeleton overlay projects jo
 
 ## Character presets
 
-Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`, twelve hand close-ups to `build/hands.png`, forty portraits to `build/faces.png` and thirty outfit comparisons to `build/wardrobe.png`. The other commands launch the interactive lab.
+Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`, twenty-eight hand close-ups to `build/hands.png`, forty portraits to `build/faces.png` and thirty outfit comparisons to `build/wardrobe.png`. The other commands launch the interactive lab.
 
 ```sh
 mkdir -p build
@@ -33,7 +33,7 @@ Choose `standard`, `wobbly`, `lean`, `stocky` or `big`. With no argument the lab
 | `head` | `round`, `oval`, `square` |
 | `hands` | `fingers`, `mittens`, `stumps` |
 | `digits` | 3, 4 or 5 including the thumb. Applies to `fingers` only. |
-| `hand_pose` | `open`, `rounded` (default) or `closed`. Applies to fingers and mittens. |
+| `hand_pose` | `open`, `rounded` (default), `closed`, `handle`, `cup`, `pinch` or `point`. Applies to fingers and mittens. |
 | `crown` | `cap`, `crop`, `bare`, `puffs`, `sweep` |
 | `ears` | `round`, `pointed`, `none` |
 
@@ -72,7 +72,7 @@ let figure = human.build(spec)?
 
 Use `human.parse(text)?` to read a file into the same typed spec. The sheet varies palette colors to distinguish the columns. The playable lab applies the character palette. Standard and Lean start with four digits. Wobbly and Big wear mittens. Stocky has stumps.
 
-The playable lab uses `hand_pose` for idle and walking. The hands snap closed when running. A wave opens only the left hand. Both hands open for a reach or vault, close during a hang or pull, and open again for the push onto the ledge. Stumps keep one shape. The wrist and arm continue to animate through each change.
+For empty hands, the playable lab uses `hand_pose` for idle and walking. The hands snap closed when running. A wave opens only the left hand. Both hands open for a reach or vault, close during a hang or pull, and open again for the push onto the ledge. Stumps keep one shape. The wrist and arm continue to animate through each change.
 
 For playback, upload `figure.landmarks.grip_body(false)?` once, preload `expression(mood, blink)?` on the same landmarks and preload `grip_part(hand, pose)?` for each side and pose. The forearm and palm form one surface. Use `motion.mood(balance.phase, balance.leap.phase, balance.traversal.action)` and `motion.blink(mood)` to select the face. Draw the body, face and both forearms with the same transform and joint palette. Read `motion.grip(balance.traversal.action)` each frame or use `motion.grip()` without traversal. The single-mesh `figure.body` export retains the authored pose.
 
@@ -148,6 +148,39 @@ let placement = model[socket.joint.to_u64()].then_apply(socket.place())
 ```
 
 For a skinned mesh, call `figure.landmarks.bind_prop("right_hand", mut mesh)?` once on socket-local geometry in metres. This writes bind positions and rigid skin weights. Applying the animated socket transform again would double the motion. Hand and wrist +Y point toward the elbow. The other sockets use the bind axes. The skeleton view draws X in red, Y in green and Z in blue. Accessories add no colliders or cloth simulation.
+
+## Held props
+
+Try [Maker](maker.human.toml) with `blood run examples/sandbox_human -- --play examples/sandbox_human/maker.human.toml`. Run `--presets` for the close-ups, waves and strides in `build/props.png`.
+
+```toml
+preset = "standard"
+hand_pose = "point"
+
+[held]
+left = "ball"
+right = "hammer"
+```
+
+Each hand takes one item. Omit a hand or use `"none"` to leave it free. In this example both hands are occupied, so the resting point pose only appears if you remove an item.
+
+| Item | Grip |
+|---|---|
+| `hammer`, `flashlight`, `cone` | `handle` wraps the fingers around a shaft |
+| `ball` | `cup` curves the fingers around a sphere |
+| `coin` | `pinch` brings the thumb and index finger together |
+
+An occupied hand keeps its grip through a run or wave. Reaching, vaulting, hanging and mantling stow the props until the hands are free again. The lab swaps a prebuilt forearm and prop together. Mittens bend as a unit and stumps mount props at the tip. These are visual attachments. They have no collision, pickup or throw behavior.
+
+In Blood, use `human.Spec { held: human.Held { right: .Hammer } }`. For a custom handle, start with an empty hand and author the mesh in metres with its grasp point at the origin and +Y toward the thumb. A shaft radius of 0.03 m fits the reference hand. Bind once before uploading the mesh.
+
+```blood
+let part = figure.landmarks.grip_part(.Right, .Handle)?
+figure.landmarks.bind_grip(.Right, .Handle, mut tool)?
+part.merge(tool)
+```
+
+`bind_grip` scales the geometry to the hand and applies the hand socket. For the built-ins, `grip_part` already includes the configured item when its grip matches. Use `held_part(hand, item)?` for the prop mesh alone.
 
 ## Play the movement lab
 
