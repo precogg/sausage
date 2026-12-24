@@ -26,6 +26,8 @@ blood lint
 (cd games/ragball && ../../build/sausage test)   # after `blood build packages/cli -o build/sausage`
 ```
 
+While you work, run `bun tools/test_changed.ts` instead of `blood test`: it tests the packages that your change can reach ([ADR 0056](docs/decisions/0056-testing-what-changed.md)). Run all of `blood test` once before a merge.
+
 `bun tools/compat.ts` shows which checks passed on which platform and are still up to date; `run` does what is due on this machine. Give a new proof, native test or platform-dependent feature an entry in `compat/checks.toml` ([ADR 0054](docs/decisions/0054-compatibility-matrix.md)).
 
 Record non-trivial architectural choices as numbered ADRs in `docs/decisions/`.

@@ -81,4 +81,6 @@ sausage build --release   # build/my_game, one file
 
 After editing `packages/jolt/csrc`, run `bun tools/build_deps.ts --shim-only`. After editing `shaders/`, run `bun tools/build_shaders.ts`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.
 
+`bun tools/test_changed.ts` tests only the packages that your change can reach, for the runs in between. See [ADR 0056](docs/decisions/0056-testing-what-changed.md).
+
 `bun tools/compat.ts` shows what was tested on which platform and is still up to date. `bun tools/compat.ts run` tests the rest on this machine. See [ADR 0054](docs/decisions/0054-compatibility-matrix.md).

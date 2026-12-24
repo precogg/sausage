@@ -57,3 +57,4 @@
 | [0053](0053-scripts-in-bun.md) | Repository Scripts Are TypeScript on Bun | Accepted |
 | [0054](0054-compatibility-matrix.md) | A Compatibility Matrix Whose Results Expire | Accepted |
 | [0055](0055-named-meshes-vertex-colors-and-own-files.md) | Meshes by Name, Vertex Colors, Files of a Game's Own, and JPEG | Accepted |
+| [0056](0056-testing-what-changed.md) | Testing What a Change Can Reach | Accepted |
