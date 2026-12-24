@@ -26,7 +26,7 @@ typedef struct Stream {
 
     atomic_uint head, tail, underruns;
     atomic_ullong consumed;
-    atomic_bool eof;
+    atomic_bool eof, broken;
     float data[SA_STREAM_CAPACITY][2];
 
     // Consumer only.

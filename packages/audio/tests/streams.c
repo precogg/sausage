@@ -91,6 +91,31 @@ static void pcm(void) {
     sausage_audio_close(h);
 }
 
+static void paced_resampling(void) {
+    uint64_t h = sausage_audio_open(0);
+    uint32_t id = sausage_audio_open_pcm_stream(h, 1, 44100, &desc, 1);
+    // Keep a little lookahead for cubic interpolation. Neither clock is an
+    // integer number of frames per 59 Hz producer step.
+    uint32_t ahead = 8, source_carry = 0, mix_carry = 0;
+    float data[800];
+    for (unsigned i = 0; i < 800; ++i) data[i] = 0.125f;
+    assert(sausage_audio_push_pcm(h, id, data, ahead) == ahead);
+    for (int tick = 0; tick < 59; ++tick) {
+        source_carry += 44100;
+        mix_carry += 48000;
+        assert(sausage_audio_push_pcm(h, id, data, source_carry / 59) == source_carry / 59);
+        uint32_t n = mix_carry / 59;
+        assert(sausage_audio_render(h, out, 2 * n));
+        for (uint32_t i = tick ? 0 : 4; i < n; ++i) assert(out[2 * i] == 0.125f && out[2 * i + 1] == out[2 * i]);
+        source_carry %= 59;
+        mix_carry %= 59;
+    }
+    SaStreamView v = view(h);
+    assert(!stats(h).underruns && stats(h).frames == 48000 && v.consumed + v.queued == 44100 + ahead);
+    assert(v.queued >= ahead && v.queued <= ahead + 1);
+    sausage_audio_close(h);
+}
+
 static void timing(void) {
     uint64_t h = sausage_audio_open(0);
     float data[5000];
@@ -152,6 +177,11 @@ static void vorbis(void) {
     assert(stats(h).underruns == 0 && !stats(h).decoder_bytes && !stats(h).stream_bytes);
     assert(!ogg(h, (SaStreamPlayback){ .start_frame = 2000 }));
     assert(!ogg(h, (SaStreamPlayback){ .looping = 1, .loop_start = 7, .loop_end = 10, .crossfade_frames = 2 }));
+    uint32_t short_loop = ogg(h, (SaStreamPlayback){ 99, 1, 99, 100, 0 });
+    assert(short_loop && sausage_audio_render(h, out, 16000));
+    for (int i = 20; i < 16000; ++i) assert(out[i] == out[20]);
+    sausage_audio_close_stream(h, short_loop, 0, 0);
+    sausage_audio_skip(h, 300);
     for (uint32_t cross = 0; cross <= 140; cross += 140) {
         SaStreamPlayback p = { 37, 1, 200, 700, cross };
         uint32_t id = ogg(h, p);
@@ -229,6 +259,7 @@ int main(void) {
     bytes = fread(tone, 1, sizeof tone, stdin);
     assert(bytes > 0);
     pcm();
+    paced_resampling();
     timing();
     full_schedule();
     vorbis();

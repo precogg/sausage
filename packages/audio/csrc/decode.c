@@ -341,6 +341,10 @@ SaDecoder *sa_decoder_open(const uint8_t *bytes, size_t size, SaStreamPlayback p
     return d;
 }
 
+bool sa_decoder_done(const SaDecoder *d) {
+    return !d->play.looping && d->at == d->play.loop_end;
+}
+
 uint32_t sa_decoder_read(SaDecoder *d, float *stereo, uint32_t frames) {
     int16_t main_pcm[SA_DECODE_CHUNK * 2], blend_pcm[SA_DECODE_CHUNK * 2];
     SaStreamPlayback p = d->play;
@@ -349,6 +353,14 @@ uint32_t sa_decoder_read(SaDecoder *d, float *stereo, uint32_t frames) {
     while (done < frames) {
         if (d->at == p.loop_end) {
             if (!p.looping) break;
+            // A very short loop must not require thousands of decoder seeks
+            // per refill. Whole repeats leave both cursors where they were.
+            uint32_t period = p.loop_end - p.loop_start - p.crossfade_frames;
+            if (done >= period && frames - done >= period) {
+                memcpy(stereo + 2 * done, stereo + 2 * (done - period), period * 2 * sizeof(float));
+                done += period;
+                continue;
+            }
             d->at = p.loop_start + p.crossfade_frames;
             if (d->blend) {
                 stb_vorbis *next = d->blend;

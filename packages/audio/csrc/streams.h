@@ -33,6 +33,7 @@ void sa_decoder_close(SaDecoder *decoder);
 uint32_t sa_decoder_channels(const SaDecoder *decoder);
 uint32_t sa_decoder_rate(const SaDecoder *decoder);
 uint64_t sa_decoder_bytes(const SaDecoder *decoder);
+bool sa_decoder_done(const SaDecoder *decoder);
 bool sa_decoder_seek(SaDecoder *decoder, uint64_t consumed);
 uint32_t sa_decoder_read(SaDecoder *decoder, float *stereo, uint32_t frames);
 

@@ -27,7 +27,11 @@ static void refill(Stream *s, uint32_t target) {
         uint32_t n = SDL_min(target - have, SDL_min(SA_DECODE_CHUNK, SA_STREAM_CAPACITY - at));
         uint32_t got = sa_decoder_read(s->decoder, s->data[at], n);
         atomic_store_explicit(&s->tail, tail + got, memory_order_release);
-        if (got < n) atomic_store_explicit(&s->eof, true, memory_order_release);
+        if (sa_decoder_done(s->decoder)) atomic_store_explicit(&s->eof, true, memory_order_release);
+        else if (got < n) {
+            atomic_store(&s->broken, true);
+            atomic_store_explicit(&s->eof, true, memory_order_release);
+        }
         have += got;
     }
 }
@@ -70,6 +74,8 @@ static void sweep_streams(Mixer *m) {
     Streams *bank = &m->streams;
     for (int i = 0; i < SA_STREAMS; ++i) {
         Stream *s = &bank->slots[i];
+        if (atomic_exchange(&s->broken, false))
+            complain(m, true, "sound.damaged", "stream", "the decoder stopped before the declared end", "a complete Vorbis stream", "export the file again", "stream %u", s->id);
         if (!s->decoder || atomic_load_explicit(&s->state, memory_order_acquire)) continue;
         if (bank->guard) SDL_LockMutex(bank->guard);
         forget_decoder(s);
@@ -157,6 +163,7 @@ static void init_stream(Stream *s, uint32_t id, SaStreamDesc desc, uint32_t chan
     atomic_store(&s->head, 0);
     atomic_store(&s->tail, 0);
     atomic_store(&s->eof, false);
+    atomic_store(&s->broken, false);
     atomic_store(&s->underruns, 0);
     atomic_store(&s->consumed, 0);
     s->step = step_of(rate, 1);
@@ -240,7 +247,8 @@ uint32_t sausage_audio_push_pcm(uint64_t h, uint32_t id, const float *samples, s
         return 0;
     }
     uint32_t tail = atomic_load_explicit(&s->tail, memory_order_relaxed);
-    uint32_t n = (uint32_t)SDL_min(count / s->channels, SA_STREAM_CAPACITY - queued(s));
+    uint32_t free_frames = SA_STREAM_CAPACITY - queued(s);
+    uint32_t n = (uint32_t)SDL_min(count / s->channels, free_frames);
     for (uint32_t i = 0; i < n; ++i) {
         float *pair = s->data[(tail + i) & STREAM_MASK];
         pair[0] = samples[i * s->channels];
