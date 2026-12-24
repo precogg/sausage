@@ -51,3 +51,4 @@
 | [0047](0047-kept-meshes-and-poses-on-the-gpu.md) | Meshes and Poses That Stay on the GPU | Accepted |
 | [0048](0048-contact-impulses-from-the-solver.md) | Contact Impulses Come From the Solver | Accepted |
 | [0050](0050-audio-bus-graph-dsp-and-streaming.md) | Audio Bus Graph, Bus DSP, Streaming, and Push-PCM Voices | Accepted |
+| [0051](0051-pipeline-preparation.md) | Pipelines Are Made Before They Are Drawn With | Proposed |

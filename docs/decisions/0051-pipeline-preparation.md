@@ -1,0 +1,177 @@
+# ADR 0051: Pipelines Are Made Before They Are Drawn With
+
+- **Date:** 2026-12-24
+- **Status:** Proposed
+- **Builds on:** [ADR 0027](0027-scoped-assets-and-transitions.md), [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md), [ADR 0035](0035-wgsl-shaders.md), [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0041](0041-material-samplers-uniforms-and-transparent-surfaces.md), [ADR 0049](0049-custom-vertex-shaders.md)
+
+## Context
+
+A shader is compiled twice. `sausage cook` turns WGSL into SPIR-V, so no game carries a shader compiler ([ADR 0035](0035-wgsl-shaders.md)). The driver then turns SPIR-V into code for its GPU when a pipeline is made. That happens on the player's machine, and how long it takes depends on the shader, the driver and what the driver has cached.
+
+What happens today:
+
+| Pipelines | Made | Blocks |
+|---|---|---|
+| The engine's own, but for the next row | when the renderer opens | startup, before the first picture |
+| A surface's solid one | in `add_surface` | the caller |
+| A surface's other variants: see-through, additive, double-sided, and depth, shadow, ink and batch with its own vertex shader | in `add_material` | the caller |
+| UI and text: triangles, blends other than `Alpha`, and masks | in the first frame that draws them | **that frame** |
+| The two that take light from a panorama sky | in the first frame with one | **that frame** |
+| All of the scene, for another number of samples | in `set_quality` | the caller, for all of them together |
+
+So 3D materials never make a pipeline while a frame is drawn, but UI, text and a panorama sky can. There are four more gaps:
+
+1. **Loading does not know about variants.** `AssetStore.pump` ([ADR 0027](0027-scoped-assets-and-transitions.md)) makes a surface and its solid pipeline. The rest come with `add_material`, after the batch says it is ready, outside its budget and its progress.
+2. **Not all shaders can be in a scope.** The store takes one fragment shader. It has no vertex and fragment pairs, and no UI or text effects.
+3. **Nothing measures it.** A slow pipeline looks like any other slow frame.
+4. **There is no cache of our own.** SDL 3.4.22 passes no `VkPipelineCache` to `vkCreateGraphicsPipelines` (its source says `TODO: enable pipeline caching`) and its API offers none. A second launch is only as fast as the driver's own cache makes it.
+
+This ADR decides what is right at any speed, and sets the numbers that would justify the costly parts. The first measurements are under *As built: phase 1*.
+
+## Decision
+
+**Once a scope is ready, drawing what it declared makes no pipeline.** Making one late still works, so the picture is never wrong, but it is counted and reported.
+
+### 1. Measure every pipeline
+
+`gpu.Device.pipeline` is the one place where `packages/render` makes pipelines, so it is timed there.
+
+- `render.Stats` gains `pipelines_alive`, `pipelines_made`, `pipeline_ms` and `pipelines_late`. A pipeline is late when it is made between the start and the end of `render_frame` or `render_to`.
+- A ring keeps the last 128, which is more than opening the renderer takes: what each was for, how long it took, and whether it was late. `Session.describe` shows it.
+- The runner puts the counters on the `render` channel of [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md), so a hitch in the timeline or a tape can be put down to a pipeline.
+- In `sausage dev`, a late pipeline gives one `render.pipeline_late` warning for each use. Its `fix` is the line to add to the manifest, once phase 3 lets a manifest say it.
+
+### 2. One call that makes at most one pipeline
+
+```blood
+pub service Render {
+    // ...
+    /// Makes one pipeline that `use` still lacks. Call it until it says `.Done`.
+    fn prepare_pipeline(use: PipelineUse) -> PrepareStep
+}
+
+pub enum PrepareStep { More, Done, Refused }
+```
+
+`PipelineUse` is a flat `@repr(C)` value that says one of:
+
+- **Surface:** a `SurfaceId` and `MAT_` flags. It covers everything that `add_material` would make for those flags.
+- **UI effect or text effect:** its id, 0 for the built-in one, with the shape, the blend, whether it is drawn inside a mask, and whether it goes to the screen or to a target.
+- **Mask:** a shape, and the screen or a target.
+
+One pipeline is the smallest piece of work there is, since the driver cannot be interrupted. One use can take several, so the call returns after each and the caller decides whether there is time for another. The renderer keeps no queue.
+
+`add_material` and `pipeline_for` stay as they are. They find the pipeline there, or make it.
+
+### 3. Manifests say how shaders are used
+
+```toml
+scope = "scene:harbor"
+surfaces = [
+    "harbor/stone.saus.wgsl",
+    { name = "harbor/water.saus.wgsl", uses = ["transparent", "transparent double_sided"] },
+    { name = "harbor/flag.saus.wgsl", vertex = "harbor/wave.saus.wgsl" },
+]
+ui_effects = [{ name = "ui/glow.saus.wgsl", uses = ["quads additive", "triangles"] }]
+text_effects = ["ui/title.saus.wgsl"]
+ui = ["quads multiply", "mask quads"]   # of the built-in look
+```
+
+In code: `.surface("harbor/water.saus.wgsl", uses: [platform.MAT_TRANSPARENT])`, which makes the same `ScopeManifest`.
+
+- **Without `uses`, a surface is solid** and an effect has the plain pipelines it has today. Order and capitals do not matter in a use. An unknown word gives a `core.Diagnostic` with `did_you_mean`, and costs that use only.
+- **`uses` is not part of `AssetKey`.** Two scopes that use one surface differently share it, and it gets the variants of both. They go when the surface does.
+- **`vertex` is part of the key,** because another pair is another surface.
+- **Uses, not materials.** A material also holds textures and numbers that a game may only know later. Only its flags choose pipelines, so only they are declared.
+
+`AssetStore.pump` prepares uses after the shader has arrived, under the same `budget_ms` and `max_uploads`; each pipeline counts as one upload. A batch is ready only when its uses are. In `progress`, each use weighs a fixed number of bytes, to be set from the measurements, so the bar does not stand still at the end. A use that the driver refuses is in the batch's diagnostics, and the batch ends as `ReadyWithStandIns`.
+
+With `budget_ms` at 0 the order and the number of steps do not depend on time, so tests and tapes stay deterministic. Pipeline times never reach game state.
+
+### 4. A change of quality can be prepared too
+
+`prepare_quality(q) -> PrepareStep` makes the scene's pipelines for another number of samples one at a time, while the old ones keep drawing. `set_quality(q)` then only swaps them. It makes whatever is still missing, including for surfaces added since, so calling it alone works as it does now. Preparing for another quality drops the unfinished set. A refusal leaves the old set in place.
+
+### 5. What waits for numbers
+
+Measure on the weakest machine we support, with the driver's cache off and then on, and in the shipped build.
+
+| If this is measured | Then |
+|---|---|
+| Opening the renderer takes over 500 ms with a cold cache | Open with only what the UI, text and the final picture need, show a boot screen, and prepare the other engine pipelines behind it. A game that draws a scene at once still gets them all first. |
+| One pipeline takes over 4 ms at p95 with a cold cache | Make them on a worker in `packages/sdl3`, behind the same `prepare_pipeline`, which then also returns `Pending`. One per frame would not be enough to preload during play. |
+| A second launch still spends over 500 ms on pipelines | Add a `VkPipelineCache` to SDL, upstream if they take it. It is saved in the cache folder of [ADR 0028](0028-save-data-and-storage-paths.md) and dropped when the GPU, the driver or the file's hash does not match. |
+
+A worker is not a small step. SDL locks its own layout caches, but its documentation does not promise that pipelines can be made from any thread, and our slot tables in `packages/sdl3/csrc/gpu.c` have no locks.
+
+## Phases
+
+| Phase | Deliverable |
+|---|---|
+| 1 | Timing, `Stats`, the `render` channel and `render.pipeline_late`. Then the measurements, added to this ADR. |
+| 2 | `prepare_pipeline` in `platform`, `render`, the probe, `guest` and `runner`, with a new `SAUSAGE_API_VERSION`. |
+| 3 | `uses`, `vertex`, `ui_effects`, `text_effects` and `ui` in `ScopeManifest`, in code and TOML, and in `pump`. Text effects first need a `release_text_fx`, which `platform.Render` lacks. |
+| 4 | `prepare_quality`, and the options menu using it. |
+| 5 | Ragball's change of venue with `preload`, a `pump` in each frame and `assets.Transition`, and no late pipeline in its smoke run. |
+| 6 | Whatever section 5 calls for. |
+
+Phase 5 is also the first real use of ADR 0027's background loading. It needs `sdl3.AssetLoader` in the shipped program, and its counterpart in `packages/guest` and `packages/runner`; neither is there yet.
+
+## As built: phase 1
+
+- `packages/gpu/src/pipeline_log.blood` has the log. `Device.pipeline` takes a name for what is made, such as `ui effect 0, triangles, additive, to the screen`. Only making the pipeline is timed, not making its shaders.
+- `Session.describe` lists the last 128, `Session.pipelines` has the totals, and `Session.take_late_pipelines` gives the warnings, which the runner passes on once for each name.
+- The `render` channel has `pipelines_made`, `pipeline_ms` and `pipelines_late` for each tick. What is made before the first tick counts to that one, and a tick shown in several frames has those of all of them.
+- The `fix` of `render.pipeline_late` says to draw one while the screen is covered, as there is no manifest line to give yet.
+- `blood run --release examples/render_proof -- --pipelines` measures a machine: the time to open the renderer, and each pipeline of that and of the proof's two pictures.
+
+On an RTX 3070 with driver 580.178.04, a Ryzen 9 7950X and Linux, five runs each:
+
+| | Driver's cache off | On, from the second launch |
+|---|---|---|
+| Opening the renderer, 64 pipelines | 621-630 ms | 7.8-8.6 ms |
+| One pipeline, median | 4.4-4.6 ms | 0.05 ms |
+| One pipeline, p95 | 29 ms | 0.3 ms |
+| The slowest: the built-in surface | 97 ms | 0.5 ms |
+| The slowest that was late: a mask of quads | 15 ms | 0.1 ms |
+
+The proof's page of UI makes 8 late pipelines, all for masks. With the cache off, three of them take 19 ms together; the other five take next to nothing. A few seconds of Ragball make 78 pipelines in 1.03 s with the cache off, none of them late.
+
+So on this machine, for section 5:
+
+- **A boot screen is called for:** opening takes over 500 ms with a cold cache.
+- **A worker is called for:** p95 is seven times the limit, so one pipeline for each frame is not enough to preload during play. Shaders that include `lighting` are the slowest, and those are what a scene brings.
+- **A cache of our own is not:** the driver's does the work on a second launch.
+
+This is a fast machine. The weakest one we support, and drivers other than NVIDIA's, have not been measured. They are likely to make the first two more needed, and could change the third.
+
+## Consequences
+
+- Making pipelines becomes part of loading: it has a budget, shows in the progress bar and hides behind the transition.
+- A hitch from a pipeline has a name, and the warning says how to remove it.
+- Authors declare variants. What they forget costs a hitch and a warning, never a wrong picture.
+- Until section 5 calls for a worker, one slow pipeline can still hold up one frame. Behind a covered screen that is not seen; in a preload during play it is.
+
+## Alternatives Considered
+
+- **Make every variant with every shader.** Simple, but a UI effect alone has 24 places for pipelines, and a game uses few.
+- **Record what was drawn and replay it at the next launch.** It misses the first launch, which is the slowest, and whatever nobody has reached. The late warnings give the same list to the author, where it helps every player.
+- **Draw something else until the pipeline is there.** It hides the hitch behind a wrong picture, and makes pictures depend on timing.
+- **Ship compiled GPU code.** It only fits one GPU and driver version, which works for consoles but not for PCs.
+- **Start with threads or a cache.** Either may be needed. Neither finds the pipelines that nobody asked for in time, and both cost more than declaring them.
+
+## Verification Plan
+
+1. **Timing:** with the GPU probe, a masked additive triangle that was not declared counts as one late pipeline the first time and none the second. The same one, prepared, counts as none. The warning's `fix`, pasted into a manifest, removes it.
+2. **Prepare:** each call makes at most one pipeline. For every set of `MAT_` flags, with and without a vertex shader, `add_material` makes none after `.Done`. A refusal leaks nothing and leaves the surface usable.
+3. **Manifests:** code and TOML give equal manifests. Two scopes with different uses share one surface, and pipeline counts return to where they were after a round trip.
+4. **Pump:** with `max_uploads` at 1, a use of several pipelines takes that many calls, progress never goes back, and the batch is not ready before the last. Cancelling halfway leaks nothing.
+5. **Quality:** pictures are identical whether or not a change was prepared. Adding a material halfway through does not leave one out.
+6. **Allocation:** a frame without new pipelines, and an idle `pump`, stay at `@budget(max_heap_allocs: 0)`.
+7. **On a real GPU:** report median, p95 and worst time for each pipeline, and the total for opening the renderer, with the driver's cache off and on. Name the GPU and the driver.
+
+## Limits
+
+- Graphics pipelines only; the engine has no compute pipelines.
+- Vulkan only, as in ADR 0035.
+- Some drivers finish compiling at the first draw rather than when the pipeline is made. That shows as a slow frame with no late pipeline. If it is measured, a prepared pipeline also needs a small draw out of sight.
