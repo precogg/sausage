@@ -160,4 +160,21 @@ Keep the actor on layer 1. Reserve the traversal layer for static, flat-topped s
 - Inspect `probe.traversal` for the action, lip, approach distance and grip anchors. A vault or reach is a candidate until takeoff. Check `probe.leap.impulse` for launch.
 - Wobbly walks onto low treads up to 15 cm. Running straight at a thin obstacle up to 40 cm high can trigger a tucked vault if the landing and overhead space are clear.
 - A running approach to a 1.55–1.80 m ledge can trigger a reach. Only a successful two-hand catch enters `Hang`. Reserve two spare physics joints per hanging actor. Keep calling `steer` with the traversal layer enabled to hold on.
-- Call `actor.release_ledge()` to drop. Removing support, disabling traversal or calling `actor.knock_down()` also releases the joints. Climbing over the lip and moving supports are outside this pass.
+- Call `actor.release_ledge()` to drop. Removing support, disabling traversal or calling `actor.knock_down()` also releases the joints. Use static supports throughout the climb.
+
+## Climbing out of a hang
+
+Run `examples/sandbox_human/motion.sh mantle` for `build/wobbly-mantle.mp4`. Wobbly catches a 1.68 m ledge, waits for the climb request, pulls up, stands and walks across the top.
+
+Call `actor.mantle()` once on the climb input while hanging. It returns true when the request starts a pull. A blocked request leaves the grip intact. Keep submitting the same terrain, traversal and obstacle masks to `steer` during the climb.
+
+```blood
+if climb_pressed && probe.traversal.action == .Hang && probe.traversal.can_mantle {
+    let _ = actor.mantle()
+}
+```
+
+- `can_mantle` reflects the latest clearance check. The landing needs level support out to 88 cm beyond the lip and headroom for standing.
+- `Pull` keeps both hands attached. `Transfer` releases them once the hips clear the edge. `Plant` settles the feet and fades lift assistance. Inspect `probe.elapsed` for seconds in the current climb phase.
+- Steering resumes with the current pace and direction. Submit `.Idle` to stop on top. Jump requests are ignored during the climb.
+- If the landing becomes obstructed during `Pull`, the actor returns to `Hang`. After the grips release, interrupted motion uses the ordinary flight and landing controller. A fresh climb request requires a clear hang.
