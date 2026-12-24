@@ -16,13 +16,14 @@ The lab rotates the model under fixed lighting. The skeleton overlay projects jo
 
 ## Character presets
 
-Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png` and twelve hand close-ups to `build/hands.png`. The other commands launch the interactive lab.
+Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`, twelve hand close-ups to `build/hands.png` and forty portraits to `build/faces.png`. The other commands launch the interactive lab.
 
 ```sh
 mkdir -p build
 blood run examples/sandbox_human -- --presets
 blood run examples/sandbox_human -- --play lean
 blood run examples/sandbox_human -- --play examples/sandbox_human/scout.human.toml
+blood run examples/sandbox_human -- --play examples/sandbox_human/piper.human.toml
 ```
 
 Choose `standard`, `wobbly`, `lean`, `stocky` or `big`. With no argument the lab starts Wobbly. A character file starts from Standard unless it specifies a preset. Change [scout.human.toml](scout.human.toml) and relaunch to experiment. Names ignore case, spaces, underscores and hyphens.
@@ -33,13 +34,15 @@ Choose `standard`, `wobbly`, `lean`, `stocky` or `big`. With no argument the lab
 | `hands` | `fingers`, `mittens`, `stumps` |
 | `digits` | 3, 4 or 5 including the thumb. Applies to `fingers` only. |
 | `hand_pose` | `open`, `rounded` (default) or `closed`. Applies to fingers and mittens. |
-| `crown` | `cap`, `crop`, `bare` |
+| `crown` | `cap`, `crop`, `bare`, `puffs`, `sweep` |
+| `ears` | `round`, `pointed`, `none` |
 
 Under `[proportions]`, each number replaces the preset value. A value of 1 means the Wobbly reference dimension.
 
 | Setting | Range |
 |---|---|
 | `head_scale` | 0.72–1.20 |
+| `head_width`, `head_height`, `head_depth` | 0.85–1.15 each, applied after the head shape |
 | `chest_w` | 0.80–1.85 |
 | `belly` | 0.72–1.65 |
 | `torso_len` | 0.95–1.55 |
@@ -47,10 +50,23 @@ Under `[proportions]`, each number replaces the preset value. A value of 1 means
 | `leg_len` | 0.92–1.75 |
 | `thickness` | 0.78–1.50 |
 
-The same character can be built in Blood.
+Add a `[face]` table to customize the resting face. Omitted fields use the values below.
+
+```toml
+[face]
+eyes = "classic" # classic, bold, bright, cool, googly
+mood = "happy"   # neutral, happy, focused, shocked, panic, dazed, silly, blink
+nose = "button"  # button, round, none
+blush = true
+```
+
+In the playable lab, press **M** to cycle through all eight moods and back to automatic reactions. **I** prints the current mood and grip along with the controller state. Automatic reactions include smiling during a wave, focusing on a run or climb, surprise in flight, panic on a stumble and a dazed look after a fall. Neutral, happy and focused faces blink briefly without changing their mouths.
+
+The same settings are available in Blood.
 
 ```blood
-let spec = human.Spec { hands: .Fingers, digits: 4u32, hand_pose: .Open, head: .Oval, crown: .Crop, ..human.Spec.preset(.Stocky) }
+let face = human.Face { eyes: .Bright, mood: .Neutral, nose: .Round }
+let spec = human.Spec { face, ears: .Pointed, hands: .Fingers, digits: 4u32, hand_pose: .Open, head: .Oval, crown: .Crop, ..human.Spec.preset(.Stocky) }
 let figure = human.build(spec)?
 ```
 
@@ -58,7 +74,7 @@ Use `human.parse(text)?` to read a file into the same typed spec. The sheet vari
 
 The playable lab uses `hand_pose` for idle and walking. The hands snap closed when running. A wave opens only the left hand. Both hands open for a reach or vault, close during a hang or pull, and open again for the push onto the ledge. Stumps keep one shape. The wrist and arm continue to animate through each change.
 
-For playback, upload `figure.landmarks.grip_body()?` once and preload `grip_part(hand, pose)?` for each side and pose. The forearm and palm form one surface. Draw the body and two selected parts with the same transform and joint palette. Read `motion.grip(balance.traversal.action)` each frame or use `motion.grip()` without traversal. The single-mesh `figure.body` export retains the authored pose.
+For playback, upload `figure.landmarks.grip_body(false)?` once, preload `expression(mood, blink)?` on the same landmarks and preload `grip_part(hand, pose)?` for each side and pose. The forearm and palm form one surface. Use `motion.mood(balance.phase, balance.leap.phase, balance.traversal.action)` and `motion.blink(mood)` to select the face. Draw the body, face and both forearms with the same transform and joint palette. Read `motion.grip(balance.traversal.action)` each frame or use `motion.grip()` without traversal. The single-mesh `figure.body` export retains the authored pose.
 
 Run `bun examples/sandbox_human/motion.ts motion standard` for a four-digit wave and run in `build/standard-motion.mp4`. Replace `standard` with another preset to compare silhouettes.
 
