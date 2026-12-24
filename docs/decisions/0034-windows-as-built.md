@@ -21,5 +21,5 @@ The engine had only run on Linux. Blood builds native Windows programs for the M
 - **The hooks depend on Blood internals,** as in ADR 0005. The right fix is upstream.
 - **A headless `sausage dev` cannot be asked to close from outside,** as Windows has no signals. The proof ends it by force, and tests the clean end with a window.
 - **Commands typed into the runner's console are ignored.** `sausage dev` sends them through a pipe.
-- **One test of `packages/cook` fails,** because it makes symbolic links.
+- **Blood cannot make symbolic links on Windows,** though it reads them. The test of `packages/cook` that needs some makes them with `mklink`, which takes the developer mode or an administrator.
 - **Shaders are SPIR-V only,** so a Vulkan driver is needed.
