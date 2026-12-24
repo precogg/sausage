@@ -52,7 +52,7 @@ typedef struct Voice {
     Ramp gain, left, right;
 } Voice;
 
-typedef enum OrderKind { BUS_PLAN, BUS_MIX, START, STOP, GAIN, PITCH, PLACE, STREAM_GAIN, STREAM_CLOSE } OrderKind;
+typedef enum OrderKind { BUS_PLAN, START, STOP, GAIN, PITCH, PLACE, STREAM_GAIN, STREAM_CLOSE } OrderKind;
 
 typedef struct Order {
     OrderKind kind;
@@ -79,7 +79,7 @@ typedef struct Slot {
     uint64_t length; // in frames
 } Slot;
 
-typedef struct Complaint { char code[32], severity[12], field[16], message[160], expected[96], actual[96], fix[120]; } Complaint;
+typedef struct Complaint { char code[32], severity[12], field[48], message[160], expected[96], actual[96], fix[120]; } Complaint;
 
 typedef struct Mixer {
     // The game's thread.
@@ -94,7 +94,7 @@ typedef struct Mixer {
     uint32_t ear_count;
     SaStats counts;
     Complaint complaint;
-    char printed[64];
+    char printed[80];
     SDL_AudioStream *stream;
     char driver[32];
 
@@ -335,10 +335,6 @@ static void obey(Mixer *m, const Order *o) {
         activate(m, o->plan);
         return;
     }
-    if (o->kind == BUS_MIX) {
-        m->rack.mix = m->rack.updates[o->slot];
-        return;
-    }
     Voice *v = &m->voices[o->slot];
     if (o->kind == START) {
         if (v->sound && v->start_at) {
@@ -392,7 +388,7 @@ static void obey(Mixer *m, const Order *o) {
             ramp_to(&v->left, o->left, RAMP);
             ramp_to(&v->right, o->right, RAMP);
             break;
-        case BUS_PLAN: case BUS_MIX: case STREAM_CLOSE: case STREAM_GAIN: case START: break;
+        case BUS_PLAN: case STREAM_CLOSE: case STREAM_GAIN: case START: break;
     }
 }
 
@@ -482,7 +478,7 @@ static void complain(Mixer *m, bool is_error, const char *code, const char *fiel
     va_end(args);
     for (char *p = c.actual; *p; ++p) if (*p == '\n') *p = ' ';
     if (!m->complaint.code[0]) m->complaint = c;
-    char key[64];
+    char key[sizeof m->printed];
     snprintf(key, sizeof key, "%s %s", c.code, c.field);
     if (strcmp(key, m->printed) != 0) {
         memcpy(m->printed, key, sizeof key);

@@ -247,7 +247,7 @@ static void room_block(BusState *s, float *x, uint32_t frames) {
         const float *pre = r->pre[behind(r->pre_at, p->predelay, PRE_FRAMES)];
         for (int c = 0; c < 2; ++c) {
             r->pre[r->pre_at][c] = x[c];
-            r->low[c] = clean(lerp(r->low[c], pre[c], p->hipass));
+            r->low[c] = p->hipass ? clean(lerp(r->low[c], pre[c], p->hipass)) : 0;
             float input = (pre[c] - r->low[c]) * 0.03f;
             float sum = 0;
             for (int j = 0; j < 8; ++j) {
@@ -442,6 +442,11 @@ static void run_rack(Mixer *m, float *out, uint32_t frames) {
     uint64_t start = SDL_GetTicksNS();
     Rack *r = &m->rack;
     const Plan *p = r->active;
+    // A target for an as-yet unconsumed plan stays in front until that plan
+    // arrives. Each plan also carries the target current at publication.
+    if (atomic_load_explicit(&r->middle, memory_order_acquire) & 4u)
+        r->front = atomic_exchange_explicit(&r->middle, r->front, memory_order_acq_rel) & 3u;
+    if (r->version[r->front] == p->serial) r->mix = r->updates[r->front];
     // Resolve every ancestor's ramp once, before any child sends. Solo gates direct
     // input separately so that descendants can still use the bus as an output.
     for (uint32_t j = 0; j < p->count; ++j) {

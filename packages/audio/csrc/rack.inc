@@ -264,6 +264,9 @@ static bool open_rack(Mixer *m) {
         free(p);
         return false;
     }
+    m->rack.back = 2;
+    atomic_store(&m->rack.middle, 1);
+    p->serial = 1;
     m->rack.target = p->mix;
     m->rack.latest = p;
     activate(m, p);
@@ -357,14 +360,11 @@ void sausage_audio_apply_bus_mix(uint64_t h, const SaMix *mix, size_t count) {
     Mixer *m = mixer_of(h);
     if (count != 1 || !validate_mix(m, mix)) return;
     if (!memcmp(&m->rack.target, mix, sizeof *mix)) return;
-    uint32_t slot = atomic_load_explicit(&m->tail, memory_order_relaxed) % ORDERS;
-    if (free_orders(m) <= SA_VOICES + SA_STREAMS) {
-        m->counts.stalled++;
-        rack_error(m, "audio.stalled", 0, "mix", "room in the mixer queue", free_orders(m));
-        return;
-    }
-    m->rack.updates[slot] = *mix;
-    if (give(m, (Order){ .kind = BUS_MIX, .slot = slot })) m->rack.target = *mix;
+    Rack *r = &m->rack;
+    r->updates[r->back] = *mix;
+    r->version[r->back] = r->latest->serial;
+    r->back = atomic_exchange_explicit(&r->middle, r->back | 4u, memory_order_acq_rel) & 3u;
+    r->target = *mix;
 }
 
 void sausage_audio_audition(uint64_t h, const SaAudition *controls, size_t count) {

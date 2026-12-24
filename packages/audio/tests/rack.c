@@ -109,6 +109,33 @@ static void shared_return(void) {
     sausage_audio_close(h);
 }
 
+static void common_ancestor(void) {
+    uint64_t h = sausage_audio_open(0);
+    SaRack rack = blank();
+    // Both paths share Voice and Master. Only slot 6 is bypassed on the send.
+    rack.buses[5] = (SaRoute){ .binding = 5, .parent = 6, .trim = 1, .send_count = 1, .sends = {{ 7, 1 }} };
+    rack.buses[6] = (SaRoute){ .binding = 6, .parent = 4, .trim = 1 };
+    rack.buses[7] = (SaRoute){ .binding = 7, .parent = 4, .trim = 1 };
+    assert(sausage_audio_apply_bus_rack(h, &rack, 1));
+    sausage_audio_set_bus_gain(h, 6, 0.5f);
+    sausage_audio_set_bus_gain(h, 4, 0.5f);
+    sausage_audio_set_bus_gain(h, 0, 0.5f);
+    sample_voice(h, 5, 0.4f, 0, true);
+    float frame[2];
+    skip(h, RAMP);
+    render(h, frame, 1);
+    close_to(frame[0], 0.1f);
+    // The intermediate return also feeds a shared return directly under Master.
+    rack.buses[8].binding = 8;
+    rack.buses[7].send_count = 1;
+    rack.buses[7].sends[0] = (SaSend){ 8, 1 };
+    assert(sausage_audio_apply_bus_rack(h, &rack, 1));
+    skip(h, RAMP);
+    render(h, frame, 1);
+    close_to(frame[0], 0.15f);
+    sausage_audio_close(h);
+}
+
 static void transaction(void) {
     uint64_t h = sausage_audio_open(0);
     SaRack rack = blank();
@@ -141,8 +168,17 @@ static void transaction(void) {
     assert(!m->rack.storage && m->rack.latest == good);
     while (free_orders(m) > SA_VOICES + SA_STREAMS) assert(give(m, (Order){ .kind = GAIN }));
     assert(!sausage_audio_apply_bus_rack(h, &rack, 1));
+    SaMix mix = m->rack.target;
+    for (int i = 0; i < 100; ++i) {
+        mix.buses[1].gain = i * 0.01f;
+        sausage_audio_apply_bus_mix(h, &mix, 1);
+    }
     skip(h, BLOCK);
+    close_to(m->rack.state[1].level.now, 0.99f);
     assert(!m->rack.storage && m->rack.active == good);
+    assert(sausage_audio_apply_bus_rack(h, &rack, 1));
+    skip(h, BLOCK);
+    assert(m->rack.active != good);
     sausage_audio_close(h);
 }
 
@@ -289,6 +325,27 @@ static void reverb_decay(void) {
     sausage_audio_close(h);
 }
 
+static void pushed_audio(void) {
+    uint64_t h = sausage_audio_open(0);
+    SaRack rack = blank();
+    rack.buses[15] = (SaRoute){ .binding = 15, .parent = 2, .trim = 0.5f };
+    assert(sausage_audio_apply_bus_rack(h, &rack, 1));
+    SaStreamDesc desc = { .bus = 15, .gain = 1, .target_frames = BLOCK };
+    uint32_t streams[SA_STREAMS];
+    float mono[BLOCK], stereo[2 * BLOCK];
+    for (int i = 0; i < (int)BLOCK; ++i) mono[i] = 0.125f;
+    for (int i = 0; i < SA_STREAMS; ++i) {
+        streams[i] = sausage_audio_open_pcm_stream(h, 1, SA_RATE, &desc, 1);
+        assert(streams[i]);
+    }
+    for (int pass = 0; pass < 80; ++pass) {
+        for (int i = 0; i < SA_STREAMS; ++i) assert(sausage_audio_push_pcm(h, streams[i], mono, BLOCK) == BLOCK);
+        render(h, stereo, BLOCK);
+        close_to(stereo[2 * BLOCK - 1], 0.5f);
+    }
+    sausage_audio_close(h);
+}
+
 typedef struct Fixture { uint64_t h; atomic_bool done; } Fixture;
 
 static int SDLCALL reader(void *ptr) {
@@ -333,11 +390,13 @@ static void publication_stress(void) {
 
 int main(void) {
     shared_return();
+    common_ancestor();
     transaction();
     filters();
     linked_dynamics();
     echoes_and_rewind();
     reverb_decay();
+    pushed_audio();
     publication_stress();
     puts("audio rack tests passed");
 }

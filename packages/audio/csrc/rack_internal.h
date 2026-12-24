@@ -69,8 +69,11 @@ typedef struct Rack {
     Storage *storage;
     uint32_t retiring[SA_BUSES];
 
-    // Each mix order owns its slot until the order ring's head passes it.
-    SaMix updates[ORDERS];
+    // Three slots: the game writes back, the callback reads front. Exchange
+    // either for the middle slot, whose bit 2 indicates a newer target.
+    SaMix updates[3];
+    uint32_t version[3], back, front;
+    atomic_uint middle;
     atomic_uint applied, worst_us, clips[SA_BUSES], tail[SA_BUSES];
     _Atomic float compressor[SA_BUSES], limiter[SA_BUSES];
 
