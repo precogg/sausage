@@ -1,0 +1,301 @@
+# ADR 0052: Parametric Humanoid Starter Figure (`packages/human`)
+
+- **Date:** 2026-12-24
+- **Status:** Proposed
+- **Builds on:** [ADR 0001](0001-three-ring-workspace-and-dependencies.md), [ADR 0017](0017-asset-files.md), [ADR 0024](0024-figures-as-text-files.md), [ADR 0038](0038-procedural-geometry-and-parametric-layout.md), [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md), [ADR 0044](0044-icon-sheets-turntables-and-baked-portraits.md)
+
+## Context
+
+Most 3D prototypes, labs, and games need a readable, articulated human figure on day one. Today a Sausage project has two options:
+
+1. **Primitive ragdoll parts** ([examples/sandbox_ragdoll/figure.rig.toml](../../examples/sandbox_ragdoll/figure.rig.toml), [games/ragball/assets/player.rig.toml](../../games/ragball/assets/player.rig.toml)): quick to stand up in Jolt, but rendered as separate boxes, capsules, and spheres with no continuous skinned mesh, face, outfit, or starter animation library.
+2. **External DCC pipeline (Blender → `.glb`)**: flexible for bespoke hero art, but heavy to bootstrap and opaque to text-first / agent-driven iteration.
+
+Meanwhile, our driver game proved that a stylized humanoid does **not** require opaque artist-only binary assets: a 22-bone humanoid skeleton, superellipse-lofted cross sections in joint space, 4×4 nearest-filtered palette swatches, modular eyes/hands/wearables, compact pose-data animations, and a synchronized 15-part active-ragdoll rig can all be driven from small parametric specs.
+
+Extracting the **strictly game-agnostic** core of that pattern into the engine gives Sausage a built-in humanoid standard (analogous to Unreal's Mannequin plus a stylized character customizer) that fits Sausage's principles: pure Blood, text-first, zero Blender dependency, zero binary blobs in the engine repository, hot-reloadable in `sausage dev`, and directly compatible with external `.glb` characters and animations.
+
+**Target visual bar:** *Wobbly Life*, *Overcooked*, *Human: Fall Flat*, and *Fall Guys*—deliberate, tactile, toy-like stylized craft that holds up both in close-up character-creator portraits and in chaotic 4-player physics couch play. The starter mesh must **not** read as programmer primitives (raw spheres, uniform tubes, or painted capsules); every silhouette, clothing edge, joint bend, face, and hat should feel ready to ship in a silly co-op party game out of the box.
+
+## Decision
+
+Add a Ring 1 engine package **`packages/human`** backed by a small Ring 0 skinning extension in **`packages/geo`**. Every concept in `packages/human` is strictly game-agnostic—zero sports, combat, or genre-specific equipment or terminology enters `packages/`.
+
+### 1. Prerequisite in `packages/geo` (Ring 0): Skinned `GSM2` and Superellipse Lofts
+
+[ADR 0038](0038-procedural-geometry-and-parametric-layout.md) intentionally deferred skinned procedural meshes (`to_gsm2()` writes zeroed joint bytes). `packages/geo` gains two minimal, general-purpose additions while remaining strictly Ring 0 (`caps: []`, depends only on `packages/core`):
+
+- **Per-vertex skin weights:** `geo.Vertex` adds `joints: [u8; 4]` and `weights: [u16; 4]` (defaulting to `[0, 0, 0, 0]` / `[0, 0, 0, 0]` so existing callers are unchanged), plus `MeshBuilder.set_skin(joints, weights)` for assigning weights to a part.
+- **`MeshBuilder.to_gsm2_skinned(joint_count: u32) -> Vec<u8> fails { core.Diagnostic }`:** emits the exact `GSM2` format read by [packages/render/src/mesh.blood](../../packages/render/src/mesh.blood) with `joints = joint_count`. Validates that `joint_count` is `1..=255`, every referenced joint index is `< joint_count`, and every skinned vertex has a positive weight sum (normalized to `65535`). `to_gsm2()` remains unchanged for static geometry.
+- **Superellipse loft primitive:** `MeshBuilder.add_loft(rows, segments, power, caps)` lofts closed or capped rings of `(center, half_width, half_depth, axis, swatch, skin)` with superellipse exponent `power` (square-ish at `< 1`, elliptic at `1`), matching how stylized limbs, torsos, and garments are cleanly sculpted in code.
+
+### 2. Package Boundary: `packages/human` (Ring 1)
+
+- **Ring 1** (`caps: []`, zero `allow_ffi`). Depends on `core`, `geo`, `platform`, `anim`, `rig`, `assets`, `toml`, and `image`.
+- Update `AGENTS.md` Hard Invariant #2 to include `packages/human` in Ring 1.
+- Register `.human.toml` in `packages/assets` (`Kind.Data`) and validate it in `packages/cook` at cook time, matching `.look.toml`, `.cam.toml`, and `.vfx.toml`.
+
+### 3. Canonical 22-Bone Skeleton and Standard Sockets
+
+`packages/human` defines one canonical humanoid skeleton (+Y up, +Z forward, +X left, metres, standing with arms hanging in a slight A-pose):
+
+```text
+Root (non-deform, at origin — root motion anchor)
+└ Hips ─ Spine ─ Chest ─ Neck ─ Head
+          Chest ─ {Left,Right}Shoulder ─ UpperArm ─ LowerArm ─ Hand
+  Hips ─ {Left,Right}UpperLeg ─ LowerLeg ─ Foot ─ Toes
+```
+
+- **Exact interoperability:** Any `.glb` rigged with these 22 bone names (case- and separator-insensitive via `rig.PoseMap`) shares clips, active-ragdoll blueprints, and socket attachments with procedural `human` characters.
+- **Standard sockets** (returned as `Vec<assets.Socket>`, the same type as `.glb#sockets` in [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md)):
+
+| Socket | Parent Joint | Purpose |
+|---|---|---|
+| `head_top` | `Head` | Hats, headwear, crowns |
+| `face` | `Head` | Eyes/brows, glasses, masks |
+| `chin` | `Head` | Facial hair |
+| `back` | `Chest` | Backpacks, capes, packs/wings |
+| `chest_front` | `Chest` | Badges, harnesses, straps |
+| `waist` | `Hips` | Belts, pouches, waist props |
+| `left_hand`, `right_hand` | `LeftHand`, `RightHand` | Held tools/items or swappable hand meshes |
+| `left_wrist`, `right_wrist` | `LeftLowerArm`, `RightLowerArm` | Cuffs, bands, watches |
+
+### 4. Dual-Parity Authoring: `.human.toml` and `human.Spec`
+
+A character is authored either in text (`.human.toml`) or directly in Blood (`human.Spec`) with one canonical representation:
+
+```toml
+# assets/hero.human.toml
+preset = "wobbly"            # standard | wobbly | lean | stocky | big
+height = 1.65                # metres (optional override)
+
+[proportions]
+head_scale = 1.15
+chest_w = 1.05
+leg_len = 0.85
+belly = 1.08
+heavy = 0.0                  # continuous thickness blend (0..1)
+muscle = 0.0                 # continuous athletic bulk (0..1)
+
+[outfit]
+top = "hoodie"               # tee | hoodie | jacket | overalls | apron | bare
+bottom = "pants"             # pants | shorts | cuffed
+shoes = "sneakers"           # sneakers | boots | slip_on | bare
+
+[palette]
+skin = "tan"                 # named preset or "#c68c5a" / "c68c5a"
+top = "#2b59c3"
+top_accent = "#f2c230"
+bottom = "#262b38"
+socks = "#f5f5f5"
+shoes = "#e63946"
+sole = "#f5f5f5"
+hair = "#4a3020"
+
+[face]
+eyes = "classic"             # classic | bold | bright | cool | googly
+mood = "happy"               # neutral | happy | focused | shocked | panic | dazed | silly | blink
+nose = "button"              # none | button | round
+blush = true
+
+[hands]
+mode = "swappable"           # built_in | swappable (omits hands from body mesh)
+default = "open"             # fist | open | cup | point | pinch
+
+wearables = ["hat:chef", "gear:glasses", "gear:backpack"]
+clips = ["idle", "walk", "run", "sprint", "jump", "fall", "get_up_front", "wave"]
+```
+
+In Blood:
+
+```blood
+let spec = human.parse(platform.Assets.read("hero.human.toml"))?   // or human.Spec.preset(.Wobbly)
+let built = human.build(spec)?
+// built.mesh: Vec<u8>                -- skinned GSM2 body mesh
+// built.palette_png: Vec<u8>         -- 64x64 4x4 swatch palette PNG
+// built.rig: anim.Rig                -- 22-bone skeleton + requested starter clips
+// built.physics: rig.Blueprint       -- synchronized 15-part active-ragdoll blueprint
+// built.pose_map: rig.PoseMap        -- pre-bound anim -> rig PoseMap
+// built.sockets: Vec<assets.Socket>  -- standard attachment transforms
+// built.parts: Vec<human.PartMesh>   -- face, wearables, and swappable hand GSM2 meshes
+```
+
+#### Mesh Craft & Silhouette Standards (No Programmer Primitives)
+
+To hit a genuine *Wobbly Life* / *Overcooked* / *Human: Fall Flat* standard (~3,500–6,000 triangles per body—smooth curved forms, crisp silhouette steps, zero faceted jaggedness):
+
+- **Sculpted head, never a raw sphere:** Squarish-oval stylized head loft with subtle brow plane, soft jaw/cheek taper, sculpted rounded ears (toggleable), and clean crown curvature so hats, glasses, beards, and faces seat cleanly on the surface without floating.
+- **Real garment geometry, not painted tubes:** Clothing edges are modeled as physical 1–2 cm geometric steps and bevels (rolled collar, hem lip, sleeve cuffs, waistband, pant cuffs, hoodie hood + front pocket, overalls straps + buttons, apron bib + waist ties) so rim light and Sausage's ink outline pick up garments crisply.
+- **Articulated shoes & sculpted hands:** Shoes have a rounded toe box, inset contrasting midsole, heel counter, and subtle toe kick (matching the craft level of `fumble-party/tools/player_mesh.py`); hands have a rounded wrist heel (so rotating the wrist never exposes a flat cut or hollow cuff) and a distinct thumb/palm silhouette rather than a sphere.
+- **Ragdoll-proof joint seams:** Friendslop physics bends limbs to extremes (135° knees/elbows, tumbling flops, diving grabs). Parts use closed, overlapping rounded caps at shoulders, hips, knees, elbows, wrists, and ankles paired with clean 1–2 bone skin transitions so extreme bends never tear, pinch into flat ribbons, or expose hollow back-faces.
+- **Normal & crease discipline:** Smooth normals across curved limbs, torso, and cheeks with intentional crease breaks (~50°) at cuffs, hems, brims, and shoe soles. No feature thinner than ~2.5 cm that gets swallowed by the cel ink outline.
+- **Five curated body presets:**
+  - `Standard` (~1.80 m): balanced stylized toy human.
+  - `Wobbly` (~1.55 m): cozy *Wobbly Life* / *Overcooked* / *Fall Guys* silhouette—larger head, softly tapered bean-ish torso, sturdy shorter limbs.
+  - `Lean` (~2.05 m): lanky slapstick ragdoll with long arms and legs.
+  - `Stocky` (~1.65 m): compact, broad-shouldered build.
+  - `Big` (~1.90 m): hulking cartoon heavy (~1.8× torso width).
+
+#### Single Source of Truth for Visual Mesh and Active-Ragdoll Physics
+
+`human.build` computes joint positions once from `spec.preset` + `spec.proportions`, then derives **both**:
+
+1. **The skinned `GSM2` body mesh** (including the selected `outfit` silhouette: `tee`, `hoodie`, `jacket`, `overalls`, `apron`, or `bare` mannequin).
+2. **The 15-part `rig.Blueprint`** (`Hips`, `Chest`, `Head`, `{Left,Right}UpperArm/LowerArm/Hand`, `{Left,Right}UpperLeg/LowerLeg/Foot`): capsule/box/sphere sizes, centers, joint frames, and scaled masses come directly from the generated skeleton and limb radii, with default `apart` pairs and joint limits.
+
+Because both come from the same proportions, resizing a leg, widening the chest, or choosing `Wobbly` keeps visual limbs and Jolt physics colliders aligned without manual `.rig.toml` retuning.
+
+#### Generic 4×4 Palette Swatch Contract
+
+Every face of the body and built-in wearables writes its UV0 to the exact center of a cell in a **4×4 grid (64×64 PNG, 16×16 px swatches, nearest-filtered)**:
+
+| Index | Slot | Index | Slot |
+|---|---|---|---|
+| 0 | `top` | 8 | `eyes` |
+| 1 | `top_accent` | 9 | `eye_glint` |
+| 2 | `bottom` | 10 | `hair` |
+| 3 | `bottom_accent` | 11 | `hair_accent` |
+| 4 | `socks` | 12 | `gloves` |
+| 5 | `shoes` | 13 | `accent_a` |
+| 6 | `sole` | 14 | `accent_b` |
+| 7 | `skin` | 15 | `ink` |
+
+Recoloring skin tone, clothes, hair, or accessories at runtime requires only generating a new 64×64 palette texture (`human.palette_png(spec.palette)`)—zero mesh rebuilds.
+
+### 5. Expressive Faces, Grab-Ready Hands, and Party-Game Wardrobe
+
+- **Face (`face` socket, `Group.Bare`):**
+  - 5 eye styles (`Classic`, `Bold`, `Bright`, `Cool`, `Googly`) + brows + matching expressive mouths across 8 moods (`Neutral`, `Happy`, `Focused`, `Shocked`, `Panic`, `Dazed`, `Silly`, `Blink`), plus optional button/round nose and cheek blush.
+  - Marked `Bare` (no ink outline, no shadow casting) so expressions stay sharp at both portrait and couch-camera distances.
+  - Games can pre-load mood meshes for a style and snap between `Neutral` → `Blink` → `Panic` (when flung in ragdoll) or `Happy` (on celebration) in O(1) by switching mesh ID.
+- **Grab-ready swappable hands (`left_hand` / `right_hand` sockets):** `Fist`, `Open`, `Cup`, `Point`, `Pinch`, scaled to the body's `hand_s` and rounded at the wrist pivot so grabbing, carrying, and throwing props (*Human: Fall Flat* / *Overcooked* style) reads cleanly at any wrist angle. Physics retains the hand sphere collider regardless of visual pose.
+- **Built-in starter wardrobe ("silly games with friends" closet):** procedural `geo` parts fitted directly to the body's live head/torso/limb dimensions and emitted in socket-local space (sharing the 4×4 palette contract):
+  - **Headwear (`head_top`):** `hat:cap`, `hat:beanie`, `hat:chef`, `hat:crown`, `hat:top_hat`, `hat:hard_hat`, `hat:bucket`, `hat:cowboy`, `hat:party_cone`, `hat:headband`
+  - **Hair (`head_top`):** `hair:short`, `hair:curly`, `hair:bob`, `hair:ponytail`, `hair:flow`, `hair:locs`, `hair:braids`, `hair:mohawk`, `hair:bun`
+  - **Facial hair (`chin`):** `face:mustache`, `face:handlebar`, `face:goatee`, `face:beard`, `face:long_beard`
+  - **Facewear (`face`):** `gear:glasses`, `gear:sunglasses`, `gear:goggles`, `gear:eye_patch`, `gear:bandit_mask`, `gear:clown_nose`
+  - **Body & limb wearables:** `gear:backpack`, `gear:cape`, `gear:scarf`, `gear:wristband_left`, `gear:wristband_right`, `gear:gloves`
+- **Game-owned extensions:** Games attach custom `.glb` or `geo` props to any standard socket (for example, a jetpack on `back` or genre-specific headgear on `head_top`) using the exact same `assets.Socket` placement path, and may append extra collider shapes to `built.physics` parts before calling `plan.stand(...)`.
+
+### 6. Pure-Blood Procedural Animation DSL and Starter Clips
+
+Rather than checking binary `.glb` animation packs into the engine repository, `packages/human` authors starter clips as compact pose data in pure Blood:
+
+- World-relative posing helpers (`leg`, `arm`, `axial`, `layer`, `override`, `mirror`, `cycle`) operating on the 22-bone skeleton.
+- Auto-grounding (places the lowest foot contact on `y = 0` for grounded keys; leaves air keys ungrounded so physics owns jump height) and automatic `Clip.stride` / `Clip.cadence` calculation scaled to the spec's actual leg length.
+- Bakes directly into standard `anim.Rig` (`SSA1`, 24 fps) frames.
+- **Starter clip set:**
+  - Loops: `idle`, `walk`, `run`, `sprint`, `backpedal`, `shuffle_left`, `shuffle_right`, `fall`
+  - One-shots: `jump`, `land`, `get_up_front`, `get_up_back`, `wave`, `celebrate`
+- Passing `clips = []` emits a single `rest` frame for games supplying all clips via `.glb#anim`.
+
+### 7. High-Quality Retargeting from Mixamo and Standard Sources (`anim.RetargetMap`)
+
+Because importing Mixamo (converted to `.glb`), Unreal Mannequin, VRM/Godot, Quaternius, KayKit, and mocap-derived `.glb` clips onto `packages/human` (and custom skeletons) will be one of the most common workflows in Sausage, retargeting must be first-class—not a naive local-rotation copy that breaks on T-pose mismatches, floating feet, or wide torsos.
+
+#### Animation-Only `.glb` Cooking (`packages/cook`)
+
+Extend [gltf_scene.blood](../../packages/cook/src/gltf_scene.blood) so a glTF file with `animations` and a bone node hierarchy—but **no `skins` or `meshes`** (such as Mixamo "Without Skin" clips converted to `.glb`)—still cooks cleanly into `clip.glb#anim`. Existing skinned models behave identically.
+
+#### Skeleton-to-Skeleton Retargeting (`packages/anim`)
+
+Add `anim.RetargetMap` (Ring 1, pure Blood) using the same world-space delta model proven in `rig.PoseMap` ([ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md)), plus the specific fixes that eliminate common retargeting artifacts:
+
+```blood
+let src = anim.Rig.decode(platform.Assets.read("mixamo_pack.glb#anim"))?
+let map = anim.RetargetMap.build(src, built.rig, anim.RetargetOptions {
+    profile: .Auto,                // Auto | Mixamo | UeMannequin | Humanoid | Rigify
+    root_motion: .InPlace,         // Keep | TransferToRoot | InPlace (computes stride/cadence)
+    foot_lock: true,               // stance-phase ground clamp + 2-bone analytical leg IK
+    arm_clearance_deg: 0.0f32,     // auto-derived from torso width when 0, or explicit offset
+})?
+
+// Either bake once at load time (zero runtime cost, works with standard Rig.sample):
+built.rig.append_retargeted(src, map, ["Walk", "Run", "Jump"])?
+// Or retarget live with @budget(max_heap_allocs: 0):
+map.apply(src, src_pose, mut dst_pose)
+```
+
+Six concrete quality guarantees built into `anim.RetargetMap`:
+
+1. **Bone-roll independence & rest-stance alignment (T-pose ↔ A-pose):**
+   - Transfers **world-space rotation deltas from rest** (`delta = world_now * world_rest⁻¹`), so arbitrary bone roll axes across Mixamo, Unreal, Blender, and Godot never twist limbs or invert elbows/knees.
+   - Detects source facing (`+Z` vs `-Z`, using hips-to-feet and head/toes geometry) and aligns both skeletons' rest stances automatically from each chain's `parent → child` limb vectors (`UpperArm → LowerArm`, `LowerArm → Hand`, `UpperLeg → LowerLeg`, `LowerLeg → Foot`)—fixing the classic Mixamo T-pose → hanging-arms 90° shoulder offset automatically. Callers may also pass an explicit `source_rest: anim.Pose` when a file's frame 0 differs from its bind pose.
+2. **Multi-bone chain composition (no stiff spines):**
+   - Mixamo has 3 spine bones (`Spine`, `Spine1`, `Spine2`); UE5 has 3–5; `human` has 2 (`Spine`, `Chest`). Because deltas are taken in world space at each mapped joint, intermediate unmapped bones (`Spine1`, extra neck bones, twist bones) automatically compose into the next mapped joint instead of being dropped, preserving full torso lean and twist.
+   - Unmapped extremities (Mixamo's 30 finger bones, UE twist bones) are ignored cleanly without polluting parent rotations.
+3. **Standard naming profiles with zero silent drops:**
+   - Built-in alias tables for `Mixamo` (stripping `mixamorig:` / `mixamorig1:` prefixes; mapping `LeftArm`/`LeftForeArm`/`LeftUpLeg`/`LeftLeg`/`LeftToeBase`), `UeMannequin` (`pelvis`, `spine_01..03`, `clavicle_l`, `upperarm_l`, `lowerarm_l`, `thigh_l`, `calf_l`, `foot_l`, `ball_l`), `Humanoid` (Godot/VRM/Unity/Sausage), and `Rigify` (`DEF-*`), plus per-joint override aliases.
+   - `Auto` selects the highest-coverage profile and warns (`anim.unmapped_core_joint`) with `did_you_mean` if any core limb/torso joint failed to map.
+4. **Proportion scaling, foot grounding, and analytical 2-bone leg IK:**
+   - Scales source `Hips` translation by `target_hips_y / source_hips_y` so crouches, jumps, and vertical bob stay proportional across `Lean`, `Standard`, `Wobbly`, `Stocky`, and `Big`.
+   - When `foot_lock` is enabled, measures source foot clearance per frame against the source floor (`y = 0`), corrects `Hips.y` smoothly during stance phases so planted feet never float or sink, and runs a lightweight, zero-alloc analytical 2-bone leg IK solve (`UpperLeg → LowerLeg → Foot`) with knee pole-vector clamping so feet plant cleanly without sliding or backward knee pops.
+5. **Torso clearance for wide/stylized builds:**
+   - Animations authored on a slender Mixamo mannequin clip arms through wide torsos (`Big`, `Stocky`). `human.retarget_options(spec)` supplies a smooth shoulder abduction bias derived from target torso width so arms clear the ribcage naturally without breaking hand reach in front of the chest.
+6. **Clean root-motion handling:**
+   - `Keep`: preserves scaled XYZ motion on the root-motion joint.
+   - `TransferToRoot`: moves horizontal XZ travel onto `Root` while keeping vertical bob/crouch on `Hips`.
+   - `InPlace`: strips horizontal XZ drift from `Hips` (fixing Mixamo clips exported without the "In Place" checkbox) while preserving vertical motion and automatically computing `Clip.stride` and `Clip.cadence` from the stripped distance.
+
+### 8. Postel's Law Validation, Observability, and Hot-Reload
+
+- **Authoring ergonomics:** Case-insensitive preset/wearable/mood names, `#rrggbb` or `rrggbb` hex colors, named skin-tone shorthands (`porcelain`, `light`, `tan`, `olive`, `brown`, `deep`, `ebony`), and sensible defaults so a 1-line `preset = "standard"` file is valid.
+- **Structured diagnostics:** Unknown fields, presets, wearables, clips, bad colors, or non-finite / out-of-range proportions (`<= 0`, extreme values that collapse a limb or fold a joint) fail with `core.Diagnostic` (`human.unknown_field`, `human.unknown_preset`, `human.unknown_wearable`, `human.bad_color`, `human.bad_proportion`, with `path`, `expected`, `actual`, `did_you_mean`, and `fix`).
+- **Inspection:**
+  - `human.inspect(built)` returns structured JSON with total height, triangle/vertex counts per part, bone positions, socket transforms, clip durations/strides, and total physics mass.
+  - `anim.RetargetMap.inspect()` reports every mapped joint pair, composed intermediate joints, ignored finger/twist joints, detected facing/scale, rest-pose alignment angles per limb, and any unmapped core joints.
+- **Hot-reload:** Saving a `.human.toml` during `sausage dev` reloads the data asset; `on_reload` rebuilds the figure and calls `doll.refit(old_plan, new_plan)` ([ADR 0024](0024-figures-as-text-files.md)), updating proportions, outfits, and colliders live on standing characters.
+- **Visual proof & craft gate (`examples/sandbox_human`):** Renders four distinct review sheets using Sausage's real lighting, shadows, and ink outline ([ADR 0044](0044-icon-sheets-turntables-and-baked-portraits.md)):
+  1. **6-angle turntables** of all 5 presets (`Standard`, `Wobbly`, `Lean`, `Stocky`, `Big`) and torso outfits (`tee`, `hoodie`, `jacket`, `overalls`, `apron`).
+  2. **Close-up portrait sheet** (512×512 tiles) checking head curvature, nose/ears/blush, all 8 face moods, hats, glasses, and hair seating (zero floating/clipping).
+  3. **Extreme-pose stress sheet** (deep 135° crouch, arms overhead, elbows bent 135°, ragdoll flop) verifying zero joint gaps, hollow cuffs, or bowtie pinches.
+  4. **4-friend party lineup & retargeting contact sheet** at typical couch-camera distance (8–10 m), showing 4 distinct dressed-up characters side by side and a T-pose Mixamo-layout clip retargeted across `Standard`, `Wobbly`, `Lean`, and `Big` (including active-ragdoll playback).
+
+## Phases
+
+| Phase | Deliverable |
+|---|---|
+| 1 | `packages/geo` skinning (`Vertex` weights, `set_skin`, `to_gsm2_skinned`) and `add_loft` superellipse helper, with Ring 0 unit tests and `render.check_mesh` validation. |
+| 2 | `packages/human` canonical 22-bone skeleton, standard sockets, bare parametric body builder (5 presets + proportion sliders), 4×4 palette PNG generator, synchronized 15-part `rig.Blueprint`, `.human.toml` parser, and `packages/cook` validation hook. |
+| 3 | Pure-Blood pose DSL and ~14 starter clips baked into `anim.Rig` with auto-grounding and stride/cadence metadata, verified against `rig.PoseMap` active-ragdoll driving. |
+| 4 | High-quality `anim.RetargetMap` (Mixamo/UE/Humanoid/Rigify profiles, T↔A rest alignment, chain composition, foot grounding + 2-bone leg IK, arm clearance, root-motion modes, `inspect`) + animation-only `.glb` cooking in `packages/cook`. |
+| 5 | Modular eye styles/moods, swappable hand poses, built-in starter wearables, `human.inspect` JSON view, and `examples/sandbox_human` turntable, retarget filmstrip, and live-reload lab. |
+| 6 | Optional follow-up: expose a starter human flag/template in `sausage new` and evaluate replacing hand-built primitive parts in `games/ragball` if it simplifies that game. |
+
+## Consequences
+
+- Any new Sausage game, prototype, or agent-built lab gets a complete, proportioned, skinned, expressive, dressable, active-ragdoll-ready human in a few lines of Blood or TOML—with zero external DCC tools.
+- One canonical 22-bone skeleton and socket vocabulary lets starter clips, locomotion controllers, ragdoll setups, and external Mixamo/UE/glTF animation libraries interoperate cleanly across games.
+- Retargeting quality issues (arm T-pose offset, stiff spines, floating/sinking feet, wide-torso arm clipping, root-motion drift) are solved once in `packages/anim` with automated geometric and visual checks instead of hacked around per game.
+- Engine repo stays lean: zero binary `.glb` or texture blobs checked into `packages/`.
+- Adding skinning and superellipse lofts to `packages/geo` also benefits any future procedural character or creature generator (quadrupeds, robots, props with hinges).
+
+## Alternatives Considered
+
+- **Bundle pre-exported `.glb` mannequin files in `packages/`.** Simpler upfront, but breaks text-first customization (proportions and colliders are frozen per exported file), bloats the repo with binary assets, and requires Blender whenever the starter figure evolves.
+- **Require Blender/external retargeting for Mixamo/UE clips.** Forces every game to maintain fragile external Blender scripts just to play a standard animation clip, and prevents retargeting onto dynamically proportioned `.human.toml` builds.
+- **Naive bone-name remapping without rest-pose alignment or foot grounding.** Easy to write, produces visibly broken output (90° shoulder offsets on Mixamo T-poses, collapsed spines, hovering/clipping feet on `Big`/`Wobbly`, arms passing through wide torsos).
+- **Build a photorealistic / blend-shape MetaHuman-style system.** Massive scope (scanned faces, strand hair, PBR skin shaders, GPU morph targets) that conflicts with Sausage's stylized renderer and lean engineering budget.
+- **Put the human builder inside `packages/rig`.** Conflates general articulated physics rigs (vehicles, doors, creatures, arbitrary mechanisms) with a specific humanoid visual + animation + wardrobe package. Keeping `packages/human` separate preserves `packages/rig` as a small, general primitive.
+
+## Verification Plan
+
+1. **Ring 0 `geo` skinning:** `to_gsm2_skinned` passes `render.check_mesh` for valid meshes, normalizes weights to `65535`, preserves outlined/bare triangle ordering, and rejects out-of-range joint indices or zero-weight vertices with structured diagnostics.
+2. **Mesh craft and physics invariants:** For every preset (`standard`, `wobbly`, `lean`, `stocky`, `big`), every torso/shoe outfit variant, and randomized valid proportion sweeps: every part is a closed manifold shell (`open_edges == 0`, zero non-finite vertices, ~3,500–6,000 tris for the base body), `rig.Blueprint.check` passes, `rig.PoseMap.build` succeeds with zero missing joints, and the figure stands stably on Jolt under its own muscles.
+3. **Dual-parity & diagnostics:** `.human.toml` and `human.Spec` in code produce byte-identical `GSM2`, palette PNG, `SSA1`, and `rig.Blueprint` outputs. Invalid TOML inputs (20+ error cases) emit exact field paths and `did_you_mean` hints.
+4. **Clips & zero-alloc runtime:** All starter clips sample cleanly at 24 fps, loop seamlessly (`first == last` on loops), report positive strides for locomotion clips, and runtime `Rig.sample` + `Rig.skin` + `RetargetMap.apply` + `Doll.drive_pose` stay at `@budget(max_heap_allocs: 0)`.
+5. **Retargeting fidelity gates:**
+   - *Roll & stance invariance:* retargeting a skeleton onto a copy with randomized local bone rolls, 0.01 cm root scale, T-pose vs A-pose bind, and `-Z` facing matches world-space limb orientations within `< 0.5°`.
+   - *Chain composition:* 3-bone spine (`Spine` + `Spine1` + `Spine2`) retargeted to 2-bone (`Spine` + `Chest`) preserves total chest world rotation within `< 0.5°`.
+   - *Ground & knee safety:* Mixamo-layout locomotion clip retargeted onto `Standard`, `Wobbly`, `Lean`, and `Big` keeps stance-foot vertical error `< 1 cm`, zero knee inversion, and arm-to-torso clearance on `Big`.
+   - *Animation-only `.glb`:* cooking a meshless skeleton+clip `.glb` succeeds and produces a valid `#anim` asset.
+6. **Visual craft & hot-reload proof:** All four `examples/sandbox_human` review sheets (turntables, close-up portraits, extreme 135° bend stress test, and 4-friend couch lineup + retarget contact sheet) are visually inspected for silhouette charm, crisp garment edges, clean hat/face seating, and zero joint pinching; live-reloading a `.human.toml` edit refits a standing figure without falling or leaking GPU/Jolt resources.
+
+## Limits
+
+- **No direct `.fbx` parsing:** Mixamo `.fbx` files require a one-step conversion to `.glb` (Blender or `FBX2glTF`). Direct `.bvh` plain-text mocap cooking can be added later as a small pure-Blood `packages/cook` extension if needed.
+- **Stylized silhouette by design:** Chunky, smooth-shaded low-poly forms suited to Sausage's cel/outline renderer—not photorealistic anatomy.
+- **No runtime GPU blend shapes in v1:** `heavy` and `muscle` sliders bake into the generated mesh at build/reload time. Per-frame GPU morph targets would require a `GSM3` vertex/morph format if a game later needs dynamic runtime morphing.
+- **No cloth or hair physics simulation:** Capes, hair, and accessories are rigid on their sockets or skinned to existing skeleton joints.
+- **24 fps clips in `SSA1`:** Inherits `anim.FPS` from [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md); incoming 30/60 fps glTF clips are resampled cleanly with quaternion slerp. If slow-motion or sharp 60 fps mocap contacts later need higher native sample rates, per-clip FPS can be added in an `SSA2` revision.
+- **Rigid facial expressions:** Expressions swap modular eye/brow meshes rather than driving a multi-hundred-joint facial rig.
