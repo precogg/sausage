@@ -417,7 +417,8 @@ static void save_streams(Mixer *m, SavedStream *out, uint64_t now) {
         v->id = s->id;
         v->channels = s->channels;
         v->rate = s->rate;
-        v->desc = s->desc;
+        v->desc.bus = s->desc.bus;
+        v->desc.target_frames = s->desc.target_frames;
         v->desc.gain = s->target_gain;
         v->desc.start_frame = s->start_at > now ? s->start_at - now : 0;
         v->play = s->play;
@@ -473,7 +474,8 @@ static void restore_streams(Mixer *m, const SavedStream *saved, Reopen *prepared
         Stream *s = &bank->slots[i];
         const SavedStream *v = &saved[i];
         bool active = atomic_load(&s->state) != STREAM_IDLE;
-        bool same = active && s->id == v->id && s->source == prepared[i].source;
+        bool same = active && s->id == v->id && s->source == prepared[i].source && s->desc.bus == v->desc.bus &&
+                    !memcmp(&s->play, &v->play, sizeof s->play);
         bool keep = same && m->stream && s->source && !s->stopping && !s->closing && !v->desc.start_frame;
         bank->tail_at[i] = 0;
         if (!keep) {
@@ -503,7 +505,6 @@ static void restore_streams(Mixer *m, const SavedStream *saved, Reopen *prepared
             s->target_gain = v->desc.gain;
             ramp_to(&s->gain, s->target_gain, RAMP);
         }
-        if (s->id > bank->last_id) bank->last_id = s->id;
         s->deadline = s->stop_at = v->stop_after ? deadline_after(now, v->stop_after) : 0;
         s->fade = s->stop_fade = v->fade;
     }

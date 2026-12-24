@@ -60,7 +60,8 @@ typedef struct Order {
     uint32_t slot, gen, bus, frames;
     bool loop;
     float gain, left, right;
-    uint64_t pos, step, when;
+    uint64_t pos, step, when, stop_at;
+    uint32_t stop_fade;
     Sound *sound;
 } Order;
 
@@ -299,7 +300,7 @@ static void add_and_let_go(Voice *v, float *out, uint32_t frames) {
 static void mix_voice(Voice *v, float *out, uint64_t now, uint32_t frames) {
     if (v->start_at > now) {
         uint64_t skip = v->start_at - now;
-        if (v->stop_at && v->stop_at < v->start_at && v->stop_at - now < frames) {
+        if (v->stop_at && v->stop_at < v->start_at && (v->stop_at <= now || v->stop_at - now < frames)) {
             let_go(v->sound);
             v->sound = NULL;
             return;
@@ -355,7 +356,7 @@ static void obey(Mixer *m, const Order *o) {
             }
             if (i == SA_VOICES) let_go(v->sound);
         }
-        *v = (Voice){ .sound = o->sound, .gen = o->gen, .bus = o->bus, .loop = o->loop, .pos = o->pos, .step = o->step, .start_at = o->when };
+        *v = (Voice){ .sound = o->sound, .gen = o->gen, .bus = o->bus, .loop = o->loop, .pos = o->pos, .step = o->step, .start_at = o->when, .stop_at = o->stop_at, .stop_fade = o->stop_fade };
         v->left.now = v->left.to = o->left;
         v->right.now = v->right.to = o->right;
         v->gain.now = v->gain.to = o->gain;
@@ -624,7 +625,8 @@ static int choose_slot(Mixer *m, const SaCue *c, float loud) {
         if (!order) order = compare(&a->cue, a->cue.gain * SDL_max(a->left, a->right), &b->cue, b->cue.gain * SDL_max(b->left, b->right));
         if (order < 0 || (order == 0 && a->id < b->id)) least = i;
     }
-    if (least < 0 || c->start_frame > atomic_load_explicit(&m->frames, memory_order_relaxed)) return -1;
+    if (least < 0) return -1;
+    if (c->start_frame > atomic_load_explicit(&m->frames, memory_order_relaxed) && m->slots[least].id) return -1;
     const Slot *b = &m->slots[least];
     if (!b->stopping && compare(c, loud, &b->cue, b->cue.gain * SDL_max(b->left, b->right)) < 0) return -1;
     return least;
@@ -833,7 +835,8 @@ uint32_t sausage_audio_replace(uint64_t h, uint32_t id, const uint8_t *file, siz
 
     for (int i = 0; i < SA_VOICES; ++i) {
         Slot *v = &m->slots[i];
-        if (v->cue.sound != id || v->stopping || !sounds_on(m, i)) continue;
+        uint64_t now = sausage_audio_mix_frame(h);
+        if (v->cue.sound != id || v->stopping || (v->stop_at && v->stop_at < now) || !sounds_on(m, i)) continue;
         double at = (double)atomic_load_explicit(&m->at[i], memory_order_relaxed) / (double)ONE;
         uint64_t frame = (uint64_t)(at / was->rate * new->rate);
         if (frame >= new->frames && !v->cue.looping) {
@@ -843,6 +846,7 @@ uint32_t sausage_audio_replace(uint64_t h, uint32_t id, const uint8_t *file, siz
         frame %= new->frames;
         uint32_t gen = next_gen(v);
         Order o = { .kind = START, .slot = (uint32_t)i, .gen = gen, .bus = v->cue.bus, .loop = v->cue.looping != 0, .gain = v->cue.gain, .left = v->left, .right = v->right,
+                    .when = v->cue.start_frame > now ? v->cue.start_frame : 0, .stop_at = v->stop_at, .stop_fade = v->stop_fade,
                     .frames = RAMP, .pos = frame << 32, .step = step_of(new->rate, v->cue.pitch), .sound = new };
         if (!give(m, o)) continue;
         atomic_store_explicit(&m->at[i], o.pos, memory_order_relaxed);
@@ -1050,13 +1054,13 @@ void sausage_audio_set_listeners(uint64_t h, const SaListener *ears, size_t coun
 // --- going back ---
 
 typedef struct SavedVoice {
-    uint32_t id, stop_fade;
+    uint32_t id, stop_fade, pending_start;
     uint64_t stop_after;
     SaCue cue;
 } SavedVoice;
 
 typedef struct Saved {
-    uint32_t magic, last_id;
+    uint32_t magic, last_id, last_stream_id;
     float bus_gain[SA_BUSES], bus_lowpass[SA_BUSES];
     uint32_t ear_count, voice_count;
     SaListener ears[SA_LISTENERS];
@@ -1086,6 +1090,7 @@ uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
     save_streams(m, s.streams, now);
     s.magic = SAVED_MAGIC;
     s.last_id = m->last_id;
+    s.last_stream_id = m->streams.last_id;
     s.rack = m->rack.latest->rack;
     s.mix = m->rack.target;
     s.ear_count = m->ear_count;
@@ -1098,8 +1103,8 @@ uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
         int next = -1;
         for (int i = 0; i < SA_VOICES; ++i) {
             const Slot *v = &m->slots[i];
-            bool save = v->cue.looping || v->cue.start_frame > now || v->stop_at > now;
-            if (v->id > after && save && !v->stopping && (!v->stop_at || v->stop_at > now) &&
+            bool save = v->cue.looping || (v->cue.start_frame && v->cue.start_frame >= now) || v->stop_at;
+            if (v->id > after && save && !v->stopping && (!v->stop_at || v->stop_at >= now) &&
                 sounds_on(m, i) && (next < 0 || v->id < m->slots[next].id)) next = i;
         }
         if (next < 0) break;
@@ -1107,9 +1112,11 @@ uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
         const Slot *v = &m->slots[next];
         SavedVoice *save = &s.voices[s.voice_count++];
         save->id = after;
-        save->cue = v->cue;
+        // The native ABI pads before the 64-bit timestamp. Save only fields.
+        memcpy(&save->cue, &v->cue, offsetof(SaCue, far_off) + sizeof(float));
+        save->pending_start = v->cue.start_frame && v->cue.start_frame >= now;
         save->cue.start_frame = v->cue.start_frame > now ? v->cue.start_frame - now : 0;
-        if (v->stop_at > now) {
+        if (v->stop_at && v->stop_at >= now) {
             save->stop_after = v->stop_at - now;
             save->stop_fade = v->stop_fade;
         }
@@ -1134,6 +1141,8 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
         if (!(s.bus_gain[b] >= 0 && s.bus_gain[b] <= MAX_GAIN) || !(s.bus_lowpass[b] >= MIN_CUTOFF && s.bus_lowpass[b] <= MAX_CUTOFF)) return 0;
     }
 
+    for (int i = 0; i < SA_STREAMS; ++i)
+        if (s.streams[i].id > s.last_stream_id) return 0;
     Reopen prepared[SA_STREAMS] = { 0 };
     if (!prepare_streams(m, &s.rack, s.streams, prepared)) {
         discard_prepared(prepared);
@@ -1144,6 +1153,7 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
     obey_orders(m);
     if (!publish(m, &s.rack, &s.mix, NULL, 0)) goto restore_failed;
     uint64_t now = sausage_audio_mix_frame(h);
+    m->streams.last_id = s.last_stream_id;
     restore_streams(m, s.streams, prepared, now);
     for (int i = 0; i < SA_VOICES; ++i) {
         Slot *v = &m->slots[i];
@@ -1153,11 +1163,17 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
         const SavedVoice *was = NULL;
         for (uint32_t k = 0; k < s.voice_count; ++k) if (s.voices[k].id == v->id) was = &s.voices[k];
         // A snapshot from an earlier session may have given the number to another sound.
-        bool goes_on = was ? !v->stopping && !m->voices[i].stopping && !was->cue.start_frame &&
+        bool goes_on = was ? !v->stopping && !m->voices[i].stopping && !was->pending_start &&
                              !m->voices[i].start_at && v->cue.sound == was->cue.sound && v->cue.bus == was->cue.bus
                            : v->id <= s.last_id;
         if (goes_on) continue;
-        stop_slot(m, i, CUT);
+        if (m->voices[i].start_at) {
+            // Pending reservations are immediately reusable, including a
+            // full set of 64 starts being restored at a block boundary.
+            let_go(m->voices[i].sound);
+            m->voices[i].sound = NULL;
+            atomic_store(&m->ended[i], v->gen);
+        } else stop_slot(m, i, CUT);
         v->id = 0;
     }
     for (int b = 0; b < SA_BUSES; ++b) {
@@ -1170,14 +1186,14 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
         SaCue c = s.voices[k].cue;
         uint32_t id = s.voices[k].id;
         if (!id || id > s.last_id) continue;
-        if (c.start_frame) c.start_frame = deadline_after(now, c.start_frame);
+        if (s.voices[k].pending_start) c.start_frame = deadline_after(now, c.start_frame);
         if (find(m, id) >= 0) {
             SaChange back = { .voice = id, .flags = SET_GAIN | SET_PITCH | SET_PAN | SET_POS, .gain = c.gain, .pitch = c.pitch, .pan = c.pan, .x = c.x, .y = c.y, .z = c.z };
             sausage_audio_adjust(h, &back, 1);
         } else if (check_cue(m, &c)) {
-            begin(m, id, &c, c.start_frame ? c.fade_in : (float)CUT / SA_RATE);
+            begin(m, id, &c, s.voices[k].pending_start ? c.fade_in : (float)CUT / SA_RATE);
         }
-        if (s.voices[k].stop_after)
+        if (s.voices[k].stop_fade)
             sausage_audio_stop_at(h, id, (float)s.voices[k].stop_fade / SA_RATE, deadline_after(now, s.voices[k].stop_after));
     }
     bool ok = true;

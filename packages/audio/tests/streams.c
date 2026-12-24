@@ -82,6 +82,12 @@ static void pcm(void) {
     assert(sausage_audio_restore(h, saved, len));
     assert(!sausage_audio_stream_room(h, newer) && sausage_audio_stream_room(h, id) == CAP);
     assert(!view(h).consumed);
+    assert(sausage_audio_push_pcm(h, id, other, 2000) == 1000);
+    sausage_audio_skip(h, 8);
+    assert(view(h).consumed == 8 && view(h).queued == 992);
+    assert(sausage_audio_restore(h, saved, len));
+    assert(!view(h).consumed && !view(h).queued);
+    assert(sausage_audio_open_pcm_stream(h, 1, 44100, &desc, 1) == newer);
     sausage_audio_close(h);
 }
 
@@ -115,6 +121,24 @@ static void timing(void) {
     assert(sausage_audio_open_pcm_stream(h, 1, SA_RATE, &at, 1));
     sausage_audio_skip(h, 300);
     assert(stats(h).late_events == 3 && stats(h).underruns == 1);
+    sausage_audio_close(h);
+}
+
+static void full_schedule(void) {
+    uint64_t h = sausage_audio_open(0);
+    float sample = 0.001f;
+    uint32_t sound = sausage_audio_load_samples(h, &sample, 1, 1, SA_RATE, 1);
+    SaCue cue = { .sound = sound, .gain = 1, .pitch = 1, .start_frame = 256 };
+    for (int i = 0; i < SA_VOICES; ++i) assert(sausage_audio_play(h, &cue, 1));
+    assert(!sausage_audio_play(h, &cue, 1));
+    size_t n = sausage_audio_save(h, saved, sizeof saved);
+    assert(n && sausage_audio_restore(h, saved, n));
+    assert(sausage_audio_render(h, out, 512));
+    for (int i = 0; i < 512; ++i) assert(!out[i]);
+    n = sausage_audio_save(h, saved, sizeof saved);
+    assert(sausage_audio_render(h, out, 2) && fabsf(out[0] - sample * SA_VOICES) < 1e-6f);
+    assert(sausage_audio_restore(h, saved, n));
+    assert(sausage_audio_render(h, out, 2) && fabsf(out[0] - sample * SA_VOICES) < 1e-6f);
     sausage_audio_close(h);
 }
 
@@ -206,6 +230,7 @@ int main(void) {
     assert(bytes > 0);
     pcm();
     timing();
+    full_schedule();
     vorbis();
     live();
     benchmark();
