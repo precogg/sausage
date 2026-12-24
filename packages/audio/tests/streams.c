@@ -206,6 +206,65 @@ static void vorbis(void) {
     sausage_audio_close(h);
 }
 
+static void portable(void) {
+    uint64_t h = sausage_audio_open(0);
+    uint64_t keys[SA_STREAMS];
+    size_t n = sausage_audio_save(h, saved, sizeof saved);
+    assert(sausage_audio_whole_size(h, saved, n) == n);
+    assert(!sausage_audio_source_keys(saved, n, keys, SA_STREAMS));
+    SaStreamPlayback p = { 11, 1, 200, 900, 127 };
+    uint32_t first = ogg(h, p), second = ogg(h, p);
+    assert(first && second && stats(h).stream_bytes == bytes);
+    sausage_audio_skip(h, 5033);
+    n = sausage_audio_save(h, saved, sizeof saved);
+    assert(sausage_audio_source_keys(saved, n, keys, SA_STREAMS) == 1);
+    size_t total = sausage_audio_whole_size(h, saved, n);
+    assert(total == n + 8 + bytes);
+    uint8_t *whole = malloc(total);
+    assert(whole && !sausage_audio_whole(h, saved, n, whole, total - 1));
+    assert(sausage_audio_whole(h, saved, n, whole, total) == total);
+    assert(!sausage_audio_source_keys(whole, total, keys, SA_STREAMS));
+    assert(sausage_audio_render(h, out, 16000));
+    sausage_audio_close_stream(h, first, 0, 0);
+    sausage_audio_close_stream(h, second, 0, 0);
+    sausage_audio_skip(h, 400);
+    sausage_audio_retain_sources(h, keys, 1);
+    assert(stats(h).stream_bytes == bytes);
+    sausage_audio_retain_sources(h, NULL, 0);
+    assert(!stats(h).stream_bytes);
+    assert(!sausage_audio_whole_size(h, saved, n));
+    sausage_audio_close(h);
+
+    h = sausage_audio_open(0);
+    assert(!sausage_audio_restore(h, saved, n));
+    assert(!sausage_audio_restore(h, whole, total - 1));
+    whole[total - 1] ^= 4;
+    assert(!sausage_audio_restore(h, whole, total) && !stats(h).stream_bytes);
+    whole[total - 1] ^= 4;
+    assert(sausage_audio_restore(h, whole, total));
+    free(whole);
+    sausage_audio_retain_sources(h, NULL, 0);
+    assert(stats(h).stream_bytes == bytes && sausage_audio_render(h, other, 16000));
+    assert(!memcmp(out, other, 16000 * sizeof(float)));
+    sausage_audio_close(h);
+}
+
+static void pending_at_cursor(void) {
+    uint64_t h = sausage_audio_open(0);
+    SaStreamDesc at = desc;
+    at.start_frame = 256;
+    assert(sausage_audio_open_pcm_stream(h, 1, SA_RATE, &at, 1));
+    sausage_audio_skip(h, 256);
+    size_t len = sausage_audio_save(h, saved, sizeof saved);
+    sausage_audio_close(h);
+    h = sausage_audio_open(0);
+    assert(sausage_audio_restore(h, saved, len));
+    assert(view(h).state == STREAM_SCHEDULED);
+    sausage_audio_skip(h, 1);
+    assert(view(h).state == STREAM_STARVED && stats(h).underruns == 1);
+    sausage_audio_close(h);
+}
+
 static void live(void) {
     uint64_t h = sausage_audio_open(1);
     desc.target_frames = 1024;
@@ -263,6 +322,8 @@ int main(void) {
     timing();
     full_schedule();
     vorbis();
+    portable();
+    pending_at_cursor();
     live();
     benchmark();
     puts("stream tests passed");

@@ -42,7 +42,12 @@ static int SDLCALL decode_streams(void *arg) {
         for (int i = 0; i < SA_STREAMS; ++i) {
             SDL_LockMutex(bank->guard);
             Stream *s = &bank->slots[i];
-            if (atomic_load(&s->state) && s->decoder) refill(s, s->desc.target_frames);
+            if (atomic_load(&s->state) && s->decoder) {
+                // A tiny latency target cannot supply a full mixer block at
+                // high source rates. Allow a second block for worker jitter.
+                uint32_t minimum = (uint32_t)((2 * BLOCK * s->step) >> 32) + 3;
+                refill(s, SDL_max(s->desc.target_frames, minimum));
+            }
             SDL_UnlockMutex(bank->guard);
         }
         SDL_Delay(1);
@@ -107,8 +112,8 @@ static void destroy_streams(Mixer *m) {
     }
 }
 
-// Saves are freely copied byte strings with no release notification. Pin only
-// saved versions for this mixer session, deduplicated and under a hard limit.
+// Compact rewind saves share pinned versions until the host expires their
+// last checkpoint. A portable take instead carries its own compressed bytes.
 static Source *keep_source(Mixer *m, const uint8_t *file, size_t len) {
     Streams *bank = &m->streams;
     for (Source *p = bank->sources; p; p = p->next)
@@ -168,8 +173,9 @@ static void init_stream(Stream *s, uint32_t id, SaStreamDesc desc, uint32_t chan
     atomic_store(&s->consumed, 0);
     s->step = step_of(rate, 1);
     s->start_at = desc.start_frame;
+    s->scheduled = desc.start_frame != 0;
     s->stop_at = s->stop_fade = s->phase = 0;
-    s->started = s->stopping = s->starved = false;
+    s->pending = s->started = s->stopping = s->starved = false;
     s->previous[0] = s->previous[1] = s->last[0] = s->last[1] = 0;
     s->gain = (Ramp){ .now = desc.gain, .to = desc.gain };
     s->signal = (Ramp){ .now = 1, .to = 1 };
@@ -184,6 +190,10 @@ static uint32_t publish_stream(Mixer *m, Stream *s, SaStreamDesc desc, uint32_t 
     // A callback may have retired another slot between sweep and selection.
     forget_decoder(s);
     init_stream(s, id, desc, channels, rate, play, source, decoder);
+    // The callback may already have drained this block's orders. Do not
+    // consume a frame until the preceding rack is in effect.
+    s->wait_until = atomic_load_explicit(&m->tail, memory_order_relaxed);
+    s->pending = true;
     atomic_store_explicit(&s->state, desc.start_frame ? STREAM_SCHEDULED : STREAM_PRIMING, memory_order_release);
     if (bank->guard) SDL_UnlockMutex(bank->guard);
     return id;
@@ -347,7 +357,8 @@ static uint32_t consume(Stream *s, Mixer *m, float *out, uint64_t now, uint32_t 
             ended = true;
             break;
         }
-        if (!s->started && !s->start_at && !have) break; // initial priming
+        if (!s->started && !s->scheduled && !have) continue; // initial priming
+        s->scheduled = false;
         s->started = true;
         s->start_at = 0;
         uint64_t next = s->phase + s->step;
@@ -388,7 +399,7 @@ static uint32_t consume(Stream *s, Mixer *m, float *out, uint64_t now, uint32_t 
     atomic_fetch_add_explicit(&s->consumed, head - initial, memory_order_relaxed);
     if (ended || (eof && head == tail)) return STREAM_IDLE;
     if (s->stopping) return STREAM_STOPPING;
-    if (s->start_at) return STREAM_SCHEDULED;
+    if (s->scheduled) return STREAM_SCHEDULED;
     if (!s->started) return STREAM_PRIMING;
     return s->starved ? STREAM_STARVED : STREAM_PLAYING;
 }
@@ -405,6 +416,11 @@ static void mix_streams(Mixer *m, uint64_t now, uint32_t frames) {
             bank->tail_at[i] -= n;
         }
         if (!atomic_load_explicit(&s->state, memory_order_acquire)) continue;
+        if (s->pending) {
+            uint32_t head = atomic_load_explicit(&m->head, memory_order_relaxed);
+            if ((int32_t)(head - s->wait_until) < 0) continue;
+            s->pending = false;
+        }
         uint32_t state = consume(s, m, m->mixes[s->desc.bus], now, frames);
         // The game thread is free to reuse this slot as soon as we publish IDLE.
         atomic_store_explicit(&s->state, state, memory_order_release);
@@ -428,6 +444,7 @@ static void save_streams(Mixer *m, SavedStream *out, uint64_t now) {
         v->desc.bus = s->desc.bus;
         v->desc.target_frames = s->desc.target_frames;
         v->desc.gain = s->target_gain;
+        v->pending_start = s->scheduled;
         v->desc.start_frame = s->start_at > now ? s->start_at - now : 0;
         v->play = s->play;
         v->stop_after = s->deadline > now ? s->deadline - now : 0;
@@ -452,7 +469,7 @@ static bool prepare_streams(Mixer *m, const SaRack *rack, const SavedStream *sav
         if (v->channels < 1 || v->channels > 2 || v->rate < 4000 || v->rate > 192000 || v->desc.bus >= SA_BUSES ||
             (v->desc.bus >= 5 && !rack->buses[v->desc.bus].binding) || !(v->desc.gain >= 0 && v->desc.gain <= MAX_GAIN) ||
             !v->desc.target_frames || v->desc.target_frames > SA_STREAM_CAPACITY || v->fade > MAX_SECONDS * SA_RATE ||
-            (v->stop_after && !v->fade)) return false;
+            (v->stop_after && !v->fade) || v->pending_start > 1 || (v->desc.start_frame && !v->pending_start)) return false;
         if (!v->source) continue;
         if (!(fabsf(v->previous[0]) <= 1 && fabsf(v->previous[1]) <= 1 &&
               v->gain.now >= 0 && v->gain.now <= MAX_GAIN && v->gain.to >= 0 && v->gain.to <= MAX_GAIN &&
@@ -484,7 +501,7 @@ static void restore_streams(Mixer *m, const SavedStream *saved, Reopen *prepared
         bool active = atomic_load(&s->state) != STREAM_IDLE;
         bool same = active && s->id == v->id && s->source == prepared[i].source && s->desc.bus == v->desc.bus &&
                     !memcmp(&s->play, &v->play, sizeof s->play);
-        bool keep = same && m->stream && s->source && !s->stopping && !s->closing && !v->desc.start_frame;
+        bool keep = same && m->stream && s->source && !s->stopping && !s->closing && !v->pending_start && !s->scheduled;
         bank->tail_at[i] = 0;
         if (!keep) {
             if (active && !same && s->started) {
@@ -507,8 +524,9 @@ static void restore_streams(Mixer *m, const SavedStream *saved, Reopen *prepared
                 atomic_store(&s->consumed, v->consumed);
                 if (v->gain.to == v->desc.gain) s->gain = v->gain;
             }
-            s->start_at = v->desc.start_frame ? deadline_after(now, v->desc.start_frame) : 0;
-            atomic_store(&s->state, s->start_at ? STREAM_SCHEDULED : STREAM_PRIMING);
+            s->scheduled = v->pending_start != 0;
+            s->start_at = s->scheduled ? deadline_after(now, v->desc.start_frame) : 0;
+            atomic_store(&s->state, s->scheduled ? STREAM_SCHEDULED : STREAM_PRIMING);
         } else if (s->target_gain != v->desc.gain) {
             s->target_gain = v->desc.gain;
             ramp_to(&s->gain, s->target_gain, RAMP);

@@ -1122,6 +1122,8 @@ uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
     return saved_size(s.voice_count);
 }
 
+#include "stream_files.inc"
+
 /*
  * Voices started since are cut, loops stopped since start again, and those that went on go on from where they are.
  * Returns false for bytes that `save` did not make, and then changes nothing.
@@ -1129,19 +1131,18 @@ uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len) {
 uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
     Mixer *m = mixer_of(h);
     Saved s;
-    memset(&s, 0, sizeof s);
-    if (len < saved_size(0) || len > sizeof s) return 0;
-    memcpy(&s, bytes, len);
-    if (s.magic != SAVED_MAGIC || s.ear_count > SA_LISTENERS || s.voice_count > SA_VOICES || len != saved_size(s.voice_count)) return 0;
+    size_t raw = read_saved(&s, bytes, len);
+    if (!raw) return 0;
     for (int b = 0; b < SA_BUSES; ++b) {
         if (!(s.bus_gain[b] >= 0 && s.bus_gain[b] <= MAX_GAIN) || !(s.bus_lowpass[b] >= MIN_CUTOFF && s.bus_lowpass[b] <= MAX_CUTOFF)) return 0;
     }
 
     for (int i = 0; i < SA_STREAMS; ++i)
-        if (s.streams[i].id > s.last_stream_id) return 0;
+        if (s.streams[i].id > s.last_stream_id || (!s.streams[i].id && s.streams[i].source)) return 0;
     Reopen prepared[SA_STREAMS] = { 0 };
-    if (!prepare_streams(m, &s.rack, s.streams, prepared)) {
+    if (!import_sources(m, &s, bytes + raw, len - raw) || !prepare_streams(m, &s.rack, s.streams, prepared)) {
         discard_prepared(prepared);
+        sweep_streams(m);
         return 0;
     }
     if (m->streams.guard) SDL_LockMutex(m->streams.guard);
@@ -1149,6 +1150,8 @@ uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len) {
     obey_orders(m);
     if (!publish(m, &s.rack, &s.mix, NULL, 0)) goto restore_failed;
     uint64_t now = sausage_audio_mix_frame(h);
+    for (int i = 0; i < SA_STREAMS; ++i)
+        if (prepared[i].source) prepared[i].source->saved = true;
     m->streams.last_id = s.last_stream_id;
     restore_streams(m, s.streams, prepared, now);
     for (int i = 0; i < SA_VOICES; ++i) {
@@ -1200,6 +1203,7 @@ restore_done:
     if (m->stream) SDL_UnlockAudioStream(m->stream);
     if (m->streams.guard) SDL_UnlockMutex(m->streams.guard);
     discard_prepared(prepared);
+    if (!ok) sweep_streams(m);
     return ok;
 }
 

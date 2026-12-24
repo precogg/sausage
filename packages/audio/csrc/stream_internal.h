@@ -34,7 +34,8 @@ typedef struct Stream {
     uint32_t phase, stop_fade;
     float previous[2], last[2];
     Ramp gain, signal;
-    bool started, stopping, starved;
+    uint32_t wait_until;
+    bool pending, scheduled, started, stopping, starved;
 } Stream;
 
 typedef struct Streams {
@@ -55,7 +56,7 @@ typedef struct SavedStream {
     SaStreamDesc desc;
     SaStreamPlayback play;
     uint64_t source, consumed, stop_after;
-    uint32_t phase, fade;
+    uint32_t phase, fade, pending_start;
     float previous[2];
     Ramp gain;
 } SavedStream;

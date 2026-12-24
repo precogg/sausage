@@ -46,5 +46,9 @@ void sausage_audio_close_stream(uint64_t h, uint32_t id, float seconds, uint64_t
 uint32_t sausage_audio_streams(uint64_t h, SaStreamView *out, size_t count);
 void sausage_audio_stop_at(uint64_t h, uint32_t voice, float seconds, uint64_t stop_frame);
 uint64_t sausage_audio_mix_frame(uint64_t h);
+uint32_t sausage_audio_source_keys(const uint8_t *bytes, size_t len, uint64_t *out, size_t count);
+void sausage_audio_retain_sources(uint64_t h, const uint64_t *keys, size_t count);
+uint64_t sausage_audio_whole_size(uint64_t h, const uint8_t *bytes, size_t len);
+uint64_t sausage_audio_whole(uint64_t h, const uint8_t *bytes, size_t len, uint8_t *out, size_t capacity);
 
 #endif
