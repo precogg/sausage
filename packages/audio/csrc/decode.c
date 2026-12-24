@@ -1,5 +1,6 @@
 /* Sound files to samples. WAV is read here; stb_vorbis reads OGG, after every page's checksum was found right. */
-#include "audio.h"
+#include "streams.h"
+#include <SDL3/SDL_timer.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -153,7 +154,7 @@ static bool wav(const uint8_t *file, size_t len, Sound *out, SoundFault *why) {
 
 // --- OGG ---
 
-static uint32_t g_ogg_crc[256];
+static _Thread_local uint32_t g_ogg_crc[256];
 
 static uint32_t page_crc(const uint8_t *page, size_t len) {
     if (!g_ogg_crc[1]) {
@@ -193,21 +194,45 @@ static bool whole_ogg(const uint8_t *file, size_t len, SoundFault *why) {
     return ended || damaged(why, "the OGG file lacks its end", "a last page marked as such");
 }
 
-static bool ogg(const uint8_t *file, size_t len, Sound *out, SoundFault *why) {
-    if (!whole_ogg(file, len, why)) return false;
+/* stb_vorbis reinitializes its global page CRC table on *each* open.
+ * Page searches (length and seek) read it. Serialise just these cold
+ * operations across all mixers. Neither the callback nor sequential reads
+ * ever take this guard. */
+static atomic_flag page_search = ATOMIC_FLAG_INIT;
+
+static void pages_begin(void) {
+    while (atomic_flag_test_and_set_explicit(&page_search, memory_order_acquire)) SDL_Delay(1);
+}
+
+static void pages_end(void) { atomic_flag_clear_explicit(&page_search, memory_order_release); }
+
+static stb_vorbis *vorbis_open(const uint8_t *file, size_t len, Sound *out, SoundFault *why) {
+    if (!whole_ogg(file, len, why)) return NULL;
     int error = 0;
+    pages_begin();
     stb_vorbis *v = len <= INT32_MAX ? stb_vorbis_open_memory(file, (int)len, &error, NULL) : NULL;
+    uint32_t frames = v ? stb_vorbis_stream_length_in_samples(v) : 0;
+    pages_end();
     if (!v) {
         snprintf(why->actual, sizeof why->actual, "decoder error %d", error);
-        return refuse(why, "sound.bad_format", "the OGG file does not hold Vorbis", "Vorbis; Opus and FLAC are not supported", "export it as OGG Vorbis");
+        refuse(why, "sound.bad_format", "the OGG file does not hold Vorbis", "Vorbis; Opus and FLAC are not supported", "export it as OGG Vorbis");
+        return NULL;
     }
     stb_vorbis_info info = stb_vorbis_get_info(v);
-    bool ok = shape(out, (uint32_t)info.channels, info.sample_rate, stb_vorbis_stream_length_in_samples(v), why) && room(out, false, why);
+    if (shape(out, (uint32_t)info.channels, info.sample_rate, frames, why)) return v;
+    stb_vorbis_close(v);
+    return NULL;
+}
+
+static bool ogg(const uint8_t *file, size_t len, Sound *out, SoundFault *why) {
+    stb_vorbis *v = vorbis_open(file, len, out, why);
+    if (!v) return false;
+    bool ok = room(out, false, why);
     if (ok) {
         uint64_t got = 0;
         while (got < out->frames) {
             uint64_t want = (out->frames - got) * out->channels;
-            int n = stb_vorbis_get_samples_short_interleaved(v, info.channels, (short *)out->data + got * out->channels, want > 1 << 20 ? 1 << 20 : (int)want);
+            int n = stb_vorbis_get_samples_short_interleaved(v, (int)out->channels, (short *)out->data + got * out->channels, want > 1 << 20 ? 1 << 20 : (int)want);
             if (n <= 0) break;
             got += (uint64_t)n;
         }
@@ -230,4 +255,128 @@ bool sa_decode(const uint8_t *file, size_t len, Sound *out, SoundFault *why) {
     else if (len >= 3 && (memcmp(file, "ID3", 3) == 0 || (file[0] == 0xFF && (file[1] & 0xE6) == 0xE2))) looks = "MP3";
     snprintf(why->actual, sizeof why->actual, "%s", looks);
     return refuse(why, "sound.bad_format", "this is not a sound file the engine reads", "WAV or OGG Vorbis", "convert it, for example: ffmpeg -i IN -c:a libvorbis OUT.ogg");
+}
+
+// --- incremental Vorbis ---
+
+struct SaDecoder {
+    stb_vorbis *main, *blend;
+    SaStreamPlayback play;
+    uint32_t channels, rate, at;
+};
+
+uint32_t sa_decoder_channels(const SaDecoder *d) { return d->channels; }
+uint32_t sa_decoder_rate(const SaDecoder *d) { return d->rate; }
+
+uint64_t sa_decoder_bytes(const SaDecoder *d) {
+    stb_vorbis_info info = stb_vorbis_get_info(d->main);
+    return sizeof *d + (d->blend ? 2u : 1u) * (sizeof(stb_vorbis) + info.setup_memory_required + info.temp_memory_required);
+}
+
+void sa_decoder_close(SaDecoder *d) {
+    if (!d) return;
+    if (d->main) stb_vorbis_close(d->main);
+    if (d->blend) stb_vorbis_close(d->blend);
+    free(d);
+}
+
+static bool seek_frame(stb_vorbis *v, uint32_t frame) {
+    pages_begin();
+    bool ok = stb_vorbis_seek(v, frame) != 0;
+    pages_end();
+    return ok;
+}
+
+// Advance in the *rendered source sequence*, skipping the overlapped head
+// on every repeat. No decoder or uncompressed file is needed in a save.
+bool sa_decoder_seek(SaDecoder *d, uint64_t consumed) {
+    SaStreamPlayback p = d->play;
+    uint32_t first = p.loop_end - p.start_frame;
+    if (consumed < first) d->at = p.start_frame + (uint32_t)consumed;
+    else if (p.looping) {
+        uint32_t resume = p.loop_start + p.crossfade_frames;
+        d->at = resume + (uint32_t)((consumed - first) % (p.loop_end - resume));
+    } else {
+        d->at = p.loop_end;
+        return consumed == first;
+    }
+    if (!seek_frame(d->main, d->at)) return false;
+    uint32_t overlap = p.loop_end - p.crossfade_frames;
+    return d->at <= overlap || seek_frame(d->blend, p.loop_start + (d->at - overlap));
+}
+
+SaDecoder *sa_decoder_open(const uint8_t *bytes, size_t size, SaStreamPlayback p, SoundFault *why) {
+    Sound format = { 0 };
+    stb_vorbis *v = vorbis_open(bytes, size, &format, why);
+    if (!v) return NULL;
+    if (!p.loop_end) p.loop_end = (uint32_t)format.frames;
+    if (p.looping > 1 || p.start_frame >= p.loop_end || p.loop_start >= p.loop_end || p.loop_end > format.frames ||
+        p.crossfade_frames > (p.loop_end - p.loop_start) / 2 || p.crossfade_frames > p.loop_end - p.start_frame ||
+        (!p.looping && (p.crossfade_frames || p.loop_start || p.loop_end != format.frames))) {
+        snprintf(why->actual, sizeof why->actual, "start %u loop %u..%u fade %u", p.start_frame, p.loop_start, p.loop_end, p.crossfade_frames);
+        refuse(why, "audio.bad_loop", "invalid playback range", "start before end, loop inside the source, overlap at most half the loop and no longer than the first pass", "use source frames and enable looping for a loop region");
+        stb_vorbis_close(v);
+        return NULL;
+    }
+    SaDecoder *d = calloc(1, sizeof *d);
+    if (!d) {
+        stb_vorbis_close(v);
+        refuse(why, "sound.no_memory", "no memory for the decoder", "free memory", "close unused streams");
+        return NULL;
+    }
+    *d = (SaDecoder){ .main = v, .channels = format.channels, .rate = format.rate, .play = p };
+    // Two independent cursors keep even an arbitrarily long crossfade bounded.
+    if (p.crossfade_frames) {
+        d->blend = vorbis_open(bytes, size, &format, why);
+        if (!d->blend) {
+            sa_decoder_close(d);
+            return NULL;
+        }
+    }
+    if (p.start_frame && !sa_decoder_seek(d, 0)) {
+        damaged(why, "the requested frame could not be decoded", "a seekable Vorbis stream");
+        sa_decoder_close(d);
+        return NULL;
+    }
+    return d;
+}
+
+uint32_t sa_decoder_read(SaDecoder *d, float *stereo, uint32_t frames) {
+    int16_t main_pcm[SA_DECODE_CHUNK * 2], blend_pcm[SA_DECODE_CHUNK * 2];
+    SaStreamPlayback p = d->play;
+    uint32_t overlap = p.loop_end - p.crossfade_frames;
+    uint32_t done = 0;
+    while (done < frames) {
+        if (d->at == p.loop_end) {
+            if (!p.looping) break;
+            d->at = p.loop_start + p.crossfade_frames;
+            if (d->blend) {
+                stb_vorbis *next = d->blend;
+                d->blend = d->main;
+                d->main = next;
+            } else if (!seek_frame(d->main, d->at)) break;
+        }
+        bool blending = d->at >= overlap;
+        uint32_t n = (blending ? p.loop_end : overlap) - d->at;
+        if (n > SA_DECODE_CHUNK) n = SA_DECODE_CHUNK;
+        if (n > frames - done) n = frames - done;
+        int ch = (int)d->channels;
+        if (stb_vorbis_get_samples_short_interleaved(d->main, ch, main_pcm, ch * (int)n) != (int)n) break;
+        if (blending) {
+            if (d->at == overlap && !seek_frame(d->blend, p.loop_start)) break;
+            if (stb_vorbis_get_samples_short_interleaved(d->blend, ch, blend_pcm, ch * (int)n) != (int)n) break;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            float t = blending ? (float)(d->at + i - overlap + 1) / (float)(p.crossfade_frames + 1) : 0;
+            for (uint32_t c = 0; c < 2; ++c) {
+                uint32_t k = i * d->channels + (d->channels == 1 ? 0 : c);
+                float x = main_pcm[k];
+                if (blending) x += (blend_pcm[k] - x) * t;
+                stereo[2 * (done + i) + c] = x * (1.0f / 32768.0f);
+            }
+        }
+        done += n;
+        d->at += n;
+    }
+    return done;
 }
