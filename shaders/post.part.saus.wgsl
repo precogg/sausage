@@ -1,10 +1,10 @@
 // What the passes from the scene to the picture share. push_stage in packages/render/src/pass_post.blood writes a Stage, field for field.
-// Between these passes a color is what the display shows (sRGB, 0 to 1), with its luma in alpha for the FXAA.
+// Between these passes a color is what the display shows (sRGB, 0 to 1), with luma in alpha for FXAA unless the sky is transparent.
 #include "common"
 
 struct Stage {
     area: vec4f,   // the middles of the first and the last texel that the pane has in what is read
-    step: vec4f,   // xy: texels of it for one pixel of the target; z: how sharp
+    step: vec4f,   // xy: texels of it for one pixel of the target; z: how sharp; w: keep coverage
     finish: vec4f, // x: grain; y: its size in px; z: dither is on; w: this is the picture
     seed: vec4u,   // x: another one for each moment
 }
@@ -36,7 +36,7 @@ fn weave(px: vec2f) -> f32 {
 }
 
 // Grain and dither come last: what makes a picture larger or sharper would do it to them too.
-fn finished(s: Stage, color: vec3f, px: vec2f) -> vec4f {
+fn finished(s: Stage, color: vec3f, px: vec2f, alpha: f32) -> vec4f {
     var c = saturate(color);
     if s.finish.x > 0.0 {
         // Film has grain in what is grey, and none in what is black or burnt out.
@@ -47,5 +47,6 @@ fn finished(s: Stage, color: vec3f, px: vec2f) -> vec4f {
         // Half a step each way: the mean stays as it is, and black and white stay black and white.
         c += (vec3f(weave(px), weave(px + 47.0), weave(px + 113.0)) - 0.5) * 0.98 / 255.0;
     }
+    if s.step.w > 0.0 { return vec4f(min(c, vec3f(alpha)), alpha); }
     return vec4f(c, select(luma_of(c), 1.0, s.finish.w > 0.0));
 }

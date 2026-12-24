@@ -5,5 +5,7 @@
 @slot(0) var image_smp: sampler;
 
 @fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
-    return vec4f(to_linear(textureSampleLevel(image, image_smp, uv, 0.0).rgb), 1.0);
+    // A sampled picture has straight alpha, like one loaded from a file.
+    let c = textureSampleLevel(image, image_smp, uv, 0.0);
+    return vec4f(to_linear(saturate(c.rgb / max(c.a, 1e-6))), c.a);
 }

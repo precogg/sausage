@@ -13,7 +13,8 @@ fn texel(p: vec2f) -> vec3f {
 @fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let b = texel(at.xy + vec2f(0.0, -1.0));
     let d = texel(at.xy + vec2f(-1.0, 0.0));
-    let e = texel(at.xy);
+    let center = textureLoad(image, vec2i(clamp(at.xy, stage.area.xy, stage.area.zw)), 0);
+    let e = center.rgb;
     let f = texel(at.xy + vec2f(1.0, 0.0));
     let h = texel(at.xy + vec2f(0.0, 1.0));
     let low = min(min(b, d), min(f, h));
@@ -23,5 +24,5 @@ fn texel(p: vec2f) -> vec3f {
     let to_white = (1.0 - max(high, e)) / min(4.0 * low - 4.0, vec3f(-1e-5));
     let most = max(-to_black, to_white);
     let lobe = max(-(0.25 - 1.0 / 16.0), min(max(most.r, max(most.g, most.b)), 0.0)) * stage.step.z;
-    return finished(stage, (lobe * (b + d + h + f) + e) / (4.0 * lobe + 1.0), at.xy);
+    return finished(stage, (lobe * (b + d + h + f) + e) / (4.0 * lobe + 1.0), at.xy, center.a);
 }

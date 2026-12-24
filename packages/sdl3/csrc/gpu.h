@@ -57,7 +57,8 @@ typedef struct SgDrawCall {
     uint32_t vertices[2];
     uint32_t indices, storage;
     uint32_t first_bind, bind_count;
-    SgWords vertex_data[2], fragment_data[2];
+    uint32_t vertex_first_bind, vertex_bind_count;
+    SgWords vertex_data[3], fragment_data[2];
     uint32_t count, instances, first, first_instance;
     uint32_t clip[4];
     uint32_t stencil_ref;

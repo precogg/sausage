@@ -90,5 +90,10 @@ fn tap(off: vec2f, k: Kernel, c: vec3f) -> vec4f {
         + tap(vec2f(1.0, 2.0) - pp, kernel, o) + tap(vec2f(0.0, 2.0) - pp, kernel, n);
     let low = min(min(f, g), min(j, k));
     let high = max(max(f, g), max(j, k));
-    return finished(stage, clamp(sum.rgb / sum.w, low, high), at.xy);
+    var alpha = 1.0;
+    if stage.step.w > 0.0 {
+        let uv = clamp(whole + 0.5, stage.area.xy, stage.area.zw) / vec2f(textureDimensions(image));
+        alpha = textureSampleLevel(image, smp, uv, 0.0).a;
+    }
+    return finished(stage, clamp(sum.rgb / sum.w, low, high), at.xy, alpha);
 }

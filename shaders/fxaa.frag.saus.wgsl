@@ -15,7 +15,8 @@ fn at_px(p: vec2f) -> vec4f {
 }
 
 fn luma_at(p: vec2f) -> f32 {
-    return at_px(p).a;
+    let c = at_px(p);
+    return select(c.a, luma_of(c.rgb), stage.step.w > 0.0);
 }
 
 fn step_of(i: i32) -> f32 {
@@ -25,9 +26,9 @@ fn step_of(i: i32) -> f32 {
     return select(8.0, 4.0, i == 10);
 }
 
-fn smoothed(p: vec2f) -> vec3f {
+fn smoothed(p: vec2f) -> vec4f {
     let here = at_px(p);
-    let m = here.a;
+    let m = select(here.a, luma_of(here.rgb), stage.step.w > 0.0);
     var n = luma_at(p + vec2f(0.0, -1.0));
     var s = luma_at(p + vec2f(0.0, 1.0));
     let e = luma_at(p + vec2f(1.0, 0.0));
@@ -35,7 +36,7 @@ fn smoothed(p: vec2f) -> vec3f {
     let most = max(m, max(max(n, s), max(e, w)));
     let range = most - min(m, min(min(n, s), min(e, w)));
     if range < max(EDGE_MIN, most * EDGE) {
-        return here.rgb;
+        return here;
     }
     let nw = luma_at(p + vec2f(-1.0, -1.0));
     let ne = luma_at(p + vec2f(1.0, -1.0));
@@ -81,9 +82,10 @@ fn smoothed(p: vec2f) -> vec3f {
     let by_edge = select(0.0, 0.5 - min(far_n, far_p) / (far_n + far_p), good);
     let c = saturate(abs(mean - m) / range);
     let shaped = (3.0 - 2.0 * c) * c * c;
-    return at_px(p + toward * max(by_edge, shaped * shaped * SUBPIX)).rgb;
+    return at_px(p + toward * max(by_edge, shaped * shaped * SUBPIX));
 }
 
 @fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
-    return finished(stage, smoothed(at.xy), at.xy);
+    let c = smoothed(at.xy);
+    return finished(stage, c.rgb, at.xy, c.a);
 }

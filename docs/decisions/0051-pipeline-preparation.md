@@ -50,14 +50,20 @@ pub service Render {
     fn prepare_pipeline(use: PipelineUse) -> PrepareStep
 }
 
-pub enum PrepareStep { More, Done, Refused }
+pub enum PrepareStep { More, Pending, Done, Refused }
 ```
+
+- **`More`:** one was made and another is missing. Call again, now or in a later frame.
+- **`Pending`:** what is left is being made on another thread. Calling again in this frame gains nothing, so go on with other uses and ask again in the next one. Nothing gives this answer until section 5 brings a worker, but it is there from the start, so that callers and the ABI do not change then.
+- **`Done`:** all of them are there.
+- **`Refused`:** one cannot be made, and the renderer has the reason. Calling again tries it again.
 
 `PipelineUse` is a flat `@repr(C)` value that says one of:
 
 - **Surface:** a `SurfaceId` and `MAT_` flags. It covers everything that `add_material` would make for those flags.
-- **UI effect or text effect:** its id, 0 for the built-in one, with the shape, the blend, whether it is drawn inside a mask, and whether it goes to the screen or to a target.
+- **UI effect or text effect:** its id, 0 for the built-in one, with the shape, the blend, whether the draw list has masks, and whether it goes to the screen or to a target. One mask anywhere in a list gives all of the list a stencil, and so other pipelines, also for what is outside of the mask.
 - **Mask:** a shape, and the screen or a target.
+- **Panorama sky:** nothing more.
 
 One pipeline is the smallest piece of work there is, since the driver cannot be interrupted. One use can take several, so the call returns after each and the caller decides whether there is time for another. The renderer keeps no queue.
 
@@ -74,7 +80,7 @@ surfaces = [
 ]
 ui_effects = [{ name = "ui/glow.saus.wgsl", uses = ["quads additive", "triangles"] }]
 text_effects = ["ui/title.saus.wgsl"]
-ui = ["quads multiply", "mask quads"]   # of the built-in look
+ui = ["mask quads", "quads multiply masks"]   # of the built-in look; `masks` is for a list that has one
 ```
 
 In code: `.surface("harbor/water.saus.wgsl", uses: [platform.MAT_TRANSPARENT])`, which makes the same `ScopeManifest`.
@@ -99,7 +105,7 @@ Measure on the weakest machine we support, with the driver's cache off and then 
 | If this is measured | Then |
 |---|---|
 | Opening the renderer takes over 500 ms with a cold cache | Open with only what the UI, text and the final picture need, show a boot screen, and prepare the other engine pipelines behind it. A game that draws a scene at once still gets them all first. |
-| One pipeline takes over 4 ms at p95 with a cold cache | Make them on a worker in `packages/sdl3`, behind the same `prepare_pipeline`, which then also returns `Pending`. One per frame would not be enough to preload during play. |
+| One pipeline takes over 4 ms at p95 with a cold cache | Make them on a worker in `packages/sdl3`, behind the same `prepare_pipeline`, which then starts to return `Pending`. One per frame would not be enough to preload during play. |
 | A second launch still spends over 500 ms on pipelines | Add a `VkPipelineCache` to SDL, upstream if they take it. It is saved in the cache folder of [ADR 0028](0028-save-data-and-storage-paths.md) and dropped when the GPU, the driver or the file's hash does not match. |
 
 A worker is not a small step. SDL locks its own layout caches, but its documentation does not promise that pipelines can be made from any thread, and our slot tables in `packages/sdl3/csrc/gpu.c` have no locks.
@@ -144,6 +150,17 @@ So on this machine, for section 5:
 - **A cache of our own is not:** the driver's does the work on a second launch.
 
 This is a fast machine. The weakest one we support, and drivers other than NVIDIA's, have not been measured. They are likely to make the first two more needed, and could change the third.
+
+## As built: phase 2
+
+- `packages/platform/src/pipelines.blood` has the types. A use is made by what it is for, and what differs from plain is added: `PipelineUse.ui(fx).shaped(.Triangles).blended(.Additive).with_masks().to_target()`, `PipelineUse.surface(id, flags)`, `.text(fx)`, `.mask(shape)` and `.panorama_sky()`.
+- `packages/render/src/prepare.blood` makes them. `add_material` goes through the same code until nothing is missing, so the two cannot disagree on what a material needs.
+- A UI effect asked to draw glyphs is refused as `pipeline.bad_shape`. Gone ids and unknown flags are refused as they are when drawing.
+- `SAUSAGE_API_VERSION` is 17. A step that a game's library does not know is read as `Refused`, so a loop over `More` always ends.
+- The `fix` of `render.pipeline_late` now names `platform.Render.prepare_pipeline`.
+- No game calls it yet. That comes with manifests in phase 3 and Ragball in phase 5.
+
+A caller must treat `Pending` as a reason to leave the loop, not to spin. `PrepareStep.settled` tells whether there is nothing to come back for.
 
 ## Consequences
 

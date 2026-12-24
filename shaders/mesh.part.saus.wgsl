@@ -12,6 +12,7 @@ struct Draw {
     seconds: f32,    // since the first figures change to the clip
     delay_scale: f32,
     fade: f32,       // how many seconds each takes to go over
+    pass_id: u32,
 }
 
 @slot(1) var<uniform> draw: Draw;

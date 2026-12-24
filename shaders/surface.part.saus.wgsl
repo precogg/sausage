@@ -12,20 +12,7 @@
 #include "mesh_io"
 #include "fog"
 
-// The MaterialDesc. The flags are as the renderer took them: with MAT_ADDITIVE never MAT_TRANSPARENT too, and with either
-// always MAT_NO_OUTLINE and MAT_NO_SHADOW.
-struct Material {
-    p: vec4f, // p0..p3
-    q: vec4f, // p4..p7
-    r: vec4f, // p8..p11
-    flags: u32,
-}
-
-const MAT_TRANSPARENT: u32 = 0x400u;
-const MAT_ADDITIVE: u32 = 0x800u;
-const MAT_DOUBLE_SIDED: u32 = 0x1000u;
-const MAT_GAME: u32 = 0x10000u; // this bit and those above are yours
-
+#include "material"
 @slot(1) var<uniform> material: Material;
 
 // White where the material names no texture. They sample as linear light unless loaded with srgb off.

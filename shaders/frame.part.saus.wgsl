@@ -1,5 +1,5 @@
 // Pushed once per pass to uniform slot 0 of both stages. push_view in packages/render/src/view.blood writes it, field for field.
-// It is what a surface shader may read of the frame (ADR 0045). A shadow pass has only view_proj.
+// It is what a surface shader may read of the frame (ADR 0045). Only view_proj changes for shadow passes.
 #include "common"
 
 struct Lamp {
@@ -27,7 +27,7 @@ struct Frame {
     cascade_texels: vec4f,       // metres to a texel
     shadow: vec4f,     // x: how many cascades, 0 for no shadows; y: Shadows.blend; z: Shadows.softness; w: platform.Level
     shadow_map: vec4f, // xy: one texel in uv; z: contact shadows are on; w: occlusion is on, and how many px wide its texels are
-    sky_zenith: vec4f,  // rgb; w: platform.SkyKind
+    sky_zenith: vec4f,  // rgb; w: -1 transparent, 0 flat, 1 gradient, 2 panorama
     sky_horizon: vec4f, // rgb; w: Sky.turn_deg in radians
     sky_ground: vec4f,  // rgb; w: Sky.energy
     sky_haze: vec4f,    // rgb; w: Sky.haze_amount

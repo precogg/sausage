@@ -36,7 +36,7 @@ struct SgGpu {
     SDL_GPUTransferBuffer *upload;
     size_t upload_capacity;
     SgGpuStats stats;
-    SgWords pushed[2][2]; // of this frame, by stage and slot
+    SgWords pushed[2][3]; // of this frame, by stage and slot
 };
 
 // --- handles ---
@@ -385,9 +385,9 @@ uint32_t sg_gpu_shader(SgGpu *g, const SgShaderDesc *d, const uint8_t *code, siz
         free(words);
         return sg_fail("shader.bad_code", "not SPIR-V");
     }
-    if (d->samplers > 16 || d->storage_buffers > (d->stage ? 0 : 1) || d->uniform_buffers > 2) {
+    if (d->samplers > 16 || d->storage_buffers > (d->stage ? 0 : 1) || d->uniform_buffers > (d->stage ? 2 : 3)) {
         free(words);
-        return sg_fail("shader.too_many_resources", "at most 16 textures, 2 uniform buffers and, in a vertex shader, 1 storage buffer");
+        return sg_fail("shader.too_many_resources", "at most 16 textures, 3 vertex or 2 fragment uniform buffers and, in a vertex shader, 1 storage buffer");
     }
     Shader s = { .desc = *d };
     s.gpu = SDL_CreateGPUShader(g->dev, &(SDL_GPUShaderCreateInfo){
@@ -572,16 +572,20 @@ static const char *draw_fault(SgGpu *g, const SgFrame *f, const Targets *t, cons
         const Buffer *b = buffer_of(g, d->storage);
         if (!b || !(b->desc.usage & SG_BUF_STORAGE)) return "the storage buffer is missing";
     }
-    if (p->vertex.samplers) return "vertex shaders cannot read textures yet";
-    if (d->bind_count < p->fragment.samplers || (uint64_t)d->first_bind + d->bind_count > f->bind_count) return "the shader needs more textures";
-    for (uint32_t i = 0; i < p->fragment.samplers; ++i) {
-        const SgTextureBind *b = &f->binds[d->first_bind + i];
-        const Texture *tex = texture_of(g, b->texture);
-        if (!tex || !(tex->desc.usage & SG_TEX_SAMPLED)) return "a texture is missing or cannot be sampled";
-        if (tex == t->color || tex == t->depth) return "it samples the texture it draws to";
-        if (!find(g, SG_SAMPLER, b->sampler)) return "a sampler is missing";
+    for (int vertex = 0; vertex <= 1; ++vertex) {
+        uint32_t first = vertex ? d->vertex_first_bind : d->first_bind;
+        uint32_t count = vertex ? d->vertex_bind_count : d->bind_count;
+        uint32_t needed = vertex ? p->vertex.samplers : p->fragment.samplers;
+        if (count < needed || (uint64_t)first + count > f->bind_count) return "the shader needs more textures";
+        for (uint32_t i = 0; i < needed; ++i) {
+            const SgTextureBind *b = &f->binds[first + i];
+            const Texture *tex = texture_of(g, b->texture);
+            if (!tex || !(tex->desc.usage & SG_TEX_SAMPLED)) return "a texture is missing or cannot be sampled";
+            if (tex == t->color || tex == t->depth) return "it samples the texture it draws to";
+            if (!find(g, SG_SAMPLER, b->sampler)) return "a sampler is missing";
+        }
     }
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < 3; ++i) {
         if (i < p->vertex.uniform_buffers && (!d->vertex_data[i].count || !in_data(f, d->vertex_data[i]))) return "vertex shader data is missing";
         if (i < p->fragment.uniform_buffers && (!d->fragment_data[i].count || !in_data(f, d->fragment_data[i]))) return "fragment shader data is missing";
     }
@@ -612,6 +616,14 @@ static void draw(SgGpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, c
     for (uint32_t i = 0; i < 2; ++i)
         if (p->desc.strides[i]) SDL_BindGPUVertexBuffers(pass, i, &(SDL_GPUBufferBinding){ buffer_of(g, d->vertices[i])->gpu, 0 }, 1);
     if (p->vertex.storage_buffers) SDL_BindGPUVertexStorageBuffers(pass, 0, &buffer_of(g, d->storage)->gpu, 1);
+    if (p->vertex.samplers) {
+        SDL_GPUTextureSamplerBinding binds[16];
+        for (uint32_t i = 0; i < p->vertex.samplers; ++i) {
+            const SgTextureBind *b = &f->binds[d->vertex_first_bind + i];
+            binds[i] = (SDL_GPUTextureSamplerBinding){ texture_of(g, b->texture)->gpu, find(g, SG_SAMPLER, b->sampler)->as.sampler };
+        }
+        SDL_BindGPUVertexSamplers(pass, 0, binds, p->vertex.samplers);
+    }
     if (p->fragment.samplers) {
         SDL_GPUTextureSamplerBinding binds[16];
         for (uint32_t i = 0; i < p->fragment.samplers; ++i) {

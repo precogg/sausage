@@ -61,6 +61,8 @@ fn sides_at(px: vec2i) -> Sides {
 }
 
 fn fog_at(px: vec2i, depth: f32) -> vec4f {
+    // With no sky draw to cover the fog, empty pixels must stay clear.
+    if frame.sky_zenith.w < 0.0 && depth_at(px) <= 0.0 { return vec4f(0.0); }
     return fog_to(frame.eye.xyz + ray_through(pane_uv(vec2f(px) + 0.5)) * metres_of(depth));
 }
 

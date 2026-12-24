@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 16u
+#define SAUSAGE_API_VERSION 17u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -56,9 +56,12 @@ typedef struct SausageApi {
 
     uint32_t (*load_mesh)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*load_png)(uint64_t ctx, const uint8_t *png, size_t len, uint32_t srgb, uint32_t mipmaps);
-    uint32_t (*load_rgba)(uint64_t ctx, const uint8_t *rgba, size_t len, uint32_t width);
+    uint32_t (*load_rgba)(uint64_t ctx, const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps);
+    uint32_t (*replace_rgba)(uint64_t ctx, uint32_t id, const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps);
     uint32_t (*add_target)(uint64_t ctx, uint32_t width, uint32_t height);
     uint32_t (*add_surface)(uint64_t ctx, const uint8_t *cooked, size_t len);
+    uint32_t (*add_surface_pair)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t);
+    uint32_t (*reload_surface_vertex)(uint64_t, uint32_t, const uint8_t *, size_t);
     uint32_t (*reload_surface)(uint64_t ctx, uint32_t surface, const uint8_t *cooked, size_t len);
     uint32_t (*add_material)(uint64_t ctx, const void *desc, size_t count);
     uint32_t (*render_frame)(uint64_t ctx, SAUSAGE_FRAME_PARAMS);
@@ -140,6 +143,8 @@ typedef struct SausageApi {
     void (*set_frame_kept)(uint64_t ctx, const void *draws, size_t draw_count);
     uint32_t (*set_quality)(uint64_t ctx, const void *quality, size_t quality_count);
     void (*graphics_caps)(uint64_t ctx, void *out, size_t out_count);
+    /* What it gives is platform.PrepareStep.code. */
+    uint32_t (*prepare_pipeline)(uint64_t ctx, const void *use, size_t use_count);
     void (*set_ui_draws)(uint64_t ctx, const void *cmds, size_t cmd_count, const void *quads, size_t quad_count, const void *verts, size_t vert_count, const uint32_t *indices, size_t index_count, const void *glyphs, size_t glyph_count);
     uint32_t (*add_ui_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*reload_ui_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);

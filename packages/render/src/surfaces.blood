@@ -20,6 +20,12 @@ priv struct Surface {
     id: u32 = 0u32
     /// Kept for the pipelines that are still to come.
     shader: platform.ShaderId = platform.ShaderId {}
+    vertex: platform.ShaderId = platform.ShaderId {}
+    samplers: u8 = 0u8
+    uniforms: u8 = 0u8
+    // Record demand even with the default vertex shader, so a live swap can prepare all passes.
+    needed: u8 = 0u8
+    passes: [platform.PipelineId; 7] = [platform.PipelineId {}; 7]
     coats: [platform.PipelineId; 6] = [platform.PipelineId {}; 6]
 }
 
@@ -47,12 +53,17 @@ priv const SURFACE: platform.ShaderDesc = platform.ShaderDesc { stage: .Fragment
 /// Whether a cooked shader keeps to what shaders/surface.part.saus.wgsl offers. The driver may still refuse its code.
 pub fn check_surface(cooked: [u8]) fails { core.Diagnostic } { gpu.check_interface(SURFACE, gpu.shader_desc(cooked)?)? }
 
-/// By place in `Surface.coats`.
-priv const COAT_NAMES: [str; 6] = ["solid", "solid, double-sided", "transparent", "transparent, far sides", "additive", "additive, double-sided"]
+priv const SURFACE_VERT: platform.ShaderDesc = platform.ShaderDesc { stage: .Vertex, samplers: 4u32, storage_buffers: 1u32, uniform_buffers: 3u32 }
 
-priv fn build_coat(mut d: gpu.Device, id: u32, shader: platform.ShaderId, coat: u64, samples: u32) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
-    let v = d.shader(MESH_VERT)?
-    defer d.release_shader(v)
+pub fn check_surface_vertex(cooked: [u8]) fails { core.Diagnostic } { gpu.check_interface(SURFACE_VERT, gpu.shader_desc(cooked)?)? }
+
+/// By place in `Surface.coats` and in `Surface.passes`.
+priv const COAT_NAMES: [str; 6] = ["solid", "solid, double-sided", "transparent", "transparent, far sides", "additive", "additive, double-sided"]
+priv const PASS_NAMES: [str; 7] = ["depth", "depth, double-sided", "shadow", "shadow, double-sided", "batch", "batch, double-sided", "ink"]
+
+priv fn build_coat(mut d: gpu.Device, id: u32, shader: platform.ShaderId, vertex: platform.ShaderId, coat: u64, samples: u32) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
+    let v = if vertex.valid() { vertex } else { d.shader(MESH_VERT)? }
+    defer { if !vertex.valid() { d.release_shader(v) } }
     let desc = platform.PipelineDesc { vertex: v, fragment: shader, strides: [MESH_VERTEX_BYTES, MESH_WORDS * 4u32], per_instance: [0u32, 1u32], ..scene(samples) }
     if coat >= GLASS { desc.depth_write = 0u32 }
     match coat {
@@ -66,6 +77,29 @@ priv fn build_coat(mut d: gpu.Device, id: u32, shader: platform.ShaderId, coat: 
     d.pipeline(desc, mesh_attrs(), "surface ${id}, ${COAT_NAMES[coat]}")?
 }
 
+// Depth, shadow and batch each have two cull modes. Ink always culls front faces.
+priv const DEPTH_PASS: u64 = 0
+priv const SHADOW_PASS: u64 = 2
+priv const BATCH_PASS: u64 = 4
+priv const INK_PASS: u64 = 6
+
+priv fn build_mesh_pass(mut d: gpu.Device, id: u32, v: platform.ShaderId, i: u64, samples: u32) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
+    let f = if i == INK_PASS { d.shader(MESH_INK_FRAG)? } else if i >= BATCH_PASS { d.shader(BATCH_FRAG)? } else { d.shader(DEPTH_FRAG)? }
+    defer d.release_shader(f)
+    let base = if i >= BATCH_PASS { scene(samples) } else if i >= SHADOW_PASS {
+        platform.PipelineDesc { depth: DEPTH, depth_test: 1u32, depth_write: 1u32, depth_bias_slope: 1.5f32 }
+    } else { platform.PipelineDesc { depth: DEPTH, depth_test: 1u32, depth_write: 1u32, depth_compare: .Greater } }
+    let cull: platform.Cull = if i == INK_PASS { .Front } else if i % 2 == 0 { .Back } else { .None }
+    d.pipeline(platform.PipelineDesc { vertex: v, fragment: f, cull, strides: [MESH_VERTEX_BYTES, MESH_WORDS * 4u32], per_instance: [0u32, 1u32], ..base }, mesh_attrs(), "surface ${id}, ${PASS_NAMES[i]}")?
+}
+
+priv fn prepare_passes(mut d: gpu.Device, mut s: Surface, samples: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    if !s.vertex.valid() { return }
+    for i in 0..7 {
+        if s.needed & (1u8 << i.to_u8()) != 0u8 && !s.passes[i].valid() { s.passes[i] = build_mesh_pass(mut d, s.id, s.vertex, i, samples)? }
+    }
+}
+
 /// With all the pipelines that `old` has, or none at all.
 priv fn build_surface(mut d: gpu.Device, cooked: [u8], samples: u32, old: Surface = Surface {}) -> Surface needs { platform.Gpu } fails { core.Diagnostic } {
     let shader = d.shader_as(SURFACE, cooked)?
@@ -75,27 +109,50 @@ priv fn build_surface(mut d: gpu.Device, cooked: [u8], samples: u32, old: Surfac
 
 /// The pipelines that `old` has, from another shader or for another number of samples. The shader stays the caller's.
 priv fn build_coats(mut d: gpu.Device, shader: platform.ShaderId, samples: u32, old: Surface) -> Surface needs { platform.Gpu } fails { core.Diagnostic } {
-    let made = Surface { id: old.id, shader }
+    let made = Surface { id: old.id, shader, vertex: old.vertex, uniforms: old.uniforms, samplers: old.samplers, needed: old.needed }
     errdefer drop_coats(mut d, made)
-    for i in 0..COATS { if i == SOLID || old.coats[i].valid() { made.coats[i] = build_coat(mut d, old.id, shader, i, samples)? } }
+    for i in 0..COATS { if i == SOLID || old.coats[i].valid() { made.coats[i] = build_coat(mut d, old.id, shader, old.vertex, i, samples)? } }
+    prepare_passes(mut d, mut made, samples)?
     made
 }
 
-priv fn drop_coats(mut d: gpu.Device, s: Surface) needs { platform.Gpu } { for p in s.coats { d.release_pipeline(p) } }
+priv fn drop_coats(mut d: gpu.Device, s: Surface) needs { platform.Gpu } {
+    for p in s.coats { d.release_pipeline(p) }
+    for p in s.passes { d.release_pipeline(p) }
+}
 
 priv fn drop_surface(mut d: gpu.Device, s: Surface) needs { platform.Gpu } {
     drop_coats(mut d, s)
+    d.release_shader(s.vertex)
     d.release_shader(s.shader)
 }
 
-/// Makes what a material of these flags still lacks.
-priv fn Renderer.prepare_coats(mut r: Renderer, surface: u64, flags: u32) needs { platform.Gpu } fails { core.Diagnostic } {
-    for i in [coat_of(flags), if has_inside(flags) { GLASS_INSIDE } else { coat_of(flags) }] {
-        if r.surfaces[surface] is .Some(s) && !s.coats[i].valid() {
-            s.coats[i] = build_coat(mut r.device, s.id, s.shader, i, r.samples)?
-            r.surfaces[surface] = .Some(s)
-        }
-    }
+/// The passes that a material of these flags takes, as in `Surface.needed`. What is seen through is in none.
+priv fn passes_for(flags: u32) -> u8 {
+    if see_through(flags) { return 0u8 }
+    let both = if flags & platform.MAT_DOUBLE_SIDED != 0u32 { 1 } else { 0 }
+    let out = (1u8 << (DEPTH_PASS + both).to_u8()) | (1u8 << (BATCH_PASS + both).to_u8())
+    if flags & platform.MAT_NO_SHADOW == 0u32 { out |= 1u8 << (SHADOW_PASS + both).to_u8() }
+    if flags & platform.MAT_NO_OUTLINE == 0u32 { out |= 1u8 << INK_PASS.to_u8() }
+    out
+}
+
+/// The first pipeline that a material of these flags lacks: a place in `coats`, or COATS and more for one in `passes`.
+priv fn Surface.lacks(s: Surface, flags: u32) -> Option<u64> {
+    for i in [coat_of(flags), if has_inside(flags) { GLASS_INSIDE } else { coat_of(flags) }] { if !s.coats[i].valid() { return .Some(i) } }
+    if s.vertex.valid() { for i in 0..7 { if passes_for(flags) & (1u8 << i.to_u8()) != 0u8 && !s.passes[i].valid() { return .Some(COATS + i) } } }
+    .None
+}
+
+/// Makes one of them. `flags` are `settled`.
+pub fn Renderer.prepare_coat(mut r: Renderer, surface: u64, flags: u32) -> platform.PrepareStep needs { platform.Gpu } fails { core.Diagnostic } {
+    let .Some(s) = r.surfaces[surface] else { return .Done }
+    s.needed |= passes_for(flags)
+    r.surfaces[surface] = .Some(s)
+    let .Some(i) = s.lacks(flags) else { return .Done }
+    if i < COATS { s.coats[i] = build_coat(mut r.device, s.id, s.shader, s.vertex, i, r.samples)? } else { s.passes[i - COATS] = build_mesh_pass(mut r.device, s.id, s.vertex, i - COATS, r.samples)? }
+    r.surfaces[surface] = .Some(s)
+    if s.lacks(flags) is .None { .Done } else { .More }
 }
 
 pub fn Renderer.add_surface(mut r: Renderer, cooked: [u8]) -> platform.SurfaceId needs { platform.Gpu } fails { core.Diagnostic } {
@@ -103,8 +160,33 @@ pub fn Renderer.add_surface(mut r: Renderer, cooked: [u8]) -> platform.SurfaceId
     platform.SurfaceId { raw: (r.surfaces.len() - 1).to_u32() }
 }
 
+priv fn with_vertex(mut d: gpu.Device, vert: [u8], old: Surface) -> Surface needs { platform.Gpu } fails { core.Diagnostic } {
+    if vert.is_empty() { return Surface { vertex: platform.ShaderId {}, uniforms: 0u8, samplers: 0u8, ..old } }
+    check_surface_vertex(vert)?
+    let desc = gpu.shader_desc(vert)?
+    Surface { vertex: d.shader(vert)?, uniforms: desc.uniform_buffers.to_u8(), samplers: desc.samplers.to_u8(), ..old }
+}
+
+pub fn Renderer.add_surface_pair(mut r: Renderer, vert: [u8], frag: [u8]) -> platform.SurfaceId needs { platform.Gpu } fails { core.Diagnostic } {
+    let base = with_vertex(mut r.device, vert, Surface { id: r.surfaces.len().to_u32() })?
+    errdefer r.device.release_shader(base.vertex)
+    let made = if frag.is_empty() { build_surface(mut r.device, LIT_FRAG, r.samples, base)? } else { build_surface(mut r.device, frag, r.samples, base)? }
+    r.surfaces.push(.Some(made))
+    platform.SurfaceId { raw: (r.surfaces.len() - 1).to_u32() }
+}
+
+pub fn Renderer.reload_surface_vertex(mut r: Renderer, surface: platform.SurfaceId, vert: [u8]) needs { platform.Gpu } fails { core.Diagnostic } {
+    let old = r.surface(surface.raw)?
+    let base = with_vertex(mut r.device, vert, old)?
+    errdefer r.device.release_shader(base.vertex)
+    let made = build_coats(mut r.device, old.shader, r.samples, base)?
+    drop_coats(mut r.device, old)
+    r.device.release_shader(old.vertex)
+    r.surfaces[surface.raw.to_u64()] = .Some(made)
+}
+
 /// A surface of the game's own.
-priv fn Renderer.surface(r: Renderer, raw: u32) -> Surface fails { core.Diagnostic } {
+pub fn Renderer.surface(r: Renderer, raw: u32) -> Surface fails { core.Diagnostic } {
     let i = raw.to_u64()
     if i > 0 && i < r.surfaces.len() && r.surfaces[i] is .Some(s) { return s }
     fail gone("surface", raw, i > 0 && i < r.surfaces.len(), "add_surface")
@@ -113,7 +195,8 @@ priv fn Renderer.surface(r: Renderer, raw: u32) -> Surface fails { core.Diagnost
 pub fn Renderer.reload_surface(mut r: Renderer, surface: platform.SurfaceId, cooked: [u8]) needs { platform.Gpu } fails { core.Diagnostic } {
     let old = r.surface(surface.raw)?
     let made = build_surface(mut r.device, cooked, r.samples, old)?
-    drop_surface(mut r.device, old)
+    drop_coats(mut r.device, old)
+    r.device.release_shader(old.shader)
     r.surfaces[surface.raw.to_u64()] = .Some(made)
 }
 
@@ -145,6 +228,10 @@ pub fn Renderer.add_material(mut r: Renderer, m: platform.MaterialDesc) -> platf
         }
         if m.surface == 0u32 && i > 0 && tex != 0u32 { fail unused_slot("tex_${i}") }
     }
+    if !(m.pad_bounds >= 0.0f32 && std.f32.is_finite(m.pad_bounds)) {
+        fail core.Diagnostic { code: "material.out_of_range", field: "pad_bounds", message: "invalid displacement bound", expected: "finite, non-negative metres", actual: "${m.pad_bounds}", fix: "use the largest world-space displacement" }
+    }
+    if m.surface == 0u32 && m.pad_bounds != 0.0f32 { fail unused_slot("pad_bounds") }
     let params = [m.p0, m.p1, m.p2, m.p3, m.p4, m.p5, m.p6, m.p7, m.p8, m.p9, m.p10, m.p11]
     for i in 0..12 {
         if !(params[i] >= -3.0e38f32 && params[i] <= 3.0e38f32) {
@@ -155,18 +242,22 @@ pub fn Renderer.add_material(mut r: Renderer, m: platform.MaterialDesc) -> platf
     if m.surface == 0u32 && !(m.p0 >= 0.0f32 && m.p0 <= 1.0f32) {
         fail core.Diagnostic { code: "material.out_of_range", field: "p0", message: "p0 is shine", expected: "0 to 1", actual: "${m.p0}", fix: "set p0 between 0 and 1" }
     }
-    let known = (platform.MAT_DOUBLE_SIDED << 1u32) - 1u32
-    let reserved = platform.MAT_GAME - 1u32
-    if (m.flags & reserved & ~known) != 0u32 || (m.surface == 0u32 && m.flags > known) {
-        fail core.Diagnostic {
-            code: "material.unknown_flag", field: "flags", message: "a flag means nothing here", expected: "the engine's MAT_ flags, and with a surface of the game's own, MAT_GAME and up",
-            actual: "${m.flags}", fix: "clear the other bits",
-        }
-    }
+    check_flags(m.surface, m.flags)?
     let flags = settled(m.flags)
-    r.prepare_coats(m.surface.to_u64(), flags)?
+    while r.prepare_coat(m.surface.to_u64(), flags)? == .More {}
     r.materials.push(.Some(platform.MaterialDesc { flags, ..m }))
     platform.MaterialId { raw: r.materials.len().to_u32() }
+}
+
+priv fn check_flags(surface: u32, flags: u32) fails { core.Diagnostic } {
+    let known = (platform.MAT_DOUBLE_SIDED << 1u32) - 1u32
+    let reserved = platform.MAT_GAME - 1u32
+    if (flags & reserved & ~known) != 0u32 || (surface == 0u32 && flags > known) {
+        fail core.Diagnostic {
+            code: "material.unknown_flag", field: "flags", message: "a flag means nothing here", expected: "the engine's MAT_ flags, and with a surface of the game's own, MAT_GAME and up",
+            actual: "${flags}", fix: "clear the other bits",
+        }
+    }
 }
 
 priv fn unused_slot(field: str) -> core.Diagnostic {

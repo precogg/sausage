@@ -76,5 +76,7 @@ fn seen(px: vec2i) -> vec3f {
 
 @fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let px = clamp(at.xy * show.stage.step.xy, show.stage.area.xy, show.stage.area.zw);
-    return finished(show.stage, seen(vec2i(px)), at.xy);
+    var alpha = 1.0;
+    if show.stage.step.w > 0.0 { alpha = textureLoad(scene, vec2i(px), 0).a; }
+    return finished(show.stage, seen(vec2i(px)) * alpha, at.xy, alpha);
 }

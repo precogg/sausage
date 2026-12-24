@@ -13,9 +13,12 @@ uint32_t sausage_guest_bind(uint64_t api) {
 
 uint32_t sausage_guest_load_mesh(const uint8_t *cooked, size_t len) { return g->load_mesh(g->ctx, cooked, len); }
 uint32_t sausage_guest_load_png(const uint8_t *png, size_t len, uint32_t srgb, uint32_t mipmaps) { return g->load_png(g->ctx, png, len, srgb, mipmaps); }
-uint32_t sausage_guest_load_rgba(const uint8_t *rgba, size_t len, uint32_t width) { return g->load_rgba(g->ctx, rgba, len, width); }
+uint32_t sausage_guest_load_rgba(const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps) { return g->load_rgba(g->ctx, rgba, len, width, mipmaps); }
+uint32_t sausage_guest_replace_rgba(uint32_t id, const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps) { return g->replace_rgba(g->ctx, id, rgba, len, width, mipmaps); }
 uint32_t sausage_guest_add_target(uint32_t width, uint32_t height) { return g->add_target(g->ctx, width, height); }
 uint32_t sausage_guest_add_surface(const uint8_t *cooked, size_t len) { return g->add_surface(g->ctx, cooked, len); }
+uint32_t sausage_guest_add_surface_pair(const uint8_t *v, size_t nv, const uint8_t *f, size_t nf) { return g->add_surface_pair(g->ctx, v, nv, f, nf); }
+uint32_t sausage_guest_reload_surface_vertex(uint32_t surface, const uint8_t *v, size_t nv) { return g->reload_surface_vertex(g->ctx, surface, v, nv); }
 uint32_t sausage_guest_reload_surface(uint32_t surface, const uint8_t *cooked, size_t len) { return g->reload_surface(g->ctx, surface, cooked, len); }
 uint32_t sausage_guest_add_material(const void *desc, size_t count) { return g->add_material(g->ctx, desc, count); }
 uint32_t sausage_guest_render_frame(SAUSAGE_FRAME_PARAMS) { return g->render_frame(g->ctx, SAUSAGE_FRAME_ARGS); }
@@ -99,6 +102,7 @@ uint32_t sausage_guest_keep_poses(const void *joints, size_t joint_count, uint32
 uint32_t sausage_guest_keep_meshes(const void *meshes, size_t mesh_count, const void *parts, size_t part_count, uint32_t poses) { return g->keep_meshes(g->ctx, meshes, mesh_count, parts, part_count, poses); }
 void sausage_guest_set_frame_kept(const void *draws, size_t draw_count) { g->set_frame_kept(g->ctx, draws, draw_count); }
 uint32_t sausage_guest_set_quality(const void *quality, size_t quality_count) { return g->set_quality(g->ctx, quality, quality_count); }
+uint32_t sausage_guest_prepare_pipeline(const void *use, size_t use_count) { return g->prepare_pipeline(g->ctx, use, use_count); }
 void sausage_guest_graphics_caps(void *out, size_t out_count) { g->graphics_caps(g->ctx, out, out_count); }
 void sausage_guest_set_ui_draws(const void *cmds, size_t cmd_count, const void *quads, size_t quad_count, const void *verts, size_t vert_count, const uint32_t *indices, size_t index_count, const void *glyphs, size_t glyph_count) { g->set_ui_draws(g->ctx, cmds, cmd_count, quads, quad_count, verts, vert_count, indices, index_count, glyphs, glyph_count); }
 uint32_t sausage_guest_add_ui_fx(const uint8_t *cooked, size_t len) { return g->add_ui_fx(g->ctx, cooked, len); }

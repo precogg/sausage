@@ -11,9 +11,12 @@
 
 uint32_t sausage_runner_load_mesh(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_load_png(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
-uint32_t sausage_runner_load_rgba(uint64_t, const uint8_t *, size_t, uint32_t);
+uint32_t sausage_runner_load_rgba(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
+uint32_t sausage_runner_replace_rgba(uint64_t, uint32_t, const uint8_t *, size_t, uint32_t, uint32_t);
 uint32_t sausage_runner_add_target(uint64_t, uint32_t, uint32_t);
 uint32_t sausage_runner_add_surface(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_add_surface_pair(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t);
+uint32_t sausage_runner_reload_surface_vertex(uint64_t, uint32_t, const uint8_t *, size_t);
 uint32_t sausage_runner_reload_surface(uint64_t, uint32_t, const uint8_t *, size_t);
 uint32_t sausage_runner_add_material(uint64_t, const void *, size_t);
 uint32_t sausage_runner_render_frame(uint64_t, SAUSAGE_FRAME_PARAMS);
@@ -83,6 +86,7 @@ uint32_t sausage_runner_keep_poses(uint64_t, const void *, size_t, uint32_t);
 uint32_t sausage_runner_keep_meshes(uint64_t, const void *, size_t, const void *, size_t, uint32_t);
 void sausage_runner_set_frame_kept(uint64_t, const void *, size_t);
 uint32_t sausage_runner_set_quality(uint64_t, const void *, size_t);
+uint32_t sausage_runner_prepare_pipeline(uint64_t, const void *, size_t);
 void sausage_runner_graphics_caps(uint64_t, void *, size_t);
 void sausage_runner_set_ui_draws(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const uint32_t *, size_t, const void *, size_t);
 uint32_t sausage_runner_add_ui_fx(uint64_t, const uint8_t *, size_t);
@@ -117,8 +121,11 @@ static SausageApi g_api = {
     .load_mesh = sausage_runner_load_mesh,
     .load_png = sausage_runner_load_png,
     .load_rgba = sausage_runner_load_rgba,
+    .replace_rgba = sausage_runner_replace_rgba,
     .add_target = sausage_runner_add_target,
     .add_surface = sausage_runner_add_surface,
+    .add_surface_pair = sausage_runner_add_surface_pair,
+    .reload_surface_vertex = sausage_runner_reload_surface_vertex,
     .reload_surface = sausage_runner_reload_surface,
     .add_material = sausage_runner_add_material,
     .render_frame = sausage_runner_render_frame,
@@ -188,6 +195,7 @@ static SausageApi g_api = {
     .keep_meshes = sausage_runner_keep_meshes,
     .set_frame_kept = sausage_runner_set_frame_kept,
     .set_quality = sausage_runner_set_quality,
+    .prepare_pipeline = sausage_runner_prepare_pipeline,
     .graphics_caps = sausage_runner_graphics_caps,
     .set_ui_draws = sausage_runner_set_ui_draws,
     .add_ui_fx = sausage_runner_add_ui_fx,

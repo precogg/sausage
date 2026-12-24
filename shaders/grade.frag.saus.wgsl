@@ -88,6 +88,12 @@ fn lit(c: vec3f) -> vec3f {
     } else {
         light = scene_at(px);
     }
+    var alpha = 1.0;
+    if stage.step.w > 0.0 {
+        let uv = clamp(px, stage.area.xy, stage.area.zw) / vec2f(textureDimensions(scene));
+        alpha = textureSampleLevel(scene, scene_smp, uv, 0.0).a;
+        light /= max(alpha, 1e-6);
+    }
     var glow = vec3f(0.0);
     if grade.glow.x > 0.0 {
         glow = textureSampleLevel(bloom_map, bloom_smp, glow_uv(px, vec2f(textureDimensions(bloom_map))), 0.0).rgb * grade.glow.x;
@@ -123,5 +129,5 @@ fn lit(c: vec3f) -> vec3f {
         c = select(c, vec3f(1.0, 0.0, 0.0), lost);
         c = select(c, vec3f(0.0, 0.0, 1.0), dark);
     }
-    return finished(stage, c, at.xy);
+    return finished(stage, c * alpha, at.xy, alpha);
 }
