@@ -79,6 +79,6 @@ sausage test
 sausage build --release   # build/my_game, one file
 ```
 
-After editing `packages/jolt/csrc`, run `bun tools/build_deps.ts --shim-only`. After editing `shaders/`, run `bun tools/build_shaders.ts`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.
+In a new git worktree, run `bun tools/build_deps.ts` too: it copies what the main checkout has built, and builds only what differs. After editing `packages/jolt/csrc`, run `bun tools/build_deps.ts --shim-only`. After editing `shaders/`, run `bun tools/build_shaders.ts`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.
 
 `bun tools/compat.ts` shows what was tested on which platform and is still up to date. `bun tools/compat.ts run` tests the rest on this machine. See [ADR 0054](docs/decisions/0054-compatibility-matrix.md).

@@ -5,10 +5,11 @@
  *     bun tools/build_deps.ts                 SDL3, JoltPhysics, ENet, stb_vorbis and the Jolt shim
  *     bun tools/build_deps.ts --shim-only     only the Jolt shim, after editing packages/jolt/csrc
  *
- * Sources, builds and installs live in vendor/. Every step is skipped while its pin and flags are unchanged.
+ * Sources, builds and installs live in vendor/. Every step is skipped while its pin and flags are unchanged. A new git
+ * worktree starts from a copy of what the main checkout has built.
  */
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse } from "node:path";
 import { parseArgs } from "node:util";
 import { ROOT, WINDOWS, capture, fail, run } from "./lib/run";
@@ -108,6 +109,40 @@ function fetchSource(name: Dependency): string {
   return dir;
 }
 
+/** What is installed under `install`, by the stamps of its builds. */
+function stampsOf(install: string): string {
+  const dir = join(install, "stamps");
+  if (!existsSync(dir)) return "";
+  return readdirSync(dir).sort().map((name) => `${name} ${readFileSync(join(dir, name), "utf8")}`).join("\n");
+}
+
+/**
+ * In a worktree that has built nothing yet, copies the main checkout's install. It is only a start: each step still compares
+ * its stamp, and builds what has another pin or other flags here.
+ */
+function startFromMainCheckout(): void {
+  if (existsSync(INSTALL)) return;
+  const git = capture(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], ROOT);
+  if (!git || basename(git) !== ".git") return;
+  const theirs = join(dirname(git), "vendor/install");
+  if (theirs === INSTALL) return;
+  const stamps = stampsOf(theirs);
+  if (!stamps) return;
+  const next = `${INSTALL}.next`;
+  rmSync(next, { recursive: true, force: true });
+  try {
+    cpSync(theirs, next, { recursive: true, preserveTimestamps: true, mode: constants.COPYFILE_FICLONE });
+  } catch (e) {
+    rmSync(next, { recursive: true, force: true });
+    console.log(`cannot copy ${theirs}, so everything is built here: ${(e as Error).message}`);
+    return;
+  }
+  // A build there meanwhile takes a stamp away or changes it, and the copy may be half of each.
+  if (stampsOf(theirs) !== stamps || stampsOf(next) !== stamps) return rmSync(next, { recursive: true, force: true });
+  renameSync(next, INSTALL);
+  console.log(`[ok] started from ${theirs}`);
+}
+
 /** Runs one dependency's build, unless `output` exists and was built from the same pin and flags. */
 function step(name: Dependency, output: string, flags: string[], make: () => void): void {
   const key = createHash("sha256").update([PINS[name][1], ...flags].join("\n")).digest("hex");
@@ -116,6 +151,7 @@ function step(name: Dependency, output: string, flags: string[], make: () => voi
     console.log(`[ok] ${name} is up to date`);
     return;
   }
+  rmSync(stamp, { force: true }); // while it is being built, nothing vouches for what is there
   make();
   mkdirSync(dirname(stamp), { recursive: true });
   writeFileSync(stamp, key);
@@ -197,6 +233,7 @@ function stageAudio(): void {
   copyFile(join(INSTALL, "include/stb_vorbis.c"), join(PACKAGES, "audio/vendor/include/stb_vorbis.c"));
 }
 
+startFromMainCheckout();
 const { values } = parseArgs({ options: { "shim-only": { type: "boolean" } } });
 if (values["shim-only"]) {
   buildJoltShim();
