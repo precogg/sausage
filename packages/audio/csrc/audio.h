@@ -15,7 +15,7 @@
 
 #define SA_RATE 48000u
 #define SA_VOICES 64
-#define SA_BUSES 5
+#include "rack.h"
 #define SA_LISTENERS 4
 
 typedef struct SaCue { // platform.AudioCue
@@ -25,6 +25,7 @@ typedef struct SaCue { // platform.AudioCue
     int32_t priority;
     float fade_in;
     float x, y, z, near_by, far_off;
+    uint64_t start_frame; // absolute mixer frame, zero for immediate
 } SaCue;
 
 typedef struct SaChange { // platform.VoiceChange
@@ -43,12 +44,9 @@ typedef struct SaStats { // audio.MixerStats
     uint32_t voices, max_voices, sounds;
     uint32_t played, stolen, dropped, refused, stalled;
     uint32_t callbacks, worst_us, limited;
+    uint32_t worst_bus_us, underruns, late_events;
+    uint64_t stream_bytes, decoder_bytes;
 } SaStats;
-
-typedef struct SaBus { // audio.BusView
-    uint32_t bus;
-    float gain, peak, lowpass_hz;
-} SaBus;
 
 typedef struct SaVoice { // audio.VoiceView
     uint32_t voice, sound, bus, looping, stopping;
