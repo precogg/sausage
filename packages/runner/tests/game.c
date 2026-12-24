@@ -7,9 +7,9 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct { uint32_t words[13]; } Seat;
+typedef struct { uint32_t words[15]; } Seat;
 typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[256]; } Input;
-_Static_assert(offsetof(Input, view_w) == 212, "platform.InputFrame");
+_Static_assert(offsetof(Input, view_w) == 244, "platform.InputFrame");
 typedef struct { uint64_t x, ticks, body; } State;
 
 static const SausageApi *g_api;

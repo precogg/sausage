@@ -47,6 +47,7 @@ typedef struct SgSdl {
     uint32_t clicked;               // buttons that went down since the last poll, also if they are up again
     float scroll_x, scroll_y;
     float moved_x, moved_y;         // while the cursor is locked, since last asked for
+    float turned_x, turned_y;       // the same, since the last poll
     SgKeyEvent keys[MAX_WAITING_KEYS];
     uint32_t key_count;
     uint8_t text[MAX_WAITING_TEXT];
@@ -193,8 +194,9 @@ static void take_text(SgSdl *s, const uint8_t *text, size_t len) {
 static void take_motion(SgSdl *s, float x, float y) {
     if (s->win.effective.kind != SG_CURSOR_LOCKED) return;
     const float density = s->window ? SDL_GetWindowPixelDensity(s->window) : 1.0f;
-    if (SDL_fabsf(x) < 1e6f) s->moved_x += x * density; // not for a NaN
-    if (SDL_fabsf(y) < 1e6f) s->moved_y += y * density;
+    // Not for a NaN.
+    if (SDL_fabsf(x) < 1e6f) { s->moved_x += x * density; s->turned_x += x * density; }
+    if (SDL_fabsf(y) < 1e6f) { s->moved_y += y * density; s->turned_y += y * density; }
 }
 
 static void take_dropped_file(SgSdl *s, const char *path) {
@@ -292,6 +294,11 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) {
             in->mouse_down = (in->mouse_buttons & SDL_BUTTON_LMASK) != 0;
             in->scroll_x = s->scroll_x;
             in->scroll_y = s->scroll_y;
+            if (s->win.effective.kind == SG_CURSOR_LOCKED) {
+                in->mouse_dx = s->turned_x;
+                in->mouse_dy = s->turned_y;
+            }
+            s->turned_x = s->turned_y = 0.0f;
             s->clicked = 0;
             s->scroll_x = s->scroll_y = 0.0f;
         }
