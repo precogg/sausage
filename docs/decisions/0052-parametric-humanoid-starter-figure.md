@@ -27,7 +27,8 @@ Add a Ring 1 engine package **`packages/human`** backed by a small Ring 0 skinni
 
 - **Per-vertex skin weights:** `geo.Vertex` adds `joints: [u8; 4]` and `weights: [u16; 4]` (defaulting to `[0, 0, 0, 0]` / `[0, 0, 0, 0]` so existing callers are unchanged), plus `MeshBuilder.set_skin(joints, weights)` for assigning weights to a part.
 - **`MeshBuilder.to_gsm2_skinned(joint_count: u32) -> Vec<u8> fails { core.Diagnostic }`:** emits the exact `GSM2` format read by [packages/render/src/mesh.blood](../../packages/render/src/mesh.blood) with `joints = joint_count`. Validates that `joint_count` is `1..=255`, every referenced joint index is `< joint_count`, and every skinned vertex has a positive weight sum (normalized to `65535`). `to_gsm2()` remains unchanged for static geometry.
-- **Superellipse loft primitive:** `MeshBuilder.add_loft(rows, segments, power, caps)` lofts closed or capped rings of `(center, half_width, half_depth, axis, swatch, skin)` with superellipse exponent `power` (square-ish at `< 1`, elliptic at `1`), matching how stylized limbs, torsos, and garments are cleanly sculpted in code.
+- **Rings and lofts.** A `geo.LoftRing` holds an ordered loop of vertices. `LoftRing.superellipse` samples a center, two oriented radius vectors and a row-specific power (1 is elliptic, below 1 is squarer). `MeshBuilder.add_loft` bridges equal-sized rings and optionally caps convex ends. The caller can edit individual positions, UVs and influences before bridging. Changing the center and axes along the loft gives curvature and tilt. The human profiles control independent front/back and left/right extents, quadrant roundness and localized offsets such as cheeks and toe kick.
+- **Shading and topology.** Preserve geometric continuity across palette splits. Duplicate render vertices for different swatches with matching positions and weights, smooth normals across color changes and split them at intentional creases. Check each closed shell for exactly two oppositely directed faces per edge after positional welding. Balanced edge counts alone can hide duplicate surfaces. Also check winding, collapsed faces and visible seams under deformation.
 
 ### 2. Package Boundary: `packages/human` (Ring 1)
 
@@ -46,7 +47,8 @@ Root (non-deform, at origin — root motion anchor)
   Hips ─ {Left,Right}UpperLeg ─ LowerLeg ─ Foot ─ Toes
 ```
 
-- **Exact interoperability:** Any `.glb` rigged with these 22 bone names (case- and separator-insensitive via `rig.PoseMap`) shares clips, active-ragdoll blueprints, and socket attachments with procedural `human` characters.
+- **Interoperability.** Matching names provide candidate correspondences. Verify hierarchy, coordinate basis, bind transforms, scale and socket frames before sharing clips directly. Calibrate differences explicitly through retargeting.
+
 - **Standard sockets** (returned as `Vec<assets.Socket>`, the same type as `.glb#sockets` in [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md)):
 
 | Socket | Parent Joint | Purpose |
@@ -67,6 +69,8 @@ A character is authored either in text (`.human.toml`) or directly in Blood (`hu
 ```toml
 # assets/hero.human.toml
 preset = "wobbly"            # standard | wobbly | lean | stocky | big
+wearables = ["hat:chef", "gear:glasses", "gear:backpack"]
+clips = ["idle", "walk", "run", "sprint", "jump", "fall", "get_up_front", "wave"]
 height = 1.65                # metres (optional override)
 
 [proportions]
@@ -101,9 +105,6 @@ blush = true
 [hands]
 mode = "swappable"           # built_in | swappable (omits hands from body mesh)
 default = "open"             # fist | open | cup | point | pinch
-
-wearables = ["hat:chef", "gear:glasses", "gear:backpack"]
-clips = ["idle", "walk", "run", "sprint", "jump", "fall", "get_up_front", "wave"]
 ```
 
 In Blood:
@@ -122,12 +123,13 @@ let built = human.build(spec)?
 
 #### Mesh Craft & Silhouette Standards (No Programmer Primitives)
 
-To hit a genuine *Wobbly Life* / *Overcooked* / *Human: Fall Flat* standard (~3,500–6,000 triangles per body—smooth curved forms, crisp silhouette steps, zero faceted jaggedness):
+Start with Wobbly. Judge the clay surface and black silhouette from the front, side and three-quarter view before adding detail. Shape the brow, jaw, ribcage, lower back, belly, calf and wrist independently. Use a provisional 6,200–10,400 triangles for the dressed reference including hands and shoes. Spend most detail on faces, hands, shoes and the silhouette. Measure the real renderer before setting budgets. Generate lower resolutions from the same profiles while preserving landmarks, weights and contact points.
 
 - **Sculpted head, never a raw sphere:** Squarish-oval stylized head loft with subtle brow plane, soft jaw/cheek taper, sculpted rounded ears (toggleable), and clean crown curvature so hats, glasses, beards, and faces seat cleanly on the surface without floating.
 - **Real garment geometry, not painted tubes:** Clothing edges are modeled as physical 1–2 cm geometric steps and bevels (rolled collar, hem lip, sleeve cuffs, waistband, pant cuffs, hoodie hood + front pocket, overalls straps + buttons, apron bib + waist ties) so rim light and Sausage's ink outline pick up garments crisply.
 - **Articulated shoes & sculpted hands:** Shoes have a rounded toe box, inset contrasting midsole, heel counter, and subtle toe kick (matching the craft level of `fumble-party/tools/player_mesh.py`); hands have a rounded wrist heel (so rotating the wrist never exposes a flat cut or hollow cuff) and a distinct thumb/palm silhouette rather than a sphere.
-- **Ragdoll-proof joint seams:** Friendslop physics bends limbs to extremes (135° knees/elbows, tumbling flops, diving grabs). Parts use closed, overlapping rounded caps at shoulders, hips, knees, elbows, wrists, and ankles paired with clean 1–2 bone skin transitions so extreme bends never tear, pinch into flat ribbons, or expose hollow back-faces.
+- **Deformation trials.** Compare a continuous weighted elbow with overlapping rounded shells at 0°, 45°, 90°, 120° and 145°, then repeat with twist and ink. Linear blend skinning loses volume in deep bends. Choose construction per region from the evidence. Start with a rigid head, distributed spine weights, rounded shoulder and hip transitions, a wrist heel seated inside the cuff, and an articulated toe. Test gaps, intersections and pinching in motion.
+
 - **Normal & crease discipline:** Smooth normals across curved limbs, torso, and cheeks with intentional crease breaks (~50°) at cuffs, hems, brims, and shoe soles. No feature thinner than ~2.5 cm that gets swallowed by the cel ink outline.
 - **Five curated body presets:**
   - `Standard` (~1.80 m): balanced stylized toy human.
@@ -138,7 +140,7 @@ To hit a genuine *Wobbly Life* / *Overcooked* / *Human: Fall Flat* standard (~3,
 
 #### Single Source of Truth for Visual Mesh and Active-Ragdoll Physics
 
-`human.build` computes joint positions once from `spec.preset` + `spec.proportions`, then derives **both**:
+Resolve preset and sliders once into body measurements and landmarks in metres. Include chin, shoulder, elbow, wrist, hip, ankle, heel, sole and toe positions, surface radii and clearances. Enforce relationships such as head size, neck support and shoulder clearance here. Skeleton, garment profiles, sockets, collider frames and gait geometry consume this same result. In particular, derive both outputs together.
 
 1. **The skinned `GSM2` body mesh** (including the selected `outfit` silhouette: `tee`, `hoodie`, `jacket`, `overalls`, `apron`, or `bare` mannequin).
 2. **The 15-part `rig.Blueprint`** (`Hips`, `Chest`, `Head`, `{Left,Right}UpperArm/LowerArm/Hand`, `{Left,Right}UpperLeg/LowerLeg/Foot`): capsule/box/sphere sizes, centers, joint frames, and scaled masses come directly from the generated skeleton and limb radii, with default `apart` pairs and joint limits.
@@ -182,7 +184,11 @@ Recoloring skin tone, clothes, hair, or accessories at runtime requires only gen
 Rather than checking binary `.glb` animation packs into the engine repository, `packages/human` authors starter clips as compact pose data in pure Blood:
 
 - World-relative posing helpers (`leg`, `arm`, `axial`, `layer`, `override`, `mirror`, `cycle`) operating on the 22-bone skeleton.
-- Auto-grounding (places the lowest foot contact on `y = 0` for grounded keys; leaves air keys ungrounded so physics owns jump height) and automatic `Clip.stride` / `Clip.cadence` calculation scaled to the spec's actual leg length.
+- Adapt the Fumble Party gait solver. Choose speed, step rate, contact duration and reach, solve pelvis travel from stance force and ballistic flight, plant the stance ankle with two-bone IK and roll onto the toe. Author swing clearance and tuck separately. Keep jump height under physics control.
+- Bake anticipation, holds, overshoot and settling into curves. Offset pelvis, chest, arms, hands and head in phase. Give Wobbly a bounce, Lean a long springy stride, Stocky short quick steps and Big a deliberate weight transfer. Evaluate phase-dependent muscle strength separately from clip playback.
+- Retain per-foot intervals for approach, plant, toe roll, swing and flight alongside the clip in `human`. Use these for transition timing and drift tests. For a two-step cycle, `Clip.cadence = steps_per_second / 2` and `Clip.stride = speed / cadence`. Reconcile these with the baked loop duration, including its duplicated endpoint.
+- SSA1 stores one translation. Initially designate Hips as the translated joint and supply horizontal travel through the controller. Preserve vertical bob and lateral sway. Independent Root and Hips translations require a separate trajectory or a future format change.
+
 - Bakes directly into standard `anim.Rig` (`SSA1`, 24 fps) frames.
 - **Starter clip set:**
   - Loops: `idle`, `walk`, `run`, `sprint`, `backpedal`, `shuffle_left`, `shuffle_right`, `fall`
@@ -216,11 +222,11 @@ built.rig.append_retargeted(src, map, ["Walk", "Run", "Jump"])?
 map.apply(src, src_pose, mut dst_pose)
 ```
 
-Six concrete quality guarantees built into `anim.RetargetMap`:
+Six design targets to verify with calibrated fixtures for `anim.RetargetMap`:
 
 1. **Bone-roll independence & rest-stance alignment (T-pose ↔ A-pose):**
-   - Transfers **world-space rotation deltas from rest** (`delta = world_now * world_rest⁻¹`), so arbitrary bone roll axes across Mixamo, Unreal, Blender, and Godot never twist limbs or invert elbows/knees.
-   - Detects source facing (`+Z` vs `-Z`, using hips-to-feet and head/toes geometry) and aligns both skeletons' rest stances automatically from each chain's `parent → child` limb vectors (`UpperArm → LowerArm`, `LowerArm → Hand`, `UpperLeg → LowerLeg`, `LowerLeg → Foot`)—fixing the classic Mixamo T-pose → hanging-arms 90° shoulder offset automatically. Callers may also pass an explicit `source_rest: anim.Pose` when a file's frame 0 differs from its bind pose.
+   - Transfer world-space rotation deltas from a calibrated reference pose. Align facing, chain directions, twist axes and units first. Bone directions alone leave roll ambiguous. Allow explicit rest and facing overrides and report underdetermined calibrations. Frame zero can be an action pose.
+
 2. **Multi-bone chain composition (no stiff spines):**
    - Mixamo has 3 spine bones (`Spine`, `Spine1`, `Spine2`); UE5 has 3–5; `human` has 2 (`Spine`, `Chest`). Because deltas are taken in world space at each mapped joint, intermediate unmapped bones (`Spine1`, extra neck bones, twist bones) automatically compose into the next mapped joint instead of being dropped, preserving full torso lean and twist.
    - Unmapped extremities (Mixamo's 30 finger bones, UE twist bones) are ignored cleanly without polluting parent rotations.
@@ -234,7 +240,7 @@ Six concrete quality guarantees built into `anim.RetargetMap`:
    - Animations authored on a slender Mixamo mannequin clip arms through wide torsos (`Big`, `Stocky`). `human.retarget_options(spec)` supplies a smooth shoulder abduction bias derived from target torso width so arms clear the ribcage naturally without breaking hand reach in front of the chest.
 6. **Clean root-motion handling:**
    - `Keep`: preserves scaled XYZ motion on the root-motion joint.
-   - `TransferToRoot`: moves horizontal XZ travel onto `Root` while keeping vertical bob/crouch on `Hips`.
+   - `TransferToRoot`: exports horizontal travel as a separate Root trajectory while keeping vertical bob/crouch on Hips. Defer this mode until the trajectory contract exists.
    - `InPlace`: strips horizontal XZ drift from `Hips` (fixing Mixamo clips exported without the "In Place" checkbox) while preserving vertical motion and automatically computing `Clip.stride` and `Clip.cadence` from the stripped distance.
 
 ### 8. Postel's Law Validation, Observability, and Hot-Reload
@@ -251,16 +257,23 @@ Six concrete quality guarantees built into `anim.RetargetMap`:
   3. **Extreme-pose stress sheet** (deep 135° crouch, arms overhead, elbows bent 135°, ragdoll flop) verifying zero joint gaps, hollow cuffs, or bowtie pinches.
   4. **4-friend party lineup & retargeting contact sheet** at typical couch-camera distance (8–10 m), showing 4 distinct dressed-up characters side by side and a T-pose Mixamo-layout clip retargeted across `Standard`, `Wobbly`, `Lean`, and `Big` (including active-ragdoll playback).
 
+## Reference implementation
+
+The [Wobbly sculpt](../../packages/human/src/body.blood) is the first fixed design. `human.wobbly()` returns landmarks, a skinned mesh builder and a 22-joint rig with a rest frame. `human.palette()` supplies one RGBA texel per swatch for nearest sampling. `human.inspect(figure)` reports the landmarks, bounds, mesh counts, shell edge errors, joints and clips as JSON. The [lab](../../examples/sandbox_human/README.md) exercises the real renderer, including a four-palette lineup and static fitting poses.
+
+The elbow study showed a smoother straight arm with continuous weights and better volume at deep flexion with closed overlapping shells. Wobbly uses the latter at elbows and knees. Sleeve and shorts cuffs help conceal transitions. The trunk blends across the spine and the toe bend runs through both shoe and laces. These choices still need testing through full motion cycles and physics. The preset schema, animation library and physics blueprint below remain planned.
+
 ## Phases
 
 | Phase | Deliverable |
 |---|---|
-| 1 | `packages/geo` skinning (`Vertex` weights, `set_skin`, `to_gsm2_skinned`) and `add_loft` superellipse helper, with Ring 0 unit tests and `render.check_mesh` validation. |
-| 2 | `packages/human` canonical 22-bone skeleton, standard sockets, bare parametric body builder (5 presets + proportion sliders), 4×4 palette PNG generator, synchronized 15-part `rig.Blueprint`, `.human.toml` parser, and `packages/cook` validation hook. |
-| 3 | Pure-Blood pose DSL and ~14 starter clips baked into `anim.Rig` with auto-grounding and stride/cadence metadata, verified against `rig.PoseMap` active-ragdoll driving. |
-| 4 | High-quality `anim.RetargetMap` (Mixamo/UE/Humanoid/Rigify profiles, T↔A rest alignment, chain composition, foot grounding + 2-bone leg IK, arm clearance, root-motion modes, `inspect`) + animation-only `.glb` cooking in `packages/cook`. |
-| 5 | Modular eye styles/moods, swappable hand poses, built-in starter wearables, `human.inspect` JSON view, and `examples/sandbox_human` turntable, retarget filmstrip, and live-reload lab. |
-| 6 | Optional follow-up: expose a starter human flag/template in `sausage new` and evaluate replacing hand-built primitive parts in `games/ragball` if it simplifies that game. |
+| 0 | Start `examples/sandbox_human` with a reproducible bend comparison through the real renderer. Grow it alongside each feature with clay, silhouette, ink, wireframe, weights, skeleton and collider views. |
+| 1 | Ring 0 skinning, editable rings, lofts, caps, creases, strict edge checks and renderer interoperability. |
+| 2 | Resolve landmarks and sculpt one dressed Wobbly reference in `packages/human`. Review six angles, a portrait and a couch-distance lineup. Include a simple face, hands and shoes. |
+| 3 | Fit 22 joints, sockets and 15 physics parts. Verify extreme poses, twist, active-ragdoll playback and inspection overlays. |
+| 4 | Bake idle, walk, run, jump and land with contact metadata. Review filmstrips and measure stance drift. |
+| 5 | Extend to five presets, sliders, wardrobe, expressions, remaining clips, TOML parity, cook validation and live refit. |
+| 6 | Animation-only glTF cooking and calibrated retargeting against synthetic and real source fixtures. Consider project templates and game adoption after validation. |
 
 ## Consequences
 
@@ -281,13 +294,13 @@ Six concrete quality guarantees built into `anim.RetargetMap`:
 ## Verification Plan
 
 1. **Ring 0 `geo` skinning:** `to_gsm2_skinned` passes `render.check_mesh` for valid meshes, normalizes weights to `65535`, preserves outlined/bare triangle ordering, and rejects out-of-range joint indices or zero-weight vertices with structured diagnostics.
-2. **Mesh craft and physics invariants:** For every preset (`standard`, `wobbly`, `lean`, `stocky`, `big`), every torso/shoe outfit variant, and randomized valid proportion sweeps: every part is a closed manifold shell (`open_edges == 0`, zero non-finite vertices, ~3,500–6,000 tris for the base body), `rig.Blueprint.check` passes, `rig.PoseMap.build` succeeds with zero missing joints, and the figure stands stably on Jolt under its own muscles.
+2. **Mesh craft and physics invariants:** For every preset (`standard`, `wobbly`, `lean`, `stocky`, `big`), every torso/shoe outfit variant, and randomized valid proportion sweeps: every part is a closed manifold shell (`open_edges == 0`, zero non-finite vertices, two opposite incident faces per edge, measured triangle counts), `rig.Blueprint.check` passes, `rig.PoseMap.build` succeeds with zero missing joints, and the figure stands stably on Jolt under its own muscles.
 3. **Dual-parity & diagnostics:** `.human.toml` and `human.Spec` in code produce byte-identical `GSM2`, palette PNG, `SSA1`, and `rig.Blueprint` outputs. Invalid TOML inputs (20+ error cases) emit exact field paths and `did_you_mean` hints.
 4. **Clips & zero-alloc runtime:** All starter clips sample cleanly at 24 fps, loop seamlessly (`first == last` on loops), report positive strides for locomotion clips, and runtime `Rig.sample` + `Rig.skin` + `RetargetMap.apply` + `Doll.drive_pose` stay at `@budget(max_heap_allocs: 0)`.
 5. **Retargeting fidelity gates:**
-   - *Roll & stance invariance:* retargeting a skeleton onto a copy with randomized local bone rolls, 0.01 cm root scale, T-pose vs A-pose bind, and `-Z` facing matches world-space limb orientations within `< 0.5°`.
+   - *Roll & stance invariance:* retargeting a skeleton onto a copy with randomized local bone rolls, centimetre source units (0.01 scale), T-pose vs A-pose bind, and `-Z` facing matches world-space limb orientations within `< 0.5°`.
    - *Chain composition:* 3-bone spine (`Spine` + `Spine1` + `Spine2`) retargeted to 2-bone (`Spine` + `Chest`) preserves total chest world rotation within `< 0.5°`.
-   - *Ground & knee safety:* Mixamo-layout locomotion clip retargeted onto `Standard`, `Wobbly`, `Lean`, and `Big` keeps stance-foot vertical error `< 1 cm`, zero knee inversion, and arm-to-torso clearance on `Big`.
+   - *Ground & knee safety:* Mixamo-layout locomotion clip retargeted onto `Standard`, `Wobbly`, `Lean`, and `Big` keeps stance-foot vertical error and horizontal drift of the active contact point `< 1 cm` in world space after applying travel, zero knee inversion, and arm-to-torso clearance on `Big`.
    - *Animation-only `.glb`:* cooking a meshless skeleton+clip `.glb` succeeds and produces a valid `#anim` asset.
 6. **Visual craft & hot-reload proof:** All four `examples/sandbox_human` review sheets (turntables, close-up portraits, extreme 135° bend stress test, and 4-friend couch lineup + retarget contact sheet) are visually inspected for silhouette charm, crisp garment edges, clean hat/face seating, and zero joint pinching; live-reloading a `.human.toml` edit refits a standing figure without falling or leaking GPU/Jolt resources.
 
