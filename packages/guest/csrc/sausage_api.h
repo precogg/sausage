@@ -117,7 +117,7 @@ typedef struct SausageApi {
     uint32_t (*remove_colliders)(uint64_t ctx, const uint32_t *ids, size_t ids_count);
     uint32_t (*capture_collider)(uint64_t ctx, uint32_t id, void *out, size_t out_count);
 
-    /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material, 4 UI effect. */
+    /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material, 4 UI effect, 5 kept meshes, 6 kept poses. */
     void (*release)(uint64_t ctx, uint32_t kind, uint32_t id);
     uint32_t (*add_text_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*reload_text_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);
@@ -125,6 +125,9 @@ typedef struct SausageApi {
     void (*set_frame_light)(uint64_t ctx, const void *light, size_t light_count);
     void (*set_frame_look)(uint64_t ctx, const void *world, size_t world_count, const void *post, size_t post_count);
     void (*set_frame_lights)(uint64_t ctx, const void *lights, size_t light_count);
+    uint32_t (*keep_poses)(uint64_t ctx, const void *joints, size_t joint_count, uint32_t row_joints);
+    uint32_t (*keep_meshes)(uint64_t ctx, const void *meshes, size_t mesh_count, const void *parts, size_t part_count, uint32_t poses);
+    void (*set_frame_kept)(uint64_t ctx, const void *draws, size_t draw_count);
     uint32_t (*set_quality)(uint64_t ctx, const void *quality, size_t quality_count);
     void (*graphics_caps)(uint64_t ctx, void *out, size_t out_count);
     void (*set_ui_draws)(uint64_t ctx, const void *cmds, size_t cmd_count, const void *quads, size_t quad_count, const void *verts, size_t vert_count, const uint32_t *indices, size_t index_count, const void *glyphs, size_t glyph_count);

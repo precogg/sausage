@@ -59,6 +59,6 @@ Many batches with a small `mesh_run_max` mean many materials or meshes that coul
 
 ## Limits
 
-- **Every instance is packed and sent again in every frame**, 76 bytes each, also of things that never move. In a stadium of 84,300 meshes that is 6.4 MB and most of the frame's CPU time. Collections that stay on the GPU are the next step. They have to let the GPU choose the pose: about half of those meshes are fans, and each gets another `first_joint` in every frame.
+- **Every instance is packed and sent again in every frame**, 76 bytes each, also of things that never move. In a stadium of 84,300 meshes that is 6.4 MB and most of the frame's CPU time. What does not move can stay on the GPU instead: see [ADR 0047](0047-kept-meshes-and-poses-on-the-gpu.md).
 - **Solid meshes are not culled by the camera**, only by the shadow cascades. All of them reach the GPU, for each pane.
 - **`DebugView.Batches` shows solid meshes only.** Boxes, which are always one draw call, and see-through things look as usual.

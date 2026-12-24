@@ -48,3 +48,4 @@
 | [0044](0044-icon-sheets-turntables-and-baked-portraits.md) | Icon Sheets, Turntables and Baked Portraits | Accepted |
 | [0045](0045-render-look-post-processing-and-quality.md) | The Look of a Frame: Sky, Fog, Shadows, Occlusion, Post-Processing, and Render Quality | Accepted |
 | [0046](0046-opaque-mesh-batching.md) | Opaque Meshes Share Draw Calls in Any Order | Accepted |
+| [0047](0047-kept-meshes-and-poses-on-the-gpu.md) | Meshes and Poses That Stay on the GPU | Accepted |
