@@ -71,6 +71,6 @@ A positive `bend` tips what points up forward, and what points down back. So a k
 ## Limits
 - **`refit` changes the ids** of bodies and joints. Read them from the `Doll`, and do not keep copies.
 - **A longer leg may start inside the floor.** Physics pushes it out.
-- **`drive` and `drive_to` have one effort for all joints.** `drive_to` takes a pose of angles for each tick, as `games/ragball` does to run. There is no way yet to follow a clip of `packages/anim`.
+- **`drive` and `drive_to` have one effort for all joints.** `drive_to` takes a pose of angles for each tick, as `games/ragball` does to run. `drive_masked` has one for each part, and `drive_pose` follows a clip of `packages/anim` ([ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md)).
 - **At most 64 parts.** Meshes are not a shape yet.
 - **Overlaps are not found.** Two parts without a joint that overlap in the rest pose push each other away: name them in `apart`.

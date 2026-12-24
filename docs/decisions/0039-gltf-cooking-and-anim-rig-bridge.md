@@ -49,40 +49,37 @@ cadence = 1.8
 
 ### 2. Layered Pose Blending & Masks (`packages/anim`)
 
-Extend `packages/anim` (Ring 1, pure Blood, `@budget(max_heap_allocs: 0)` steady state):
-- **`anim.JointMask`:** Fixed-capacity or pre-allocated per-joint float weights `[0.0..1.0]` built once from joint names or subtree roots (`JointMask.from_subtree(rig, "spine", 1.0)`), validating joint names with `did_you_mean` diagnostics.
-- **`anim.Pose.blend_masked(mut dst: Pose, overlay: Pose, weight: f32, mask: JointMask)`:** Shortest-path quaternion slerp per joint scaled by `weight * mask[j]` (and masked root offset blend), enabling upper-body action clips layered cleanly onto lower-body locomotion clips with zero heap allocations.
-- **Clip lookup helper:** `Rig.clip_index(name: str) -> Option<u64>` and `Rig.joint_index(name: str) -> Option<u64>`.
+- **`anim.JointMask`:** a weight from 0 to 1 for each joint, built once: `JointMask.all(rig, w)`, `JointMask.from_subtree(rig, "spine", w)`, then `set_below` and `set_joint` for exceptions. Unknown names give `anim.unknown_joint` with `did_you_mean`.
+- **`Pose.blend_masked(mut dst, overlay, weight, mask)`:** turns each joint `weight * mask` of the short way to the overlay. 0 and 1 are exact. The root offset takes the weight of the rig's root motion joint. It allocates nothing.
+- **`Rig.clip_index(name)`** and **`Rig.joint_index(name)`**. `clip_index` also finds `name-loop`, after an exact match; `Rig.clip` is the same and stays.
 
 ### 3. `anim` → `rig` Target-Pose Bridge & Per-Joint Effort (`packages/rig`)
 
-Extend `packages/rig` (Ring 1, zero `allow_ffi`) to bridge authored animations directly onto active-ragdoll Jolt motors:
-
 ```blood
-/// Precomputed mapping from `rig.Blueprint` parts to `anim.Rig` joints (built once on load).
-pub struct PoseMap {
-    /// For each blueprint part index, the matching `anim.Rig` joint index (or NO_JOINT),
-    /// plus the rest-frame alignment quaternion converting skeleton space into the part's joint frame.
-    ...
-}
-
-/// Per-part motor effort multiplier (0.0 = limp, 1.0 = blueprint strength, >1.0 = boost).
-pub struct EffortMask {
-    pub weights: [f32; 64] = [1.0f32; 64]
-}
+// When the figure and the skeleton load:
+let map = rig.PoseMap.build(plan, skeleton, [("chest", "Spine2"), ("hat", "")])?
+let effort = rig.EffortMask {}
+effort.set_below(plan, "left_thigh", 0.25f32)?
+// Each tick, before step:
+skeleton.sample(walk, seconds, mut pose)
+skeleton.sample(wave, seconds, mut over)
+pose.blend_masked(over, 1.0f32, upper)
+doll.drive_pose(plan, map, pose, 1.0f32, effort)
 ```
 
-- **`rig.PoseMap.build(blueprint: Blueprint, anim_rig: anim.Rig, aliases: [(str, str)]) -> PoseMap fails { core.Diagnostic }`:**
-  - Matches blueprint part names to `anim.Rig` joint names (with optional explicit alias pairs), computes each part's rest-pose frame delta from the animation bind pose to the physics joint frame, and reports unmapped or misspelled names via `core.Diagnostic` (`rig.unknown_anim_joint`, `did_you_mean`).
-- **`Doll.drive_pose(d: Doll, b: Blueprint, map: PoseMap, pose: anim.Pose, effort: f32, mask: EffortMask)`:**
-  - For each motorized non-fixed part, converts the joint's local rotation in `pose` into the Jolt joint's target frame (clamping softly to `[j.min..j.max]`), scales `max_torque = j.strength * effort * mask.weights[i]`, and flushes all joint drives in a single batched `platform.Physics.drive_joints` call.
-  - Also add **`Doll.drive_masked(d: Doll, b: Blueprint, effort: f32, pose: [core.V3], mask: EffortMask)`** so procedural angle poses gain per-joint effort control too.
-  - Guarded by `@budget(max_heap_allocs: 0)` in private test wrappers.
+- **The frames.** Each mapped part is turned from its rest as its joint is turned from the skeleton's rest, both seen from outside: `turned = joint_now * joint_rest⁻¹`. A joint's target is then `frame⁻¹ * turned_parent⁻¹ * turned_part * frame`, in the joint's own axes (`JointDrive.body_space` 0), where its limits are too. No axes need to be lined up by hand, and the turns of joints that the figure lacks go into the next part below. At the skeleton's rest every target is the figure's rest.
+- **`PoseMap.build(blueprint, skeleton, aliases)`** takes the bind pose as the skeleton's rest, so both must stand alike and face +z. **`PoseMap.build_at(…, rest)`** is for those that do not, such as a skeleton bound with its arms out and a figure whose arms hang: `rest` is the pose in which it stands like the figure.
+- **Names** match without regard to capitals, separators, a prefix before `:` and where the side is written: `left_thigh` is `Rig:Thigh.L`. Every part needs a joint (`rig.unknown_anim_joint`), so a misspelled one is not lost. An alias to an empty name says that a part follows none, and it goes where the blueprint holds it. Parts on a fixed joint need no alias; the first part must have a joint.
+- **Limits.** `Joint.clamped` takes the nearest turn that the joint can make: a hinge's by angle, a ball's twist and swing one by one, the swing in the same cone or pyramid that Jolt uses. Angles are compared on the circle, so a knee sent past half a turn stays bent instead of going straight.
+- **`Doll.drive_pose`** and **`Doll.drive_masked`** (angles, as in `drive_to`) take an `EffortMask`, whose weights multiply `strength`. It is a `Vec` in which what is missing counts as 1, because an array of 64 cannot be kept in a game's state. All drives go in one call, and nothing allocates.
+- **`PoseMap.read_pose`** is the way back: the skeleton's pose in the world where the bodies are, to draw a skinned mesh on a figure. Joints that no part follows keep the turns the pose came with.
+- **`PoseMap.check(blueprint, pose)`** gives `rig.stale_pose_map` when one of them was replaced. `drive_pose` then holds the blueprint's stance.
+- **No target speed.** `Motor.Both` with the clip's speed was tried without gravity: at 25 Hz the mean lag went from 0.24° to 0.17° above the hips, and at 8 Hz with a clip three times as fast from 14.1° to 14.3°. That was not worth a second pose in the call.
 
 ### 4. Observability
 
 - `sausage cook --json` reports cooked `.glb` vertex/triangle counts, outlined/bare index split, joint count, clip list (names + frame counts + durations), and extracted socket names.
-- `rig.PoseMap.inspect()` prints the part↔joint mapping and frame-delta diagnostics as JSON; `PhysicsLines` continues to visualize live joint targets vs. actual orientations.
+- `rig.PoseMap.inspect(blueprint)` gives each part's joint, the joints whose turns pass through it, the angle between their axes, and the joints that nothing follows, as JSON; `PhysicsLines` continues to visualize live joint targets vs. actual orientations.
 
 ## Consequences
 
@@ -94,12 +91,16 @@ pub struct EffortMask {
 - `packages/cook` unit tests:
   - Synthesize valid minimal `.glb` fixtures (static mesh, dual-UV outlined+bare mesh, 4-bone skinned mesh with 2 clips + empty sockets) and verify cooked `GSM2` passes `render.check_mesh`, `SSA1` passes `anim.Rig.decode`, outlined/bare indices split accurately, and invalid glTFs emit structured `core.Diagnostic`.
   - Verify incremental re-cook when either `.glb` or sibling `.model.toml` changes.
-- `packages/anim` & `packages/rig` tests:
-  - `JointMask` subtree construction and `Pose.blend_masked` exactness + `@budget(max_heap_allocs: 0)`.
-  - `PoseMap` + `Doll.drive_pose` in `examples/sandbox_ragdoll`: drive a standing figure through a multi-frame authored clip with upper-body effort `1.0` and lower-body effort `0.25`, confirming joint angles track the clip within limits and zero heap allocations occur per tick.
+- `packages/anim/src/mask_tests.blood`: masks, names, exact ends of a blend, the short way, no allocations.
+- `packages/rig/src/pose_tests.blood`: 20 random skeletons and figures whose axes all differ, with joints left out, a part that follows none and stuck ones. At the bind pose every target is the rest, and in 400 random poses the skeleton and the driven figure are turned alike, there and back. Clamping for each kind of joint against 10,000 random turns, and past half a turn.
+- `examples/sandbox_ragdoll`: a skeleton made in code, bound with its arms out and with three joints for the spine, waves above the hips and walks below. With the hips held and legs at a quarter of their strength, the joints are 1° from the clip in the mean and 3° at most. With limp legs those are 31° off and the arms as close as before. On the floor it stands on legs at a quarter and waves for ten seconds. `/tmp/sausage_sandbox_ragdoll_clips.png` has all three next to the clip.
 
 ## Limits
 
 - **glTF extensions:** v1 supports core glTF 2.0 (uncompressed binary buffers, `LINEAR`/`STEP`/`CUBICSPLINE` TRS tracks, up to 4 bone influences per vertex). Draco mesh compression (`KHR_draco_mesh_compression`) and KTX2 basis textures are refused with a clear diagnostic suggesting exporting standard uncompressed `.glb`.
 - **Morph targets / blend shapes:** Ignored with a non-fatal cook warning in v1.
 - **Scale animation tracks:** Ignored in `SSA1` (rigid joint rotations + root translation only); non-uniform bone scale animations are deferred until a game needs them.
+- **A muscle holds a clip only as well as its `frequency`.** At 8 Hz a raised arm hangs 14° under the clip by its own weight, whatever its effort. Use about 25 Hz for limbs that follow clips.
+- **A pose far past a range that is even on both sides changes ends** half a turn from its middle, where both are as near. One pose does not say which way it came.
+- **`drive_pose` moves joints, not the figure.** The first part has no muscle; balance and travel are the game's.
+- **`read_pose` keeps the skeleton's bone lengths.** Where the figure's joints are elsewhere, the mesh's limbs end elsewhere too.
