@@ -271,7 +271,11 @@ The optional [standing controller](../../packages/human/src/balance.blood) proje
 
 The ankle uses asymmetric flexion limits about its local X axis and a narrow cone for side motion, including when unpowered. Recovery starts with an unassisted curl. The arm targets depend on whether the chest faces up or down. The doll shifts onto staggered feet before standing and taking its new heading.
 
-For physical locomotion, `Active.locomote` advances the shared gait and uses travel per tick as a velocity target. The measured pose supplies world translation. The balance check discounts intended motion so running and braking do not trigger a corrective step every stride. Foot contact gates propulsion and launch damping. Hip torque also stabilizes flight. Knockdown suspends propulsion until recovery. The lab checks speed and lateral drift across eight starting headings and transition phases. Steering, terrain adaptation, the preset schema and the extended clip library remain planned.
+For physical locomotion, `Active.locomote` advances the shared gait and uses travel per tick as a velocity target. The measured pose supplies world translation. The balance check discounts intended motion so running and braking do not trigger a corrective step every stride. Foot contact gates propulsion and launch damping. Hip torque also stabilizes flight. Knockdown suspends propulsion until recovery. The lab checks speed and lateral drift across eight starting headings and transition phases.
+
+[Steering](../../packages/human/src/steering.blood) accepts a world-space bearing independently of pace. It limits angular speed as the gait accelerates, banks the torso during moving turns and alternates the feet for stationary turns. A zero direction holds the current heading. `Active.locomote` uses the same controller with the level-floor defaults.
+
+[Terrain fitting](../../packages/human/src/terrain.blood) is opt-in through a collision mask separate from the actor. One batch of five rays samples the pelvis, both target ankles and the front edges of the shoes. The centre plane informs propulsion and launch damping. Each leg solves for its own local height while retaining swing clearance and toe roll. An ankle with no usable hit keeps its gait target. The reference course exercises a 16% ramp in both directions and a running U-turn. Obstacle avoidance, the preset schema and the extended clip library remain planned.
 
 ## Phases
 

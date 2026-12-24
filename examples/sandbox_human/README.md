@@ -67,7 +67,29 @@ actor.capture(figure, controller.pose)?
 
 Use `.Idle`, `.Walk` or `.Run`. This call advances the motion controller, applies balance and drives the motors. Step once for all actors and render the captured world pose directly. Applying clip travel again would double-count movement.
 
-The heading starts along the placement's local +Z. After a fall the actor resumes along its recovered heading. Ground contact permits forward assistance and vertical damping. Hip torque stabilizes orientation through flight. This is assisted straight-line locomotion on a level floor. Steering and slope adaptation remain open.
+The heading starts along the placement's local +Z. After a fall the actor resumes along its recovered heading. Ground contact permits forward assistance and vertical damping. Hip torque stabilizes orientation through flight. Use `locomote` for straight-line travel on a level floor.
+
+## Steering and terrain
+
+Run `examples/sandbox_human/motion.sh terrain` to write `build/wobbly-terrain.mp4`. Wobbly pivots in place, walks onto a 16% grade, accelerates uphill, turns across the upper landing and runs back down. The yellow lines mark the ends of the slope. The course rises 64 cm over four horizontal metres.
+
+Use `steer` in place of `locomote`. This example uses the default actor layer 1 and fixed terrain bodies on layer 2.
+
+```blood
+let goal = human.Steering {
+    direction: core.V3.new(1.0f32, 0.0f32, 1.0f32),
+    terrain_mask: 2u32,
+    floor: 0.0f32,
+}
+let probe = actor.steer(figure, mut controller, .Walk, goal, dt)?
+platform.Physics.step(dt)
+actor.capture(figure, controller.pose)?
+```
+
+- Supply a world-space direction every tick. Only X and Z set the bearing. A zero vector keeps the current heading. A nonzero direction with `.Idle` turns in place. Pace controls speed.
+- Leave `terrain_mask` at zero for a level floor. For uneven ground select walkable layers only. The controller rejects a mask that includes the actor's layer. The first tick uses `floor` until a physics capture is available.
+- Inspect `heading`, `turn_rate` in radians per second and `ground` in the JSON probe. The centre hit supplies the height reference. Left and right hits sample the animated ankle targets. A zero body indicates no usable hit. Missing centre hits use `floor`. Missing ankle hits leave the gait unchanged on that side.
+- The tests cover forward and cross slopes, turning, a 6 cm step and a split stance. This is local foot placement. It does not plan paths around walls or stop at cliffs.
 
 ## Elbow comparison
 
