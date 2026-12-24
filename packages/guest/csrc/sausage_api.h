@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 5u
+#define SAUSAGE_API_VERSION 6u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -108,12 +108,16 @@ typedef struct SausageApi {
     void (*set_bus_lowpass)(uint64_t ctx, uint32_t bus, float cutoff_hz, float ramp_s);
     void (*unload_sound)(uint64_t ctx, uint32_t sound);
 
-    /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material. */
+    /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material, 4 UI effect. */
     void (*release)(uint64_t ctx, uint32_t kind, uint32_t id);
     uint32_t (*add_text_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*reload_text_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);
     void (*set_frame_extras)(uint64_t ctx, const void *particles, size_t particle_count, const void *ribbons, size_t ribbon_count, const void *spans, size_t span_count, const void *decals, size_t decal_count, const void *glyphs, size_t glyph_count);
     void (*set_frame_light)(uint64_t ctx, const void *light, size_t light_count);
+    void (*set_ui_draws)(uint64_t ctx, const void *cmds, size_t cmd_count, const void *quads, size_t quad_count, const void *verts, size_t vert_count, const uint32_t *indices, size_t index_count, const void *glyphs, size_t glyph_count);
+    uint32_t (*add_ui_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
+    uint32_t (*reload_ui_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);
+    uint32_t (*bake_target)(uint64_t ctx, uint32_t target, uint32_t mipmaps);
 
     /* The structs of these are those of packages/sdl3/csrc/sdl3_shim.h. Dropped files are not among the events: `new_files` has them. */
     uint32_t (*window_events)(uint64_t ctx, void *out, size_t out_count);

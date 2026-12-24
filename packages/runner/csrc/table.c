@@ -62,6 +62,10 @@ void sausage_runner_release(uint64_t, uint32_t, uint32_t);
 uint32_t sausage_runner_add_text_fx(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_reload_text_fx(uint64_t, uint32_t, const uint8_t *, size_t);
 void sausage_runner_set_frame_light(uint64_t, const void *, size_t);
+void sausage_runner_set_ui_draws(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const uint32_t *, size_t, const void *, size_t);
+uint32_t sausage_runner_add_ui_fx(uint64_t, const uint8_t *, size_t);
+uint32_t sausage_runner_reload_ui_fx(uint64_t, uint32_t, const uint8_t *, size_t);
+uint32_t sausage_runner_bake_target(uint64_t, uint32_t, uint32_t);
 void sausage_runner_set_frame_extras(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t);
 uint32_t sausage_runner_window_events(uint64_t, void *, size_t);
 uint32_t sausage_runner_displays(uint64_t, void *, size_t);
@@ -141,6 +145,10 @@ static SausageApi g_api = {
     .reload_text_fx = sausage_runner_reload_text_fx,
     .set_frame_extras = sausage_runner_set_frame_extras,
     .set_frame_light = sausage_runner_set_frame_light,
+    .set_ui_draws = sausage_runner_set_ui_draws,
+    .add_ui_fx = sausage_runner_add_ui_fx,
+    .reload_ui_fx = sausage_runner_reload_ui_fx,
+    .bake_target = sausage_runner_bake_target,
     .window_events = sausage_runner_window_events,
     .displays = sausage_runner_displays,
     .window_state = sausage_runner_window_state,
