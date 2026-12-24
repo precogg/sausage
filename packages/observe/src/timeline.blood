@@ -8,7 +8,7 @@ namespace observe
 pub const CHAN_TIMELINE: u16 = 31u16
 
 @derive(Copy, Eq, std.Json)
-pub enum TimelineKind { Mark, Cue, Window, Area, Clock, Audio, Trap }
+pub enum TimelineKind { Mark, Cue, Window, Area, Clock, Audio, Trap, Event }
 
 @derive(Eq, std.Json)
 pub struct TimelineRecord {
@@ -23,14 +23,22 @@ pub struct TimelineRecord {
     pub value: f32 = 0.0f32
     /// How long a clock stands still.
     pub ticks: u32 = 0u32
+    /// Whose it is, as a number: of an `event`, or an owner that is one.
+    pub actor: u32 = 0u32
+    /// What an `event` says.
+    pub detail: str = ""
+    /// How many bytes of an `event` did not fit in its line.
+    pub cut: u32 = 0u32
 }
 
+/// How long a line can be.
+priv const LINE: u64 = platform.LOG_BYTES
+
 /// A line for the timeline, built without the heap.
-@derive(Copy)
-priv struct Line { buf: [u8; 128] = [0u8; 128], n: u64 = 0u64 }
+priv struct Line { buf: [u8; 256] = [0u8; 256], n: u64 = 0u64 }
 
 priv fn Line.put(mut l: Line, text: str) {
-    let n = text.floor_char_boundary(std.num.min(text.len(), 128u64 - l.n))
+    let n = text.floor_char_boundary(std.num.min(text.len(), LINE - l.n))
     for i in 0..n { l.buf[l.n + i] = text.byte(i) }
     l.n += n
 }
@@ -52,7 +60,7 @@ priv fn Line.digits(mut l: Line, n: u64, least: u64) {
     }
     while used > 0u64 {
         used -= 1u64
-        if l.n < 128u64 { l.buf[l.n] = digits[used]; l.n += 1u64 }
+        if l.n < LINE { l.buf[l.n] = digits[used]; l.n += 1u64 }
     }
 }
 
@@ -87,8 +95,41 @@ pub fn clock(name: str, scale: f32, freeze_ticks: u32) needs { platform.Telemetr
     platform.Telemetry.log(.Info, CHAN_TIMELINE, freeze_ticks, l.buf[0..l.n])
 }
 
+/// Tells of something in this tick: `observe.event("ai", 7u32, "state=pursue target=4")`. `actor` is any number the game
+/// uses for its things, 0 for all of it. Tag and detail may have any characters and come back as they were. A line has 256
+/// bytes, which leaves 220 for the detail after a tag of 18; more is cut between two characters, and the record says so.
+pub fn event(tag: str, actor: u32, detail: str) needs { platform.Telemetry } {
+    if !platform.Telemetry.channel_enabled(CHAN_TIMELINE) { return }
+    let l = Line {}
+    l.put(EVENT)
+    let kept = l.tag(tag)
+    l.put("@")
+    l.digits(actor.to_u64(), 1u64)
+    l.put("=")
+    let from = l.n
+    l.put(detail)
+    let cut = tag.len() - kept + detail.len() - (l.n - from)
+    // Less than Info, so that where lines run short the marks and warnings stay.
+    platform.Telemetry.log(.Debug, CHAN_TIMELINE, std.num.min(cut, 0xFFFF_FFFFu64).to_u32(), l.buf[0..l.n])
+}
+
+/// Writes a tag so that it has no `@` or `=`, and says how much of it was written.
+priv fn Line.tag(mut l: Line, text: str) -> u64 {
+    let n = text.floor_char_boundary(std.num.min(text.len(), TAG_BYTES))
+    for i in 0..n {
+        match text.byte(i) {
+            37u8 => l.put("%25"),
+            61u8 => l.put("%3D"),
+            64u8 => l.put("%40"),
+            b => { l.buf[l.n] = b; l.n += 1u64 },
+        }
+    }
+    n
+}
+
 /// Reads one line. Takes any: what is not of a known kind is a mark with that text.
 pub fn read_record(tick: u64, code: u32, line: str) -> TimelineRecord {
+    if read_event(tick, code, line) is .Some(r) { return r }
     let text = line.trim()
     let colon = text.find(":") ?? return TimelineRecord { tick, name: text.clone() }
     let kind: TimelineKind = match text[0..colon] {
@@ -110,6 +151,7 @@ pub fn read_record(tick: u64, code: u32, line: str) -> TimelineRecord {
     let at = rest.find("@") ?? rest.len()
     if at < rest.len() {
         out.owner = rest[at + 1..].clone()
+        out.actor = number_of(out.owner) ?? 0u32
         rest = rest[0..at].clone()
     }
     out.name = rest
@@ -118,11 +160,16 @@ pub fn read_record(tick: u64, code: u32, line: str) -> TimelineRecord {
 
 /// The record in a few words: "window:open:active@hero".
 pub fn TimelineRecord.show(r: TimelineRecord) -> str {
-    let kind = match r.kind { .Mark => "mark", .Cue => "cue", .Window => "window", .Area => "area", .Clock => "clock", .Audio => "audio", .Trap => "trap" }
-    let out = "${kind}:"
+    let out = "${r.kind.name()}:"
+    if r.kind == .Event {
+        out.push("${visible(r.name)}@${r.actor}")
+        if !r.detail.is_empty() { out.push(" ${visible(r.detail)}") }
+        if r.cut > 0u32 { out.push(" ... ${r.cut} bytes more") }
+        return out
+    }
     if !r.phase.is_empty() { out.push("${r.phase}:") }
-    out.push(r.name)
-    if !r.owner.is_empty() { out.push("@${r.owner}") }
+    out.push(visible(r.name))
+    if !r.owner.is_empty() { out.push("@${visible(r.owner)}") }
     if r.kind == .Clock { out.push("=${tenths(r.value * 100.0f32)}%"); if r.ticks > 0u32 { out.push(" freeze ${r.ticks}f") } }
     out
 }
@@ -156,14 +203,17 @@ priv fn put_bar(mut lanes: Vec<Lane>, name: str, bar: Bar) {
     lanes.push(Lane { name: name.clone(), bars: [bar.clone()] })
 }
 
-/// Sorts records into lanes: one for each clock, one for the windows of each owner, and one for all that has no length.
+/// Sorts records into lanes: one for each clock, one for the windows of each owner, one for each tag of the events, whose
+/// bars say how many there were in ticks without a gap, and one for all else that has no length.
 pub fn lanes(records: [TimelineRecord], from: u64, to: u64) -> TimelineView {
     let out = TimelineView { from, to }
     // Clocks and windows that have not ended yet, and since when.
     let going: Vec<TimelineRecord> = []
     let points = Lane { name: "events" }
+    let tags: Vec<Tag> = []
     for r in records {
         if r.tick > to { break }
+        if r.kind == .Event { if r.tick >= from { count_event(mut tags, r) }; continue }
         if !(r.kind is .Window | .Clock) {
             if r.tick >= from { points.bars.push(Bar { from: r.tick, to: r.tick, label: r.show() }) }
             continue
@@ -175,8 +225,24 @@ pub fn lanes(records: [TimelineRecord], from: u64, to: u64) -> TimelineView {
         if if r.kind == .Window { r.phase != "close" } else { r.value != 1.0f32 || r.ticks > 0u32 } { going.push(r.clone()) }
     }
     for g in going { end_bar(mut out, g, to + 1u64, true) }
+    for t in tags { out.lanes.push(Lane { name: "event ${visible(t.name)}", bars: [Bar { from: run.from, to: run.to, label: "x${run.n}" } for run in t.runs] }) }
     if !points.bars.is_empty() { out.lanes.push(points) }
     out
+}
+
+/// The events of one tag, and in which ticks they came one after the other.
+priv struct Tag { name: str, runs: Vec<Run> = [] }
+@derive(Copy)
+priv struct Run { from: u64, to: u64, n: u64 = 1u64 }
+
+priv fn count_event(mut tags: Vec<Tag>, r: TimelineRecord) {
+    for t in mut tags {
+        if t.name != r.name { continue }
+        let last = t.runs.len() - 1u64
+        if r.tick <= t.runs[last].to + 1u64 { t.runs[last].to = r.tick; t.runs[last].n += 1u64 } else { t.runs.push(Run { from: r.tick, to: r.tick }) }
+        return
+    }
+    tags.push(Tag { name: r.name.clone(), runs: [Run { from: r.tick, to: r.tick }] })
 }
 
 /// Ends what `r` began, just before `tick`.
@@ -221,7 +287,7 @@ pub fn TimelineView.format(v: TimelineView, width: u64) -> str {
         out.push("${padded(short(l.name, 24u64), room)} |${std.text.from_utf8_lossy(row)}|\n")
     }
     for l in v.lanes {
-        for b in l.bars { out.push(if b.from == b.to { "  ${b.from}  ${b.label}\n" } else { "  ${b.from}..${b.to}  ${l.name}: ${b.label}${if b.goes_on { ", and on" } else { "" }}\n" }) }
+        for b in l.bars { out.push(if l.name == "events" { "  ${b.from}  ${b.label}\n" } else if b.from == b.to { "  ${b.from}  ${l.name}: ${b.label}\n" } else { "  ${b.from}..${b.to}  ${l.name}: ${b.label}${if b.goes_on { ", and on" } else { "" }}\n" }) }
     }
     out
 }
@@ -236,7 +302,7 @@ pub fn diff_timelines(expected: [TimelineRecord], actual: [TimelineRecord]) -> O
         let (a, b) = (expected[index].clone(), actual[index].clone())
         if a == b { continue }
         let tick = std.num.min(a.tick, b.tick)
-        if a.tick != b.tick && a.kind == b.kind && a.name == b.name && a.owner == b.owner { return .Some(TimelineDiff { index, tick, field: "tick", expected: "${a.show()} at ${a.tick}", actual: "${b.show()} at ${b.tick}" }) }
+        if a.tick != b.tick && a.kind == b.kind && a.name == b.name && a.owner == b.owner && a.actor == b.actor { return .Some(TimelineDiff { index, tick, field: "tick", expected: "${a.show()} at ${a.tick}", actual: "${b.show()} at ${b.tick}" }) }
         return .Some(TimelineDiff { index, tick, field: "record", expected: "${a.show()} at ${a.tick}", actual: "${b.show()} at ${b.tick}" })
     }
     if expected.len() == actual.len() { return .None }

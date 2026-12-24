@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 7u
+#define SAUSAGE_API_VERSION 9u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -27,7 +27,8 @@
  */
 #define SAUSAGE_TELEMETRY_SPANS 128u
 #define SAUSAGE_TELEMETRY_COUNTERS 128u
-#define SAUSAGE_TELEMETRY_LOGS 64u
+#define SAUSAGE_TELEMETRY_LOGS 128u
+#define SAUSAGE_TELEMETRY_KEPT_LOGS 32u /* the last places are for lines of level Info and above */
 #define SAUSAGE_TELEMETRY_DEPTH 16u
 typedef struct SausageTelemetry {
     uint64_t mask; /* the channels that record, set by the runner */
@@ -38,14 +39,15 @@ typedef struct SausageTelemetry {
     uint64_t allocs;                /* what the game's heap had counted when this phase began */
     uint64_t begun[SAUSAGE_TELEMETRY_DEPTH]; /* nanoseconds */
     uint64_t open[SAUSAGE_TELEMETRY_DEPTH];  /* channel << 16 | span */
-    uint64_t spare[24];
+    uint64_t lost_logs;                      /* how many of `dropped` were logs */
+    uint64_t spare[23];
     struct { uint16_t channel, span, depth, pad; uint32_t us; } span[SAUSAGE_TELEMETRY_SPANS];
     struct { uint16_t channel, metric; float value; } counter[SAUSAGE_TELEMETRY_COUNTERS];
-    struct { uint64_t tick; uint32_t level; uint16_t channel, len; uint32_t code; uint8_t msg[128]; } log[SAUSAGE_TELEMETRY_LOGS];
+    struct { uint64_t tick; uint32_t level; uint16_t channel, len; uint32_t code; uint8_t msg[256]; } log[SAUSAGE_TELEMETRY_LOGS];
 } SausageTelemetry;
 _Static_assert(offsetof(SausageTelemetry, span) == 512, "the offsets in telemetry.blood");
 _Static_assert(offsetof(SausageTelemetry, counter) == 2048, "the offsets in telemetry.blood");
-_Static_assert(offsetof(SausageTelemetry, log) == 3072 && sizeof(((SausageTelemetry *)0)->log[0]) == 152, "the offsets in telemetry.blood");
+_Static_assert(offsetof(SausageTelemetry, log) == 3072 && sizeof(((SausageTelemetry *)0)->log[0]) == 280, "the offsets in telemetry.blood");
 
 typedef struct SausageApi {
     uint32_t size; /* sizeof(SausageApi) */
@@ -107,6 +109,13 @@ typedef struct SausageApi {
     uint32_t (*capture_overlaps)(uint64_t ctx, void *out, size_t out_count);
     void (*set_bus_lowpass)(uint64_t ctx, uint32_t bus, float cutoff_hz, float ramp_s);
     void (*unload_sound)(uint64_t ctx, uint32_t sound);
+
+    /* `place` is two vectors: the offset and the scale. */
+    uint32_t (*add_convex_hull)(uint64_t ctx, const void *points, size_t points_count, float convex_radius);
+    uint32_t (*add_triangle_mesh)(uint64_t ctx, const void *vertices, size_t vertices_count, const uint32_t *indices, size_t indices_count);
+    uint32_t (*add_heightfield)(uint64_t ctx, const float *samples, size_t samples_count, uint32_t sample_count, const void *place, size_t place_count);
+    uint32_t (*remove_colliders)(uint64_t ctx, const uint32_t *ids, size_t ids_count);
+    uint32_t (*capture_collider)(uint64_t ctx, uint32_t id, void *out, size_t out_count);
 
     /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material, 4 UI effect. */
     void (*release)(uint64_t ctx, uint32_t kind, uint32_t id);

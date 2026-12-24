@@ -82,7 +82,7 @@ Exit codes: 0 when the window closes, 2 for a project that cannot be played, 4 w
 
 ## Ship isolation
 
-`sausage build` refuses when the ship target reaches `host`, `guest`, `runner`, `.sausage/dev` or the project's own `dev/`: `build.dev_in_ship`.
+`sausage build` refuses when the ship target reaches `host`, `guest`, `runner`, `.sausage/dev` or the project's own `dev/`: `check.ship_imports_dev` (`build.dev_in_ship` before [ADR 0042](0042-game-dev-commands-and-domain-tape-records.md)). `sausage check` refuses it too.
 
 ## Choices
 1. **Assets are remembered by content.** `on_reload` loads everything again after each edit, and the same bytes give the same id, so nothing piles up on the GPU. Render targets have no content: during a reload, the nth target of a size is the nth of that size last time.

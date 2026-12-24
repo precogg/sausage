@@ -72,7 +72,7 @@ Rendered in `packages/runner/src/kept.blood` (`present`) via `packages/ui` (`pla
 
 ### 5. Ship vs. Dev Isolation and Crash / Panic Flight Recorder
 
-- **Ship (`app/`):** Links **zero** dev HUD, DVR, `runner`, or `observe` code (enforced by `build.dev_in_ship` in [ADR 0008](0008-build-run-dev.md)). Wires **`platform.FlightRecorder`** (~256 KB pre-allocated, zero-alloc ring of the last 512 structured 128-byte logs + last 300 coarse frame summaries = 5 seconds at 60 Hz). On fatal panic/abort, dumps `crash.json`, `logs.jsonl`, and `perf.jsonl` into `StorageLayout.log_dir` ([ADR 0028](0028-save-data-and-storage-paths.md)).
+- **Ship (`app/`):** Links **zero** dev HUD, DVR, `runner`, or `observe` code (enforced by `check.ship_imports_dev` in [ADR 0008](0008-build-run-dev.md)). Wires **`platform.FlightRecorder`** (~256 KB pre-allocated, zero-alloc ring of the last 512 structured 128-byte logs + last 300 coarse frame summaries = 5 seconds at 60 Hz). On fatal panic/abort, dumps `crash.json`, `logs.jsonl`, and `perf.jsonl` into `StorageLayout.log_dir` ([ADR 0028](0028-save-data-and-storage-paths.md)).
 - **Dev (`sausage dev`):** On a guest trap, `packages/runner` writes `.sausage/dev/crashes/tick_<T>/` containing `crash.json`, `logs.jsonl`, `perf.jsonl`, **and** an automatic last-5-seconds ADR 0011 Take (`take.json` + `timeline.jsonl`) from the Rolling DVR so developers and agents can immediately replay the crash.
 - **Unit tests:** `provide { platform.TelemetryNoop }` — inline no-ops verified under `@budget(max_heap_allocs: 0)`.
 
@@ -84,7 +84,8 @@ Rendered in `packages/runner/src/kept.blood` (`present`) via `packages/ui` (`pla
 
 ## As built
 - **The table has version 3.** It also got what earlier decisions had left for one common step: `Physics.capture_overlaps`, `Audio.set_bus_lowpass` and `unload_sound`, `Render.release_*`, `add_text_fx`, `reload_text_fx` and `set_frame_extras`, all of `platform.Window`, and `Haptics`.
-- **`FlightRecorder` is in `packages/observe`, not in `packages/platform`.** It needs `std.sys.Fs` and the formats of the sidecars. So `observe` does ship; it has no FFI and nothing of the HUD or the DVR. `runner`, `guest` and `host` do not ship (`build.dev_in_ship`).
+- **`FlightRecorder` is in `packages/observe`, not in `packages/platform`.** It needs `std.sys.Fs` and the formats of the sidecars. So `observe` does ship; it has no FFI and nothing of the HUD or the DVR. `runner`, `guest` and `host` do not ship (`check.ship_imports_dev`).
+- **A log line has 256 bytes** since [ADR 0042](0042-game-dev-commands-and-domain-tape-records.md), so the flight recorder takes about 155 kB.
 - **A shipped game wires it itself:** it provides `observe.Flight(box)` as its `platform.Telemetry`, tells it of each frame, and calls `dump(folder, why)` when it fails. The scaffold provides `platform.TelemetryNoop`. A trap ends a shipped program at once, so a dump after a trap would need a handler outside of Blood, and there is none yet.
 - **What is measured.** The runner wraps `game.tick`, `game.draw`, the physics step, captures, flushes, the submit and the overlay. `dt_ms` is the time between frames; `frame_total` is the work in one, without the wait for the next. A tick that several frames show keeps the slowest.
 - **Not recorded:** GPU time, network counters, and the peak of each bus.

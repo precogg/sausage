@@ -22,6 +22,7 @@ pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets 
 |---|---|
 | `*.png` | the same bytes, once they are seen to be a whole PNG |
 | `*.mesh` | the same bytes, once they are seen to be a mesh in the engine's format |
+| `*.glb`, `*.gltf` | the mesh by the file's name, the skeleton with its clips as `hero.glb#anim`, the sockets as `hero.glb#sockets`: [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md) |
 | `*.ogg`, `*.wav` | the same bytes, once every page or chunk is seen to be whole and of a kind the mixer plays |
 | `*.vfx.toml`, `*.fx.toml`, `*.sfx.toml`, `*.synth.toml`, `*.mix.toml`, `*.cam.toml`, `*.theme.toml`, `*.face.json` | the file itself, once its package has read it without a mistake: [ADR 0043](0043-show-and-data-assets.md) |
 | `*.font.toml` | the measures and the atlas of the font it names, as one file; see [ADR 0037](0037-typography-precision-font-cooking-and-studio-harness.md) |
@@ -69,7 +70,7 @@ Add a value to `assets.Kind`, its ending and its stand-in (`packages/assets/src/
 ## Limits
 - **Vulkan only.** Shaders are cooked to SPIR-V, as in ADR 0007.
 - **Pictures are decoded when the game starts,** not when they are cooked. Many large ones will need a cooked format.
-- **There is no exporter for meshes.** `tools/make_template_assets.py` shows how to write one by hand.
+- ~~There is no exporter for meshes.~~ Any program that writes glTF is one, since [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md).
 - **`read` waits for the disk.** Call it in `on_reload`, not in `tick`. There is no loading in the background.
 - **An asset that the code no longer loads stays on the GPU** until `sausage dev` ends, as does one whose bytes are in the code.
 - **A build of the code holds up an asset** saved during it, for as long as the build takes.

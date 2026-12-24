@@ -17,69 +17,83 @@ Four concrete gaps remain—explicitly noted in ADR 0012's Limits—that block o
 
 ## Decision
 
-### 1. Batched `ConvexHull` Collision Shape (`platform.Physics` + `packages/jolt`)
+### 1. Colliders: shapes made from points
 
-- Extend `platform.ShapeKind` with **`ConvexHull`**.
-- Keep the batched single-FFI-call discipline (Hard Invariant #2) by introducing a hull-point payload on `add_bodies` (or a dedicated batched `add_convex_bodies` / `add_hull_shape` handle so existing `add_bodies` callers stay clean):
-  - **Preferred design (reusable shape handles for non-primitive geometry):**
-    ```blood
-    @repr(C) @derive(Copy, Eq, std.Json, bind.Pack, core.HotState)
-    pub struct ColliderId { pub raw: u32 = 0u32 }
-    ```
-    Add three batched/explicit shape creators on `platform.Physics`:
-    - `add_convex_hull(points: [core.V3], convex_radius: f32) -> ColliderId` (builds a Jolt `ConvexHullShapeSettings` once, shareable across any number of dynamic or static bodies, and serialized in snapshots).
-    - `add_triangle_mesh(vertices: [core.V3], indices: [u32]) -> ColliderId` (builds a Jolt `MeshShapeSettings` for static/fixed environment shells).
-    - `add_heightfield(samples: [f32], sample_count: u32, offset: core.V3, scale: core.V3) -> ColliderId` (builds a Jolt `HeightFieldShapeSettings` for sculpted terrain).
-    - `remove_colliders(ids: [u32]) -> u32` (generation-checked release once no body references the collider; referenced colliders stay alive until their last body is removed).
-  - Reference `collider: u32` (optional field on `platform.Shape` when `kind` is `.ConvexHull`, `.TriangleMesh`, or `.Heightfield`, `0` for primitives) so compound bodies, `rig.Blueprint`, and `add_bodies` all reuse the exact same `Shape` struct!
-  - **Validation:** Reject fewer than 4 non-coplanar points, non-finite coordinates, degenerate/out-of-bounds triangle indices, or dynamic motion on `TriangleMesh`/`Heightfield` with structured `core.Diagnostic` (`physics.bad_hull`, `physics.dynamic_mesh_refused`, `physics.bad_heightfield`).
+- `platform.ColliderId` names a shape that the world keeps, for any number of bodies. Three calls on `platform.Physics` make one:
+  - `add_convex_hull(points, convex_radius)`: 4 to 1,024 points that are not all in one plane.
+  - `add_triangle_mesh(vertices, indices)`: its front, the only side that stops anything, is where the corners go round counterclockwise. Triangles without an area and those given twice are left out.
+  - `add_heightfield(samples, sample_count, offset, scale)`: sample x of row z is at `offset + scale * (x, height, z)`. Heights are kept in 16 bits: Jolt's 8 were 4 mm off on a slope of one metre.
+- `platform.Shape` has a `collider`, 0 for the other kinds, and `ShapeKind` has `ConvexHull`, `TriangleMesh` and `Heightfield`. So bodies of several parts, `rig.Blueprint` and `add_bodies` take them as any other shape. `Shape.hull`, `Shape.mesh` and `Shape.heightfield` write it.
+- **The same numbers give the same id** for as long as the collider lives. An `on_reload` that adds its terrain again gets what is there, and nothing leaks. The world compares a hash of 128 bits.
+- `remove_colliders` takes one away from new bodies. One that bodies are made of goes with the last of them. Ids have a generation, as those of bodies.
+- **Meshes and heightfields are for `.Fixed` bodies,** and not for sensors.
+- **What rolls over a mesh does not trip over its seams.** Jolt's plain contacts lifted a ball by 7 mm at the edges between flat triangles and took more than half its speed in two seconds. Bodies with a mesh or heightfield use Jolt's removal of inner edges, which left 1 mm.
+- Refusals have a code each: `physics.bad_hull`, `bad_mesh`, `bad_heightfield`, `unknown_collider`, `colliders_full`, `dynamic_mesh_refused` and `bad_cast`.
 
-### 2. `Motion.Kinematic` and Runtime `CHANGE_MOTION`
+### 2. `Motion.Kinematic`
 
-- Add **`Kinematic`** to `platform.Motion` (`Dynamic`, `Fixed`, `Upright`, `Kinematic`).
-- Add **`CHANGE_MOTION: u32 = 128u32`** and `motion: Motion` to `platform.BodyChange`, plus **`CMD_MOVE_KINEMATIC`** on `platform.BodyCmd` (invoking Jolt's `BodyInterface::MoveKinematic(id, pos, rot, dt)` so moving kinematic platforms/obstacles impart accurate contact velocity to resting dynamic bodies).
-- **Dynamic ↔ Kinematic transition contract:**
-  - Switching `Dynamic → Kinematic` zeroes linear/angular velocity, sets `EMotionType::Kinematic`, and stops gravity/solver integration while preserving the `BodyId`.
-  - Switching `Kinematic → Dynamic` restores `EMotionType::Dynamic` (recomputing mass/inertia from the body's stored `mass` if needed), wakes the body, and allows `CHANGE_POSE` + `CMD_SET_VEL | CMD_SET_SPIN` in the same tick to launch the object cleanly.
-  - **Stale-contact drain guarantee:** Any `CHANGE_POSE`, `CMD_TELEPORT`, or `CHANGE_MOTION` transition clears/suppresses contact records involving that body from before the transition so gameplay never reads a ghost contact on the first tick after teleport or release.
+- A kinematic body goes only where it is told, and nothing stops it. It pushes and carries bodies that move by themselves, and passes through fixed and other kinematic ones. `capture` gives it an `inv_mass` of 0 and the velocity it moves with.
+- **`CMD_MOVE_KINEMATIC`** (`BodyCmd.move_to`) sets where it is after the next step. The world keeps the goal until that step, so its length `dt` is the right one, whatever it is. A body that got there and is given no other goal stops. The same goal every tick lets it sleep. `BodyCmd` has a `tw` for the rotation; a rotation of zeros keeps the present one.
+- `CMD_SET_VEL` and `CMD_SET_SPIN` give it a speed that lasts, and take the place of a goal.
+- **`CHANGE_MOTION`** with `BodyChange.motion` goes between `Dynamic`, `Upright` and `Kinematic`, under the same id and with its joints:
+  - To kinematic: it stands still at once.
+  - From kinematic: it keeps the speed it had and gets the inertia of its stored `mass`. A pose in the same change, and `CMD_SET_VEL | CMD_SET_SPIN` in the same tick, throw it. It then flies bit for bit as a body that was never held.
+  - A kinematic body may be made with a mass of 0. It then needs `CHANGE_MASS` to be let go.
+- **To or from `.Fixed` is refused** with `physics.bad_motion`. Jolt keeps no motion for fixed bodies, and holds them in another part of its tree.
 
-### 3. Deterministic Contact Ordering
+### 3. Contacts
 
-- `jolt.Live.capture_contacts(mut out: [ContactObs]) -> u32` canonically sorts the captured contact slice before returning:
-  - Normalize `(body_a, body_b)` ordering (or sort by `(body_a, body_b, quantized px, py, pz, impulse)`), guaranteeing identical contact order regardless of Jolt worker-thread scheduling.
-  - Documented as an explicit `platform.Physics` contract so gameplay and simulation never have to re-sort or guard against thread-order nondeterminism.
+- **One order.** `capture_contacts` is sorted by `body_a`, `body_b` and then by every other number, by its bits. Only contacts that are the same to the bit tie, so threads cannot show. `body_a` has the lower id, and the normal points from it to `body_b`.
+- **Nothing stale.** `CHANGE_POSE`, `CMD_TELEPORT` and `CHANGE_MOTION` take the body out of the last step's contacts and overlaps, and out of the `contact_count` and `peak_impulse` of both bodies. Jolt's own cache needs no change: it is kept by the two ids, and is the same for every motion.
+- `overlap_sphere` gives each body once, by id. Jolt's own order depends on how its tree came to be.
 
-### 4. Snapshots & Debug Visualization (`PhysicsLines`)
+### 4. Snapshots (format 4)
 
-- **Snapshots (format 3, refines ADR 0009 & ADR 0012):**
-  - Serialize registered `ColliderId` definitions (hull points, mesh vertices/indices, heightfield samples) and `Motion.Kinematic` states so Loop-Tape, Rolling DVR, and `sausage dev` hot-reload restore convex hulls, kinematic obstacles, and terrain colliders bit-for-bit.
-- **Debug Overlays (`platform.PhysicsLines` & `World.view`):**
-  - `capture_shapes` and `PhysicsLines` render convex hull edges (from Jolt's generated hull faces) and optional wireframe bounds/triangles for static mesh/heightfield colliders so agents and developers can visually verify custom colliders in dev builds.
+- A snapshot has the colliders with their ids and generations, kinematic goals, and motions. It restores bit for bit, also into a world where the same id is another collider.
+- **`World.save` holds the shapes, as Jolt writes them.** A restore builds nothing.
+- **`World.save_light` holds only their names,** the hashes. The world that made it can restore it, also after the game removed a collider: it keeps the last 256 MiB of those. Another world that lacks one refuses it with `physics.snapshot_incomplete`. `make_whole` turns it into the bytes `save` would have given.
+- The runner keeps light ones in memory, for checkpoints, the timeline and tapes. `host.Outside.whole` makes one whole for a take or a crash folder on disk.
 
-### 5. Phased Landing Within M1 / M3
+| Release build, 10 figures and one collider | light | whole |
+|---|---|---|
+| Mesh of 100,352 triangles | 24 kB, save 0.02 ms, restore 0.03 ms | 1,360 kB, save 0.43 ms, restore 0.29 ms |
+| Heightfield of 512 x 512 | 24 kB, save 0.02 ms, restore 0.02 ms | 996 kB, save 0.28 ms, restore 0.20 ms |
+| No collider | 24 kB, save 0.01 ms, restore 0.02 ms | the same bytes |
 
-- **Phase 1 (M1 required):** `ColliderId` + `ConvexHull`, `Motion.Kinematic` + `CHANGE_MOTION` + `CMD_MOVE_KINEMATIC`, stale-contact drain contract, deterministic `capture_contacts` sorting, and snapshot format 3.
-- **Phase 2 (M3 venues):** `add_triangle_mesh` and `add_heightfield` behind the exact same `ColliderId` + `ShapeKind` ABI (zero breaking changes to `platform.Physics` when Phase 2 lands).
+The timeline keeps a checkpoint for each of its 30 seconds. With that mesh they take 0.7 MB instead of 41 MB. To build the mesh from its points takes 55 ms, and the heightfield 19 ms, both with making the points.
+
+### 5. Seeing them
+
+- `Physics.capture_collider` gives a collider as lines: a hull's edges, or triangles. Of a mesh with more than 2,048 triangles it gives some, spread over all of it, and of a larger heightfield a coarser grid.
+- `PhysicsLines` draws them, at most 16,384 lines in one refresh, and allocates nothing once its buffers are large enough. Each triangle of a mesh has a pin on its front, so that a wrong winding shows. Kinematic bodies are violet.
+- `World.view` lists the colliders: kind, uses, points, triangles, bytes and bounds.
 
 ## Consequences
 
-- Oblong projectiles and irregular rigid props get true convex-hull physics (accurate inertia tensor and asymmetric bounces) while keeping the batched `@repr(C)` FFI boundary intact.
-- Held objects, moving platforms, and animated dynamic/leg mass toggles work cleanly on stable `BodyId`s without recreate churn or stale-contact bugs.
-- Deterministic contact ordering removes a subtle multi-threading divergence source from replays and differential oracles.
-- Static terrain and curved architectural shells plug cleanly into the same `ColliderId` vocabulary without redesigning `BodyDesc`.
+- Oblong and irregular bodies get their true inertia and uneven bounces.
+- Held things, moving platforms and doors keep their `BodyId`.
+- Terrain and curved walls use the same `Shape` as everything else, and cost the timeline nothing.
+- `platform.Shape`, `ShapeObs`, `BodyChange` and `BodyCmd` grew, so `SAUSAGE_API_VERSION` is 7. Older physics snapshots, and takes with them, are refused as another version. Cooked figures from before still load.
 
 ## Checks
 
-- `packages/jolt` native test suite (`bodies_tests`, `snapshot_tests`, `world_tests`):
-  - **ConvexHull proof:** build an oblong lathe hull (e.g. 24-vertex prolate ellipsoid), drop it at an oblique angle onto a static floor, assert asymmetric bounce/spin, valid `capture_mass` inertia tensor, and exact snapshot save/restore round-trip.
-  - **Dynamic ↔ Kinematic proof:** toggle a body `Dynamic → Kinematic` (verify zero gravity fall and layer/contact suppression) → `MoveKinematic` (verify it carries/pushes a dynamic box on top of it) → `Kinematic → Dynamic` with `CHANGE_POSE` + `CMD_SET_VEL | CMD_SET_SPIN` (verify exact release trajectory and zero stale contacts from prior resting spot).
-  - **Dynamic mass & pair toggle proof:** verify `CHANGE_MASS` (0.1× ↔ 1.0×) and runtime `set_pairs` exclusion toggles on an articulated figure keep joints stable and survive snapshot restore.
-  - **Deterministic contact ordering proof:** multi-body heap stepped repeatedly across runs produces identical `capture_contacts` ordering.
-  - **Phase 2:** `TriangleMesh` ramp/bowl and `Heightfield` hill collision + raycast + snapshot restore tests.
-  - Guard hot-tick `change_bodies`, `flush`, `step`, `capture`, and `capture_contacts` with `@budget(max_heap_allocs: 0)`.
+In `packages/jolt/src`:
+
+- `hull_tests`: a hull of a box's corners weighs and turns as the box. A tilted spindle bounces to one side, spinning, the same after a restore here, and in a world where its id was another hull. Casts and overlaps meet a hull's own faces.
+- `kinematic_tests`: a platform goes exactly where it is told and carries a box; sleep and wake; a kinematic sensor; a joint; what is refused; a body let go against one never held; no contact or overlap left after a teleport, a pose or a motion; zero allocations.
+- `surface_tests`: a bowl, a hill, flat seams, casts from both sides; one order of contacts over runs and worlds, with bits compared.
+- `collider_tests`: ids, removal, refusals, light and whole snapshots, mass and pairs of figures that change back and forth, and debug lines within their bound and without allocations.
+
+`packages/runner/src/runner_tests.blood` calls all of it through the game library's table.
 
 ## Limits
 
-- **`TriangleMesh` and `Heightfield` are static-only (`Motion.Fixed`).** Passing them to `Dynamic`, `Upright`, or `Kinematic` bodies is refused with `physics.dynamic_mesh_refused`; dynamic concave objects should use compound `ConvexHull` parts (up to 64 parts per body).
-- **Hull vertex cap:** Jolt's `ConvexHullShape` recommends ≤ 256 hull vertices; inputs over 1,024 points are refused with a diagnostic advising simplification.
-- **Body/joint capacity:** Default limits (`2,048` bodies, `4,096` joints, `256` custom `ColliderId`s) comfortably cover 22+ articulated figures plus props and arena shells; configurable via `jolt.Config` if a future game needs more.
+- **A fast body can pass through a mesh or heightfield,** which have no thickness. A ball of 20 cm radius did so at 20 m/s in 9 of 20 drops, and never at 10 m/s. Put a box below ground that such bodies hit, or `cast` ahead of them. Jolt could sweep such bodies instead, but that would change how every fast body moves, and is for a decision of its own.
+- **`TriangleMesh` and `Heightfield` do not move.** Something hollow that moves is made of up to 64 hulls.
+- **A mesh stops only what comes from its front.** `overlap_sphere` finds it from both sides.
+- **A hull has at most 256 corners.** Jolt leaves out points beyond that, and those within a millimetre of the others' hull.
+- **Hulls cannot be cast.** Cast a box or capsule of about their size.
+- **A `.Fixed` or `.Kinematic` sensor does not find `.Fixed` bodies.**
+- **A figure's text file cannot name a hull.** Code can put one into a `rig.Blueprint`. A mirrored part has the same hull as its other side, not the mirror image.
+- **A light snapshot whose colliders were removed long ago,** more than 256 MiB of them since, no longer restores. It says so.
+- **Room for 256 colliders,** beside the 2,048 bodies and 4,096 joints.

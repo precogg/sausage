@@ -16,36 +16,41 @@ Sausage already defines clean cooked binary formats for static/skinned meshes (`
 
 ### 1. Pure-Blood glTF 2.0 (`.glb` / `.gltf`) Cooker (`packages/cook` + `packages/assets`)
 
-Implement a zero-FFI Ring 1 glTF 2.0 binary (`.glb`) and JSON+bin (`.gltf`) reader and cooker in `packages/cook`:
+A model dropped into `assets/` works with nothing beside it. One file is up to three assets, each read by its name:
 
-- **Asset cooking model:**
-  - Any `*.glb` in `assets/` is a first-class cooked asset kind (`assets.Kind.Model` or emitting cooked `.mesh` + `.anim` payloads addressable cleanly via `platform.Assets.read`, e.g., `"hero.glb"` for the cooked mesh and `"hero.glb#anim"` / companion `.anim` + `"hero.glb#sockets"` metadata, or an explicit `.model.toml` recipe when combining/overriding clips and material flags).
-  - Keeping a single `.glb` drop-in workflow as the default (zero sidecar required) while allowing an optional sibling `<name>.model.toml` sidecar for overrides honors Postel's Law:
-
-```toml
-# Optional sibling: assets/characters/runner.model.toml
-fps = 24
-bare_materials = ["visor", "glass", "lens"]   # submeshes placed after `outlined` indices
-root_motion_joint = "hips"
-
-[clips.run]
-loops = true
-stride = 2.4
-cadence = 1.8
+```blood
+s.hero = platform.Render.load_mesh(platform.Assets.read("hero.glb")).raw           // the mesh, as GSM2
+let rig = anim.Rig.decode(platform.Assets.read("hero.glb#anim"))?                   // the skeleton and all clips, as SSA1
+let sockets = assets.read_sockets(platform.Assets.read("hero.glb#sockets"))?        // its empties, as JSON
 ```
 
-- **Cooked `.mesh` (`GSM2`) extraction:**
-  - Reads `POSITION`, `NORMAL` (preserving authored split/sharp normals; generates flat normals with a warning diagnostic only when absent), `TEXCOORD_0` (`uv0`), `TEXCOORD_1` (`uv1`, defaults to `(0, 0)` when absent), `JOINTS_0` (u8/u16 → 4×u8), and `WEIGHTS_0` (f32/u8/u16 → normalized 4×u16 summing to `65535`).
-  - **Outlined vs. bare index partitioning:** Primitives whose glTF material name matches `bare_materials` or carries `extras.sausage_bare = true` are emitted after all outlined primitives, setting `GSM2.outlined` to the exact split index—so visors, faces behind glass, and unoutlined parts automatically skip outline and shadow-casting passes.
-  - Validates finite coordinates, valid triangle index counts, joint count ≤ 255, and normalized skin weights; rejects invalid files with actionable `core.Diagnostic` (`gltf.bad_magic`, `gltf.unsupported_extension`, `gltf.too_many_joints`, `gltf.missing_positions`).
-- **Cooked `.anim` (`SSA1`) extraction:**
-  - Extracts the glTF `skin` joint hierarchy in parent-before-child topological order, computing each joint's rest `offset` and `inverse_bind` (`anim.Affine`).
-  - Resamples every glTF animation clip's joint rotation and root translation tracks (`STEP` / `LINEAR` / `CUBICSPLINE`) at the configured FPS (default `anim.FPS = 24.0`, supporting `60.0` via sidecar) into `SSA1` packed frames (`16-bit` normalized quaternions + `f32` root offset).
-  - Preserves clip names, loop flags, and locomotion `stride`/`cadence` metadata from the optional `.model.toml` sidecar (or glTF `extras`).
-- **Socket / Empty node extraction:**
-  - Named non-mesh transform nodes parented to joints or the scene root (e.g., `socket_hand_r`, `socket_head`, `attach_top`) are emitted as a lightweight JSON socket table (`name`, `parent_joint`, `local_pos`, `local_rot`) so games and future `packages/scene` blueprints can attach props/emitters without hardcoding offsets.
-- **Hot-reload & stand-in:**
-  - Re-exporting a `.glb` from Blender (or editing its `.model.toml` sidecar) incrementally re-cooks and hot-swaps the mesh/animation live in `sausage dev` ([ADR 0017](0017-asset-files.md)). Broken files keep the previous version live under the amber bar.
+- **Names.** `#anim` and `#sockets` are the endings of two new kinds, `assets.Kind.Anim` and `.Sockets`. So stand-ins, packing, near names, caching and hot reload know them without a rule of their own. The mesh has the plain name, so `AssetKey.mesh("hero.glb")` and a `.scope.toml` take it as they take a `.mesh`. In the folder each is a file of its own: an edit of a clip leaves the mesh as it is. A file on disk whose name ends in `#anim` is no asset.
+- **A part is there only when the file has it:** `#anim` with a skeleton, `#sockets` with a socket, the mesh with a triangle. For one that is missing the game gets a stand-in (one joint that stands still; an empty list) and `assets.no_part` says what the model lacks.
+- **Sources.** The buffers of a `.gltf`, and `hero.model.toml` whether it is there or not, are inputs of the model, so an edit, a new or a removed one cooks again. A buffer may be in another folder of `assets/`, but a path, a URI or a link that leads out of it is refused.
+- **Hot reload.** `sausage dev` puts a new mesh under the id of the old one. A new skeleton, clip or socket runs `on_reload` again, as the runner does not know what the game made of it.
+
+Settings for what the exporter does not know, all of them optional:
+
+```toml
+# assets/characters/walker.model.toml, for walker.glb or walker.gltf
+bare_materials = ["visor", "glass"]   # no outline and no shadow; capitals do not matter
+root_motion_joint = "hips"            # otherwise the first joint that moves on its parent
+
+[clips.walk]
+loops = true
+stride = 2.4                          # metres in one cycle
+cadence = 1.8                         # cycles in a second
+```
+
+A name that the model does not have is an error with the nearest one. The file itself can say the same as custom properties: `sausage_bare` on a material; `loops`, `stride` and `cadence` on a clip. A clip whose name ends in `-loop` loops too.
+
+- **Axes and units.** glTF has +Y up, metres, and models that face +Z with their left at +X. A figure of the engine does too (`core.Quat.forward`, ADR 0024), and textures start at the top left in both. So nothing is turned. Blender's exporter makes this of a figure that faces -Y.
+- **The mesh.** All meshes of the shown scene become one, each where its node has it. A mirrored node keeps its outside outside. Triangles, strips and fans are taken; points and lines are left out with a warning. Without normals each triangle is flat, with a warning. Each vertex keeps the 4 joints that pull most, of up to 8, and their weights are 65535 together. Bare triangles go last, and `GSM2.outlined` says where they start.
+- **The skeleton.** The joints of all skins, parents first; the file may have them in any order. `SSA1` joints only turn, but a glTF joint may be scaled and hang from nodes that are none, as Blender's armature is. So each joint gets a frame of the same place and turn in the scene, and what is left of its transform goes into its inverse bind matrix. That is exact for a scale that is the same all ways, and for a mirror; `gltf.uneven_scale` warns of others. The bind pose is in the scene's metres and axes, so outlines are as wide as elsewhere.
+- **A mesh without a skin** in a file with a skeleton goes with the joint it hangs from, or with the first one.
+- **The clips.** Sampled at `anim.FPS` from the first key to the last, `STEP`, `LINEAR` and `CUBICSPLINE` alike. The last frame is the last key, so a loop closes, and a clip may get up to half a frame longer or shorter. Nodes above the skeleton count. A skeleton without clips has one, `rest`.
+- **Sockets.** `assets.Socket { name, parent_joint, joint, local_pos, local_rot }` for each named node that holds no mesh, joint, camera or light. `socket.place()` is its transform on the joint.
+- **Nothing in a file is trusted.** Each index, offset, stride, count, type, sparse part, tree and number is checked, and lengths have limits (8 million vertices, 10 million triangles, 10 minutes a clip, 4 million turns of joints). A diagnostic has the place in the JSON, such as `meshes[0].primitives[1].indices`.
 
 ### 2. Layered Pose Blending & Masks (`packages/anim`)
 
@@ -78,7 +83,7 @@ doll.drive_pose(plan, map, pose, 1.0f32, effort)
 
 ### 4. Observability
 
-- `sausage cook --json` reports cooked `.glb` vertex/triangle counts, outlined/bare index split, joint count, clip list (names + frame counts + durations), and extracted socket names.
+- `sausage cook --json` has a `model` with the first asset of each `.glb` or `.gltf`: vertices, triangles, the split of outlined and bare ones, joints, the root motion joint, the clips with their names, frames, seconds and loops, the sockets, the names of the materials, and how many textures were left out. It is there when nothing changed too. `warnings` are apart from `diagnostics` and do not make `ok` false. Without `--json`, a model is one line. `sausage dev` tells the warnings of what it cooked as `cook_warning`.
 - `rig.PoseMap.inspect(blueprint)` gives each part's joint, the joints whose turns pass through it, the angle between their axes, and the joints that nothing follows, as JSON; `PhysicsLines` continues to visualize live joint targets vs. actual orientations.
 
 ## Consequences
@@ -88,18 +93,24 @@ doll.drive_pose(plan, map, pose, 1.0f32, effort)
 
 ## Checks
 
-- `packages/cook` unit tests:
-  - Synthesize valid minimal `.glb` fixtures (static mesh, dual-UV outlined+bare mesh, 4-bone skinned mesh with 2 clips + empty sockets) and verify cooked `GSM2` passes `render.check_mesh`, `SSA1` passes `anim.Rig.decode`, outlined/bare indices split accurately, and invalid glTFs emit structured `core.Diagnostic`.
-  - Verify incremental re-cook when either `.glb` or sibling `.model.toml` changes.
+- `packages/cook/src/gltf_tests.blood` makes its files with `cook.GltfMaker`, in code: places, mirrors and materials of several meshes; 90,000 vertices; a figure under a turned armature of 0.01 scale with its joints out of order, against positions worked out by hand; the three ways between keys, and keys that change sign; the settings; 27 mistakes by their place; broken accessors; buffers outside of `assets/`. A figure and a set of props are cut after every byte, and have every byte changed in three ways: each is refused or read, and none stops the cooker.
+- `examples/render_proof/src/gltf_gpu_tests.blood`: a skinned arm goes from a `.glb` in a folder through the cooker, `read`, `load_mesh`, `sample` and `skin` to a GPU, at four times of its clip. The picture is `/tmp/sausage_gltf_proof.png`.
+- `examples/dev_proof -- --assets`: an edit of the numbers beside a `.gltf` changes the mesh in place, and half of them keeps the old one.
+- By hand: a figure from Blender 5.2 with a scaled and moved armature, two actions, a box on a bone and an empty, as `.glb` and as `.gltf` with a `.bin`. The posed vertices reach as far as Blender's own in both clips, to 0.05 mm.
 - `packages/anim/src/mask_tests.blood`: masks, names, exact ends of a blend, the short way, no allocations.
 - `packages/rig/src/pose_tests.blood`: 20 random skeletons and figures whose axes all differ, with joints left out, a part that follows none and stuck ones. At the bind pose every target is the rest, and in 400 random poses the skeleton and the driven figure are turned alike, there and back. Clamping for each kind of joint against 10,000 random turns, and past half a turn.
 - `examples/sandbox_ragdoll`: a skeleton made in code, bound with its arms out and with three joints for the spine, waves above the hips and walks below. With the hips held and legs at a quarter of their strength, the joints are 1° from the clip in the mean and 3° at most. With limp legs those are 31° off and the arms as close as before. On the floor it stands on legs at a quarter and waves for ten seconds. `/tmp/sausage_sandbox_ragdoll_clips.png` has all three next to the clip.
 
 ## Limits
 
-- **glTF extensions:** v1 supports core glTF 2.0 (uncompressed binary buffers, `LINEAR`/`STEP`/`CUBICSPLINE` TRS tracks, up to 4 bone influences per vertex). Draco mesh compression (`KHR_draco_mesh_compression`) and KTX2 basis textures are refused with a clear diagnostic suggesting exporting standard uncompressed `.glb`.
-- **Morph targets / blend shapes:** Ignored with a non-fatal cook warning in v1.
-- **Scale animation tracks:** Ignored in `SSA1` (rigid joint rotations + root translation only); non-uniform bone scale animations are deferred until a game needs them.
+- **glTF extensions:** one that a file requires is refused (`gltf.unsupported_extension`), such as Draco (`KHR_draco_mesh_compression`) and meshopt, with the advice to export without compression. Only those that touch nothing we take are fine: `KHR_materials_*`, `KHR_texture_*`, `EXT_texture_*`, `KHR_lights_punctual`; and `KHR_mesh_quantization`, which is read. A `KHR_texture_transform` is not applied to the UVs.
+- **Materials, textures and vertex colors are left out.** The report counts the textures. The game reads its pictures as `.png` files and makes the materials, one for each mesh it draws; a model of several materials has one mesh all the same.
+- **24 frames a second only.** `SSA1` has no field for a rate, and `anim.Rig.sample` counts in `anim.FPS`. `fps` in the settings is refused with that reason unless it is 24. Another rate needs a new form of the file in `packages/anim`.
+- **`STEP` keys** are blended over the one frame in which they change, as `sample` blends all frames.
+- **One joint moves on its parent,** the root motion joint. Of others that do, only the turn is taken (`gltf.joint_slides`).
+- **Morph targets and scale keys** are left out with a warning, and so are clips that move nodes above no joint, such as a door without a bone.
+- **At most 255 joints,** and names of at most 32 bytes; longer ones are cut with a warning.
+- **`JOINTS_2` and higher** are not read.
 - **A muscle holds a clip only as well as its `frequency`.** At 8 Hz a raised arm hangs 14° under the clip by its own weight, whatever its effort. Use about 25 Hz for limbs that follow clips.
 - **A pose far past a range that is even on both sides changes ends** half a turn from its middle, where both are as near. One pose does not say which way it came.
 - **`drive_pose` moves joints, not the figure.** The first part has no muscle; balance and travel are the game's.
