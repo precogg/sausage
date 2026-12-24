@@ -259,9 +259,9 @@ Six design targets to verify with calibrated fixtures for `anim.RetargetMap`:
 
 ## Reference implementation
 
-The [Wobbly sculpt](../../packages/human/src/body.blood) is the first fixed design. `human.wobbly()` returns landmarks, a skinned mesh builder and a 22-joint rig with a rest frame. `human.palette()` supplies one RGBA texel per swatch for nearest sampling. `human.inspect(figure)` reports the landmarks, bounds, mesh counts, shell edge errors, joints and clips as JSON. The [lab](../../examples/sandbox_human/README.md) exercises the real renderer, including a four-palette lineup and static fitting poses.
+The [Wobbly sculpt](../../packages/human/src/body.blood) is the first fixed design. `human.wobbly()` returns landmarks, a skinned mesh builder and a 22-joint rig with rest, idle, walk, run, wave, jump and land. The figure also carries contact schedules and jump timing outside SSA1. `human.palette()` supplies one RGBA texel per swatch for nearest sampling. `human.inspect(figure)` reports the landmarks, bounds, mesh counts, shell edge errors, joints and clips as JSON. The [lab](../../examples/sandbox_human/README.md) exercises the real renderer, including a four-palette lineup, fitting poses sampled from the clips and a motion capture with a moving ground reference.
 
-The elbow study showed a smoother straight arm with continuous weights and better volume at deep flexion with closed overlapping shells. Wobbly uses the latter at elbows and knees. Sleeve and shorts cuffs help conceal transitions. The trunk blends across the spine and the toe bend runs through both shoe and laces. These choices still need testing through full motion cycles and physics. The preset schema, animation library and physics blueprint below remain planned.
+The elbow study showed a smoother straight arm with continuous weights and better volume at deep flexion with closed overlapping shells. Wobbly uses the latter at elbows and knees. Sleeve and shorts cuffs help conceal transitions. The trunk blends across the spine and the toe bend runs through both shoe and laces. The lab tests sampled sole vertices at 96 Hz. The preset schema, extended animation library, terrain adaptation and physics blueprint remain planned.
 
 ## Phases
 

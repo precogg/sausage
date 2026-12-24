@@ -12,7 +12,15 @@ The default run builds `human.wobbly()` in memory, validates the skinned GSM2 by
 | `/tmp/sausage_poses.png` | Joint overlay, wave and stride fitting poses |
 | `/tmp/sausage_lineup.png` | One mesh with four palettes at about nine metres |
 
-The lab rotates the model under fixed lighting. The skeleton overlay projects joints in front of the body. Wave and stride are static poses authored in the lab. The package provides the bind rig and a single rest frame.
+The lab rotates the model under fixed lighting. The skeleton overlay projects joints in front of the body. Wave and stride sample the same clips used for playback.
+
+## Motion preview
+
+Run `examples/sandbox_human/motion.sh` from the repository root with FFmpeg installed. Prefix the command with `xvfb-run -a` on headless Linux. The script renders 48 samples per second and writes `build/wobbly-motion.mp4`. It uses about 1 GiB of temporary space.
+
+The sequence shows idle, wave, three walking cycles, four running cycles, jump and landing. The half-metre ground marks move at `clip.stride * clip.cadence` metres per second. Check the toe against a fixed mark as the heel lifts. The lab supplies a gravity arc between `figure.jump.takeoff` seconds into jump and `figure.jump.touchdown` seconds into land. The two clips meet at the apex.
+
+Use `figure.rig.clip(name)` and `figure.rig.sample` for playback. The authored loops include a duplicate endpoint. For each entry in `figure.gaits`, pass elapsed seconds times clip cadence to `gait.contact(phase, right)`. Plant and Roll are the support interval. Keep this metadata alongside the rig when encoding SSA1, which stores stride and cadence only.
 
 ## Elbow comparison
 
