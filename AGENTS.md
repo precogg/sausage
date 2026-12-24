@@ -29,3 +29,11 @@ blood lint
 `bun tools/compat.ts` shows which checks passed on which platform and are still up to date; `run` does what is due on this machine. Give a new proof, native test or platform-dependent feature an entry in `compat/checks.toml` ([ADR 0054](docs/decisions/0054-compatibility-matrix.md)).
 
 Record non-trivial architectural choices as numbered ADRs in `docs/decisions/`.
+
+## Sharing one machine
+
+Several agents often work here at once. What ran out then was the GPU's memory, not the processor or RAM.
+
+- **Measure alone.** GPU timings taken beside other work were thrown away and taken again. On Linux, start a benchmark with `flock "$XDG_RUNTIME_DIR/sausage-gpu.lock" COMMAND`: it waits for its turn, and nobody has to poll `nvidia-smi`. Build first, so that the turn is short.
+- **`gpu.no_device: Failed to create logical device!` can mean that the GPU's memory is full.** Look at `nvidia-smi` before you look for a fault in the code, and run the test again when there is room.
+- **Tests need no turn.** Four runs of GPU tests side by side took no longer than one after the other.
