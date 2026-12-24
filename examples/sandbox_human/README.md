@@ -36,7 +36,7 @@ Effort ranges from zero (limp) to one (full drive). The bridge drives relative j
 
 ## Balance and recovery
 
-Run `examples/sandbox_human/motion.sh recovery` to write `build/wobbly-recovery.mp4`. A 39 N·s shove at one second prompts a backward step. A 108 N·s hit at three seconds knocks Wobbly down. Watch the knees fold, both feet take weight and the wave resume. The lab prints a JSON probe on each posture change.
+Run `examples/sandbox_human/motion.sh recovery` to write `build/wobbly-recovery.mp4`. A 39 N·s shove at one second prompts a backward step. A 108 N·s hit at three seconds knocks Wobbly down. Watch the torso curl, one arm brace, the feet stagger and the legs extend before the wave resumes. When face down, the controller brings both arms forward instead. The lab prints a JSON probe on each posture change.
 
 For assisted standing, use this order at 120 Hz. With several actors, submit every balance request before stepping the world once, then capture every actor.
 
@@ -53,6 +53,21 @@ actor.capture(figure, controller.pose)?
 Call `actor.knock_down()` once to release the motors deliberately. The controller also yields automatically on excessive displacement or tilt. It waits for a quiet ground contact before attempting to rise. A blocked rise times out and returns to the fallen state to wait for another opportunity.
 
 This controller assumes the Wobbly proportions, a stationary level floor at `floor_y`, and a standing animation target. It uses bounded external impulses to assist balance and lift. It does not provide walking navigation, terrain adaptation or obstacle clearance.
+
+## Physical walk and run
+
+Run `examples/sandbox_human/motion.sh locomotion` to write `build/wobbly-locomotion.mp4`. The camera follows a simulated walk, run, walk and stop. The half-metre stripes stay fixed in world space. Compare `desired` and `velocity` in the JSON printed once per second.
+
+```blood
+let dt = 1.0f32 / 120.0f32
+let probe = actor.locomote(figure, mut controller, .Run, floor_y, dt)?
+platform.Physics.step(dt)
+actor.capture(figure, controller.pose)?
+```
+
+Use `.Idle`, `.Walk` or `.Run`. This call advances the motion controller, applies balance and drives the motors. Step once for all actors and render the captured world pose directly. Applying clip travel again would double-count movement.
+
+The heading starts along the placement's local +Z. After a fall the actor resumes along its recovered heading. Ground contact permits forward assistance and vertical damping. Hip torque stabilizes orientation through flight. This is assisted straight-line locomotion on a level floor. Steering and slope adaptation remain open.
 
 ## Elbow comparison
 

@@ -269,7 +269,9 @@ The [active ragdoll bridge](../../packages/human/src/physics.blood) maps the ske
 
 The optional [standing controller](../../packages/human/src/balance.blood) projects the mass-weighted centre of the doll forward by one inverted-pendulum time constant. It compares that point with the centre of the contacting feet. A moderate shove triggers a directional step and arm spread. A larger displacement or excessive tilt releases the motors. After quiet ground contact the same bodies fold into a crouch and extend until both feet support the figure again. Bounded chest impulses and hip torque assist the motion. This keeps collision response active throughout the rise and lets the actor recover where it landed. The lab reports each phase change as JSON.
 
-The controller assumes a known level floor and a standing target. Balance during continuous locomotion, terrain adaptation, the preset schema and the extended clip library remain planned.
+The ankle uses asymmetric flexion limits about its local X axis and a narrow cone for side motion, including when unpowered. Recovery starts with an unassisted curl. The arm targets depend on whether the chest faces up or down. The doll shifts onto staggered feet before standing and taking its new heading.
+
+For physical locomotion, `Active.locomote` advances the shared gait and uses travel per tick as a velocity target. The measured pose supplies world translation. The balance check discounts intended motion so running and braking do not trigger a corrective step every stride. Foot contact gates propulsion and launch damping. Hip torque also stabilizes flight. Knockdown suspends propulsion until recovery. The lab checks speed and lateral drift across eight starting headings and transition phases. Steering, terrain adaptation, the preset schema and the extended clip library remain planned.
 
 ## Phases
 

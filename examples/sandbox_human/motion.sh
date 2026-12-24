@@ -7,8 +7,8 @@ mkdir -p build
 blood build examples/sandbox_human -o build/sandbox_human
 mode=${1:-motion}
 case "$mode" in
-    motion|physics|recovery) ;;
-    *) echo 'usage: motion.sh [motion|physics|recovery]' >&2; exit 2 ;;
+    motion|physics|recovery|locomotion) ;;
+    *) echo 'usage: motion.sh [motion|physics|recovery|locomotion]' >&2; exit 2 ;;
 esac
 build/sandbox_human "--$mode" "$frames"
 ffmpeg -loglevel error -y -f image2 -vcodec rawvideo -pixel_format rgba -video_size 768x512 \
