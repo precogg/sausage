@@ -47,6 +47,8 @@ It works out a ball around each part from the meshes and places it is given. For
 - `KeptMesh.phase` is how many rows a mesh is ahead in a loop. With a number of its own nobody moves in step with their neighbour.
 - `KeptMesh.delay` is how many seconds later than the others a mesh changes from `DrawKept.before` to `DrawKept.clip`, times `delay_scale`. With the distance along a stand it is a wave; with a random number, people who get up one after the other. `clip.seconds` counts from the moment of the change, and before it is below 0.
 
+- `DrawKept.fade` is how many seconds each figure takes to go over, from its own moment on. Meanwhile both clips play, and the shader mixes the two matrices of each vertex. Only a figure that is going over costs two poses. The ball of its part holds that too: a mix never reaches farther than the poses it is made of.
+
 The time is the game's own. The same numbers give the same picture, so replays hold.
 
 ### 4. Only solid meshes
@@ -92,7 +94,11 @@ The whole frame is now the GPU's time. The sets take 6 to 21 MB there, and 9 to 
 
 Lists cost what they did before.
 
+**A fade** of all figures at once, 39,700 of them in the Stockyard, makes its whole frame 1.544 ms instead of 1.536. Without one the shader takes as long as before there was any.
+
 **Pictures.** A test on the GPU draws figures and balls once from the list, with the pose of each worked out on the CPU, and once kept: with phases, delays, clips that loop and that do not, outlines, occlusion, both kinds of shadow maps and two panes, the two are the same to the last byte. The stadiums were compared in the same way, eight of them from two places, with every part in the list that is at the right distance, in view or not: fifteen of the sixteen pictures are the same to the last byte, and one has 3 pixels that differ by 1 of 255. Three of the fifteen are so only when their stadium is loaded alone: after others, two runs of one and the same program differ there too.
+
+A fade was compared in the same way, with each figure's matrices mixed on the CPU: also the same to the last byte.
 
 **Tests** also hold what each pane and shadow map leaves out, the diagnostics, that releasing leaves nothing on the GPU, that ids last over a reload, and no heap allocation in a steady frame of 2,000 parts.
 
@@ -107,6 +113,8 @@ Lists cost what they did before.
 ## Limits
 
 - **A set cannot be changed in part.** Release it and keep another. Things that move belong into the list of `render_frame`.
-- **A pose is one row.** There is no mixing between two rows, nor from `before` to `clip`. At 24 rows a second it does not show at the size of a figure in a stand.
+- **A pose is one row.** There is no mixing between two rows of a clip. At 24 rows a second it does not show at the size of a figure in a stand.
+- **A fade mixes matrices**, not turns. Between two poses in which a limb points opposite ways it gets thinner half way. Over a quarter of a second, and at that size, it is not seen.
+- **One change at a time.** A draw knows two clips. A figure that is still going over when the next change begins jumps to where that one starts.
 - **A mesh with a `delay` plays `before` until it is over**, also when a draw means only one clip. Set `delay_scale` to 0 then.
 - **Balls of figures are generous**, as they hold every pose of the table around every joint.
