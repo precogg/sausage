@@ -16,7 +16,7 @@ The lab rotates the model under fixed lighting. The skeleton overlay projects jo
 
 ## Character presets
 
-Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`, twenty-eight hand close-ups to `build/hands.png`, forty portraits to `build/faces.png` and thirty outfit comparisons to `build/wardrobe.png`. The other commands launch the interactive lab.
+Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`, twenty-eight hand close-ups to `build/hands.png`, forty portraits to `build/faces.png` and thirty-five outfit comparisons to `build/wardrobe.png`. The other commands launch the interactive lab.
 
 ```sh
 mkdir -p build
@@ -34,7 +34,7 @@ Choose `standard`, `wobbly`, `lean`, `stocky` or `big`. With no argument the lab
 | `hands` | `fingers`, `mittens`, `stumps` |
 | `digits` | 3, 4 or 5 including the thumb. Applies to `fingers` only. |
 | `hand_pose` | `open`, `rounded` (default), `closed`, `handle`, `cup`, `pinch` or `point`. Applies to fingers and mittens. |
-| `crown` | `cap`, `crop`, `bare`, `puffs`, `sweep` |
+| `crown` | `cap`, `crop`, `bare`, `puffs`, `sweep`, `bob`, `bun`, `ponytail`, `braids` |
 | `ears` | `round`, `pointed`, `none` |
 
 Under `[proportions]`, each number replaces the preset value. A value of 1 means the Wobbly reference dimension.
@@ -80,6 +80,18 @@ Run `bun examples/sandbox_human/motion.ts motion standard` for a four-digit wave
 
 Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
 
+### Girls and women in the character lab
+
+The comparison in `build/characters.png` shows five complete character files. Each combines ordinary settings, so hairstyles, outfits and accessories can be used on any build.
+
+| Character | Build | Customization |
+|---|---|---|
+| [Lina](lina.human.toml), schoolgirl | Wobbly | Bob with a flower, collared blouse, skirt and backpack |
+| [Zuri](zuri.human.toml), skater | Standard | Braids, bow and hoodie |
+| [Ana](ana.human.toml), runner | Lean | Ponytail, wristbands and leggings |
+| [June](june.human.toml), mechanic | Stocky | Puffs, goggles, overalls and boots |
+| [Vera](vera.human.toml), florist and grandmother | Big | Bun, glasses, flower and skirt |
+
 ## Wardrobe
 
 Try [Rowan](rowan.human.toml) from the workspace root. The second command records the same outfit to `build/rowan-motion.mp4`.
@@ -93,11 +105,11 @@ Mix any of the three choices independently. The first entry in each row is the d
 
 | Key under `[outfit]` | Options |
 |---|---|
-| `top` | `tee`, `hoodie`, `jacket`, `overalls`, `apron`, `bare` |
-| `bottom` | `shorts`, `pants`, `cuffed` |
+| `top` | `tee`, `hoodie`, `jacket`, `overalls`, `apron`, `bare`, `blouse` |
+| `bottom` | `shorts`, `pants`, `cuffed`, `leggings`, `skirt` |
 | `shoes` | `sneakers`, `boots`, `slip_on`, `bare` |
 
-Overalls provide the bib and straps. Choose pants for full-length overalls or shorts for shortalls. The apron uses the accent color for the bib. Bare feet also remove the socks. Outfit changes require rebuilding the skinned parts, including both forearms for long sleeves.
+The skirt follows the upper thighs and includes leggings in the `socks` color. Standalone leggings use `bottom`. Overalls provide the bib and straps. Choose pants for full-length overalls or shorts for shortalls. The apron uses the accent color for the bib. Bare feet also remove the socks. Outfit changes require rebuilding the skinned parts, including both forearms for long sleeves.
 
 Under `[palette]`, write opaque RGB hex strings such as `"#abc"`, `"336699"` or `"#9360d3"`. Skin also accepts `"tan"`. Omitted colors keep their defaults.
 
@@ -130,11 +142,11 @@ gear = "d04d36"
 frame = "30273a"
 ```
 
-Each socket accepts one built-in item. The prefix is optional. A single string also works. A hat replaces the upper crown for that build. The `gear` color covers the pack, scarf, bands and goggle rims. The `frame` color covers glasses and straps.
+Each socket accepts one built-in item. The prefix is optional. A single string also works. A clip retains the hairstyle. A hat replaces the upper crown for that build. The `gear` color covers the pack, scarf, bands and goggle rims. The `frame` color covers glasses and straps.
 
 | Socket | Built-in choices |
 |---|---|
-| `head_top` | `hat:beanie`, `hat:bucket`, `hat:chef`, `hat:top_hat` |
+| `head_top` | `hat:beanie`, `hat:bucket`, `hat:chef`, `hat:top_hat`, `hair:bow`, `hair:flower` |
 | `face` | `gear:glasses`, `gear:sunglasses`, `gear:goggles` |
 | `chin` | `face:mustache` |
 | `back`, `chest_front` | `gear:backpack`, `gear:scarf` respectively |
@@ -182,6 +194,24 @@ part.merge(tool)
 
 `bind_grip` scales the geometry to the hand and applies the hand socket. For the built-ins, `grip_part` already includes the configured item when its grip matches. Use `held_part(hand, item)?` for the prop mesh alone.
 
+## Physical pickup and throwing
+
+The yard starts with a striped ball and a parcel. Right-click or press the left bumper to take the nearer reachable object. The ball uses the right hand and the parcel takes both. Aim with the camera. Hold left-click or the right bumper to wind up, then release to throw. The meter fills in 0.72 seconds. Use the pickup button again to drop, or reset to respawn both objects.
+
+```sh
+blood run examples/sandbox_human -- --play examples/sandbox_human/june.human.toml
+bun examples/sandbox_human/motion.ts carry examples/sandbox_human/lina.human.toml
+```
+
+The recording follows the same controls through both throws. It writes `build/lina-carry.mp4`. Press **I** during interactive play for the body ID, grip, charge, target and tracking error in metres.
+
+For a game-owned prop, register a dynamic body with its origin at the grasp centre and enable `swept` for fast throws. After the first pose capture, offer an unclaimed body to `actor.pick_up(id, .Both, blockers)`. The blocker mask should include walls and exclude the actor. The game owns selection, exclusive access and body lifetime. Release the object before removing it.
+
+- Choose `.Left` or `.Right` for objects up to 2 kg, or `.Both` for up to 8 kg. The example parcel is 37 cm wide. Two hands aim for a fixed span, so size a custom load accordingly.
+- Call `actor.wind_up(dt)` during the hold. On release, call `actor.throw_prop(direction)` with a world-space direction. A launch needs at least 0.18 seconds from pickup. Use `actor.drop_prop()` for an unpowered release.
+- Continue calling `steer` or `locomote`, stepping physics and capturing the pose. The controller applies bounded impulses to the prop using measured hand positions and velocities. The object can collide with scenery and break free if obstructed. A fall, vault or ledge grab releases it.
+- Draw the object at its simulated pose. Use `actor.carry().grip(motion.grip(action))` for hand poses. In occupied hands the lab substitutes empty cup meshes so authored props disappear until release.
+
 ## Play the movement lab
 
 From the repository root with a display available, run
@@ -202,6 +232,8 @@ Hold W and Shift down the marked lane to step up, vault the rail and grab the fa
 | Jump or climb from a hang | Space | South |
 | Drop or knock down | E | East |
 | Wave | F | West |
+| Pick up or drop | Right mouse button | Left bumper |
+| Charge and throw | Hold and release left mouse button | Hold and release right bumper |
 | Reset | R | North |
 | Pause and release the cursor | P | Start |
 | Print input, balance and camera JSON | I | |
