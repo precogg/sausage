@@ -15,9 +15,11 @@
 
 #define SG_SCREEN 0x7fffffffu
 
-enum { SG_FMT_NONE, SG_FMT_RGBA8, SG_FMT_RGBA8_SRGB, SG_FMT_RGBA16F, SG_FMT_DEPTH32, SG_FMT_SCREEN, SG_FMT_COUNT };
+enum { SG_FMT_NONE, SG_FMT_RGBA8, SG_FMT_RGBA8_SRGB, SG_FMT_RGBA16F, SG_FMT_DEPTH32, SG_FMT_DEPTH_STENCIL, SG_FMT_SCREEN, SG_FMT_COUNT };
 enum { SG_TEX_SAMPLED = 1, SG_TEX_TARGET = 2 };
 enum { SG_BUF_VERTEX = 1, SG_BUF_INDEX = 2, SG_BUF_STORAGE = 4 };
+enum { SG_BLEND_NONE, SG_BLEND_PREMULTIPLIED, SG_BLEND_ALPHA, SG_BLEND_ADDITIVE, SG_BLEND_MULTIPLY, SG_BLEND_COUNT };
+enum { SG_STENCIL_OFF, SG_STENCIL_INSIDE, SG_STENCIL_PUSH, SG_STENCIL_POP, SG_STENCIL_COUNT };
 enum { SG_LOAD_CLEAR, SG_LOAD_LOAD, SG_LOAD_DISCARD };
 enum { SG_BUFFER, SG_TEXTURE, SG_SAMPLER, SG_SHADER, SG_PIPELINE, SG_KIND_COUNT };
 
@@ -33,6 +35,7 @@ typedef struct SgPipelineDesc {
     uint32_t depth_test, depth_write;
     float depth_bias_slope;
     uint32_t strides[2], per_instance[2];
+    uint32_t stencil;
 } SgPipelineDesc;
 typedef struct SgWords { uint32_t at, count; } SgWords;
 typedef struct SgBufferWrite { uint32_t buffer; SgWords words; } SgBufferWrite;
@@ -54,6 +57,7 @@ typedef struct SgDrawCall {
     SgWords vertex_data[2], fragment_data[2];
     uint32_t count, instances, first, first_instance;
     uint32_t clip[4];
+    uint32_t stencil_ref;
 } SgDrawCall;
 typedef struct SgScreenSize { uint32_t width, height, ready; } SgScreenSize;
 
