@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 17u
+#define SAUSAGE_API_VERSION 18u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -130,7 +130,7 @@ typedef struct SausageApi {
     uint32_t (*remove_colliders)(uint64_t ctx, const uint32_t *ids, size_t ids_count);
     uint32_t (*capture_collider)(uint64_t ctx, uint32_t id, void *out, size_t out_count);
 
-    /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material, 4 UI effect, 5 kept meshes, 6 kept poses. */
+    /* `kind`: 0 mesh, 1 texture, 2 surface, 3 material, 4 UI effect, 5 kept meshes, 6 kept poses, 7 text effect. */
     void (*release)(uint64_t ctx, uint32_t kind, uint32_t id);
     uint32_t (*add_text_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*reload_text_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);

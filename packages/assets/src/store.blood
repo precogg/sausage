@@ -1,5 +1,6 @@
 /// Keeps what the scopes need on the GPU and in the mixer, and nothing else. Loading goes in three stages: a
-/// `platform.AssetLoader` reads and decodes, `pump` uploads a few in each frame, and a batch tells how far that is.
+/// `platform.AssetLoader` reads and decodes, `pump` uploads a few in each frame and has their pipelines made, and a batch tells
+/// how far that is.
 ///
 ///     let batch = store.switch_scope(menu, ScopeManifest.new(level).texture("arena/grass.png"))
 ///     let _ = store.pump(2.0f32, 8u32)            // each frame
@@ -32,6 +33,9 @@ pub struct LoadBatch {
     pub state: LoadState = .Loading
     pub done: u64 = 0u64
     pub total: u64 = 0u64
+    /// Of the manifest's uses: those whose pipelines are there, and all of them.
+    pub uses_done: u64 = 0u64
+    pub uses: u64 = 0u64
     /// Bytes, as far as they are known; see `AssetStore.set_catalog`.
     pub done_bytes: u64 = 0u64
     pub total_bytes: u64 = 0u64
@@ -68,6 +72,9 @@ struct Item {
     /// Waits for `token`. Then `raw` is 0.
     pub pending: bool = true
     pub token: platform.LoadToken = platform.LoadToken {}
+    /// For a surface with a vertex shader: the request for that, and whichever of the two files is there already.
+    pub vertex_token: platform.LoadToken = platform.LoadToken {}
+    pub half: Option<platform.LoadReady> = .None
     /// The handle, or 0 when even the stand-in was refused.
     pub raw: u32 = 0u32
     pub bytes: u64 = 0u64
@@ -86,6 +93,9 @@ struct Member {
     pub joined: bool = false
 }
 
+/// A use of the manifest. Its pipelines are made once its shader is there.
+struct Due { pub of: DrawUse = DrawUse {}, pub done: bool = false }
+
 @derive(Copy, Eq)
 enum Outcome { Open, Committed, Cancelled }
 
@@ -95,6 +105,8 @@ struct Batch {
     pub replaces: Option<ScopeId> = .None
     pub outcome: Outcome = .Open
     pub members: Vec<Member> = []
+    pub uses: Vec<Due> = []
+    pub uses_done: u64 = 0u64
     pub missing: u64 = 0u64
     pub done: u64 = 0u64
     pub done_bytes: u64 = 0u64
@@ -104,10 +116,13 @@ struct Batch {
 }
 
 /// A payload that waits for its upload.
-struct Arrived { pub key: AssetKey, pub load: platform.LoadReady }
+struct Arrived { pub key: AssetKey, pub vertex: bool, pub load: platform.LoadReady }
 
 /// How large an asset counts for progress when nobody knows its size.
 pub const UNKNOWN_BYTES: u64 = 262_144u64
+/// How large a use counts for progress: as much as an asset of unknown size, since the time it takes the driver is unknown too.
+/// From one machine to the next, and from the first launch to the second, it differs a hundredfold.
+pub const USE_BYTES: u64 = 262_144u64
 
 pub struct AssetStore {
     /// What the game means to stay below, for `view`. 0 is no limit. Nothing is unloaded for it.
@@ -122,7 +137,7 @@ pub struct AssetStore {
     priv batches: Vec<Batch> = []
     priv last_batch: u64 = 0u64
     /// Requests that the loader has not answered.
-    priv flight: Map<platform.LoadToken, AssetKey> = Map.new()
+    priv flight: Map<platform.LoadToken, (AssetKey, bool)> = Map.new()
     priv arrived: std.VecDeque<Arrived> = std.VecDeque.new()
     /// What the project has, for sizes and for near names.
     priv catalog: Vec<File> = []
@@ -143,8 +158,8 @@ pub fn AssetStore.set_catalog(mut s: AssetStore, files: Vec<File>) {
 
 // -------- handles --------
 
-priv fn AssetStore.raw_of(s: AssetStore, key: AssetKey, kind: Kind) -> u32 {
-    if key.kind != kind { return 0u32 }
+priv fn AssetStore.raw_of(s: AssetStore, key: AssetKey, kind: Kind, role: ShaderRole = .Surface) -> u32 {
+    if key.kind != kind || key.role != role { return 0u32 }
     if s.index.lookup(key) is .Some(i) { s.items[i].raw } else { 0u32 }
 }
 
@@ -152,10 +167,12 @@ priv fn AssetStore.raw_of(s: AssetStore, key: AssetKey, kind: Kind) -> u32 {
 pub fn AssetStore.texture(s: AssetStore, key: AssetKey) -> platform.TextureId { platform.TextureId { raw: s.raw_of(key, .Texture) } }
 pub fn AssetStore.mesh(s: AssetStore, key: AssetKey) -> platform.MeshId { platform.MeshId { raw: s.raw_of(key, .Mesh) } }
 pub fn AssetStore.surface(s: AssetStore, key: AssetKey) -> platform.SurfaceId { platform.SurfaceId { raw: s.raw_of(key, .Surface) } }
+pub fn AssetStore.ui_effect(s: AssetStore, key: AssetKey) -> platform.UiFxId { platform.UiFxId { raw: s.raw_of(key, .Surface, .UiEffect) } }
+pub fn AssetStore.text_effect(s: AssetStore, key: AssetKey) -> platform.TextFxId { platform.TextFxId { raw: s.raw_of(key, .Surface, .TextEffect) } }
 pub fn AssetStore.sound(s: AssetStore, key: AssetKey) -> platform.SoundId { platform.SoundId { raw: s.raw_of(key, .Sound) } }
 
 /// Whether it is loaded, be it as a stand-in.
-pub fn AssetStore.resident(s: AssetStore, key: AssetKey) -> bool { s.raw_of(key, key.kind) != 0u32 }
+pub fn AssetStore.resident(s: AssetStore, key: AssetKey) -> bool { s.raw_of(key, key.kind, key.role) != 0u32 }
 
 // -------- batches --------
 
@@ -187,6 +204,16 @@ priv fn AssetStore.start(mut s: AssetStore, old: Option<ScopeId>, scope: ScopeId
         b.members.push(move m)
         if !s.items[i].pending { b.finish(s.items[i]) }
     }
+    for u in manifest.uses {
+        b.uses.push(Due { of: u.clone() })
+        b.total_bytes += USE_BYTES
+    }
+    // A vertex shader takes pipelines that a plain surface has already.
+    for key in manifest.entries {
+        if key.vertex.is_empty() || manifest.uses.any({ u => u.key == .Some(key.clone()) }) { continue }
+        b.uses.push(Due { of: DrawUse { key: .Some(key.clone()) } })
+        b.total_bytes += USE_BYTES
+    }
     s.batches.push(move b)
     BatchId { raw: s.last_batch }
 }
@@ -200,17 +227,26 @@ priv fn AssetStore.want(mut s: AssetStore, key: AssetKey) -> u64 needs { platfor
         .Sound => .PcmFromAudio,
         .Mesh | .Surface | .Rig | .Font | .Data | .Anim | .Sockets => .Raw,
     }
-    let token = platform.AssetLoader.enqueue(platform.LoadReq { name: key.name.clone(), kind: how, srgb: key.flags.srgb, mipmaps: key.flags.mipmaps })
-    if token.valid() { s.flight.insert(token, key.clone()) } else {
-        s.arrived.push_back(Arrived { key: key.clone(), load: platform.LoadReady { error: "the asset loader does not take requests" } })
-    }
+    let token = s.ask(key, false, platform.LoadReq { name: key.name.clone(), kind: how, srgb: key.flags.srgb, mipmaps: key.flags.mipmaps })
+    let vertex_token = if key.vertex.is_empty() { platform.LoadToken {} } else { s.ask(key, true, platform.LoadReq { name: key.vertex.clone(), kind: .Raw }) }
     let i = s.items.len()
     s.index.insert(key.clone(), i)
-    s.items.push(Item { key: key.clone(), token })
+    s.items.push(Item { key: key.clone(), token, vertex_token })
     i
 }
 
-priv fn AssetStore.weight_of(s: AssetStore, key: AssetKey) -> u64 { std.num.max(s.sizes.lookup(key.name) ?? UNKNOWN_BYTES, 1u64) }
+priv fn AssetStore.ask(mut s: AssetStore, key: AssetKey, vertex: bool, req: platform.LoadReq) -> platform.LoadToken needs { platform.AssetLoader } {
+    let token = platform.AssetLoader.enqueue(req)
+    if token.valid() { s.flight.insert(token, (key.clone(), vertex)) } else {
+        s.arrived.push_back(Arrived { key: key.clone(), vertex, load: platform.LoadReady { error: "the asset loader does not take requests" } })
+    }
+    token
+}
+
+priv fn AssetStore.weight_of(s: AssetStore, key: AssetKey) -> u64 {
+    let own = std.num.max(s.sizes.lookup(key.name) ?? UNKNOWN_BYTES, 1u64)
+    if key.vertex.is_empty() { own } else { own + (s.sizes.lookup(key.vertex) ?? UNKNOWN_BYTES) }
+}
 
 /// Counts `item`, which is not pending, as done.
 priv fn Batch.finish(mut b: Batch, item: Item) {
@@ -227,10 +263,12 @@ priv fn Batch.finish(mut b: Batch, item: Item) {
     if item.problem is .Some(d) { b.diagnostics.push(d.clone()) }
 }
 
+priv fn Batch.unfinished(b: Batch) -> bool { b.done < b.members.len() || b.uses_done < b.uses.len() }
+
 priv fn Batch.state(b: Batch) -> LoadState {
     if b.outcome == .Cancelled { return .Cancelled }
     if b.missing > 0u64 { return .Failed }
-    if b.done < b.members.len() { return .Loading }
+    if b.unfinished() { return .Loading }
     if b.diagnostics.any({ d => d.severity != "warning" }) { .ReadyWithStandIns } else { .Ready }
 }
 
@@ -251,7 +289,7 @@ pub fn AssetStore.batch(s: AssetStore, id: BatchId) -> LoadBatch {
 }
 fn Batch.shown(b: Batch) -> LoadBatch {
     LoadBatch {
-        id: b.id, scope: b.scope, state: b.state(), done: b.done, total: b.members.len(), done_bytes: b.done_bytes, total_bytes: b.total_bytes, pumps: b.pumps,
+        id: b.id, scope: b.scope, state: b.state(), done: b.done, total: b.members.len(), uses_done: b.uses_done, uses: b.uses.len(), done_bytes: b.done_bytes, total_bytes: b.total_bytes, pumps: b.pumps,
         diagnostics: b.diagnostics.clone(),
     }
 }
@@ -280,54 +318,119 @@ pub fn AssetStore.cancel(mut s: AssetStore, id: BatchId) -> bool needs { platfor
 
 // -------- uploads --------
 
-/// Uploads what has arrived: at most `max_uploads` assets, and none after `budget_ms` milliseconds. The first one goes through
-/// however long it takes, so loading always ends. 0 is no limit; without a time limit it does the same on every machine.
-/// Returns how many it uploaded. When nothing loads it does nothing.
+/// Uploads what has arrived, and then has the pipelines made that the manifests name: at most `max_uploads` assets and
+/// pipelines together, and none after `budget_ms` milliseconds. The first one goes through however long it takes, so loading
+/// always ends. 0 is no limit; without a time limit it does the same on every machine. Returns how many there were. When
+/// nothing loads it does nothing.
 pub fn AssetStore.pump(mut s: AssetStore, budget_ms: f32, max_uploads: u32) -> u32 needs { platform.AssetLoader, platform.Render, platform.Audio } {
-    if s.flight.len() == 0 && s.arrived.len() == 0 { return 0u32 }
-    for b in mut s.batches { if b.outcome == .Open && b.done < b.members.len() { b.pumps += 1u64 } }
+    if s.flight.len() == 0 && s.arrived.len() == 0 && !s.batches.any({ b => b.outcome == .Open && b.unfinished() }) { return 0u32 }
+    for b in mut s.batches { if b.outcome == .Open && b.unfinished() { b.pumps += 1u64 } }
     let limit = max_uploads.to_u64()
     if s.flight.len() > 0 && (limit == 0 || s.arrived.len() < limit) {
         let room = if limit == 0 { 0u32 } else { (limit - s.arrived.len()).to_u32() }
         for load in move platform.AssetLoader.poll(room) {
             // One that was cancelled too late.
-            if s.flight.remove(load.token) is .Some(key) { s.arrived.push_back(Arrived { key: move key, load: move load }) }
+            if s.flight.remove(load.token) is .Some((key, vertex)) { s.arrived.push_back(Arrived { key: move key, vertex, load: move load }) }
         }
     }
-    let timed = budget_ms > 0.0f32
-    let start = if timed { std.perf.now_ns() } else { 0u64 }
-    let uploads = 0u32
-    while limit == 0 || uploads.to_u64() < limit {
-        if timed && uploads > 0u32 && (std.perf.now_ns() - start).to_f64() >= budget_ms.to_f64() * 1.0e6f64 { break }
+    let room = Room { limit: max_uploads, budget_ns: budget_ms.to_f64() * 1.0e6f64, start: if budget_ms > 0.0f32 { std.perf.now_ns() } else { 0u64 } }
+    while room.left() {
         let .Some(a) = s.arrived.pop_front() else { break }
         let .Some(i) = s.index.lookup(a.key) else { continue }
-        if !s.items[i].pending || s.items[i].token != a.load.token { continue }
-        s.settle(i, a.load)
-        uploads += 1u32
+        if !s.items[i].pending || (if a.vertex { s.items[i].vertex_token } else { s.items[i].token }) != a.load.token { continue }
+        if a.key.vertex.is_empty() { s.settle(i, a.load, platform.LoadReady {}) } else {
+            // It takes both files, in whichever order they come.
+            let .Some(other) = std.mem.replace(mut s.items[i].half, .None) else {
+                s.items[i].half = .Some(move a.load)
+                continue
+            }
+            if a.vertex { s.settle(i, other, a.load) } else { s.settle(i, a.load, other) }
+        }
+        room.used += 1u32
     }
-    uploads
+    s.prepare(mut room)
+    room.used
 }
 
-/// Item `i` has its payload: makes a handle from it, or from the stand-in.
-priv fn AssetStore.settle(mut s: AssetStore, i: u64, load: platform.LoadReady) needs { platform.Render, platform.Audio } {
+/// What one `pump` may still do.
+@derive(Copy)
+priv struct Room { limit: u32 = 0u32, budget_ns: f64 = 0.0f64, start: u64 = 0u64, used: u32 = 0u32 }
+
+priv fn Room.left(r: Room) -> bool {
+    if r.limit > 0u32 && r.used >= r.limit { return false }
+    r.budget_ns <= 0.0f64 || r.used == 0u32 || (std.perf.now_ns() - r.start).to_f64() < r.budget_ns
+}
+
+/// Has the pipelines made of all uses whose shader is there, one after the other.
+priv fn AssetStore.prepare(mut s: AssetStore, mut room: Room) needs { platform.Render } {
+    for b in 0..s.batches.len() {
+        if s.batches[b].outcome != .Open || s.batches[b].uses_done == s.batches[b].uses.len() { continue }
+        for k in 0..s.batches[b].uses.len() {
+            if s.batches[b].uses[k].done { continue }
+            let draw = s.batches[b].uses[k].of.draw
+            if s.batches[b].uses[k].of.key is .Some(key) {
+                let at = s.index.lookup(key)
+                if at is .Some(i) && s.items[i].pending { continue }
+                draw.id = if at is .Some(i) { s.items[i].raw } else { 0u32 }
+                // It has no handle at all, which the batch has told already.
+                if draw.id == 0u32 { s.batches[b].finish_use(k); continue }
+            }
+            let step = platform.PrepareStep.More
+            while step == .More {
+                if !room.left() { return }
+                step = platform.Render.prepare_pipeline(draw)
+                if step != .Pending { room.used += 1u32 }
+            }
+            // Asking again in this frame would gain nothing.
+            if step == .Pending { continue }
+            if step == .Refused { s.batches[b].diagnostics.push(no_pipeline(s.batches[b].uses[k].of)) }
+            s.batches[b].finish_use(k)
+        }
+    }
+}
+
+priv fn Batch.finish_use(mut b: Batch, k: u64) {
+    b.uses[k].done = true
+    b.uses_done += 1u64
+    b.done_bytes += USE_BYTES
+}
+
+priv fn no_pipeline(u: DrawUse) -> core.Diagnostic {
+    let name = if u.key is .Some(k) { k.name.clone() } else { "" }
+    core.Diagnostic {
+        code: "assets.no_pipeline", path: name, field: "uses", message: "the graphics driver refused to make what this is drawn with, so it may not show", expected: "a pipeline", actual: u.draw.words(),
+        fix: "see the renderer's own message for the reason, and look at the shader or leave the use out",
+    }
+}
+
+/// Item `i` has its payload: makes a handle from it, or from the stand-in. `vert` is for a surface with a vertex shader.
+priv fn AssetStore.settle(mut s: AssetStore, i: u64, load: platform.LoadReady, vert: platform.LoadReady) needs { platform.Render, platform.Audio } {
     let key = s.items[i].key.clone()
     let raw = 0u32
     let bytes = 0u64
     let problem: Option<core.Diagnostic> = .None
-    if load.ok {
+    if vert.ok && !s.sizes.contains(key.vertex) { s.sizes.insert(key.vertex.clone(), vert.bytes.len()) }
+    if !key.vertex.is_empty() {
+        let made = s.upload_pair(key, load, vert)
+        raw = made.0
+        bytes = made.1
+        problem = move made.2
+        if load.ok && !s.sizes.contains(key.name) { s.sizes.insert(key.name.clone(), load.bytes.len()) }
+    } else if load.ok {
         let made = upload(key, load)
         raw = made.0
         bytes = made.1
         if !s.sizes.contains(key.name) { s.sizes.insert(key.name.clone(), std.num.max(load.bytes.len(), load.samples.len() * 4)) }
         if raw == 0u32 { problem = .Some(refused(key)) }
-    } else { problem = .Some(s.not_loaded(key, load.error)) }
+    } else { problem = .Some(s.not_loaded(key.name, load.error)) }
     if raw == 0u32 {
-        let made = upload(key, platform.LoadReady { ok: true, bytes: stand_in(key.kind) })
+        // A stand-in for text is the plain look, so that it can be read.
+        let made = upload(key, platform.LoadReady { ok: true, bytes: if key.role == .TextEffect { render.GLYPH_FRAG.to_vec() } else { stand_in(key.kind) } })
         raw = made.0
         bytes = made.1
     }
     // The host may give two assets of the same content one handle.
-    if raw != 0u32 && !s.items.any({ x => x.raw == raw && x.key.kind == key.kind }) { s.acquired += 1u64 }
+    if raw != 0u32 && !s.items.any({ x => slot(x.key, x.raw) == slot(key, raw) }) { s.acquired += 1u64 }
     s.items[i].pending = false
     s.items[i].raw = raw
     s.items[i].bytes = if raw == 0u32 { 0u64 } else { bytes }
@@ -346,12 +449,37 @@ priv fn upload(key: AssetKey, load: platform.LoadReady) -> (u32, u64) needs { pl
             (id.raw, png_bytes(load.bytes, key.flags.mipmaps))
         },
         .Mesh => (platform.Render.load_mesh(load.bytes).raw, len),
-        .Surface => (platform.Render.add_surface(load.bytes).raw, len),
+        .Surface => (match key.role {
+            .Surface => platform.Render.add_surface(load.bytes).raw,
+            .UiEffect => platform.Render.add_ui_fx(load.bytes).raw,
+            .TextEffect => platform.Render.add_text_fx(load.bytes).raw,
+        }, len),
         .Sound => if load.samples.is_empty() { (platform.Audio.load_sound(load.bytes).raw, len) } else {
             (platform.Audio.load_samples(load.samples, load.channels, load.sample_rate).raw, load.samples.len() * 4)
         },
         .Rig | .Font | .Data | .Anim | .Sockets => (0u32, 0u64),
     }
+}
+
+/// A surface with a vertex shader. When one of the two files cannot be used the other still is, and the problem names it.
+priv fn AssetStore.upload_pair(s: AssetStore, key: AssetKey, load: platform.LoadReady, vert: platform.LoadReady) -> (u32, u64, Option<core.Diagnostic>) needs { platform.Render } {
+    let len = load.bytes.len() + vert.bytes.len()
+    if load.ok && vert.ok {
+        let id = platform.Render.add_surface_pair(vert.bytes, load.bytes)
+        if id.valid() { return (id.raw, len, .None) }
+    }
+    let none: [u8; 0] = []
+    if load.ok {
+        // Without the vertex shader the mesh stands still.
+        let id = platform.Render.add_surface_pair(none, load.bytes)
+        if id.valid() { return (id.raw, len, .Some(if vert.ok { bad_vertex(key) } else { s.not_loaded(key.vertex, vert.error) })) }
+    }
+    let why = if load.ok { refused(key) } else { s.not_loaded(key.name, load.error) }
+    if vert.ok {
+        let id = platform.Render.add_surface_pair(vert.bytes, stand_in(.Surface))
+        if id.valid() { return (id.raw, len, .Some(why)) }
+    }
+    (0u32, 0u64, .Some(why))
 }
 
 /// What a PNG file takes once it is a texture. Its size is at a fixed place.
@@ -367,16 +495,24 @@ priv fn png_bytes(png: [u8], mipmaps: bool) -> u64 {
 
 priv fn refused(key: AssetKey) -> core.Diagnostic {
     core.Diagnostic {
-        code: "assets.refused", path: key.name.clone(), message: "the file was read, but it cannot be used as a ${word(key.kind)}, so a stand-in takes its place",
-        expected: "a ${word(key.kind)}", actual: key.name.clone(), fix: "open the file in the program that made it, save it again, and run `sausage cook`",
+        code: "assets.refused", path: key.name.clone(), message: "the file was read, but it cannot be used as a ${key.called()}, so a stand-in takes its place",
+        expected: "a ${key.called()}", actual: key.name.clone(),
+        fix: if key.kind == .Surface { "see that it includes the part for a ${key.called()}, and run `sausage cook`" } else { "open the file in the program that made it, save it again, and run `sausage cook`" },
     }
 }
 
-priv fn AssetStore.not_loaded(s: AssetStore, key: AssetKey, error: str) -> core.Diagnostic {
-    if s.catalog.len() > 0 && !s.catalog.any({ f => f.name == key.name }) { return unknown_asset(s.catalog, key.name) }
+priv fn bad_vertex(key: AssetKey) -> core.Diagnostic {
     core.Diagnostic {
-        code: "assets.not_loaded", path: key.name.clone(), message: "${if error.is_empty() { "the file could not be loaded" } else { error }}; a stand-in takes its place",
-        expected: "a cooked file", actual: key.name.clone(), fix: "see that assets/${key.name} exists, and run `sausage cook`",
+        code: "assets.refused", path: key.vertex.clone(), field: "vertex", message: "the file was read, but it cannot be the vertex shader of ${key.name}, so the mesh is not moved", expected: "a vertex shader", actual: key.vertex.clone(),
+        fix: "see that it includes surface_vert and has one @vertex fn, and run `sausage cook`",
+    }
+}
+
+priv fn AssetStore.not_loaded(s: AssetStore, name: str, error: str) -> core.Diagnostic {
+    if s.catalog.len() > 0 && !s.catalog.any({ f => f.name == name }) { return unknown_asset(s.catalog, name) }
+    core.Diagnostic {
+        code: "assets.not_loaded", path: name.clone(), message: "${if error.is_empty() { "the file could not be loaded" } else { error }}; a stand-in takes its place",
+        expected: "a cooked file", actual: name.clone(), fix: "see that assets/${name} exists, and run `sausage cook`",
     }
 }
 
@@ -422,7 +558,7 @@ priv fn AssetStore.commit_at(mut s: AssetStore, i: u64) -> Sweep needs { platfor
     if !state.usable() {
         fail core.Diagnostic {
             code: "scope.not_ready", field: scope.label(), message: if state == .Failed { "part of this scope could not be loaded at all" } else { "this scope is still loading" }, expected: "Ready or ReadyWithStandIns",
-            actual: "${s.batches[i].done} of ${s.batches[i].members.len()} assets", fix: if state == .Failed { "cancel the batch, and stay in the old scope" } else { "call pump each frame until the batch is ready" },
+            actual: "${s.batches[i].done} of ${s.batches[i].members.len()} assets, ${s.batches[i].uses_done} of ${s.batches[i].uses.len()} uses", fix: if state == .Failed { "cancel the batch, and stay in the old scope" } else { "call pump each frame until the batch is ready" },
         }
     }
     let old = s.batches[i].replaces
@@ -449,14 +585,17 @@ priv fn AssetStore.leave(mut s: AssetStore, scope: ScopeId) {
     for b in mut s.batches { if b.scope == scope && b.outcome == .Open { b.outcome = .Cancelled } }
 }
 
-priv fn slot(kind: Kind, raw: u32) -> u64 { (match kind { .Texture => 1u64, .Mesh => 2u64, .Surface => 3u64, .Sound => 4u64, .Rig => 5u64, .Data => 6u64, .Font => 7u64, .Anim => 8u64, .Sockets => 9u64 }) << 32u64 | raw.to_u64() }
+/// A handle, told apart from those of other kinds.
+priv fn slot(key: AssetKey, raw: u32) -> u64 { slot_of(match key.role { .Surface => kind_number(key.kind), .UiEffect => 10u64, .TextEffect => 11u64 }, raw) }
+priv fn slot_of(kind: u64, raw: u32) -> u64 { kind << 32u64 | raw.to_u64() }
+priv fn kind_number(kind: Kind) -> u64 { match kind { .Texture => 1u64, .Mesh => 2u64, .Surface => 3u64, .Sound => 4u64, .Rig => 5u64, .Data => 6u64, .Font => 7u64, .Anim => 8u64, .Sockets => 9u64 } }
 
 /// Releases all that no scope needs, in the order it was loaded.
 priv fn AssetStore.sweep(mut s: AssetStore) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } {
     let out = Sweep {}
     // A handle that something else still uses stays, and none is released twice.
     let held = Set.new<u64>()
-    for x in s.items { if x.scopes.len() > 0 { let _ = held.insert(slot(x.key.kind, x.raw)) } }
+    for x in s.items { if x.scopes.len() > 0 { let _ = held.insert(slot(x.key, x.raw)) } }
     let kept: Vec<Item> = []
     for x in move std.mem.take(mut s.items) {
         if x.scopes.len() > 0 {
@@ -464,14 +603,18 @@ priv fn AssetStore.sweep(mut s: AssetStore) -> Sweep needs { platform.AssetLoade
             continue
         }
         if x.pending {
-            if s.flight.remove(x.token) is .Some(_) { platform.AssetLoader.cancel(x.token) }
+            for t in [x.token, x.vertex_token] { if s.flight.remove(t) is .Some(_) { platform.AssetLoader.cancel(t) } }
             continue
         }
-        if x.raw != 0u32 && held.insert(slot(x.key.kind, x.raw)) {
+        if x.raw != 0u32 && held.insert(slot(x.key, x.raw)) {
             match x.key.kind {
                 .Texture => platform.Render.release_texture(platform.TextureId { raw: x.raw }),
                 .Mesh => platform.Render.release_mesh(platform.MeshId { raw: x.raw }),
-                .Surface => platform.Render.release_surface(platform.SurfaceId { raw: x.raw }),
+                .Surface => match x.key.role {
+                    .Surface => platform.Render.release_surface(platform.SurfaceId { raw: x.raw }),
+                    .UiEffect => platform.Render.release_ui_fx(platform.UiFxId { raw: x.raw }),
+                    .TextEffect => platform.Render.release_text_fx(platform.TextFxId { raw: x.raw }),
+                },
                 .Sound => platform.Audio.unload_sound(platform.SoundId { raw: x.raw }),
                 .Rig | .Font | .Data | .Anim | .Sockets => (),
             }

@@ -80,10 +80,11 @@ surfaces = [
 ]
 ui_effects = [{ name = "ui/glow.saus.wgsl", uses = ["quads additive", "triangles"] }]
 text_effects = ["ui/title.saus.wgsl"]
+sky = "panorama"
 ui = ["mask quads", "quads multiply masks"]   # of the built-in look; `masks` is for a list that has one
 ```
 
-In code: `.surface("harbor/water.saus.wgsl", uses: [platform.MAT_TRANSPARENT])`, which makes the same `ScopeManifest`.
+In code: `.surface("harbor/water.saus.wgsl", [platform.MAT_TRANSPARENT])`, which makes the same `ScopeManifest`.
 
 - **Without `uses`, a surface is solid** and an effect has the plain pipelines it has today. Order and capitals do not matter in a use. An unknown word gives a `core.Diagnostic` with `did_you_mean`, and costs that use only.
 - **`uses` is not part of `AssetKey`.** Two scopes that use one surface differently share it, and it gets the variants of both. They go when the surface does.
@@ -157,10 +158,22 @@ This is a fast machine. The weakest one we support, and drivers other than NVIDI
 - `packages/render/src/prepare.blood` makes them. `add_material` goes through the same code until nothing is missing, so the two cannot disagree on what a material needs.
 - A UI effect asked to draw glyphs is refused as `pipeline.bad_shape`. Gone ids and unknown flags are refused as they are when drawing.
 - `SAUSAGE_API_VERSION` is 17. A step that a game's library does not know is read as `Refused`, so a loop over `More` always ends.
-- The `fix` of `render.pipeline_late` now names `platform.Render.prepare_pipeline`.
-- No game calls it yet. That comes with manifests in phase 3 and Ragball in phase 5.
+- The `fix` of `render.pipeline_late` named `platform.Render.prepare_pipeline`, until phase 3.
+- No game calls it. `AssetStore.pump` does since phase 3, and Ragball will in phase 5.
 
 A caller must treat `Pending` as a reason to leave the loop, not to spin. `PrepareStep.settled` tells whether there is nothing to come back for.
+
+## As built: phase 3
+
+- **Manifests:** `packages/assets/src/scope_uses.blood` reads the words, and `PipelineUse.words` in `platform` writes them, for `to_toml` and for the warnings. Words that make no difference are dropped, so `transparent no_shadow` and `transparent` are one use. Two words that exclude each other, such as `quads triangles`, are refused as `scope.bad_use`.
+- **Built-in glyphs** are `glyphs` in `ui`, and a panorama is `sky = "panorama"`.
+- **Keys:** an `AssetKey` has a role, which is a surface, a UI effect or a text effect, and the file of its vertex shader. Look a pair up with `AssetKey.surface(name, vertex)`, and effects with `AssetStore.ui_effect` and `AssetStore.text_effect`.
+- **A surface with a vertex shader** and no `uses` still gets the pipelines of a solid material, since `add_surface_pair` makes only the first. The pair loads as one asset. When one of its files cannot be used, that file is named and the other one is used.
+- **`pump`** uploads first and then prepares. A call that says `Pending` costs nothing of `max_uploads`, and the use is asked for again in the next `pump`. A refused one is `assets.no_pipeline`.
+- **Progress:** a use weighs as much as an asset of unknown size, 256 KB. No fixed number can be right: with the driver's cache on a pipeline takes a hundredth of the time. `LoadBatch` has `uses_done` and `uses`.
+- **`release_text_fx`** is there, so `SAUSAGE_API_VERSION` is 18.
+- **The `fix` of `render.pipeline_late`** is the line to add, for all that the engine makes late. A test puts those lines into a manifest and sees no late pipeline. For an effect of the game it cannot name the file, only the use.
+- A pair names both files. A vertex shader with the engine's own look still needs `add_surface_pair` with an empty fragment shader.
 
 ## Consequences
 
