@@ -45,7 +45,7 @@ Up to 64 named channels (`0..31` engine-reserved, `32..63` game-defined):
 | 0 | `frame` | `frame_total`, `poll_input`, `present`, `sleep` | `fps`, `frame_ms`, `dt_ms`, `substeps` |
 | 1 | `sim` | `game_tick`, `fixed_step`, `checkpoint` | `tick`, `entities_active` |
 | 2 | `physics` | `jolt_step`, `jolt_capture`, `jolt_flush` | `bodies_active`, `contacts`, `joints`, `rejected` |
-| 3 | `render` | `game_draw`, `gpu_submit`, `ui_overlay` | `draw_calls`, `meshes`, `boxes`, `ui_quads`, `gpu_ms`, `mesh_batches`, `mesh_neighbours`, `kept_meshes`, `pipelines_made`, `pipeline_ms`, `pipelines_late` |
+| 3 | `render` | `game_draw`, `gpu_submit`, `ui_overlay` | `draw_calls`, `meshes`, `boxes`, `ui_quads`, `gpu_ms`, `mesh_batches`, `mesh_neighbours`, `kept_meshes`, `pipelines_made`, `pipeline_ms`, `pipelines_late`, `pipeline_held_ms` |
 | 4 | `audio` | `mixer_render` | `active_voices`, `bus_peak_master`, `refused` |
 | 5 | `vfx` | `vfx_tick`, `vfx_emit` | `particles_active`, `trails`, `decals` |
 | 6 | `allocs` | *(per-phase delta)* | `tick_heap_allocs`, `draw_heap_allocs`, `live_bytes` |

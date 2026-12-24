@@ -10,7 +10,8 @@
 typedef struct Buffer { SDL_GPUBuffer *gpu; SgBufferDesc desc; } Buffer;
 typedef struct Texture { SDL_GPUTexture *gpu; SgTextureDesc desc; uint32_t cycled_in; } Texture;
 typedef struct Shader { SDL_GPUShader *gpu; SgShaderDesc desc; } Shader;
-typedef struct Pipeline { SDL_GPUGraphicsPipeline *gpu; SgPipelineDesc desc; SgShaderDesc vertex, fragment; } Pipeline;
+// `job` is there until the pipeline is, and `gpu` from then on. One that the driver refused keeps its job, which says why.
+typedef struct Pipeline { SDL_GPUGraphicsPipeline *gpu; struct Job *job; SgPipelineDesc desc; SgShaderDesc vertex, fragment; float ms; } Pipeline;
 
 typedef struct Slot {
     uint32_t generation;
@@ -19,6 +20,36 @@ typedef struct Slot {
 } Slot;
 
 typedef struct Table { Slot *slots; uint32_t count, alive; } Table;
+
+#define MAX_THREADS 4
+
+typedef enum JobState { JOB_WAITING, JOB_RUNNING, JOB_ENDED } JobState;
+
+// One pipeline to make. It holds copies of all that takes, so that whoever makes it looks at nothing else.
+typedef struct Job {
+    struct Job *next;  // in the queue
+    struct Job *other; // of all jobs, for the owner's thread alone
+    JobState state;    // under the lock, as are the results until it is JOB_ENDED
+    bool dropped;      // nobody wants it any more; for the owner's thread alone
+
+    SDL_GPUGraphicsPipelineCreateInfo info;
+    SDL_GPUVertexAttribute attributes[16];
+    SDL_GPUVertexBufferDescription buffers[2];
+    SDL_GPUColorTargetDescription color;
+
+    SDL_GPUGraphicsPipeline *made;
+    float ms;
+    char why[160];
+} Job;
+
+typedef struct Workers {
+    SDL_Thread *threads[MAX_THREADS];
+    uint32_t count;
+    SDL_Mutex *lock;
+    SDL_Condition *work, *ended;
+    Job *first, **end; // waiting
+    bool held, quit;
+} Workers;
 
 struct SgGpu {
     SDL_GPUDevice *dev;
@@ -37,7 +68,15 @@ struct SgGpu {
     size_t upload_capacity;
     SgGpuStats stats;
     SgWords pushed[2][3]; // of this frame, by stage and slot
+
+    Workers workers;
+    Job *jobs;
+    SDL_GPUShader **gone; // released while a job may still need them
+    uint32_t gone_count, gone_room;
 };
+
+static void release_shader(SgGpu *g, SDL_GPUShader *shader);
+static void drop_job(SgGpu *g, Job *j);
 
 // --- handles ---
 
@@ -77,8 +116,11 @@ static void free_slot(SgGpu *g, uint32_t kind, Slot *s) {
         case SG_BUFFER: SDL_ReleaseGPUBuffer(g->dev, s->as.buffer.gpu); break;
         case SG_TEXTURE: SDL_ReleaseGPUTexture(g->dev, s->as.texture.gpu); break;
         case SG_SAMPLER: SDL_ReleaseGPUSampler(g->dev, s->as.sampler); break;
-        case SG_SHADER: SDL_ReleaseGPUShader(g->dev, s->as.shader.gpu); break;
-        case SG_PIPELINE: SDL_ReleaseGPUGraphicsPipeline(g->dev, s->as.pipeline.gpu); break;
+        case SG_SHADER: release_shader(g, s->as.shader.gpu); break;
+        case SG_PIPELINE:
+            if (s->as.pipeline.job) drop_job(g, s->as.pipeline.job);
+            SDL_ReleaseGPUGraphicsPipeline(g->dev, s->as.pipeline.gpu);
+            break;
     }
     s->alive = false;
     g->tables[kind].alive--;
@@ -127,6 +169,217 @@ static SDL_GPUSampleCount sample_count(uint32_t n) {
 // 1, 2, 4 and 8 are bits of the mask, and other numbers are not a count.
 static bool has_samples(const SgGpu *g, uint32_t n) { return n && !(n & (n - 1)) && (n & g->sample_mask); }
 
+// --- making pipelines ---
+//
+// The driver can take longer over one than a frame lasts, so threads of our own do it. SDL's Vulkan backend allows that
+// (3.4.22, SDL_gpu_vulkan.c: its caches of layouts have locks, its counts of references are atomic, and the call to the
+// driver is outside of any lock), although its documentation does not promise it. Look again when SDL is updated.
+//
+// Only the thread that owns the SgGpu touches the tables. A worker gets a Job and gives it back.
+
+static void make(SgGpu *g, Job *j) {
+    const Uint64 start = SDL_GetTicksNS();
+    j->made = SDL_CreateGPUGraphicsPipeline(g->dev, &j->info);
+    j->ms = (float)((double)(SDL_GetTicksNS() - start) / 1.0e6);
+    // SDL keeps an error for each thread.
+    if (!j->made) SDL_strlcpy(j->why, SDL_GetError(), sizeof(j->why));
+}
+
+static Job *next_job(Workers *w, Job **at) {
+    Job *j = *at;
+    *at = j->next;
+    if (w->end == &j->next) w->end = at;
+    j->state = JOB_RUNNING;
+    return j;
+}
+
+static int SDLCALL work(void *userdata) {
+    SgGpu *g = userdata;
+    Workers *w = &g->workers;
+    SDL_LockMutex(w->lock);
+    for (;;) {
+        while (!w->quit && (w->held || !w->first)) SDL_WaitCondition(w->work, w->lock);
+        if (w->quit) break;
+        Job *j = next_job(w, &w->first);
+        SDL_UnlockMutex(w->lock);
+        make(g, j);
+        SDL_LockMutex(w->lock);
+        j->state = JOB_ENDED;
+        SDL_BroadcastCondition(w->ended);
+    }
+    SDL_UnlockMutex(w->lock);
+    return 0;
+}
+
+// With no threads at all, each pipeline is made where it is asked for.
+static void start_workers(SgGpu *g) {
+    Workers *w = &g->workers;
+    w->end = &w->first;
+    w->lock = SDL_CreateMutex();
+    w->work = SDL_CreateCondition();
+    w->ended = SDL_CreateCondition();
+    if (!w->lock || !w->work || !w->ended) return;
+    // SAUSAGE_PIPELINE_THREADS=0 is for a driver that does not bear them, and for measuring.
+    const char *wanted = SDL_getenv("SAUSAGE_PIPELINE_THREADS");
+    const int count = wanted ? SDL_clamp(SDL_atoi(wanted), 0, MAX_THREADS) : SDL_clamp(SDL_GetNumLogicalCPUCores() / 2, 1, MAX_THREADS);
+    for (int i = 0; i < count; ++i) {
+        SDL_Thread *t = SDL_CreateThread(work, "sausage pipelines", g);
+        if (t) w->threads[w->count++] = t;
+    }
+}
+
+static void stop_workers(SgGpu *g) {
+    Workers *w = &g->workers;
+    if (w->count) {
+        SDL_LockMutex(w->lock);
+        w->quit = true;
+        SDL_BroadcastCondition(w->work);
+        SDL_UnlockMutex(w->lock);
+        for (uint32_t i = 0; i < w->count; ++i) SDL_WaitThread(w->threads[i], NULL);
+    }
+    SDL_DestroyCondition(w->ended);
+    SDL_DestroyCondition(w->work);
+    SDL_DestroyMutex(w->lock);
+    *w = (Workers){ 0 };
+}
+
+static JobState state_of(SgGpu *g, const Job *j) {
+    if (!g->workers.count) return j->state;
+    SDL_LockMutex(g->workers.lock);
+    const JobState state = j->state;
+    SDL_UnlockMutex(g->workers.lock);
+    return state;
+}
+
+static bool needs_shader(SgGpu *g, const SDL_GPUShader *shader) {
+    for (const Job *j = g->jobs; j; j = j->other)
+        if ((j->info.vertex_shader == shader || j->info.fragment_shader == shader) && state_of(g, j) != JOB_ENDED) return true;
+    return false;
+}
+
+// SDL counts a shader as used only from when a pipeline is begun, so one that a job still waits with has to stay.
+static void release_shader(SgGpu *g, SDL_GPUShader *shader) {
+    if (needs_shader(g, shader)) {
+        if (g->gone_count == g->gone_room) {
+            const uint32_t room = g->gone_room ? g->gone_room * 2 : 64;
+            SDL_GPUShader **grown = realloc(g->gone, room * sizeof(*grown));
+            if (!grown) return; // it stays until the device goes
+            g->gone = grown;
+            g->gone_room = room;
+        }
+        g->gone[g->gone_count++] = shader;
+        return;
+    }
+    SDL_ReleaseGPUShader(g->dev, shader);
+}
+
+static void free_job(SgGpu *g, Job *j) {
+    Job **at = &g->jobs;
+    while (*at != j) at = &(*at)->other;
+    *at = j->other;
+    free(j);
+}
+
+// Lets go of what was kept for jobs that have ended.
+static void tidy(SgGpu *g) {
+    for (Job *j = g->jobs, *other; j; j = other) {
+        other = j->other;
+        if (!j->dropped || state_of(g, j) != JOB_ENDED) continue;
+        SDL_ReleaseGPUGraphicsPipeline(g->dev, j->made);
+        free_job(g, j);
+    }
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < g->gone_count; ++i) {
+        if (needs_shader(g, g->gone[i])) g->gone[kept++] = g->gone[i];
+        else SDL_ReleaseGPUShader(g->dev, g->gone[i]);
+    }
+    g->gone_count = kept;
+}
+
+// Takes it out of the queue, if no thread has it yet. The caller then makes it, or throws it away.
+static bool take_back(SgGpu *g, Job *j) {
+    Workers *w = &g->workers;
+    if (!w->count) return false;
+    SDL_LockMutex(w->lock);
+    const bool waits = j->state == JOB_WAITING;
+    if (waits) {
+        Job **at = &w->first;
+        while (*at != j) at = &(*at)->next;
+        next_job(w, at);
+    }
+    SDL_UnlockMutex(w->lock);
+    return waits;
+}
+
+static void drop_job(SgGpu *g, Job *j) {
+    j->dropped = true;
+    if (take_back(g, j)) j->state = JOB_ENDED; // and it made nothing
+    tidy(g);
+}
+
+static void start_job(SgGpu *g, Job *j) {
+    Workers *w = &g->workers;
+    j->other = g->jobs;
+    g->jobs = j;
+    if (!w->count) {
+        make(g, j);
+        j->state = JOB_ENDED;
+        return;
+    }
+    SDL_LockMutex(w->lock);
+    *w->end = j;
+    w->end = &j->next;
+    SDL_SignalCondition(w->work);
+    SDL_UnlockMutex(w->lock);
+}
+
+// Whether the pipeline is there, or was refused. With `wait` it always is: this thread makes one that no other has begun.
+static bool settle(SgGpu *g, Pipeline *p, bool wait) {
+    Job *j = p->job;
+    if (!j) return true;
+    Workers *w = &g->workers;
+    if (wait && take_back(g, j)) {
+        make(g, j);
+        j->state = JOB_ENDED;
+    } else if (w->count) {
+        SDL_LockMutex(w->lock);
+        while (wait && j->state != JOB_ENDED) SDL_WaitCondition(w->ended, w->lock);
+        const bool ended = j->state == JOB_ENDED;
+        SDL_UnlockMutex(w->lock);
+        if (!ended) return false;
+    }
+    p->ms = j->ms;
+    if (j->made) {
+        p->gpu = j->made;
+        p->job = NULL;
+        free_job(g, j);
+    }
+    return true;
+}
+
+SgPipelineState sg_gpu_pipeline_state(SgGpu *g, uint32_t id, bool wait) {
+    Slot *s = find(g, SG_PIPELINE, id);
+    if (!s) {
+        sg_fail("pipeline.unknown", "there is no such pipeline");
+        return (SgPipelineState){ SG_PIPELINE_REFUSED, 0.0f };
+    }
+    Pipeline *p = &s->as.pipeline;
+    if (!settle(g, p, wait)) return (SgPipelineState){ SG_PIPELINE_PENDING, 0.0f };
+    if (g->gone_count) tidy(g);
+    if (p->gpu) return (SgPipelineState){ SG_PIPELINE_MADE, p->ms };
+    sg_fail("pipeline.failed", "%s", p->job->why);
+    return (SgPipelineState){ SG_PIPELINE_REFUSED, p->ms };
+}
+
+void sg_gpu_hold_pipelines(SgGpu *g, bool on) {
+    Workers *w = &g->workers;
+    if (!w->count) return;
+    SDL_LockMutex(w->lock);
+    w->held = on;
+    SDL_BroadcastCondition(w->work);
+    SDL_UnlockMutex(w->lock);
+}
+
 // --- device ---
 
 SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask }; }
@@ -140,6 +393,7 @@ SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height) {
         sg_gpu_destroy(g);
         return NULL;
     }
+    start_workers(g);
     g->sample_mask = 1;
     for (uint32_t n = 2; n <= 8; n *= 2)
         if (SDL_GPUTextureSupportsSampleCount(g->dev, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, sample_count(n))
@@ -176,17 +430,21 @@ SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height) {
 void sg_gpu_destroy(SgGpu *g) {
     if (!g) return;
     if (g->dev) {
+        stop_workers(g); // what waits is not begun any more; `drop_job` finds the rest as they were left
+        for (Job *j = g->jobs; j; j = j->other) j->state = JOB_ENDED;
         if (g->acquired) SDL_SubmitGPUCommandBuffer(g->acquired); // an acquired image cannot be cancelled
         SDL_WaitForGPUIdle(g->dev);
         for (uint32_t kind = 0; kind < SG_KIND_COUNT; ++kind)
             for (uint32_t i = 0; i < g->tables[kind].count; ++i)
                 if (g->tables[kind].slots[i].alive) free_slot(g, kind, &g->tables[kind].slots[i]);
+        tidy(g);
         SDL_ReleaseGPUTransferBuffer(g->dev, g->upload);
         if (g->window) SDL_ReleaseWindowFromGPUDevice(g->dev, g->window);
         else SDL_ReleaseGPUTexture(g->dev, g->screen.gpu);
         SDL_DestroyGPUDevice(g->dev);
     }
     for (uint32_t kind = 0; kind < SG_KIND_COUNT; ++kind) free(g->tables[kind].slots);
+    free(g->gone);
     free(g);
 }
 
@@ -462,11 +720,15 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
         SDL_GPU_COMPAREOP_LESS, SDL_GPU_COMPAREOP_LESS_OR_EQUAL, SDL_GPU_COMPAREOP_GREATER, SDL_GPU_COMPAREOP_GREATER_OR_EQUAL, SDL_GPU_COMPAREOP_ALWAYS,
     };
     static const SDL_GPUCullMode CULL[] = { SDL_GPU_CULLMODE_NONE, SDL_GPU_CULLMODE_BACK, SDL_GPU_CULLMODE_FRONT };
-    Pipeline p = { .desc = *d, .vertex = vs->as.shader.desc, .fragment = fs->as.shader.desc };
-    p.gpu = SDL_CreateGPUGraphicsPipeline(g->dev, &(SDL_GPUGraphicsPipelineCreateInfo){
+    Job *j = calloc(1, sizeof(Job));
+    if (!j) return sg_fail("gpu.out_of_memory", "no memory for a pipeline");
+    memcpy(j->attributes, at, attr_count * sizeof(at[0]));
+    memcpy(j->buffers, buffers, buffer_count * sizeof(buffers[0]));
+    j->color = color;
+    j->info = (SDL_GPUGraphicsPipelineCreateInfo){
         .vertex_shader = vs->as.shader.gpu,
         .fragment_shader = fs->as.shader.gpu,
-        .vertex_input_state = { buffers, buffer_count, at, (Uint32)attr_count },
+        .vertex_input_state = { j->buffers, buffer_count, j->attributes, (Uint32)attr_count },
         .primitive_type = d->topology ? SDL_GPU_PRIMITIVETYPE_LINELIST : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .rasterizer_state = {
             .cull_mode = CULL[d->cull], .enable_depth_clip = true,
@@ -479,11 +741,17 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
             .compare_mask = 0xff, .write_mask = 0xff,
         },
         .target_info = {
-            .color_target_descriptions = &color, .num_color_targets = d->color != SG_FMT_NONE,
+            .color_target_descriptions = &j->color, .num_color_targets = d->color != SG_FMT_NONE,
             .has_depth_stencil_target = d->depth != SG_FMT_NONE, .depth_stencil_format = sdl_format(g, d->depth),
         },
-    });
-    return p.gpu ? add_slot(g, SG_PIPELINE, (Slot){ .as.pipeline = p }) : sg_fail("pipeline.failed", "%s", SDL_GetError());
+    };
+    const uint32_t id = add_slot(g, SG_PIPELINE, (Slot){ .as.pipeline = { .job = j, .desc = *d, .vertex = vs->as.shader.desc, .fragment = fs->as.shader.desc } });
+    if (!id) {
+        free(j);
+        return sg_fail("gpu.out_of_memory", "there are too many pipelines");
+    }
+    start_job(g, j);
+    return id;
 }
 
 // --- frames ---
@@ -549,9 +817,11 @@ typedef struct Targets { const Texture *color, *depth; uint32_t width, height; S
 // Whether everything the draw names exists and is big enough, so that nothing it does can reach outside its buffers.
 // Index values are the one thing taken on trust: whoever made the index buffer has seen them.
 static const char *draw_fault(SgGpu *g, const SgFrame *f, const Targets *t, const SgDrawCall *d) {
-    const Slot *slot = find(g, SG_PIPELINE, d->pipeline);
+    Slot *slot = find(g, SG_PIPELINE, d->pipeline);
     if (!slot) return "unknown pipeline";
-    const Pipeline *p = &slot->as.pipeline;
+    Pipeline *p = &slot->as.pipeline;
+    settle(g, p, true);
+    if (!p->gpu) return "the driver refused the pipeline";
     if (p->desc.color != (t->color ? t->color->desc.format : SG_FMT_NONE)) return "the pipeline is for another color format";
     if (p->desc.depth != (t->depth ? t->depth->desc.format : SG_FMT_NONE)) return "the pipeline is for another depth format";
     if (p->desc.samples != (t->color ? t->color : t->depth)->desc.samples) return "the pipeline is for another sample count";
@@ -739,6 +1009,7 @@ bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     SDL_GPUCommandBuffer *cmd = g->acquired ? g->acquired : SDL_AcquireGPUCommandBuffer(g->dev);
     if (!cmd) return sg_fail("gpu.frame_failed", "%s", SDL_GetError());
     memset(g->pushed, 0, sizeof g->pushed);
+    if (g->jobs || g->gone_count) tidy(g);
     bool ok = upload(g, cmd, f);
     for (size_t i = 0; i < f->pass_count; ++i) ok = run_pass(g, cmd, f, i) && ok;
     if (!SDL_SubmitGPUCommandBuffer(cmd)) ok = sg_fail("gpu.frame_failed", "%s", SDL_GetError());

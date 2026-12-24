@@ -40,7 +40,21 @@ pub fn failure() -> core.Diagnostic needs { platform.Gpu } {
     core.Diagnostic { code, message: text[at + 1..text.len()].clone(), fix }
 }
 
-priv struct Pipeline { raw: u32 = 0u32, desc: platform.PipelineDesc = platform.PipelineDesc {}, vertex: platform.ShaderDesc = platform.ShaderDesc {}, fragment: platform.ShaderDesc = platform.ShaderDesc {} }
+priv struct Pipeline {
+    raw: u32 = 0u32
+    desc: platform.PipelineDesc = platform.PipelineDesc {}
+    vertex: platform.ShaderDesc = platform.ShaderDesc {}
+    fragment: platform.ShaderDesc = platform.ShaderDesc {}
+    progress: platform.PipelineProgress = .Pending
+    /// For the log.
+    what: str = ""
+    fix: str = ""
+    late: bool = false
+    /// Its place in the log, once it is made.
+    number: u32 = 0u32
+    /// Why the driver refused it.
+    why: Option<core.Diagnostic> = .None
+}
 
 /// Makes resources, and remembers enough about them for `Graph` to check a frame in terms its author knows.
 pub struct Device {
@@ -51,6 +65,14 @@ pub struct Device {
     priv shaders: Vec<(u32, platform.ShaderDesc)> = []
     priv pipelines: Vec<Pipeline> = []
     priv log: PipelineLog = PipelineLog {}
+    /// The pipelines that are not known to be made or refused, oldest first.
+    priv waiting: Vec<u32> = []
+    /// How many live ids name a pipeline that was refused.
+    priv refused: u32 = 0u32
+    /// The last refusal that nobody was told of.
+    priv fault: Option<core.Diagnostic> = .None
+    /// See `set_opening`.
+    priv opening: bool = false
 }
 
 pub fn Device.open() -> Device needs { platform.Gpu } { Device { caps: platform.Gpu.caps() } }
@@ -150,18 +172,113 @@ pub fn check_interface(desc: platform.ShaderDesc, own: platform.ShaderDesc) fail
     }
 }
 
-/// The shaders can be released once it exists. `what` says in a few words what it draws, for `pipelines_made`.
+/// Another thread makes it, so the id is there before the pipeline is; see `settle`. Drawing with it waits for it. The shaders
+/// can be released at once. `what` says in a few words what it draws, for `pipelines_made`.
 pub fn Device.pipeline(mut d: Device, desc: platform.PipelineDesc, attrs: [platform.VertexAttr], what: str = "") -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
     let start = std.perf.now_ns()
     let id = platform.Gpu.create_pipeline(desc, attrs)
+    // Without threads it is made right here.
+    d.log.totals.held_ms += ((std.perf.now_ns() - start).to_f64() / 1.0e6f64).to_f32()
     if !id.valid() { fail failure() }
-    d.log.add(what, ((std.perf.now_ns() - start).to_f64() / 1.0e6f64).to_f32())
     // The backend took them, so both are live and noted.
     let (_, vertex) = d.shaders[slot(desc.vertex.raw)]
     let (_, fragment) = d.shaders[slot(desc.fragment.raw)]
     while d.pipelines.len() <= slot(id.raw) { d.pipelines.push(Pipeline {}) }
-    d.pipelines[slot(id.raw)] = Pipeline { raw: id.raw, desc, vertex, fragment }
+    d.pipelines[slot(id.raw)] = Pipeline { raw: id.raw, desc, vertex, fragment, what: what.clone(), late: d.log.drawing }
+    d.waiting.push(id.raw)
+    // Without threads it is there by now, or refused.
+    d.look(id.raw, false)
+    let made = id
+    let _ = d.settle(mut made, false)?
     id
+}
+
+/// Asks how far a waiting one is. With `wait` it is not waiting any more afterwards.
+priv fn Device.look(mut d: Device, raw: u32, wait: bool) needs { platform.Gpu } {
+    let start = if wait { std.perf.now_ns() } else { 0u64 }
+    let now = platform.Gpu.pipeline_state(platform.PipelineId { raw }, wait)
+    if wait { d.log.totals.held_ms += ((std.perf.now_ns() - start).to_f64() / 1.0e6f64).to_f32() }
+    if now.progress == .Pending { return }
+    d.stop_waiting(raw)
+    let i = slot(raw)
+    d.pipelines[i].progress = now.progress
+    if now.progress == .Made {
+        d.log.add(d.pipelines[i].what, now.ms, d.pipelines[i].late, d.pipelines[i].fix)
+        d.pipelines[i].number = d.log.totals.made
+    } else {
+        let why = failure()
+        d.refused += 1u32
+        d.fault = .Some(why.clone())
+        d.pipelines[i].why = .Some(move why)
+    }
+}
+
+priv fn Device.stop_waiting(mut d: Device, raw: u32) {
+    if d.waiting.find_index({ x => x == raw }) is .Some(i) { let _ = d.waiting.remove(i) ?? 0u32 }
+    if d.waiting.is_empty() { d.opening = false }
+}
+
+/// Whether the pipeline is there. With `wait` it is, or this fails. A refused one is released and `id` cleared, so that it can
+/// be made again. An id that names none counts as there.
+pub fn Device.settle(mut d: Device, mut id: platform.PipelineId, wait: bool) -> bool needs { platform.Gpu } fails { core.Diagnostic } {
+    let i = slot(id.raw)
+    if !id.valid() || i >= d.pipelines.len() || d.pipelines[i].raw != id.raw { return true }
+    if d.pipelines[i].progress == .Pending { d.look(id.raw, wait) }
+    if d.pipelines[i].progress != .Refused { return d.pipelines[i].progress == .Made }
+    let why = d.pipelines[i].why.clone() ?? core.Diagnostic { code: "pipeline.failed", message: "the driver gave no reason" }
+    d.fault = .None
+    d.release_pipeline(id)
+    id = platform.PipelineId {}
+    fail why
+}
+
+/// Releases a refused one and clears `id`, for the others of a set of which `settle` told one: the next try makes all anew.
+pub fn Device.forget_refused(mut d: Device, mut id: platform.PipelineId, wait: bool) needs { platform.Gpu } {
+    let i = slot(id.raw)
+    if !id.valid() || i >= d.pipelines.len() || d.pipelines[i].raw != id.raw { return }
+    if d.pipelines[i].progress == .Pending { d.look(id.raw, wait) }
+    if d.pipelines[i].progress != .Refused { return }
+    d.fault = .None
+    d.release_pipeline(id)
+    id = platform.PipelineId {}
+}
+
+/// Whether all that was started is there, for a boot screen to go by. It fails once for one that was refused.
+pub fn Device.all_settled(mut d: Device, wait: bool) -> bool needs { platform.Gpu } fails { core.Diagnostic } {
+    if wait { while !d.waiting.is_empty() { d.look(d.waiting[0], true) } } else {
+        let i = 0u64
+        while i < d.waiting.len() {
+            let raw = d.waiting[i]
+            d.look(raw, false)
+            if i < d.waiting.len() && d.waiting[i] == raw { i += 1 }
+        }
+    }
+    if !d.waiting.is_empty() { return false }
+    if d.fault.take() is .Some(why) { fail why }
+    true
+}
+
+/// From here until nothing is waited for any more, a frame that waits for a pipeline is not to blame for it.
+pub fn Device.set_opening(mut d: Device) { d.opening = !d.waiting.is_empty() }
+pub fn Device.is_opening(d: Device) -> bool { d.opening }
+
+/// Before a frame is submitted: the pipelines of its draws are there, or it fails.
+pub fn Device.settle_draws(mut d: Device, draws: [platform.DrawCall]) needs { platform.Gpu } fails { core.Diagnostic } {
+    if d.waiting.is_empty() && d.refused == 0u32 { return }
+    for draw in draws {
+        let i = slot(draw.pipeline.raw)
+        // It may have been made since anyone asked.
+        if d.pipelines[i].progress == .Pending { d.look(draw.pipeline.raw, false) }
+        if d.pipelines[i].progress == .Pending {
+            if d.log.drawing && !d.opening {
+                d.pipelines[i].late = true
+                if d.pipelines[i].fix.is_empty() { d.pipelines[i].fix = "wait for it before the first frame that draws it: until its scope is ready, or platform.Render.prepare_pipeline is done" }
+            }
+            d.look(draw.pipeline.raw, true)
+        }
+        // Whoever has the id clears it when it is prepared again.
+        if d.pipelines[i].why is .Some(why) { d.fault = .None; fail why.clone() }
+    }
 }
 
 /// Releasing something twice, or something this device did not make, does nothing.
@@ -202,9 +319,13 @@ pub fn Device.release_shader(mut d: Device, id: platform.ShaderId) needs { platf
 
 pub fn Device.release_pipeline(mut d: Device, id: platform.PipelineId) needs { platform.Gpu } {
     if !id.valid() || slot(id.raw) >= d.pipelines.len() || d.pipelines[slot(id.raw)].raw != id.raw { return }
+    match d.pipelines[slot(id.raw)].progress {
+        .Pending => d.stop_waiting(id.raw),
+        .Made => d.log.totals.alive -= 1u32,
+        .Refused => d.refused -= 1u32,
+    }
     platform.Gpu.release(.Pipeline, id.raw)
     d.pipelines[slot(id.raw)] = Pipeline {}
-    d.log.totals.alive -= 1u32
 }
 
 /// Releases everything it made.

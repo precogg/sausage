@@ -92,6 +92,7 @@ void sausage_runner_set_frame_kept(uint64_t, const void *, size_t);
 uint32_t sausage_runner_set_quality(uint64_t, const void *, size_t);
 uint32_t sausage_runner_prepare_pipeline(uint64_t, const void *, size_t);
 uint32_t sausage_runner_prepare_quality(uint64_t, const void *, size_t);
+uint32_t sausage_runner_finish_pipelines(uint64_t);
 void sausage_runner_graphics_caps(uint64_t, void *, size_t);
 void sausage_runner_set_ui_draws(uint64_t, const void *, size_t, const void *, size_t, const void *, size_t, const uint32_t *, size_t, const void *, size_t);
 uint32_t sausage_runner_add_ui_fx(uint64_t, const uint8_t *, size_t);
@@ -206,6 +207,7 @@ static SausageApi g_api = {
     .set_quality = sausage_runner_set_quality,
     .prepare_pipeline = sausage_runner_prepare_pipeline,
     .prepare_quality = sausage_runner_prepare_quality,
+    .finish_pipelines = sausage_runner_finish_pipelines,
     .graphics_caps = sausage_runner_graphics_caps,
     .set_ui_draws = sausage_runner_set_ui_draws,
     .add_ui_fx = sausage_runner_add_ui_fx,

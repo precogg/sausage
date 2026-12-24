@@ -40,6 +40,9 @@ typedef struct SgPipelineDesc {
     uint32_t stencil;
     uint32_t depth_compare;
 } SgPipelineDesc;
+// How a pipeline is: in `ms`, what the driver took once it is known.
+enum { SG_PIPELINE_REFUSED, SG_PIPELINE_PENDING, SG_PIPELINE_MADE };
+typedef struct SgPipelineState { uint32_t progress; float ms; } SgPipelineState;
 typedef struct SgWords { uint32_t at, count; } SgWords;
 typedef struct SgBufferWrite { uint32_t buffer; SgWords words; } SgBufferWrite;
 typedef struct SgTextureBind { uint32_t texture, sampler; } SgTextureBind;
@@ -111,7 +114,11 @@ uint32_t sg_gpu_texture_from_png(SgGpu *g, const uint8_t *png, size_t len, bool 
 uint32_t sg_gpu_copy_texture(SgGpu *g, uint32_t from, bool mipmaps);
 uint32_t sg_gpu_sampler(SgGpu *g, const SgSamplerDesc *desc);
 uint32_t sg_gpu_shader(SgGpu *g, const SgShaderDesc *desc, const uint8_t *code, size_t len);
+// Checks it, and has a thread make it. The id can be drawn with and released at once, and so can the shaders.
 uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *desc, const SgVertexAttr *attrs, size_t attr_count);
+SgPipelineState sg_gpu_pipeline_state(SgGpu *g, uint32_t id, bool wait);
+// For tests: while it is on, no thread begins another pipeline.
+void sg_gpu_hold_pipelines(SgGpu *g, bool on);
 void sg_gpu_release(SgGpu *g, uint32_t kind, uint32_t id);
 // `id` now names what `with` named, and `with` nothing. What `id` named is released.
 bool sg_gpu_replace_texture(SgGpu *g, uint32_t id, uint32_t with);

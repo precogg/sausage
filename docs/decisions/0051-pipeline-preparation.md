@@ -1,7 +1,7 @@
 # ADR 0051: Pipelines Are Made Before They Are Drawn With
 
 - **Date:** 2026-12-24
-- **Status:** Proposed
+- **Status:** Accepted
 - **Builds on:** [ADR 0027](0027-scoped-assets-and-transitions.md), [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md), [ADR 0035](0035-wgsl-shaders.md), [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0041](0041-material-samplers-uniforms-and-transparent-surfaces.md), [ADR 0049](0049-custom-vertex-shaders.md)
 
 ## Context
@@ -26,7 +26,7 @@ So 3D materials never make a pipeline while a frame is drawn, but UI, text and a
 3. **Nothing measures it.** A slow pipeline looks like any other slow frame.
 4. **There is no cache of our own.** SDL 3.4.22 passes no `VkPipelineCache` to `vkCreateGraphicsPipelines` (its source says `TODO: enable pipeline caching`) and its API offers none. A second launch is only as fast as the driver's own cache makes it.
 
-This ADR decides what is right at any speed, and sets the numbers that would justify the costly parts. The first measurements are under *As built: phase 1*.
+This ADR decides what is right at any speed, and sets the numbers that would justify the costly parts. The first measurements are under *As built: phase 1*, and what they led to is under *As built: phase 6*.
 
 ## Decision
 
@@ -54,7 +54,7 @@ pub enum PrepareStep { More, Pending, Done, Refused }
 ```
 
 - **`More`:** one was made and another is missing. Call again, now or in a later frame.
-- **`Pending`:** what is left is being made on another thread. Calling again in this frame gains nothing, so go on with other uses and ask again in the next one. Nothing gives this answer until section 5 brings a worker, but it is there from the start, so that callers and the ABI do not change then.
+- **`Pending`:** what is left is being made on another thread. Calling again in this frame gains nothing, so go on with other uses and ask again in the next one. Nothing gave this answer until phase 6 brought a worker, but it was there from the start, so that callers and the ABI did not change then.
 - **`Done`:** all of them are there.
 - **`Refused`:** one cannot be made, and the renderer has the reason. Calling again tries it again.
 
@@ -185,7 +185,7 @@ A caller must treat `Pending` as a reason to leave the loop, not to spin. `Prepa
 - `platform.QualityChange` does both calls for a game: `follow(wanted)` once a frame says `Same`, `Preparing`, `Changed` or `Refused`, the last of these once. The first quality is set at once, as there is no picture to keep. Ragball uses it.
 - `SAUSAGE_API_VERSION` is 19.
 
-One slow pipeline can still hold up a frame. The lit surfaces are the slowest, at up to 97 ms in the measurements above.
+Until phase 6 one slow pipeline could still hold up a frame. The lit surfaces are the slowest, at up to 97 ms in the measurements above.
 
 ## As built: phase 5
 
@@ -198,12 +198,36 @@ One slow pipeline can still hold up a frame. The lit surfaces are the slowest, a
 - `assets.Transition` had no way to be made outside its package. `Transition.new()` is that.
 - **No late pipeline:** Ragball's `--smoke` lists them in `late` and fails if there is one, and `sausage x shots` fails too, which also draws the menus. A run of 16,000 ticks through a change of arena had none, and never waited for the disk. Ragball declares no uses, as nothing it draws needs one that the engine or `add_material` does not make ahead.
 
+## As built: phase 6
+
+- **The worker** is in `packages/sdl3/csrc/gpu.c`: one to four threads, half of the machine's cores. `create_pipeline` checks what it is given, queues a copy and returns a live id. `platform.Gpu.pipeline_state(id, wait)` says `Pending`, `Made` or `Refused`. Only the thread that owns the GPU touches the slot tables, so they still have no locks. A shader released while a queued pipeline needs it is kept until then.
+- **SDL** 3.4.22 allows it: its counts of shader references are atomic, its layout caches have locks, and the call to the driver is outside of them. Its documentation does not promise that. `SAUSAGE_PIPELINE_THREADS=0` turns the threads off.
+- **Drawing with one that is not there waits**, so no picture is ever wrong. If no thread has begun it, the waiting thread makes it. A pipeline is now late when a frame had to wait for it, not when it was made during one.
+- **`add_surface`, `add_ui_fx` and `add_text_fx`** start their first pipelines and return. A driver that refuses one is told by `add_material`, `prepare_pipeline` or the frame. `add_material`, `set_quality` and the `reload_*` calls still wait, as their answer depends on it.
+- **Opening the renderer** waits only for plain boxes, text and the final picture. The rest is made while the game loads. The first frame with a scene waits for all of it, and that is not late, since there was no time before. A quality set meanwhile replaces what is not made yet.
+- **The boot screen** is `render.Boot`: a bar that shows once it has taken 150 ms, so that a second launch does not flash it. `PipelineUse.started()` is what it asks for. Ragball and the program that `sausage new` writes show one, before and after `on_reload`.
+- **A scope is ready** only when the first pipelines of its shaders are there too. They are not in `uses`. `AssetStore.pump` without any limit waits for the threads, as whoever calls it wants all of it now; with a limit it never does.
+- **`Render.finish_pipelines()`** waits for all that was started, for tools and tests. With it `SAUSAGE_API_VERSION` is 21.
+- **Tapes:** in `sausage dev` the runner turns on `Session.set_at_once`. `prepare_*` then waits and never says `Pending`, so a game's state cannot depend on the driver. It costs a hitch in development.
+- **Numbers:** `pipeline_held_ms`, in `Stats` and on the `render` channel, is how long the game's own thread stood still. `pipeline_ms` is the driver's time on all threads, which no longer means a hitch.
+
+The same machine as in phase 1, the middle of five runs of `render_proof -- --pipelines`:
+
+| | Cache off, no threads | Cache off | Cache on, no threads | Cache on |
+|---|---|---|---|---|
+| Until the renderer is open and can show a boot screen | 618 ms | 23 ms | 7.9 ms | 2.0 ms |
+| Until all that it opened with is there | 618 ms | 208 ms | 7.9 ms | 7.6 ms |
+| The longest frame of the boot screen | - | 1.2 ms | - | 1.0 ms |
+
+A second of Ragball without a boot screen or a cache holds up its thread for 346-382 ms in place of 1007-1024 ms. The driver takes 30% to 50% longer in all when several are made at once. The weakest machine we support, and other drivers, are still not measured.
+
 ## Consequences
 
 - Making pipelines becomes part of loading: it has a budget, shows in the progress bar and hides behind the transition.
 - A hitch from a pipeline has a name, and the warning says how to remove it.
 - Authors declare variants. What they forget costs a hitch and a warning, never a wrong picture.
-- Until section 5 calls for a worker, one slow pipeline can still hold up one frame. Behind a covered screen that is not seen; in a preload during play it is.
+- The driver works on other threads, so a preload during play no longer holds up a frame. What is drawn before it is ready still does.
+- We rely on something that SDL does but does not promise. Each update of SDL needs a look at its Vulkan backend.
 
 ## Alternatives Considered
 
