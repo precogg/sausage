@@ -2,18 +2,28 @@
 //
 //     @fragment fn main(s: Surface) -> @location(0) vec4f
 //
-// The result is linear, before the display curve. A file x.saus.wgsl in a game's assets/ is cooked by itself; hand what
+// The result is linear, before the display curve. Its alpha counts only with MAT_TRANSPARENT and MAT_ADDITIVE: return the
+// color as it is, not times alpha, and keep alpha from 0 to 1. A material that adds light fades by its alpha, or toward
+// black, also in a fog of your own: toward the fog's color it would glow. A file x.saus.wgsl in a game's assets/ is cooked by itself; hand what
 // platform.Assets.read gives to platform.Render.add_surface. The declarations below are the whole interface, with `frame`
 // from frame.part.saus.wgsl: add no resources of your own.
 #include "frame"
 #include "lighting"
 #include "mesh_io"
 
-// The MaterialDesc.
+// The MaterialDesc. The flags are as the renderer took them: with MAT_ADDITIVE never MAT_TRANSPARENT too, and with either
+// always MAT_NO_OUTLINE and MAT_NO_SHADOW.
 struct Material {
     p: vec4f, // p0..p3
+    q: vec4f, // p4..p7
+    r: vec4f, // p8..p11
     flags: u32,
 }
+
+const MAT_TRANSPARENT: u32 = 0x400u;
+const MAT_ADDITIVE: u32 = 0x800u;
+const MAT_DOUBLE_SIDED: u32 = 0x1000u;
+const MAT_GAME: u32 = 0x10000u; // this bit and those above are yours
 
 @slot(1) var<uniform> material: Material;
 
@@ -27,8 +37,13 @@ struct Material {
 @slot(4) var tex_3: texture_2d<f32>;
 @slot(4) var smp_3: sampler;
 
+// The normal of the side that is seen, of length 1.
+fn seen_normal(s: Surface) -> vec3f {
+    return normalize(select(-s.normal, s.normal, s.front));
+}
+
 // The built-in light on a colour of the shader's choosing.
 fn light(s: Surface, albedo: vec3f, shine: f32) -> vec3f {
-    let n = normalize(s.normal);
+    let n = seen_normal(s);
     return stylised_light(albedo, n, normalize(frame.eye.xyz - s.world), shine, sun_visible(s.world, n));
 }

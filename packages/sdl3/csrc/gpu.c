@@ -360,7 +360,7 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
         return sg_fail("pipeline.bad_target", "it cannot draw color to %s with depth in %s", format_name(d->color), format_name(d->depth));
     if (d->color == SG_FMT_NONE && d->depth == SG_FMT_NONE) return sg_fail("pipeline.bad_target", "it draws to nothing");
     if (d->samples != 1 && d->samples != g->samples) return sg_fail("pipeline.bad_target", "%u samples are not supported here", d->samples);
-    if (d->topology > 1 || d->cull > 2 || d->blend > 1) return sg_fail("pipeline.bad_state", "an unknown topology, cull or blend mode");
+    if (d->topology > 1 || d->cull > 2 || d->blend >= SG_BLEND_COUNT) return sg_fail("pipeline.bad_state", "an unknown topology, cull or blend mode");
 
     SDL_GPUVertexAttribute at[16];
     SDL_GPUVertexBufferDescription buffers[2];
@@ -383,10 +383,17 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
     }
 
     SDL_GPUColorTargetDescription color = { .format = sdl_format(g, d->color) };
+    // For the color, then for the alpha: what the fragment and what is there are multiplied by.
+    static const SDL_GPUBlendFactor FACTORS[SG_BLEND_COUNT][4] = {
+        [SG_BLEND_PREMULTIPLIED] = { SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA },
+        [SG_BLEND_ALPHA] = { SDL_GPU_BLENDFACTOR_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA },
+        [SG_BLEND_ADDITIVE] = { SDL_GPU_BLENDFACTOR_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ZERO, SDL_GPU_BLENDFACTOR_ONE },
+        [SG_BLEND_MULTIPLY] = { SDL_GPU_BLENDFACTOR_DST_COLOR, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ZERO, SDL_GPU_BLENDFACTOR_ONE },
+    };
+    const SDL_GPUBlendFactor *by = FACTORS[d->blend];
     if (d->blend) color.blend_state = (SDL_GPUColorTargetBlendState){
         .enable_blend = true,
-        .src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE, .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-        .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE, .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        .src_color_blendfactor = by[0], .dst_color_blendfactor = by[1], .src_alpha_blendfactor = by[2], .dst_alpha_blendfactor = by[3],
         .color_blend_op = SDL_GPU_BLENDOP_ADD, .alpha_blend_op = SDL_GPU_BLENDOP_ADD,
     };
     static const SDL_GPUCullMode CULL[] = { SDL_GPU_CULLMODE_NONE, SDL_GPU_CULLMODE_BACK, SDL_GPU_CULLMODE_FRONT };

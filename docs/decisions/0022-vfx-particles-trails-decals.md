@@ -112,7 +112,7 @@ Render order inside `packages/render`:
 1. Shadow map pass (boxes, meshes—including 3D mesh particles if shadow-casting is enabled)
 2. Opaque HDR pass (sky, boxes, meshes, outlines) → writes HDR color + `Depth32`
 3. **Decal pass** (reads resolved `Depth32`, blends into HDR color, depth-write off)
-4. **Transparent VFX pass** (ribbons + billboard particles, depth-test on, depth-write off, soft depth fade)
+4. **Transparent VFX pass** (ribbons + billboard particles, depth-test on, depth-write off, soft depth fade; see-through meshes are sorted in among them, see [ADR 0041](0041-material-samplers-uniforms-and-transparent-surfaces.md))
 5. Debug lines → Tone-map/present → 2D UI quads
 
 ### 7. Observability & Dev Overlays
