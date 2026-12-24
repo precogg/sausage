@@ -144,3 +144,20 @@ Run `blood run examples/sandbox_human -- --elbows` for the original isolated com
 The lab writes a PNG to `/tmp/sausage_elbows.png` and prints JSON with bind-pose mesh statistics and skipped draws. The first pair of rows compares a blended surface with two closed shells from the front. The second pair uses an oblique camera and 60° of forearm twist. Each column holds flexion constant. Compare the two constructions within a pair, since the view changes between pairs.
 
 Look for the transition at rest, the inside crease at 45° and 90°, and loss of volume at the outside of the elbow at 120° and 145°. The fixtures use the same pivot, material, upper arm and wrist dimensions. Two explicit joint matrices isolate deformation from animation sampling and physics.
+
+## Automatic traversal
+
+Run `examples/sandbox_human/motion.sh traversal` for `build/wobbly-traversal.mp4`. One continuous run request takes Wobbly up a 10 cm curb, over a 34 cm rail and onto a 1.65 m ledge by both hands. The lab releases the grip at eight seconds.
+
+```blood
+let probe = actor.steer(f, mut controller, .Run, human.Steering {
+    terrain_mask: 2u32, traversal_mask: 4u32, obstacle_mask: 8u32, guard_edges: true
+}, dt)?
+```
+
+Keep the actor on layer 1. Reserve the traversal layer for static, flat-topped solids with vertical faces. Use a separate layer for ordinary blockers. With traversal disabled (the default), steering retains its existing behavior.
+
+- Inspect `probe.traversal` for the action, lip, approach distance and grip anchors. A vault or reach is a candidate until takeoff. Check `probe.leap.impulse` for launch.
+- Wobbly walks onto low treads up to 15 cm. Running straight at a thin obstacle up to 40 cm high can trigger a tucked vault if the landing and overhead space are clear.
+- A running approach to a 1.55–1.80 m ledge can trigger a reach. Only a successful two-hand catch enters `Hang`. Reserve two spare physics joints per hanging actor. Keep calling `steer` with the traversal layer enabled to hold on.
+- Call `actor.release_ledge()` to drop. Removing support, disabling traversal or calling `actor.knock_down()` also releases the joints. Climbing over the lip and moving supports are outside this pass.
