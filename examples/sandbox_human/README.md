@@ -14,6 +14,46 @@ The default run builds `human.wobbly()` in memory, validates the skinned GSM2 by
 
 The lab rotates the model under fixed lighting. The skeleton overlay projects joints in front of the body. Wave and stride sample the same clips used for playback.
 
+## Character presets
+
+Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`. The other commands launch the interactive lab.
+
+```sh
+mkdir -p build
+blood run examples/sandbox_human -- --presets
+blood run examples/sandbox_human -- --play lean
+blood run examples/sandbox_human -- --play examples/sandbox_human/scout.human.toml
+```
+
+Choose `standard`, `wobbly`, `lean`, `stocky` or `big`. With no argument the lab starts Wobbly. A character file starts from Standard unless it specifies a preset. Change [scout.human.toml](scout.human.toml) and relaunch to experiment. Names ignore case, spaces, underscores and hyphens.
+
+| Setting | Choices |
+|---|---|
+| `head` | `round`, `oval`, `square` |
+| `hands` | `fingers`, `mittens`, `stumps` |
+| `crown` | `cap`, `crop`, `bare` |
+
+Under `[proportions]`, each number replaces the preset value. A value of 1 means the Wobbly reference dimension.
+
+| Setting | Range |
+|---|---|
+| `head_scale` | 0.72–1.20 |
+| `chest_w` | 0.80–1.85 |
+| `belly` | 0.72–1.65 |
+| `torso_len` | 0.95–1.55 |
+| `arm_len` | 0.90–1.70 |
+| `leg_len` | 0.92–1.75 |
+| `thickness` | 0.78–1.50 |
+
+The same character can be built in Blood.
+
+```blood
+let spec = human.Spec { hands: .Fingers, head: .Oval, crown: .Crop, ..human.Spec.preset(.Stocky) }
+let figure = human.build(spec)?
+```
+
+Use `human.parse(text)?` to read a file into the same typed spec. The sheet varies palette colors to distinguish the columns. The playable lab uses the shared default palette. The fingers share the hand bone and cannot curl independently. Shoes and the basic outfit stay common across builds. Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
+
 ## Play the movement lab
 
 From the repository root with a display available, run
