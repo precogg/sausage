@@ -265,7 +265,11 @@ The elbow study showed a smoother straight arm with continuous weights and bette
 
 The [motion controller](../../packages/human/src/motion.blood) blends idle, walk and run with a shared stride phase and corrects supporting toes against accumulated travel. The caller owns forward translation. A masked greeting leaves the stepping legs intact. The run pitches the torso forward and counter-rotates the head.
 
-The [active ragdoll bridge](../../packages/human/src/physics.blood) maps the skeleton to 15 simulated parts. Each tick sends joint targets to the motors before the shared physics step. A separate world-space pose receives the measured transforms, retaining animation on unmapped joints such as the toes. The lab demonstrates standing, waving and releasing the motors under an impulse. Dynamic balance during locomotion, recovery, terrain adaptation, the preset schema and the extended clip library remain planned.
+The [active ragdoll bridge](../../packages/human/src/physics.blood) maps the skeleton to 15 simulated parts. Each tick sends joint targets to the motors before the shared physics step. A separate world-space pose receives the measured transforms, retaining animation on unmapped joints such as the toes. The lab demonstrates standing, waving and releasing the motors under an impulse.
+
+The optional [standing controller](../../packages/human/src/balance.blood) projects the mass-weighted centre of the doll forward by one inverted-pendulum time constant. It compares that point with the centre of the contacting feet. A moderate shove triggers a directional step and arm spread. A larger displacement or excessive tilt releases the motors. After quiet ground contact the same bodies fold into a crouch and extend until both feet support the figure again. Bounded chest impulses and hip torque assist the motion. This keeps collision response active throughout the rise and lets the actor recover where it landed. The lab reports each phase change as JSON.
+
+The controller assumes a known level floor and a standing target. Balance during continuous locomotion, terrain adaptation, the preset schema and the extended clip library remain planned.
 
 ## Phases
 

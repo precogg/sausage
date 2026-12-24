@@ -32,7 +32,27 @@ Run `examples/sandbox_human/motion.sh physics` to write `build/wobbly-physics.mp
 
 With a floor and a `platform.Physics` provider, create `actor = figure.stand(rig.Place {})`. For each fixed tick, advance the controller, then call `actor.drive(figure, controller.pose, effort)` for each actor. Step the shared world once. Call `actor.capture(figure, controller.pose)?` before rendering and skin `actor.pose` in world space. Keep the controller pose separate. Call `actor.doll.remove()` before closing the world.
 
-Effort ranges from zero (limp) to one (full drive). The bridge drives relative joint rotations. Standing depends on contact and balance. Walking under physics, recovering balance and getting up require additional control.
+Effort ranges from zero (limp) to one (full drive). The bridge drives relative joint rotations. Use this mode for direct motor control.
+
+## Balance and recovery
+
+Run `examples/sandbox_human/motion.sh recovery` to write `build/wobbly-recovery.mp4`. A 39 N·s shove at one second prompts a backward step. A 108 N·s hit at three seconds knocks Wobbly down. Watch the knees fold, both feet take weight and the wave resume. The lab prints a JSON probe on each posture change.
+
+For assisted standing, use this order at 120 Hz. With several actors, submit every balance request before stepping the world once, then capture every actor.
+
+```blood
+let dt = 1.0f32 / 120.0f32
+let _ = controller.advance(figure, .Idle, dt)?
+let probe = actor.balance(figure, controller.pose, floor_y, dt)?
+platform.Physics.step(dt)
+actor.capture(figure, controller.pose)?
+```
+
+`balance` submits the joint drives itself and reads the preceding capture. Capture every physics tick even if rendering less often. The first call primes the motors. `probe.centre`, `probe.projected` and `probe.support` are world-space points. Use support only when `probe.feet > 0`. The probe also reports velocity, hip alignment with world up, applied force and torque, posture and seconds in that posture.
+
+Call `actor.knock_down()` once to release the motors deliberately. The controller also yields automatically on excessive displacement or tilt. It waits for a quiet ground contact before attempting to rise. A blocked rise times out and returns to the fallen state to wait for another opportunity.
+
+This controller assumes the Wobbly proportions, a stationary level floor at `floor_y`, and a standing animation target. It uses bounded external impulses to assist balance and lift. It does not provide walking navigation, terrain adaptation or obstacle clearance.
 
 ## Elbow comparison
 
