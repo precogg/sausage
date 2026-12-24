@@ -73,6 +73,11 @@ uint32_t sausage_guest_take_file(uint8_t *out, size_t out_len) { return g->take_
 uint32_t sausage_guest_capture_overlaps(void *out, size_t out_count) { return g->capture_overlaps(g->ctx, out, out_count); }
 void sausage_guest_set_bus_lowpass(uint32_t bus, float cutoff_hz, float ramp_s) { g->set_bus_lowpass(g->ctx, bus, cutoff_hz, ramp_s); }
 void sausage_guest_unload_sound(uint32_t sound) { g->unload_sound(g->ctx, sound); }
+uint32_t sausage_guest_add_convex_hull(const void *points, size_t points_count, float convex_radius) { return g->add_convex_hull(g->ctx, points, points_count, convex_radius); }
+uint32_t sausage_guest_add_triangle_mesh(const void *vertices, size_t vertices_count, const uint32_t *indices, size_t indices_count) { return g->add_triangle_mesh(g->ctx, vertices, vertices_count, indices, indices_count); }
+uint32_t sausage_guest_add_heightfield(const float *samples, size_t samples_count, uint32_t sample_count, const void *place, size_t place_count) { return g->add_heightfield(g->ctx, samples, samples_count, sample_count, place, place_count); }
+uint32_t sausage_guest_remove_colliders(const uint32_t *ids, size_t ids_count) { return g->remove_colliders(g->ctx, ids, ids_count); }
+uint32_t sausage_guest_capture_collider(uint32_t id, void *out, size_t out_count) { return g->capture_collider(g->ctx, id, out, out_count); }
 void sausage_guest_release(uint32_t kind, uint32_t id) { g->release(g->ctx, kind, id); }
 uint32_t sausage_guest_add_text_fx(const uint8_t *cooked, size_t len) { return g->add_text_fx(g->ctx, cooked, len); }
 uint32_t sausage_guest_reload_text_fx(uint32_t fx, const uint8_t *cooked, size_t len) { return g->reload_text_fx(g->ctx, fx, cooked, len); }

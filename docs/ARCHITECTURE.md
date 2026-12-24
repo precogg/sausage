@@ -272,7 +272,7 @@ Ships with the engine and drives the driver game (keeping that game simple while
 
 Built directly on `gamestack`'s proven batched C-ABI pattern (1 capture call + 1 flush call per tick instead of thousands of per-object FFI crossings).
 
-Shapes, layers, joints with motors, removal, casts and debug lines are built, see [ADR 0012](decisions/0012-articulated-physics.md). Meshes, height fields and kinematic bodies are still to come.
+Shapes, layers, joints with motors, removal, casts and debug lines are built, see [ADR 0012](decisions/0012-articulated-physics.md). Hulls, meshes, height fields and kinematic bodies are built too, see [ADR 0040](decisions/0040-physics-shapes-kinematic-motion-and-colliders.md).
 
 - **Shapes**: Box, Sphere, Capsule, Compound/Offset local shapes, Static mesh/heightfield.
 - **Articulated Rigs & Constraints**:
