@@ -60,7 +60,7 @@ The playable lab uses `hand_pose` for idle and walking. The hands snap closed wh
 
 For playback, upload `figure.landmarks.grip_body()?` once and preload `grip_part(hand, pose)?` for each side and pose. The forearm and palm form one surface. Draw the body and two selected parts with the same transform and joint palette. Read `motion.grip(balance.traversal.action)` each frame or use `motion.grip()` without traversal. The single-mesh `figure.body` export retains the authored pose.
 
-Run `examples/sandbox_human/motion.sh motion standard` for a four-digit wave and run in `build/standard-motion.mp4`. Replace `standard` with another preset to compare silhouettes.
+Run `bun examples/sandbox_human/motion.ts motion standard` for a four-digit wave and run in `build/standard-motion.mp4`. Replace `standard` with another preset to compare silhouettes.
 
 Shoes and the basic outfit stay common across builds. Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
 
@@ -91,11 +91,11 @@ Hold W and Shift down the marked lane to step up, vault the rail and grab the fa
 
 Tap jump for a short hop and hold for full height. The stick has a radial dead zone and controls stride continuously. A jump pressed just before recovery finishes stays buffered for 140 ms. The physics and camera tick at 120 Hz. Looking around rotates movement immediately, while the camera smooths the body motion and retracts against obstacles.
 
-Run `examples/sandbox_human/motion.sh play` to record a scripted run through the same controller into `build/wobbly-play.mp4`. The interactive window needs no recording tools.
+Run `bun examples/sandbox_human/motion.ts play` to record a scripted run through the same controller into `build/wobbly-play.mp4`. The interactive window needs no recording tools.
 
 ## Motion preview
 
-Run `examples/sandbox_human/motion.sh` from the repository root with FFmpeg installed. Prefix the command with `xvfb-run -a` on headless Linux. The script renders 48 samples per second and writes `build/wobbly-motion.mp4`. It uses about 1 GiB of temporary space.
+Run `bun examples/sandbox_human/motion.ts` from the repository root with FFmpeg installed. Prefix the command with `xvfb-run -a` on headless Linux. The script renders 48 samples per second and writes `build/wobbly-motion.mp4`. It uses about 1 GiB of temporary space.
 
 The sequence starts with an idle wave, moves into a walk with a second wave, accelerates to a run and slows through walk to idle. The final jump and landing are a separate clip study.
 
@@ -107,7 +107,7 @@ Use `figure.rig.clip(name)` and `figure.rig.sample` for playback. The authored l
 
 ## Active ragdoll preview
 
-Run `examples/sandbox_human/motion.sh physics` to write `build/wobbly-physics.mp4`. The lab simulates at 120 Hz. At three seconds it releases the motors and applies a chest impulse. The same simulated bodies drive the skin before and after release.
+Run `bun examples/sandbox_human/motion.ts physics` to write `build/wobbly-physics.mp4`. The lab simulates at 120 Hz. At three seconds it releases the motors and applies a chest impulse. The same simulated bodies drive the skin before and after release.
 
 With a floor and a `platform.Physics` provider, create `actor = figure.stand(rig.Place {})`. For each fixed tick, advance the controller, then call `actor.drive(figure, controller.pose, effort)` for each actor. Step the shared world once. Call `actor.capture(figure, controller.pose)?` before rendering and skin `actor.pose` in world space. Keep the controller pose separate. Call `actor.doll.remove()` before closing the world.
 
@@ -115,7 +115,7 @@ Effort ranges from zero (limp) to one (full drive). The bridge drives relative j
 
 ## Balance and recovery
 
-Run `examples/sandbox_human/motion.sh recovery` to write `build/wobbly-recovery.mp4`. A 39 N·s shove at one second prompts a backward step. A 108 N·s hit at three seconds knocks Wobbly down. Watch the torso curl, one arm brace, the feet stagger and the legs extend before the wave resumes. When face down, the controller brings both arms forward instead. The lab prints a JSON probe on each posture change.
+Run `bun examples/sandbox_human/motion.ts recovery` to write `build/wobbly-recovery.mp4`. A 39 N·s shove at one second prompts a backward step. A 108 N·s hit at three seconds knocks Wobbly down. Watch the torso curl, one arm brace, the feet stagger and the legs extend before the wave resumes. When face down, the controller brings both arms forward instead. The lab prints a JSON probe on each posture change.
 
 For assisted standing, use this order at 120 Hz. With several actors, submit every balance request before stepping the world once, then capture every actor.
 
@@ -135,7 +135,7 @@ This controller assumes the Wobbly proportions, a stationary level floor at `flo
 
 ## Physical walk and run
 
-Run `examples/sandbox_human/motion.sh locomotion` to write `build/wobbly-locomotion.mp4`. The camera follows a simulated walk, run, walk and stop. The half-metre stripes stay fixed in world space. Compare `desired` and `velocity` in the JSON printed once per second.
+Run `bun examples/sandbox_human/motion.ts locomotion` to write `build/wobbly-locomotion.mp4`. The camera follows a simulated walk, run, walk and stop. The half-metre stripes stay fixed in world space. Compare `desired` and `velocity` in the JSON printed once per second.
 
 ```blood
 let dt = 1.0f32 / 120.0f32
@@ -150,7 +150,7 @@ The heading starts along the placement's local +Z. After a fall the actor resume
 
 ## Physical jumping and landing
 
-Run `examples/sandbox_human/motion.sh jump` for `build/wobbly-jump.mp4`. Wobbly jumps in place, then runs over a 16 cm obstacle. The lab draws the same box it adds to Jolt. The regression test checks every contact for a collision with the bar.
+Run `bun examples/sandbox_human/motion.ts jump` for `build/wobbly-jump.mp4`. Wobbly jumps in place, then runs over a 16 cm obstacle. The lab draws the same box it adds to Jolt. The regression test checks every contact for a collision with the bar.
 
 Call `actor.jump()` once on the press edge before `actor.steer` or `actor.locomote`. Its boolean result says whether the request was accepted. It can wait up to 190 ms for support during a running stride. A standing jump starts with a crouch. With forward momentum the supporting leg pushes off immediately. An accepted request may expire without a launch if support never arrives.
 
@@ -160,7 +160,7 @@ Hip torque helps maintain posture. Landing depth and recovery time vary with imp
 
 ## Jump height and air steering
 
-Run `examples/sandbox_human/motion.sh air` for `build/wobbly-air.mp4`. Playback is at 40% speed. In the first jump, purple holds for full height, red releases 0.10 seconds after takeoff and teal taps. In the running jump the outer actors steer away from their lane markings while red coasts.
+Run `bun examples/sandbox_human/motion.ts air` for `build/wobbly-air.mp4`. Playback is at 40% speed. In the first jump, purple holds for full height, red releases 0.10 seconds after takeoff and teal taps. In the running jump the outer actors steer away from their lane markings while red coasts.
 
 Call `actor.release_jump()` on the release edge before the next physics tick. A release during the input buffer or crouch requests the shortest hop. A release on ascent increases downward acceleration until upward motion stops. Repeated releases do not stack. Releasing after the apex leaves the descent alone. Omitting the release preserves the full jump.
 
@@ -170,13 +170,13 @@ During flight, keep passing world-space direction and pace to `actor.steer`. A n
 
 ## Sprint response
 
-Run `examples/sandbox_human/motion.sh response` to write `build/wobbly-response.mp4`. The actor starts from rest, reverses at 2.5 seconds, takes a lateral chest impulse at 5.5 seconds and brakes at eight seconds. The half-metre marks help measure how far the actor carries on before turning.
+Run `bun examples/sandbox_human/motion.ts response` to write `build/wobbly-response.mp4`. The actor starts from rest, reverses at 2.5 seconds, takes a lateral chest impulse at 5.5 seconds and brakes at eight seconds. The half-metre marks help measure how far the actor carries on before turning.
 
 The controller reports signed `load` for acceleration and braking, `reversing` during a sharp change of direction and a `Stumbling` phase for a lateral loss of balance in motion. Keep sending the desired pace and bearing. The controller handles the temporary drop to a walk and accelerates again if the run request persists.
 
 ## Steering and terrain
 
-Run `examples/sandbox_human/motion.sh terrain` to write `build/wobbly-terrain.mp4`. Wobbly pivots in place, walks onto a 16% grade, accelerates uphill, turns across the upper landing and runs back down. The yellow lines mark the ends of the slope. The course rises 64 cm over four horizontal metres.
+Run `bun examples/sandbox_human/motion.ts terrain` to write `build/wobbly-terrain.mp4`. Wobbly pivots in place, walks onto a 16% grade, accelerates uphill, turns across the upper landing and runs back down. The yellow lines mark the ends of the slope. The course rises 64 cm over four horizontal metres.
 
 Use `steer` in place of `locomote`. This example uses the default actor layer 1 and fixed terrain bodies on layer 2.
 
@@ -198,7 +198,7 @@ actor.capture(figure, controller.pose)?
 
 ## Obstacle avoidance and cliff detection
 
-Run `examples/sandbox_human/motion.sh navigation` for `build/wobbly-navigation.mp4`. The actor receives a continuous run request. It passes the orange block on the side with room, brakes at the far edge, then turns and runs toward the second edge. The yellow markings are visual guides. The controller queries Jolt collision shapes.
+Run `bun examples/sandbox_human/motion.ts navigation` for `build/wobbly-navigation.mp4`. The actor receives a continuous run request. It passes the orange block on the side with room, brakes at the far edge, then turns and runs toward the second edge. The yellow markings are visual guides. The controller queries Jolt collision shapes.
 
 ```blood
 let goal = human.Steering {
@@ -226,7 +226,7 @@ Look for the transition at rest, the inside crease at 45° and 90°, and loss of
 
 ## Automatic traversal
 
-Run `examples/sandbox_human/motion.sh traversal` for `build/wobbly-traversal.mp4`. One continuous run request takes Wobbly up a 10 cm curb, over a 34 cm rail and onto a 1.65 m ledge by both hands. The lab releases the grip at eight seconds.
+Run `bun examples/sandbox_human/motion.ts traversal` for `build/wobbly-traversal.mp4`. One continuous run request takes Wobbly up a 10 cm curb, over a 34 cm rail and onto a 1.65 m ledge by both hands. The lab releases the grip at eight seconds.
 
 ```blood
 let probe = actor.steer(f, mut controller, .Run, human.Steering {
@@ -243,7 +243,7 @@ Keep the actor on layer 1. Reserve the traversal layer for fixed or kinematic fl
 
 ## Climbing out of a hang
 
-Run `examples/sandbox_human/motion.sh mantle` for `build/wobbly-mantle.mp4`. Wobbly catches a 1.68 m ledge, waits for the climb request, pulls up, stands and walks across the top.
+Run `bun examples/sandbox_human/motion.ts mantle` for `build/wobbly-mantle.mp4`. Wobbly catches a 1.68 m ledge, waits for the climb request, pulls up, stands and walks across the top.
 
 Call `actor.mantle()` once on the climb input while hanging. It returns true when the request starts a pull. A blocked request leaves the grip intact. Keep submitting the same terrain, traversal and obstacle masks to `steer` during the climb.
 
@@ -260,7 +260,7 @@ if climb_pressed && probe.traversal.action == .Hang && probe.traversal.can_mantl
 
 ## Moving platforms and ledges
 
-Run `examples/sandbox_human/motion.sh platforms` for `build/wobbly-platforms.mp4`. Wobbly catches a suspended deck, hangs as it turns and rises, climbs onto it and walks forward. Floor stripes stay fixed. The yellow markings follow the deck's simulated pose.
+Run `bun examples/sandbox_human/motion.ts platforms` for `build/wobbly-platforms.mp4`. Wobbly catches a suspended deck, hangs as it turns and rises, climbs onto it and walks forward. Floor stripes stay fixed. The yellow markings follow the deck's simulated pose.
 
 Use a centred box with `motion: .Kinematic`. Put a walkable deck on the terrain layer or a grabbable deck on the traversal layer. Keep the floor beneath it on the terrain layer. Submit the platform target once per fixed step, steer all passengers, step the world once and capture their poses.
 

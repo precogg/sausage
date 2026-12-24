@@ -9,6 +9,13 @@
 #include <unistd.h>
 #endif
 
+/*
+ * A test that needs no game links this file without the exports. An ELF linker drops the unused table and forgives that;
+ * the one for Windows does not, unless the names are weak. The runner itself has them all, as src/raw.blood asks for each.
+ */
+#ifdef _WIN32
+#pragma clang attribute push(__attribute__((weak)), apply_to = function)
+#endif
 uint32_t sausage_runner_load_mesh(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_load_png(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
 uint32_t sausage_runner_load_rgba(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
@@ -118,6 +125,9 @@ void sausage_runner_set_title(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_set_icon(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
 void sausage_runner_set_rumble(uint64_t, const void *, size_t);
 void sausage_runner_telemetry_flush(uint64_t, uint32_t);
+#ifdef _WIN32
+#pragma clang attribute pop
+#endif
 
 static SausageTelemetry g_telemetry;
 

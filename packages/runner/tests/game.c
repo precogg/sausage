@@ -7,6 +7,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
+
 typedef struct { uint32_t words[15]; } Seat;
 typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[256]; } Input;
 _Static_assert(offsetof(Input, view_w) == 244, "platform.InputFrame");
@@ -22,26 +28,26 @@ static void tell(void) {
     g_api->set_rumble(g_api->ctx, motors, 4);
 }
 
-uint32_t sausage_game_abi(void) { return 3; }
-uint64_t sausage_game_open(uint64_t api) {
+EXPORT uint32_t sausage_game_abi(void) { return 3; }
+EXPORT uint64_t sausage_game_open(uint64_t api) {
     g_api = (const SausageApi *)(uintptr_t)api;
     g_state = (State){.x = 7};
     return 1;
 }
-uint32_t sausage_game_load(uint64_t inst, uint32_t format, const uint8_t *state, size_t len, const uint8_t *layout, size_t layout_len) {
+EXPORT uint32_t sausage_game_load(uint64_t inst, uint32_t format, const uint8_t *state, size_t len, const uint8_t *layout, size_t layout_len) {
     (void)inst, (void)format, (void)layout, (void)layout_len;
     if (len != sizeof g_state) return 2;
     memcpy(&g_state, state, len);
     return 1;
 }
-uint32_t sausage_game_start(uint64_t inst) {
+EXPORT uint32_t sausage_game_start(uint64_t inst) {
     (void)inst;
     if (!g_state.body) g_state.body = g_api->add_dynamic_box(g_api->ctx, 0, 0, 0, 0.5f, 0.5f, 0.5f, 1, 0.5f, 0);
     g_loads++;
     tell();
     return 1;
 }
-uint32_t sausage_game_tick(uint64_t inst) {
+EXPORT uint32_t sausage_game_tick(uint64_t inst) {
     (void)inst;
     static Input in;
     g_api->poll(g_api->ctx, &in, 1);
@@ -69,20 +75,20 @@ uint32_t sausage_game_tick(uint64_t inst) {
     g_api->telemetry_flush(g_api->ctx, 0);
     return 1;
 }
-uint32_t sausage_game_draw(uint64_t inst, float w, float h) { return (void)inst, (void)w, (void)h, 1; }
+EXPORT uint32_t sausage_game_draw(uint64_t inst, float w, float h) { return (void)inst, (void)w, (void)h, 1; }
 
 static uint64_t g_len;
-uint64_t sausage_game_save(uint64_t inst, uint32_t what) {
+EXPORT uint64_t sausage_game_save(uint64_t inst, uint32_t what) {
     (void)inst;
     if (what == 0) memcpy(g_out, &g_state, g_len = sizeof g_state);
     else if (what == 1) g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"x\":%llu,\"ticks\":%llu}", (unsigned long long)g_state.x, (unsigned long long)g_state.ticks);
     else g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{}");
     return g_len + 1;
 }
-uint32_t sausage_game_read(uint64_t inst, uint8_t *out, size_t len) { return (void)inst, memcpy(out, g_out, len < g_len ? len : g_len), 1; }
-uint32_t sausage_game_close(uint64_t inst) { return (void)inst, 1; }
+EXPORT uint32_t sausage_game_read(uint64_t inst, uint8_t *out, size_t len) { return (void)inst, memcpy(out, g_out, len < g_len ? len : g_len), 1; }
+EXPORT uint32_t sausage_game_close(uint64_t inst) { return (void)inst, 1; }
 
-int32_t blood_last_trap_code(void) { return 7; }
-const char *blood_last_trap_msg(void) { return "666 is too wide"; }
-int32_t blood_thread_enter(void) { return 0; }
-void blood_thread_leave(void) {}
+EXPORT int32_t blood_last_trap_code(void) { return 7; }
+EXPORT const char *blood_last_trap_msg(void) { return "666 is too wide"; }
+EXPORT int32_t blood_thread_enter(void) { return 0; }
+EXPORT void blood_thread_leave(void) {}

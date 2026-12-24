@@ -54,3 +54,5 @@
 | [0050](0050-audio-bus-graph-dsp-and-streaming.md) | Audio Bus Graph, Bus DSP, Streaming, and Push-PCM Voices | Accepted |
 | [0051](0051-pipeline-preparation.md) | Pipelines Are Made Before They Are Drawn With | Accepted |
 | [0052](0052-parametric-humanoid-starter-figure.md) | Parametric Humanoid Starter Figure (`packages/human`) | Proposed |
+| [0053](0053-scripts-in-bun.md) | Repository Scripts Are TypeScript on Bun | Accepted |
+| [0054](0054-compatibility-matrix.md) | A Compatibility Matrix Whose Results Expire | Accepted |

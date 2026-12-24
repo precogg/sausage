@@ -47,8 +47,8 @@ tools/        Pinned native dependency & shader build scripts (SDL3, JoltPhysics
 ## Quick Start
 
 ```sh
-# Once: build SDL3, JoltPhysics and ENet into vendor/ (needs cmake, ninja, gcc)
-python3 tools/build_deps.py
+# Once: build SDL3, JoltPhysics and ENet into vendor/ (needs bun, cmake, ninja, gcc)
+bun tools/build_deps.ts
 
 # Check & run all engine tests. Those of sdl3 and the examples render headless and need a Vulkan driver; Mesa's software one will do.
 blood check
@@ -64,7 +64,7 @@ sausage doctor
 sausage guide
 ```
 
-On Windows, `tools/build_deps.py` needs LLVM (`clang-cl`) and the Visual Studio C++ tools instead of gcc. Run it with `python`, and build the command with `-o build/sausage.exe`. See [ADR 0034](docs/decisions/0034-windows-as-built.md).
+On Windows, `tools/build_deps.ts` needs LLVM (`clang-cl`) and the Visual Studio C++ tools instead of gcc. Build the command with `-o build/sausage.exe`. See [ADR 0034](docs/decisions/0034-windows-as-built.md).
 
 ## Make a Game
 
@@ -79,4 +79,6 @@ sausage test
 sausage build --release   # build/my_game, one file
 ```
 
-After editing `packages/jolt/csrc`, run `tools/build_deps.py --shim-only`. After editing `shaders/`, run `tools/build_shaders.py`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.
+After editing `packages/jolt/csrc`, run `bun tools/build_deps.ts --shim-only`. After editing `shaders/`, run `bun tools/build_shaders.ts`. A game's own shaders need no script: `sausage` cooks what is in the game's `assets/`.
+
+`bun tools/compat.ts` shows what was tested on which platform and is still up to date. `bun tools/compat.ts run` tests the rest on this machine. See [ADR 0054](docs/decisions/0054-compatibility-matrix.md).

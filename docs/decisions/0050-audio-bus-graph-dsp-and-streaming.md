@@ -213,14 +213,14 @@ Ship each step with corresponding offline sample tests and service probe coverag
 6. **B2** — Compare streamed and resident OGG within sample tolerance. Test intro loops, crossfade periods, reload during decode, live continuity, offline seek/restore and synchronized events inside and across blocks. Repeat with different render chunk sizes.
 7. **Real-time budget** — In `examples/sandbox_audio`, retain the median below 1 ms per 1024 frames with 64 voices and four fully active DSP buses. Report median, p99 and worst time for actual 256-frame blocks against their 5.33 ms deadline. Stress all 16 buses and eight streams separately. Verify zero callback heap allocations with an allocation hook, separate ASan and TSan runs for lifetime and race checks, and private `@budget(max_heap_allocs: 0)` wrappers for steady-state Blood paths.
 
-Run the following after building native dependencies. The two native harnesses use Linux and Clang. The regular workspace tests also cover the file-to-mixer path and the guest ABI.
+Run the following after building native dependencies. The two native harnesses use Clang. `streams.ts` also runs on Windows, without `--sanitize thread`; `rack.ts` is for Linux only. The regular workspace tests also cover the file-to-mixer path and the guest ABI.
 
 ```sh
 blood test packages/audio packages/sfx packages/platform packages/runner examples/sandbox_audio
 SDL_AUDIO_DRIVER=dummy blood test packages/audio --asan
 SDL_AUDIO_DRIVER=dummy blood test packages/audio --tsan
-packages/audio/tests/run_rack.sh
-python3 packages/audio/tests/streams.py
+bun packages/audio/tests/rack.ts
+bun packages/audio/tests/streams.ts
 blood run --release examples/sandbox_audio
 ```
 

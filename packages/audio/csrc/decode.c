@@ -8,7 +8,7 @@
 #include <string.h>
 
 #if !__has_include("stb_vorbis.c")
-#error "native dependencies are not built: run python3 tools/build_deps.py"
+#error "native dependencies are not built: run bun tools/build_deps.ts"
 #endif
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
