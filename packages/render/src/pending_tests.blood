@@ -1,0 +1,176 @@
+/// Pipelines that another thread is still making (ADR 0051).
+namespace render
+
+priv const VIEW: platform.Viewport = platform.Viewport { rect: core.Rect { x: 0.0f32, y: 0.0f32, w: 640.0f32, h: 360.0f32 }, camera: platform.Camera { eye_z: 5.0f32 } }
+
+priv fn slow_down(probe: u64, on: bool) { std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.slow = on } }
+priv fn refuse(probe: u64, on: bool) { std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.refuses = on } }
+priv fn alive_now(probe: u64) -> [u32; 5] { std.hot.with_box<gpu.ProbeState, [u32; 5]>(probe) { p => p.alive } }
+/// The other thread is through with all of them.
+priv fn end_all(probe: u64) { slow_down(probe, false) }
+priv fn show_scene() -> bool needs { platform.Render } { platform.Render.render_frame([VIEW], [], [], [], [], []) }
+
+@budget(max_heap_allocs: 0)
+priv fn boot_again(mut b: Boot, s: Session) -> bool needs { platform.Render } { b.frame(s, 640u32, 360u32) }
+
+test "a renderer opens with little, a boot screen runs meanwhile, and the first scene waits for the rest" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { slow: true })
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let opened = s.pipelines()
+            assert opened.made > 0u32 && opened.made < 5u32 && opened.pending > 20u32 && opened.late == 0u32
+            let b = Boot.new(BootLook { bar_after_ms: 0.0f32 })
+            assert b.frame(s, 640u32, 360u32) && b.frame(s, 640u32, 360u32) && boot_again(mut b, s) && b.progress() == 0.0f32 && s.pipelines() == opened && s.stats().ui_quads == 3u32
+            // The bar goes on as they come, and never back.
+            std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => for _ in 0..10 { let _ = p.pending.remove(0) ?? 0u32 } }
+            assert b.frame(s, 640u32, 360u32)
+            let half = b.progress()
+            assert half > 0.0f32 && half < 1.0f32 && s.pipelines().made == opened.made + 10u32
+            for k in 0u32..8u32 { let _ = platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG) }
+            assert b.frame(s, 640u32, 360u32) && b.progress() >= half
+            // None is late: there was no time before this frame.
+            assert show_scene() && s.pipelines().pending == 0u32 && s.pipelines().late == 0u32 && !b.frame(s, 640u32, 360u32) && b.progress() == 1.0f32
+            // That holds for the opening only.
+            alone([triangles_of(0u32, 3u32, platform.UiCmd { blend: .Additive })])
+            assert s.pipelines().late == 1u32 && s.last_error() is .None
+            // The bar stays away for a moment.
+            let _ = platform.Render.add_ui_fx(UI_DRAW_FRAG)
+            let quick = Boot.new(BootLook {})
+            assert quick.frame(s, 640u32, 360u32) && s.stats().ui_quads == 1u32
+        }
+    }
+}
+
+test "preparing says Pending while a pipeline is made, and a frame that comes first waits, is right and tells what to do" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            slow_down(probe, true)
+            let surface = platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG)
+            let had = s.pipelines()
+            for use in [platform.PipelineUse.surface(surface), platform.PipelineUse.mask(), platform.PipelineUse.ui().blended(.Additive), platform.PipelineUse.panorama_sky()] {
+                let calls = 0u32
+                while platform.Render.prepare_pipeline(use) == .More { calls += 1u32; assert calls < 20u32 }
+                assert platform.Render.prepare_pipeline(use) == .Pending && s.pipelines().made == had.made
+            }
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.started()) == .Pending
+            // Drawn all the same: late, and told once.
+            let list = [quads_of(0u32, 1u32, platform.UiCmd { blend: .Additive })]
+            alone(list)
+            let told = s.take_late_pipelines()
+            assert told.len() == 1 && told[0].fix.starts_with("wait for it before the first frame that draws it") && s.stats().skipped_ui_cmds == 0u32
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.ui().blended(.Additive)) == .Done && platform.Render.prepare_pipeline(platform.PipelineUse.mask()) == .Pending
+            // This one nobody started, so there is a line for the manifest.
+            alone([quads_of(0u32, 1u32, platform.UiCmd { blend: .Multiply })])
+            assert [d.fix.clone() for d in s.take_late_pipelines()] == ["add ui = [\"quads multiply\"] to the manifest of the scope"].to_vec()
+            end_all(probe)
+            for use in [platform.PipelineUse.surface(surface), platform.PipelineUse.mask(), platform.PipelineUse.panorama_sky(), platform.PipelineUse.started()] { assert platform.Render.prepare_pipeline(use) == .Done }
+            alone(list)
+            assert s.pipelines().late == 2u32 && s.pipelines().pending == 0u32 && s.last_error() is .None
+
+            // For a tape, nothing is Pending, however slow the driver.
+            slow_down(probe, true)
+            s.set_at_once(true)
+            let other = platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG)
+            for use in [platform.PipelineUse.surface(other, platform.MAT_TRANSPARENT), platform.PipelineUse.text().blended(.Multiply), platform.PipelineUse.started()] {
+                let step = platform.PrepareStep.More
+                while step == .More { step = platform.Render.prepare_pipeline(use) }
+                assert step == .Done
+            }
+            assert s.pipelines().pending == 0u32
+        }
+    }
+}
+
+test "what is released, reloaded or given up while it is made leaves nothing behind" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            assert show_scene()
+            let clean = alive_now(probe)
+            slow_down(probe, true)
+            let (surface, glow, title) = (platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG), platform.Render.add_ui_fx(UI_DRAW_FRAG), platform.Render.add_text_fx(GLYPH_FRAG))
+            assert s.pipelines().pending > 4u32
+            // A reload waits, so that a mistake keeps the old one.
+            assert platform.Render.reload_surface(surface, BATCH_FRAG) && platform.Render.reload_ui_fx(glow, UI_MISSING_FRAG)
+            let _ = platform.Render.prepare_pipeline(platform.PipelineUse.surface(surface, platform.MAT_ADDITIVE))
+            platform.Render.release_surface(surface)
+            platform.Render.release_ui_fx(glow)
+            platform.Render.release_text_fx(title)
+            assert s.pipelines().pending == 0u32 && alive_now(probe) == clean && show_scene()
+
+            let low = platform.RenderQuality { anti_aliasing: .Off }
+            while platform.Render.prepare_quality(low) == .More {}
+            assert platform.Render.prepare_quality(low) == .Pending && s.stats().samples == 4u32
+            assert platform.Render.prepare_quality(platform.RenderQuality {}) == .Done && s.pipelines().pending == 0u32 && alive_now(probe)[4] == clean[4]
+            // Set without waiting for the answer, it waits.
+            while platform.Render.prepare_quality(low) == .More {}
+            assert platform.Render.set_quality(low) && s.stats().samples == 1u32 && s.pipelines().pending == 0u32 && alive_now(probe)[4] == clean[4] && show_scene()
+            assert s.pipelines().late == 0u32 && s.last_error() is .None
+        }
+    }
+}
+
+test "the first quality of a game is set while the renderer opens, and nothing waits for the one before" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { slow: true })
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let had = s.pipelines()
+            assert platform.Render.set_quality(platform.RenderQuality { anti_aliasing: .Off }) && s.stats().samples == 1u32
+            assert s.pipelines().made == had.made && s.pipelines().pending == had.pending
+            assert show_scene() && s.pipelines().pending == 0u32 && s.pipelines().late == 0u32 && s.last_error() is .None
+        }
+    }
+}
+
+test "a refusal on the other thread reaches whoever needs the pipeline, leaks nothing, and is tried again" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            assert show_scene()
+            let clean = alive_now(probe)
+            refuse(probe, true)
+            slow_down(probe, true)
+            let surface = platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG)
+            assert surface.valid() && s.last_error() is .None
+            assert !platform.Render.add_material(platform.MaterialDesc { surface: surface.raw }).valid() && s.last_error() is .Some(_)
+            let glow = platform.Render.add_ui_fx(UI_DRAW_FRAG)
+            assert !platform.Render.finish_pipelines() && s.last_error() is .Some(_)
+            for use in [platform.PipelineUse.ui(glow), platform.PipelineUse.ui(glow).to_target()] { assert platform.Render.prepare_pipeline(use) == .Refused && s.last_error() is .Some(_) }
+            let b = Boot.new(BootLook {})
+            let _ = platform.Render.add_text_fx(GLYPH_FRAG)
+            slow_down(probe, false)
+            assert !b.frame(s, 640u32, 360u32) && s.last_error() is .Some(_)
+
+            // The driver is itself again. Of the surface, one try makes all that was refused.
+            refuse(probe, false)
+            for use in [platform.PipelineUse.surface(surface), platform.PipelineUse.ui(glow), platform.PipelineUse.ui(glow).to_target()] {
+                let step = platform.PrepareStep.More
+                while step == .More { step = platform.Render.prepare_pipeline(use) }
+                assert step == .Done
+            }
+            assert platform.Render.add_material(platform.MaterialDesc { surface: surface.raw }).valid()
+            assert show_scene()
+            assert s.last_error() is .None
+            platform.Render.release_surface(surface)
+            platform.Render.release_ui_fx(glow)
+            platform.Render.release_text_fx(platform.TextFxId { raw: 1u32 })
+            assert alive_now(probe) == clean
+        }
+    }
+}

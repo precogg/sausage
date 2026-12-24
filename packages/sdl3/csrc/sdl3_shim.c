@@ -94,7 +94,7 @@ void sausage_sdl_layout(uint32_t *out, size_t out_count) {
         sizeof(SgDrawCall), sizeof(SgScreenSize), sizeof(SgGpuStats), sizeof(SgWindowStats),
         sizeof(SgDisplay), sizeof(SgWindowState), sizeof(SgWindowEvent), sizeof(SgCursorMode),
         sizeof(SgRawPad), sizeof(SgRumble), sizeof(SgHapticsStats), sizeof(SgSaveStats), sizeof(SgLoaded), sizeof(SgLoaderStats),
-        sizeof(SgGpuCaps),
+        sizeof(SgGpuCaps), sizeof(SgPipelineState),
     };
     for (size_t i = 0; i < out_count && i < SDL_arraysize(sizes); ++i) out[i] = sizes[i];
 }
@@ -477,6 +477,12 @@ uint32_t sausage_sdl_gpu_shader(uint64_t ctx, const SgShaderDesc *desc, size_t d
 uint32_t sausage_sdl_gpu_pipeline(uint64_t ctx, const SgPipelineDesc *desc, size_t desc_count, const SgVertexAttr *attrs, size_t attr_count) {
     return desc_count ? sg_gpu_pipeline(gpu_of(ctx), desc, attrs, attr_count) : 0;
 }
+
+void sausage_sdl_gpu_pipeline_state(uint64_t ctx, uint32_t id, uint32_t wait, SgPipelineState *out, size_t out_len) {
+    if (out_len) *out = sg_gpu_pipeline_state(gpu_of(ctx), id, wait != 0);
+}
+
+void sausage_sdl_gpu_hold_pipelines(uint64_t ctx, uint32_t on) { sg_gpu_hold_pipelines(gpu_of(ctx), on != 0); }
 
 void sausage_sdl_gpu_release(uint64_t ctx, uint32_t kind, uint32_t id) { sg_gpu_release(gpu_of(ctx), kind, id); }
 uint32_t sausage_sdl_gpu_copy_texture(uint64_t ctx, uint32_t from, uint32_t mipmaps) { return sg_gpu_copy_texture(gpu_of(ctx), from, mipmaps != 0); }

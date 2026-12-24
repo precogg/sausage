@@ -94,7 +94,14 @@ struct Member {
 }
 
 /// A use of the manifest. Its pipelines are made once its shader is there.
-struct Due { pub of: DrawUse = DrawUse {}, pub done: bool = false }
+struct Due {
+    pub of: DrawUse = DrawUse {}
+    pub done: bool = false
+    /// Nobody wrote it: it is what every shader starts with, and the batch only waits for that.
+    pub implied: bool = false
+}
+
+priv fn Due.weight(d: Due) -> u64 { if d.implied { 1u64 } else { USE_BYTES } }
 
 @derive(Copy, Eq)
 enum Outcome { Open, Committed, Cancelled }
@@ -106,7 +113,10 @@ struct Batch {
     pub outcome: Outcome = .Open
     pub members: Vec<Member> = []
     pub uses: Vec<Due> = []
+    /// All of `uses` that are not done. The other two are without the implied ones.
+    pub uses_open: u64 = 0u64
     pub uses_done: u64 = 0u64
+    pub uses_told: u64 = 0u64
     pub missing: u64 = 0u64
     pub done: u64 = 0u64
     pub done_bytes: u64 = 0u64
@@ -204,18 +214,38 @@ priv fn AssetStore.start(mut s: AssetStore, old: Option<ScopeId>, scope: ScopeId
         b.members.push(move m)
         if !s.items[i].pending { b.finish(s.items[i]) }
     }
-    for u in manifest.uses {
-        b.uses.push(Due { of: u.clone() })
-        b.total_bytes += USE_BYTES
-    }
+    for u in manifest.uses { b.expect(Due { of: u.clone() }) }
     // A vertex shader takes pipelines that a plain surface has already.
     for key in manifest.entries {
         if key.vertex.is_empty() || manifest.uses.any({ u => u.key == .Some(key.clone()) }) { continue }
-        b.uses.push(Due { of: DrawUse { key: .Some(key.clone()) } })
-        b.total_bytes += USE_BYTES
+        b.expect(Due { of: DrawUse { key: .Some(key.clone()) } })
+    }
+    // Uploading a shader starts its first pipelines, and another thread makes them.
+    for key in manifest.entries {
+        if key.kind != .Surface { continue }
+        for draw in first_uses(key.role) {
+            let of = DrawUse { key: .Some(key.clone()), draw }
+            if !b.uses.any({ u => u.of == of }) { b.expect(Due { of, implied: true }) }
+        }
     }
     s.batches.push(move b)
     BatchId { raw: s.last_batch }
+}
+
+/// What the renderer starts for a shader when it is added.
+priv fn first_uses(role: ShaderRole) -> Vec<platform.PipelineUse> {
+    match role {
+        .Surface => [platform.PipelineUse.surface(platform.SurfaceId {})],
+        .UiEffect => [platform.PipelineUse.ui(), platform.PipelineUse.ui().to_target()],
+        .TextEffect => [platform.PipelineUse.text(), platform.PipelineUse.text().to_target()],
+    }
+}
+
+priv fn Batch.expect(mut b: Batch, move due: Due) {
+    b.total_bytes += due.weight()
+    b.uses_open += 1u64
+    if !due.implied { b.uses_told += 1u64 }
+    b.uses.push(move due)
 }
 
 /// Where the asset is in `items`. It is asked for if it is not there.
@@ -263,7 +293,7 @@ priv fn Batch.finish(mut b: Batch, item: Item) {
     if item.problem is .Some(d) { b.diagnostics.push(d.clone()) }
 }
 
-priv fn Batch.unfinished(b: Batch) -> bool { b.done < b.members.len() || b.uses_done < b.uses.len() }
+priv fn Batch.unfinished(b: Batch) -> bool { b.done < b.members.len() || b.uses_open > 0 }
 
 priv fn Batch.state(b: Batch) -> LoadState {
     if b.outcome == .Cancelled { return .Cancelled }
@@ -289,7 +319,7 @@ pub fn AssetStore.batch(s: AssetStore, id: BatchId) -> LoadBatch {
 }
 fn Batch.shown(b: Batch) -> LoadBatch {
     LoadBatch {
-        id: b.id, scope: b.scope, state: b.state(), done: b.done, total: b.members.len(), uses_done: b.uses_done, uses: b.uses.len(), done_bytes: b.done_bytes, total_bytes: b.total_bytes, pumps: b.pumps,
+        id: b.id, scope: b.scope, state: b.state(), done: b.done, total: b.members.len(), uses_done: b.uses_done, uses: b.uses_told, done_bytes: b.done_bytes, total_bytes: b.total_bytes, pumps: b.pumps,
         diagnostics: b.diagnostics.clone(),
     }
 }
@@ -322,6 +352,9 @@ pub fn AssetStore.cancel(mut s: AssetStore, id: BatchId) -> bool needs { platfor
 /// pipelines together, and none after `budget_ms` milliseconds. The first one goes through however long it takes, so loading
 /// always ends. 0 is no limit; without a time limit it does the same on every machine. Returns how many there were. When
 /// nothing loads it does nothing.
+///
+/// Pipelines are made on another thread, and with a limit nothing waits for them. Without any, `pump(0.0f32, 0u32)`, it waits:
+/// then all that has arrived is ready afterwards.
 pub fn AssetStore.pump(mut s: AssetStore, budget_ms: f32, max_uploads: u32) -> u32 needs { platform.AssetLoader, platform.Render, platform.Audio } {
     if s.flight.len() == 0 && s.arrived.len() == 0 && !s.batches.any({ b => b.outcome == .Open && b.unfinished() }) { return 0u32 }
     for b in mut s.batches { if b.outcome == .Open && b.unfinished() { b.pumps += 1u64 } }
@@ -348,7 +381,11 @@ pub fn AssetStore.pump(mut s: AssetStore, budget_ms: f32, max_uploads: u32) -> u
         }
         room.used += 1u32
     }
-    s.prepare(mut room)
+    if s.prepare(mut room) && max_uploads == 0u32 && budget_ms <= 0.0f32 {
+        // What is refused is told by the use that wants it.
+        let _ = platform.Render.finish_pipelines()
+        let _ = s.prepare(mut room)
+    }
     room.used
 }
 
@@ -361,10 +398,11 @@ priv fn Room.left(r: Room) -> bool {
     r.budget_ns <= 0.0f64 || r.used == 0u32 || (std.perf.now_ns() - r.start).to_f64() < r.budget_ns
 }
 
-/// Has the pipelines made of all uses whose shader is there, one after the other.
-priv fn AssetStore.prepare(mut s: AssetStore, mut room: Room) needs { platform.Render } {
+/// Has the pipelines made of all uses whose shader is there, one after the other. True when some are still being made.
+priv fn AssetStore.prepare(mut s: AssetStore, mut room: Room) -> bool needs { platform.Render } {
+    let pending = false
     for b in 0..s.batches.len() {
-        if s.batches[b].outcome != .Open || s.batches[b].uses_done == s.batches[b].uses.len() { continue }
+        if s.batches[b].outcome != .Open || s.batches[b].uses_open == 0 { continue }
         for k in 0..s.batches[b].uses.len() {
             if s.batches[b].uses[k].done { continue }
             let draw = s.batches[b].uses[k].of.draw
@@ -375,24 +413,31 @@ priv fn AssetStore.prepare(mut s: AssetStore, mut room: Room) needs { platform.R
                 // It has no handle at all, which the batch has told already.
                 if draw.id == 0u32 { s.batches[b].finish_use(k); continue }
             }
+            let implied = s.batches[b].uses[k].implied
             let step = platform.PrepareStep.More
             while step == .More {
-                if !room.left() { return }
+                // The implied ones were started by the upload, so asking for them costs nothing.
+                if !implied && !room.left() { return pending }
                 step = platform.Render.prepare_pipeline(draw)
-                if step != .Pending { room.used += 1u32 }
+                if step != .Pending && !implied { room.used += 1u32 }
             }
             // Asking again in this frame would gain nothing.
-            if step == .Pending { continue }
-            if step == .Refused { s.batches[b].diagnostics.push(no_pipeline(s.batches[b].uses[k].of)) }
+            if step == .Pending { pending = true; continue }
+            if step == .Refused {
+                let d = no_pipeline(s.batches[b].uses[k].of)
+                if !implied || !s.batches[b].diagnostics.any({ x => x.code == d.code && x.path == d.path }) { s.batches[b].diagnostics.push(move d) }
+            }
             s.batches[b].finish_use(k)
         }
     }
+    pending
 }
 
 priv fn Batch.finish_use(mut b: Batch, k: u64) {
     b.uses[k].done = true
-    b.uses_done += 1u64
-    b.done_bytes += USE_BYTES
+    b.uses_open -= 1u64
+    if !b.uses[k].implied { b.uses_done += 1u64 }
+    b.done_bytes += b.uses[k].weight()
 }
 
 priv fn no_pipeline(u: DrawUse) -> core.Diagnostic {

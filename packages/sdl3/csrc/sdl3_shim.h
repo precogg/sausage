@@ -175,6 +175,8 @@ uint32_t sausage_sdl_gpu_texture_from_png(uint64_t ctx, const uint8_t *png, size
 uint32_t sausage_sdl_gpu_sampler(uint64_t ctx, const SgSamplerDesc *desc, size_t desc_count);
 uint32_t sausage_sdl_gpu_shader(uint64_t ctx, const SgShaderDesc *desc, size_t desc_count, const uint8_t *code, size_t len);
 uint32_t sausage_sdl_gpu_pipeline(uint64_t ctx, const SgPipelineDesc *desc, size_t desc_count, const SgVertexAttr *attrs, size_t attr_count);
+void sausage_sdl_gpu_pipeline_state(uint64_t ctx, uint32_t id, uint32_t wait, SgPipelineState *out, size_t out_len);
+void sausage_sdl_gpu_hold_pipelines(uint64_t ctx, uint32_t on);
 void sausage_sdl_gpu_release(uint64_t ctx, uint32_t kind, uint32_t id);
 uint32_t sausage_sdl_gpu_copy_texture(uint64_t ctx, uint32_t from, uint32_t mipmaps);
 uint32_t sausage_sdl_gpu_replace_texture(uint64_t ctx, uint32_t id, uint32_t with);
