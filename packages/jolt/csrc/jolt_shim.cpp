@@ -514,6 +514,10 @@ uint64_t snapshot_hash(SnapshotHeader h, const uint8_t *body, size_t size) {
     return hash;
 }
 
+// Besides the thread that steps. More of them only wait for each other: with 31, the heap of 100 in examples/sandbox_ragdoll
+// takes half as long again, and five times the processor time (ADR 0012). What a step computes does not depend on it.
+constexpr int kMostWorkers = 7;
+
 struct World {
     TempAllocatorImpl temp_allocator;
     JobSystemThreadPool job_system;
@@ -537,7 +541,7 @@ struct World {
     World()
         : temp_allocator(64 * 1024 * 1024), // memory it never needs is never touched
           job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers,
-                     std::max(1, (int)std::thread::hardware_concurrency() - 1)),
+                     std::clamp((int)std::thread::hardware_concurrency() - 1, 1, kMostWorkers)),
           bodies(kMaxBodies), joints(kMaxJoints), colliders(kMaxColliders), moved(kMaxBodies) {
         goals.reserve(kMaxBodies);
         const uint cBodyMutexes = 0; // Jolt's default

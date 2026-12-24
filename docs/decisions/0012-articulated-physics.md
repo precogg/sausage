@@ -35,6 +35,17 @@
 
 After ten seconds no joint was more than 1 mm or 0.006 rad off.
 
+**At most seven worker threads** (2026-12-24). A world used to start one for every hardware thread but one. On the same machine, with 32 of those, three runs each, medians in ms:
+
+| Falling figures | 1 | 22 | 100 |
+|---|---|---|---|
+| Tick, 31 workers | 0.18 | 0.77 | 6.5 |
+| Tick, 7 workers | 0.08 | 0.46 | 4.2 |
+| Slowest tick, 31 workers | 0.28 | 3.4 | 10.2 |
+| Slowest tick, 7 workers | 0.15 | 0.56 | 6.0 |
+
+Every number in the sandbox's report that is not a time came out the same. The whole run takes 77 s of processor time with 31 and 16 s with 7. Machines with eight hardware threads or fewer have as many workers as before. Other processors have not been measured.
+
 ## Checks
 - `examples/sandbox_ragdoll`: a figure stands on its own feet, is pushed, falls and sleeps after 2.6 s. The replay has the same bytes in the same world and in an empty one. The check allows one figure 2 cm and 0.1 rad at any tick (limits for a heap: [ADR 0024](0024-figures-as-text-files.md)); a heap may exceed 0.1 rad in 1% of looks, but not once it has settled.
 - `packages/jolt/src/{bodies,joints,figure}_tests.blood`: every rule above, refusals, removal in the middle of a run, and snapshots into worlds with fewer, more and other bodies. Five deliberate faults in the snapshot code each made them fail.
