@@ -16,7 +16,7 @@ The lab rotates the model under fixed lighting. The skeleton overlay projects jo
 
 ## Character presets
 
-Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`, twelve hand close-ups to `build/hands.png` and forty portraits to `build/faces.png`. The other commands launch the interactive lab.
+Run these from the workspace root. The first command renders the five builds at the same camera distance in three poses to `build/presets.png`, twelve hand close-ups to `build/hands.png`, forty portraits to `build/faces.png` and thirty outfit comparisons to `build/wardrobe.png`. The other commands launch the interactive lab.
 
 ```sh
 mkdir -p build
@@ -70,7 +70,7 @@ let spec = human.Spec { face, ears: .Pointed, hands: .Fingers, digits: 4u32, han
 let figure = human.build(spec)?
 ```
 
-Use `human.parse(text)?` to read a file into the same typed spec. The sheet varies palette colors to distinguish the columns. The playable lab uses the shared default palette. Standard starts with four digits and Lean with five. Wobbly and Big wear mittens. Stocky has stumps.
+Use `human.parse(text)?` to read a file into the same typed spec. The sheet varies palette colors to distinguish the columns. The playable lab applies the character palette. Standard and Lean start with four digits. Wobbly and Big wear mittens. Stocky has stumps.
 
 The playable lab uses `hand_pose` for idle and walking. The hands snap closed when running. A wave opens only the left hand. Both hands open for a reach or vault, close during a hang or pull, and open again for the push onto the ledge. Stumps keep one shape. The wrist and arm continue to animate through each change.
 
@@ -78,7 +78,43 @@ For playback, upload `figure.landmarks.grip_body(false)?` once, preload `express
 
 Run `bun examples/sandbox_human/motion.ts motion standard` for a four-digit wave and run in `build/standard-motion.mp4`. Replace `standard` with another preset to compare silhouettes.
 
-Shoes and the basic outfit stay common across builds. Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
+Locomotion uses measured leg length, so a longer leg also increases speed. The traversal course and grip thresholds are still tuned for Wobbly.
+
+## Wardrobe
+
+Try [Rowan](rowan.human.toml) from the workspace root. The second command records the same outfit to `build/rowan-motion.mp4`.
+
+```sh
+blood run examples/sandbox_human -- --play examples/sandbox_human/rowan.human.toml
+bun examples/sandbox_human/motion.ts motion examples/sandbox_human/rowan.human.toml
+```
+
+Mix any of the three choices independently. The first entry in each row is the default.
+
+| Key under `[outfit]` | Options |
+|---|---|
+| `top` | `tee`, `hoodie`, `jacket`, `overalls`, `apron`, `bare` |
+| `bottom` | `shorts`, `pants`, `cuffed` |
+| `shoes` | `sneakers`, `boots`, `slip_on`, `bare` |
+
+Overalls provide the bib and straps. Choose pants for full-length overalls or shorts for shortalls. The apron uses the accent color for the bib. Bare feet also remove the socks. Outfit changes require rebuilding the skinned parts, including both forearms for long sleeves.
+
+Under `[palette]`, write opaque RGB hex strings such as `"#abc"`, `"336699"` or `"#9360d3"`. Skin also accepts `"tan"`. Omitted colors keep their defaults.
+
+| Group | Palette keys |
+|---|---|
+| Clothing | `top`, `top_accent`, `bottom`, `cuff`, `hat`, `detail` (drawstrings, buttons and cap badge) |
+| Footwear | `socks`, `shoes`, `sole` |
+| Character | `skin`, `hair`, `eyes`, `glint`, `blush` |
+
+```blood
+let outfit = human.Outfit { top: .Jacket, bottom: .Pants, shoes: .Boots }
+let colors = human.Colors { top: 0xcc4834u32, top_accent: 0xffce60u32 }
+let figure = human.build(human.Spec { outfit, colors, ..human.Spec.preset(.Stocky) })?
+let pixels = human.palette(figure.landmarks.spec.colors)
+```
+
+Upload the 4×4 RGBA pixels with nearest filtering. A palette swap alone reuses the same geometry. The clothes follow the existing skeleton, with no separate cloth physics.
 
 ## Play the movement lab
 
