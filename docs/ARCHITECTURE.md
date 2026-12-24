@@ -183,7 +183,7 @@ To get the best of `bloodot`'s frictionless front door **and** support deep, gam
    | `sausage lab <name> [args]` | Runs a game-registered lab/scenario through the dev binary (with `--headless`, `--ticks`, `--filmstrip`, `--debug-overlay`, `--tape`). |
    | `sausage editor` | Builds and launches the game's optional `editor/` target (never linked into `app/`). |
    | `sausage tape <inspect\|diff\|filmstrip>` | Queries a recorded Game Tape as text/JSON, diffs two runs, or renders a contact sheet from a tick window. |
-   | `sausage x <verb> [args]` | Dispatches to a **game-owned CLI tool** declared in `sausage.toml` (compiled from `dev/`). |
+   | `sausage x <verb> [args]` | Dispatches to a **game-owned CLI tool** declared in `sausage.toml` (compiled from `dev/`). *(Built, see [ADR 0042](decisions/0042-game-dev-commands-and-domain-tape-records.md).)* |
    | `sausage guide [topic]` | Prints concise, agent-readable reference topics (`json`, `rigs`, `render`, `ui`, `testing`, `tape`, `diagnostics`). |
 
 2. **Game-Owned Dev CLI (`dev/` + `sausage_cli` SDK)**
