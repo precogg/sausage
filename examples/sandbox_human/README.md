@@ -14,6 +14,35 @@ The default run builds `human.wobbly()` in memory, validates the skinned GSM2 by
 
 The lab rotates the model under fixed lighting. The skeleton overlay projects joints in front of the body. Wave and stride sample the same clips used for playback.
 
+## Play the movement lab
+
+From the repository root with a display available, run
+
+```sh
+blood run examples/sandbox_human -- --play
+```
+
+Hold W and Shift down the marked lane to step up, vault the rail and grab the far ledge. Tap Space to climb, or E to drop. For open space, turn into either side lane. The blue columns exercise camera obstruction and steering. Reset puts the actor and camera back at the start.
+
+| Action | Keyboard and mouse | First gamepad |
+|---|---|---|
+| Move relative to the camera | WASD or arrows | Left stick |
+| Run | Hold Shift | Hold right trigger or left stick click |
+| Orbit | Mouse | Right stick |
+| Center behind the actor | Tab | Right stick click or Select |
+| Zoom | Mouse wheel | |
+| Jump or climb from a hang | Space | South |
+| Drop or knock down | E | East |
+| Wave | F | West |
+| Reset | R | North |
+| Pause and release the cursor | P | Start |
+| Print input, balance and camera JSON | I | |
+| Quit | Escape or close window | |
+
+Tap jump for a short hop and hold for full height. The stick has a radial dead zone and controls stride continuously. A jump pressed just before recovery finishes stays buffered for 140 ms. The physics and camera tick at 120 Hz. Looking around rotates movement immediately, while the camera smooths the body motion and retracts against obstacles.
+
+Run `examples/sandbox_human/motion.sh play` to record a scripted run through the same controller into `build/wobbly-play.mp4`. The interactive window needs no recording tools.
+
 ## Motion preview
 
 Run `examples/sandbox_human/motion.sh` from the repository root with FFmpeg installed. Prefix the command with `xvfb-run -a` on headless Linux. The script renders 48 samples per second and writes `build/wobbly-motion.mp4`. It uses about 1 GiB of temporary space.

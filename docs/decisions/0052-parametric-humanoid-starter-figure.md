@@ -297,6 +297,8 @@ The [physical jump controller](../../packages/human/src/jump.blood) buffers a pr
 
 Jump height follows the release edge. The existing one-shot request retains full height. Releasing early consumes upward velocity at up to 15 m/s² in addition to gravity, capped at the remaining upward speed. The descending arc stays gravity-driven. Air steering limits yaw and horizontal acceleration independently of the grounded controller. Zero direction preserves momentum. Both adjustments share one mass-proportional impulse batch per tick, preserving relative motion between parts.
 
+The [playable lab](../../examples/sandbox_human/src/play.blood) owns device mappings, action buffering, the practice course and the third-person camera. The human controller accepts normalized gait effort and a response multiplier. Defaults preserve the authored walk and run. The lab uses 1.5 times the acceleration and braking rates while preserving the gait cadence at each speed. Camera-relative input uses the horizontal orbit bearing. The camera rig from ADR 0025 follows the captured pelvis, adds bounded horizontal lookahead and sweeps the arm against the environment. Input edges and mouse deltas apply once across fixed-step catch-up ticks. A scripted preview uses the same controller and camera.
+
 ## Phases
 
 | Phase | Deliverable |
