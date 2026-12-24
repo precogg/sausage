@@ -279,6 +279,8 @@ For physical locomotion, `Active.locomote` advances the shared gait and uses tra
 
 [Terrain fitting](../../packages/human/src/terrain.blood) is opt-in through a collision mask separate from the actor. One batch of five rays samples the pelvis, both target ankles and the front edges of the shoes. The centre plane informs propulsion and launch damping. Each leg solves for its own local height while retaining swing clearance and toe roll. An ankle with no usable hit keeps its gait target. The reference course exercises a 16% ramp in both directions and a running U-turn. Obstacle avoidance, the preset schema and the extended clip library remain planned.
 
+The [physical jump controller](../../packages/human/src/jump.blood) buffers a press through brief gaps in stride support. On takeoff it distributes a single vertical impulse across the doll in proportion to part mass, retaining horizontal velocity. The clip supplies joint targets while Jolt determines displacement. The free leg leads a moving jump and the opposite arm swings forward. Descent follows measured vertical velocity. The first descending foot contact triggers landing compression scaled by pre-contact speed. Unpowered drops share the landing response, and knockdown takes priority over jumping.
+
 ## Phases
 
 | Phase | Deliverable |

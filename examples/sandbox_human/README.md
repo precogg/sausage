@@ -69,6 +69,16 @@ Use `.Idle`, `.Walk` or `.Run`. This call advances the motion controller, applie
 
 The heading starts along the placement's local +Z. After a fall the actor resumes along its recovered heading. Ground contact permits forward assistance and vertical damping. Hip torque stabilizes orientation through flight. Use `locomote` for straight-line travel on a level floor.
 
+## Physical jumping and landing
+
+Run `examples/sandbox_human/motion.sh jump` for `build/wobbly-jump.mp4`. Wobbly jumps in place, then runs over a 16 cm obstacle. The lab draws the same box it adds to Jolt. The regression test checks every contact for a collision with the bar.
+
+Call `actor.jump()` once on the press edge before `actor.steer` or `actor.locomote`. Its boolean result says whether the request was accepted. It can wait up to 190 ms for support during a running stride. A standing jump starts with a crouch. With forward momentum the supporting leg pushes off immediately. An accepted request may expire without a launch if support never arrives.
+
+Keep advancing, stepping and capturing as for walking. Inspect `probe.leap.phase` for `Waiting`, `Crouch`, `Flight`, `Landing` and `Ready`. The launch tick reports `impulse` in N·s. During landing, `impact` records downward speed in m/s from the last tick before contact. A drop can go directly to flight with zero launch impulse. A knockdown cancels the jump.
+
+The controller holds the bearing during flight. Hip torque helps maintain posture. Horizontal travel comes from the existing momentum. Landing depth and recovery time vary with impact speed. The obstacle demo uses timed input and requires no automatic obstacle detection.
+
 ## Sprint response
 
 Run `examples/sandbox_human/motion.sh response` to write `build/wobbly-response.mp4`. The actor starts from rest, reverses at 2.5 seconds, takes a lateral chest impulse at 5.5 seconds and brakes at eight seconds. The half-metre marks help measure how far the actor carries on before turning.
