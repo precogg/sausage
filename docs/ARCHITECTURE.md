@@ -123,6 +123,7 @@ sausage/
 │   ├── observe/                  # Ring 1: Game Tape, PNG/filmstrip compositor, visual/semantic diff, oracle harness
 │   ├── bridge/                   # Ring 1: Dev/Test JSON-RPC bridge (step, inspect, snapshot/restore, capture, inject)
 │   ├── client/                   # Ring 1: Typed Blood client to launch & drive games in tests/labs/tools
+│   ├── look/                     # Ring 1: Sky, fog and camera effects as `.look.toml` files, presets, and going from one look to another (ADR 0045)
 │   ├── save/                     # Ring 1: Save slots (checked container, backup recovery, migrations, write queue) and OS storage paths
 │   ├── assets/                   # Ring 1: A game's asset files: names, the cooked folder, and the pack in a shipped program
 │   ├── cook/                     # Ring 1: Incremental content-hashed asset & shader cooker (library + CLI)

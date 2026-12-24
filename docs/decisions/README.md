@@ -46,3 +46,4 @@
 | [0042](0042-game-dev-commands-and-domain-tape-records.md) | Game-Owned Dev Commands (`sausage x`) and Structured Domain Tape Records | Accepted |
 | [0043](0043-show-and-data-assets.md) | The Show, and the Text Files of Effects | Accepted |
 | [0044](0044-icon-sheets-turntables-and-baked-portraits.md) | Icon Sheets, Turntables and Baked Portraits | Accepted |
+| [0045](0045-render-look-post-processing-and-quality.md) | The Look of a Frame: Sky, Fog, Shadows, Occlusion, Post-Processing, and Render Quality | Accepted |

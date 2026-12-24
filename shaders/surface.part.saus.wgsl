@@ -4,12 +4,13 @@
 //
 // The result is linear, before the display curve. Its alpha counts only with MAT_TRANSPARENT and MAT_ADDITIVE: return the
 // color as it is, not times alpha, and keep alpha from 0 to 1. A material that adds light fades by its alpha, or toward
-// black, also in a fog of your own: toward the fog's color it would glow. A file x.saus.wgsl in a game's assets/ is cooked by itself; hand what
+// black. What is seen through also does its own fog: fogged(color, s.world), or fogged_light(color, s.world) with MAT_ADDITIVE. A file x.saus.wgsl in a game's assets/ is cooked by itself; hand what
 // platform.Assets.read gives to platform.Render.add_surface. The declarations below are the whole interface, with `frame`
 // from frame.part.saus.wgsl: add no resources of your own.
 #include "frame"
 #include "lighting"
 #include "mesh_io"
+#include "fog"
 
 // The MaterialDesc. The flags are as the renderer took them: with MAT_ADDITIVE never MAT_TRANSPARENT too, and with either
 // always MAT_NO_OUTLINE and MAT_NO_SHADOW.

@@ -93,6 +93,7 @@ void sausage_sdl_layout(uint32_t *out, size_t out_count) {
         sizeof(SgDrawCall), sizeof(SgScreenSize), sizeof(SgGpuStats), sizeof(SgWindowStats),
         sizeof(SgDisplay), sizeof(SgWindowState), sizeof(SgWindowEvent), sizeof(SgCursorMode),
         sizeof(SgRawPad), sizeof(SgRumble), sizeof(SgHapticsStats), sizeof(SgSaveStats), sizeof(SgLoaded), sizeof(SgLoaderStats),
+        sizeof(SgGpuCaps),
     };
     for (size_t i = 0; i < out_count && i < SDL_arraysize(sizes); ++i) out[i] = sizes[i];
 }
@@ -442,7 +443,9 @@ void sausage_sdl_pretend_file(uint64_t ctx, const uint8_t *path, size_t len) {
 
 static SgGpu *gpu_of(uint64_t ctx) { return sdl_of(ctx)->gpu; }
 
-uint32_t sausage_sdl_gpu_samples(uint64_t ctx) { return sg_gpu_stats(gpu_of(ctx)).samples; }
+void sausage_sdl_gpu_caps(uint64_t ctx, SgGpuCaps *out, size_t count) {
+    if (count) *out = sg_gpu_caps(gpu_of(ctx));
+}
 
 uint32_t sausage_sdl_gpu_buffer(uint64_t ctx, const SgBufferDesc *desc, size_t desc_count, const uint8_t *data, size_t len) {
     return desc_count ? sg_gpu_buffer(gpu_of(ctx), desc, data, len) : 0;

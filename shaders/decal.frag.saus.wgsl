@@ -32,7 +32,7 @@ fn slope(here: vec3f, px: vec2i, to: vec2i) -> vec3f {
     let here = world_at(vec2f(px) + 0.5, metres_ahead(raw));
     let at = rotate(vec4f(-rot.xyz, rot.w), here - pos) / (2.0 * half_size);
     // The sky has no surface to paint on.
-    if raw >= 1.0 || any(abs(at) > vec3f(0.5)) {
+    if raw <= 0.0 || any(abs(at) > vec3f(0.5)) {
         discard;
     }
 

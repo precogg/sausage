@@ -113,7 +113,16 @@ pub struct Session<G> {
     priv sections: Vec<Category>
     priv rebind: Option<Rebind>
     priv pressed: Vec<u64>
+    /// Where `video.preset` is, and where what it sets ends.
+    priv preset_at: u64
+    priv preset_end: u64
+    /// Which counts of samples the GPU has, as in `GpuCaps.sample_mask`.
+    priv samples: u32
+    /// Choices that a menu does not offer: the option and the place in its `choices`.
+    priv absent: Vec<(u64, u32)>
 }
+
+priv const ALL_SAMPLES: u32 = 15u32
 
 /// Puts one layer on top of `into`.
 priv fn cover<G: Schema>(metas: Vec<Meta>, source: str, values: Vec<Option<Value>>, from: Provenance, mut into: Bundle<G>, mut origin: Vec<Provenance>, mut problems: Vec<core.Diagnostic>) {
@@ -137,20 +146,27 @@ pub fn Session.new<G: Schema + std.Clone>(layers: Layers) -> Session<G> {
     let base_from = [Provenance.Default for _ in metas]
     for (source, text, from) in [("profile", preset(layers.profile), Provenance.Profile), ("profile", layers.profile_toml.clone(), Provenance.Profile), ("defaults.toml", layers.ship_toml.clone(), Provenance.ShipToml)] {
         let values = read_text(metas, source, text, mut problems)
+        spell_out(metas, mut values)
         cover(metas, source, values, from, mut base, mut base_from, mut problems)
     }
+    let (preset_at, preset_end) = preset_span(metas)
+    base.video = base.video.named(ALL_SAMPLES)
 
     let live = base.clone()
     let live_from = base_from.clone()
     let user: Vec<Option<Value>> = [Option.None for _ in metas]
     if layers.profile != .Headless {
         user = read_text(metas, "options.toml", layers.user_toml, mut problems)
+        spell_out(metas, mut user)
         let shown = user.clone()
         // A developer who tries the game as players have it does not lose these: they are saved again.
         if layers.profile == .Ship { for i in 0..metas.len() { if metas[i].scope == .Dev { shown[i] = .None } } }
         let before = problems.len()
         cover(metas, "options.toml", shown, .User, mut live, mut live_from, mut problems)
         if problems.len() > before { for i in 0..metas.len() { if shown[i] is .Some(_) && live_from[i] != .User { user[i] = .None } } }
+        live.video = live.video.named(ALL_SAMPLES)
+        user[preset_at] = .Some(Schema.read_field(live, preset_at))
+        live_from[preset_at] = if live.video.preset == base.video.preset { base_from[preset_at] } else { .User }
         for i in 0..metas.len() { if user[i] == .Some(Schema.read_field(base, i)) { user[i] = .None } }
     }
     for text in layers.overrides {
@@ -158,13 +174,21 @@ pub fn Session.new<G: Schema + std.Clone>(layers: Layers) -> Session<G> {
             let (i, v) = read_override(metas, text)?
             if layers.profile == .Ship && metas[i].scope == .Dev { fail hidden(metas[i]) }
             if Schema.write_field<Bundle<G>>(mut live, i, v) { live_from[i] = .Override } else { fail refused(metas[i], "", v) }
+            if i == preset_at && live.video.preset != .Custom {
+                live.video = live.video.with_preset(live.video.preset)
+                for k in preset_at..preset_end { live_from[k] = .Override }
+            }
+            let was = live.video.preset
+            live.video = live.video.named(ALL_SAMPLES)
+            if live.video.preset != was { live_from[preset_at] = .Override }
         } catch { d => problems.push(core.Diagnostic { path: "override", ..d }) }
     }
 
     let s = Session {
         profile: layers.profile, draft: live.clone(), live, problems, category: 0, first_row: 0,
         undo: [Option.None for _ in metas], undo_in: 0.0f32, rows: [], row_of: [Option.None for _ in metas], sections: [], rebind: .None, pressed: [],
-        metas, base, base_from, live_from, user,
+        // Nobody chooses to have chosen something else.
+        preset_at, preset_end, samples: ALL_SAMPLES, absent: [(preset_at, 4u32)], metas, base, base_from, live_from, user,
     }
     s.list_rows()
     s
@@ -270,6 +294,11 @@ pub fn Session.set<G: Schema>(mut s: Session<G>, at: u64, v: Value) -> bool {
     if s.rows[r].disabled || !s.allows(at, v) { return false }
     if !Schema.write_field<Bundle<G>>(mut s.draft, at, v) { return false }
     s.refresh(at)
+    if at >= s.preset_at && at < s.preset_end {
+        if at == s.preset_at { s.draft.video = s.draft.video.with_preset(s.draft.video.preset).fitted(s.samples) }
+        s.draft.video = s.draft.video.named(s.samples)
+        for i in s.preset_at..s.preset_end { s.refresh(i) }
+    }
     true
 }
 priv fn Session.allows<G: Schema>(s: Session<G>, at: u64, v: Value) -> bool {
@@ -277,8 +306,28 @@ priv fn Session.allows<G: Schema>(s: Session<G>, at: u64, v: Value) -> bool {
         .Int(n) => (fit(s.metas[at], n.to_f64()) ?? Value.Unit) != .Unit,
         .Float(n) => (fit(s.metas[at], n) ?? Value.Unit) != .Unit,
         .Bind(b) => s.metas[at].hears(b),
+        .Choice(k) => s.offers(at, k),
         _ => true,
     }
+}
+
+/// Whether a menu has this choice.
+pub fn Session.offers<G: Schema>(s: Session<G>, at: u64, choice: u32) -> bool {
+    for (i, k) in s.absent { if i == at && k == choice { return false } }
+    true
+}
+/// Takes a choice out of the menu, for a machine or a place where it means nothing.
+pub fn Session.withhold<G: Schema>(mut s: Session<G>, at: u64, choice: u32) { if s.offers(at, choice) { s.absent.push((at, choice)) } }
+
+/// Offers only what the GPU can do, and goes by the next best for what the player had chosen on another one. That stays in the
+/// player's file. Once, after `open`: `session.fit_to(platform.Render.graphics_caps())`.
+pub fn Session.fit_to<G: Schema>(mut s: Session<G>, caps: platform.GpuCaps) {
+    s.samples = caps.sample_mask
+    for (k, bit) in [(2u32, 2u32), (3u32, 4u32), (4u32, 8u32)] { if caps.sample_mask & bit == 0u32 { s.withhold(s.preset_at + 1, k) } }
+    s.base.video = s.base.video.fitted(s.samples).named(s.samples)
+    s.live.video = s.live.video.fitted(s.samples).named(s.samples)
+    s.draft.video = s.draft.video.fitted(s.samples).named(s.samples)
+    for i in s.preset_at..s.preset_end { s.refresh(i) }
 }
 
 /// Stages a value as somebody would write it: ("audio.master", "80"). What is wrong with it is the diagnostic.
@@ -312,7 +361,10 @@ pub fn Session.step<G: Schema>(mut s: Session<G>, at: u64, dir: i32) -> bool {
         },
         .Choice(k) => {
             let n = s.metas[at].choices.len().to_i64()
-            s.set(at, .Choice((((k.to_i64() + dir.to_i64()) % n + n) % n).to_u32()))
+            let to = k.to_i64()
+            // Past what is not offered. If nothing is, it comes back to where it was.
+            for i in 0..n { to = ((to + (if i == 0 { dir.to_i64() } else if dir < 0i32 { -1 } else { 1 })) % n + n) % n; if s.offers(at, to.to_u32()) { break } }
+            s.set(at, .Choice(to.to_u32()))
         },
         _ => false,
     }

@@ -25,8 +25,10 @@ pub struct Stats {
     pub ribbons: u32 = 0u32
     pub decals: u32 = 0u32
     pub glyphs: u32 = 0u32
-    /// Off screen, empty, or with a camera that looks nowhere.
+    /// Off screen, empty, or with a camera that looks nowhere or has no room between `near` and `far`.
     pub skipped_viewports: u32 = 0u32
+    /// Per pixel of the scene: fewer than `RenderQuality` asks for when the GPU does not have as many.
+    pub samples: u32 = 0u32
     /// An unknown or released mesh, material, surface or texture, joints past the end of the list, or see-through and at no
     /// place that is a number.
     pub skipped_meshes: u32 = 0u32
@@ -57,7 +59,20 @@ priv struct Stream { buffer: platform.BufferId = platform.BufferId {}, bytes: u3
 priv struct Run { mesh: u64 = 0, material: u64 = 0, first: u32 = 0u32, count: u32 = 0u32 }
 
 @derive(Copy)
-priv struct Pane { view: [f32; 4], camera: platform.Words, sun: platform.Words, seen: platform.Viewport, lens: platform.Words = platform.Words {} }
+priv struct Pane {
+    view: [f32; 4]
+    /// All of shaders/frame.part.saus.wgsl, and for each cascade its `view_proj` alone.
+    camera: platform.Words
+    suns: [platform.Words; 4]
+    cascades: Cascades
+    seen: platform.Viewport
+    /// Which of the frame's viewports it is.
+    at: u64
+    lens: platform.Words = platform.Words {}
+    /// What the lens has to do. Nothing, until its passes say so.
+    glow: BloomPlan = BloomPlan {}
+    sun: SunPlace = SunPlace {}
+}
 
 pub struct Renderer {
     device: gpu.Device
@@ -65,6 +80,9 @@ pub struct Renderer {
     pipelines: Pipelines = Pipelines {}
     nearest: platform.SamplerId = platform.SamplerId {}
     linear: platform.SamplerId = platform.SamplerId {}
+    /// For the textures of materials: with the anisotropy of `quality`.
+    fine: platform.SamplerId = platform.SamplerId {}
+    fine_repeat: platform.SamplerId = platform.SamplerId {}
     compare: platform.SamplerId = platform.SamplerId {}
     repeat: platform.SamplerId = platform.SamplerId {}
     nearest_repeat: platform.SamplerId = platform.SamplerId {}
@@ -73,6 +91,15 @@ pub struct Renderer {
     light: Light = Light {}
     /// Of the next frame, if the game asked for its own.
     frame_light: Option<Light> = .None
+    looks: Looks = Looks {}
+    quality: platform.RenderQuality = platform.RenderQuality {}
+    /// Per pixel of the scene.
+    samples: u32 = 1u32
+    sky: SkyDraws = SkyDraws {}
+    /// Pipelines that draw into textures of one sample, whatever the scene has.
+    occlusion: OcclusionPipes = OcclusionPipes {}
+    lens: LensPipes = LensPipes {}
+    post: PostPipes = PostPipes {}
     /// An id is a place in these, or one more. What is released leaves its place empty for good, so an old id names
     /// nothing, and never something newer.
     meshes: Vec<Option<Mesh>> = []
@@ -93,6 +120,7 @@ pub struct Renderer {
     overlay: Overlay = Overlay {}
     vfx: VfxDraws = VfxDraws {}
     glass: Glass = Glass {}
+    casters: Casters = Casters {}
     runs: Vec<Run> = []
     panes: Vec<Pane> = []
     stats: Stats = Stats {}
@@ -102,12 +130,18 @@ pub struct Renderer {
 priv fn open_renderer(look: Look) -> Renderer needs { platform.Gpu } fails { core.Diagnostic } {
     look.validate()?
     let r = Renderer { device: gpu.Device.open(), graph: gpu.Graph.new(), look, light: light_of(look) }
-    r.pipelines = build_pipelines(mut r.device)?
-    r.surfaces.push(.Some(build_surface(mut r.device, LIT_FRAG)?))
+    r.samples = r.device.caps.samples_for(r.quality.anti_aliasing.samples())
+    r.pipelines = build_pipelines(mut r.device, r.samples)?
+    r.occlusion = build_occlusion_pipes(mut r.device)?
+    r.lens = build_lens_pipes(mut r.device)?
+    r.post = build_post_pipes(mut r.device)?
+    r.surfaces.push(.Some(build_surface(mut r.device, LIT_FRAG, r.samples)?))
     r.text_fx.push(build_text_fx(mut r.device, GLYPH_FRAG)?)
     r.ui_fx.push(.Some(build_ui_fx(mut r.device, UI_DRAW_FRAG)?))
     r.nearest = r.device.sampler(platform.SamplerDesc {})?
     r.linear = r.device.sampler(platform.SamplerDesc { linear: 1u32 })?
+    r.fine = r.device.sampler(platform.SamplerDesc { linear: 1u32, anisotropy: r.quality.anisotropy })?
+    r.fine_repeat = r.device.sampler(platform.SamplerDesc { linear: 1u32, repeat: 1u32, anisotropy: r.quality.anisotropy })?
     r.compare = r.device.sampler(platform.SamplerDesc { linear: 1u32, compare: 1u32 })?
     r.repeat = r.device.sampler(platform.SamplerDesc { linear: 1u32, repeat: 1u32 })?
     r.nearest_repeat = r.device.sampler(platform.SamplerDesc { repeat: 1u32 })?
@@ -182,18 +216,19 @@ pub fn Renderer.push_meshes(mut r: Renderer, meshes: [platform.DrawMesh], joints
         first += 1u32
         r.stats.meshes += 1u32
         push_draw(mut r.graph, d)
+        if r.casters.on && r.meshes[mesh - 1] is .Some(m) { r.casters.meshes.push(ball_of(m, d, joints)) }
     }
 }
 
 pub fn Renderer.texture_or_white(r: Renderer, raw: u32) -> platform.TextureId { if raw == 0u32 { r.white } else { platform.TextureId { raw } } }
 
 /// Draws every opaque mesh with its surface, or as an outline or shadow of its first `outlined` indices.
-pub fn Renderer.draw_meshes(mut r: Renderer, what: MeshPass, view: platform.Words, shadow: platform.TextureId, skinned: [platform.Words; 2]) {
-    for run in r.runs { r.draw_run(what, run, MESHES, view, shadow, skinned) }
+pub fn Renderer.draw_meshes(mut r: Renderer, what: MeshPass, view: platform.Words, maps: Maps, skinned: [platform.Words; 2]) {
+    for run in r.runs { r.draw_run(what, run, MESHES, view, maps, skinned) }
 }
 
 /// `from` is the stream that has the run's instances.
-pub fn Renderer.draw_run(mut r: Renderer, what: MeshPass, run: Run, from: u64, view: platform.Words, shadow: platform.TextureId, skinned: [platform.Words; 2]) {
+pub fn Renderer.draw_run(mut r: Renderer, what: MeshPass, run: Run, from: u64, view: platform.Words, maps: Maps, skinned: [platform.Words; 2]) {
     // `push_meshes` saw that all of it is there.
     let (.Some(mesh), .Some(m)) = (r.meshes[run.mesh], r.materials[run.material]) else { return }
     let both = if m.flags & platform.MAT_DOUBLE_SIDED != 0u32 { 1 } else { 0 }
@@ -226,11 +261,14 @@ pub fn Renderer.draw_run(mut r: Renderer, what: MeshPass, run: Run, from: u64, v
             draw.count = mesh.index_count
             draw.fragment_data = [view, r.graph.since(at)]
             draw.first_bind = r.graph.bind([
-                platform.TextureBind { texture: shadow, sampler: r.compare },
+                platform.TextureBind { texture: maps.shadow, sampler: r.compare },
                 platform.TextureBind { texture: r.texture_or_white(m.tex_0), sampler: r.sampler_of(m.flags, 0u32) },
                 platform.TextureBind { texture: r.texture_or_white(m.tex_1), sampler: r.sampler_of(m.flags, 1u32) },
                 platform.TextureBind { texture: r.texture_or_white(m.tex_2), sampler: r.sampler_of(m.flags, 2u32) },
                 platform.TextureBind { texture: r.texture_or_white(m.tex_3), sampler: r.sampler_of(m.flags, 3u32) },
+                // What is behind glass is no measure for the light on it.
+                platform.TextureBind { texture: if see_through(m.flags) { r.white } else { maps.occlusion }, sampler: r.linear },
+                platform.TextureBind { texture: maps.sky, sampler: r.linear },
             ])
             draw.bind_count = SURFACE.samplers
             if has_inside(m.flags) {
@@ -246,6 +284,10 @@ pub fn Renderer.draw_run(mut r: Renderer, what: MeshPass, run: Run, from: u64, v
     }
     if draw.count > 0u32 { r.graph.draw(draw) }
 }
+
+/// What every surface may read beside its own textures.
+@derive(Copy)
+priv struct Maps { shadow: platform.TextureId, occlusion: platform.TextureId, sky: platform.TextureId }
 
 @derive(Copy, Eq) priv enum MeshPass { Shadow, Surface, Ink, Depth }
 
@@ -332,6 +374,7 @@ pub fn Renderer.render(
     for b in boxes { for x in [b.pos_x, b.pos_y, b.pos_z, b.rot_x, b.rot_y, b.rot_z, b.rot_w, b.hx, b.hy, b.hz, b.r, b.g, b.b, b.a] { r.graph.push(x) } }
     let _ = r.fill(BOXES, platform.BUF_VERTEX, at)?
     at = r.graph.data.len()
+    r.begin_casters(boxes)
     r.push_meshes(meshes, joints)
     let _ = r.fill(MESHES, platform.BUF_VERTEX, at)?
     at = r.graph.data.len()
@@ -350,14 +393,28 @@ pub fn Renderer.render(
     for x in [0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32] { r.graph.data.push(x) }
     let skinned = [platform.Words { at: at.to_u32(), count: 4u32 }, platform.Words { at: at.to_u32() + 4u32, count: 4u32 }]
 
+    r.check_post_count(viewports.len())?
+    // A target is as large as was asked for; only the screen has pixels to spare or to save.
+    let scale = if on_screen { std.num.min(r.quality.render_scale.to_f32() / 100.0f32, std.num.max(1.0f32, MOST_PX / std.num.max(width, height).to_f32())) } else { 1.0f32 }
+    let (sw, sh) = (scaled_px(width, scale), scaled_px(height, scale))
     r.panes.clear()
-    for v in viewports {
+    for i in 0..viewports.len() {
+        let v = viewports[i]
         if !usable(v, width, height) {
             r.stats.skipped_viewports += 1u32
             continue
         }
-        let (camera, sun) = push_view(mut r.graph, v, r.frame_light ?? r.light)
-        r.panes.push(Pane { view: [v.rect.x, v.rect.y, v.rect.w, v.rect.h], camera, sun, seen: v })
+        if scale != 1.0f32 { v.rect = scaled_rect(v.rect, sw.to_f32() / width.to_f32(), sh.to_f32() / height.to_f32()) }
+        let light = r.frame_light ?? r.light
+        let cascades = cascades_of(v, light.to_sun, r.world().shadows, r.quality)
+        let camera = push_view(mut r.graph, v, light, r.world(), cascades, r.looks.lamps, r.quality, scale)
+        let suns = [platform.Words {}; 4]
+        for k in 0..cascades.count.to_u64() {
+            let at = r.graph.data.len()
+            for x in cascades.draws[k] { r.graph.push(x) }
+            suns[k] = r.graph.since(at)
+        }
+        r.panes.push(Pane { view: [v.rect.x, v.rect.y, v.rect.w, v.rect.h], camera, suns, cascades, seen: v, at: i })
     }
     r.prepare_glass()?
     r.prepare_vfx()?
@@ -366,72 +423,10 @@ pub fn Renderer.render(
     r.stats.viewports = r.panes.len().to_u32()
     r.stats.mesh_runs = r.runs.len().to_u32()
 
-    let samples = r.device.caps.samples
-    let hdr = platform.TextureId {}
-    if !r.panes.is_empty() {
-        let shadow = r.graph.transient(platform.TextureDesc { width: SHADOW_SIZE, height: SHADOW_SIZE, format: DEPTH })
-        let depth = r.graph.transient(platform.TextureDesc { width, height, format: DEPTH, samples })
-        hdr = r.graph.transient(platform.TextureDesc { width, height, format: HDR })
-        // Panes share one target: the first pass clears it, the last resolves it.
-        let color = if samples > 1u32 { r.graph.transient(platform.TextureDesc { width, height, format: HDR, samples }) } else { hdr }
-        for i in 0..r.panes.len() {
-            let pane = r.panes[i]
-            let cubes = platform.DrawCall { vertices: [r.streams[BOXES].buffer, platform.BufferId {}], count: 36u32, instances: r.stats.boxes }
-            r.graph.pass(gpu.Pass { name: "shadow", depth: shadow })
-            if r.stats.boxes > 0u32 { r.graph.draw(platform.DrawCall { pipeline: r.pipelines.box_shadow, vertex_data: [pane.sun, platform.Words {}], ..cubes }) }
-            r.draw_meshes(.Shadow, pane.sun, shadow, skinned)
-
-            // The last pass that draws into the panes' shared target also resolves it.
-            let resolve = if samples > 1u32 && i + 1 == r.panes.len() { hdr } else { platform.TextureId {} }
-            let last = r.last_pass()
-            r.graph.pass(gpu.Pass {
-                name: "scene", color, depth, view: pane.view, color_load: if i == 0 { .Clear } else { .Load },
-                resolve: if last == .Scene { resolve } else { platform.TextureId {} },
-            })
-            r.graph.draw(platform.DrawCall { pipeline: r.pipelines.sky, fragment_data: [pane.camera, platform.Words {}], count: 3u32 })
-            if r.stats.boxes > 0u32 {
-                r.graph.draw(platform.DrawCall {
-                    pipeline: r.pipelines.box, vertex_data: [pane.camera, platform.Words {}], fragment_data: [pane.camera, platform.Words {}],
-                    first_bind: r.graph.bind([platform.TextureBind { texture: shadow, sampler: r.compare }]), bind_count: 1u32, ..cubes
-                })
-            }
-            r.draw_meshes(.Surface, pane.camera, shadow, skinned)
-            r.draw_meshes(.Ink, pane.camera, shadow, skinned)
-            // Depth of one sample per pixel, for shaders to read: a multisampled one cannot be resolved, so it is drawn again.
-            let flat = r.white
-            if r.needs_flat_depth() {
-                flat = r.graph.transient(platform.TextureDesc { width, height, format: DEPTH })
-                r.graph.pass(gpu.Pass { name: "depth", depth: flat, view: pane.view })
-                if r.stats.boxes > 0u32 { r.graph.draw(platform.DrawCall { pipeline: r.pipelines.box_depth, vertex_data: [pane.camera, platform.Words {}], ..cubes }) }
-                r.draw_meshes(.Depth, pane.camera, shadow, skinned)
-            }
-            if r.stats.decals > 0u32 {
-                r.graph.pass(gpu.Pass { name: "decals", color, view: pane.view, color_load: .Load, resolve: if last == .Decals { resolve } else { platform.TextureId {} } })
-                r.draw_decals(pane, flat)
-            }
-            if last == .Vfx {
-                r.graph.pass(gpu.Pass { name: "vfx", color, depth, view: pane.view, color_load: .Load, depth_load: .Load, resolve })
-                r.draw_transparent(i, shadow, flat, skinned)
-            }
-            // They have to come after everything else in the scene.
-            if r.stats.lines > 0u32 {
-                r.graph.draw(platform.DrawCall {
-                    pipeline: r.pipelines.line, vertices: [r.streams[LINES].buffer, platform.BufferId {}], vertex_data: [pane.camera, platform.Words {}],
-                    count: 2u32, instances: r.stats.lines,
-                })
-            }
-        }
-    }
-
     // A target gets its image in one last copy, so that its own old image can be shown inside it.
     let image = if on_screen { target } else { r.graph.transient(platform.TextureDesc { width, height, format: .Rgba8 }) }
-    let kind = if on_screen { 0 } else { 1 }
-    r.graph.pass(gpu.Pass { name: "output", color: image })
-    if hdr.valid() {
-        r.graph.draw(platform.DrawCall {
-            pipeline: r.pipelines.present[kind], first_bind: r.graph.bind([platform.TextureBind { texture: hdr, sampler: r.nearest }]), bind_count: 1u32, count: 3u32,
-        })
-    }
+    let kind = if on_screen { 0u64 } else { 1u64 }
+    if r.panes.is_empty() { r.graph.pass(gpu.Pass { name: "output", color: image }) } else { r.draw_scene(image, kind, Sizes { scene_w: sw, scene_h: sh, w: width, h: height }, skinned)? }
     at = r.graph.data.len()
     for x in [width.to_f32(), height.to_f32(), 0.0f32, 0.0f32] { r.graph.push(x) }
     let screen = r.graph.since(at)
@@ -452,4 +447,103 @@ pub fn Renderer.render(
         })
     }
     r.graph.submit(mut r.device)?
+    r.sky_done(target)
+}
+
+/// At least one pixel.
+/// The longest side of a texture that every GPU takes.
+priv const MOST_PX: f32 = 16384.0f32
+
+priv fn scaled_px(n: u32, scale: f32) -> u32 { if scale == 1.0f32 { n } else { std.num.max(1u32, std.f32.round(n.to_f32() * scale).to_u32()) } }
+
+/// Between whole pixels, so that neighbours still meet and the last one reaches the edge of the picture.
+priv fn scaled_rect(r: core.Rect, sx: f32, sy: f32) -> core.Rect {
+    let (x, y) = (std.f32.round(r.x * sx), std.f32.round(r.y * sy))
+    core.Rect.new(x, y, std.num.max(1.0f32, std.f32.round((r.x + r.w) * sx) - x), std.num.max(1.0f32, std.f32.round((r.y + r.h) * sy) - y))
+}
+
+/// Whether anything reads the scene's depth.
+priv fn Renderer.needs_flat_depth(r: Renderer) -> bool {
+    let w = r.world()
+    r.stats.decals > 0u32 || r.vfx.soft || wants_fog(w) || w.outlines.crease > 0.0f32 || wants_occlusion(w, r.quality) || wants_contact(w, r.quality) || r.post_reads_depth()
+}
+
+pub fn Renderer.boxes_call(r: Renderer) -> platform.DrawCall { platform.DrawCall { vertices: [r.streams[BOXES].buffer, platform.BufferId {}], count: 36u32, instances: r.stats.boxes } }
+
+/// Every pane's solid things as depth alone, one sample per pixel, for shaders to read: a multisampled one cannot be resolved.
+/// It comes before the scene, which is lit by what is found in it.
+priv fn Renderer.draw_flat_depth(mut r: Renderer, w: u32, h: u32, skinned: [platform.Words; 2]) -> platform.TextureId {
+    let flat = r.graph.transient(platform.TextureDesc { width: w, height: h, format: DEPTH })
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        r.graph.pass(gpu.Pass { name: "depth", depth: flat, view: pane.view, clear_depth: 0.0f32, depth_load: if i == 0 { .Clear } else { .Load } })
+        if i > 0 { r.graph.draw(platform.DrawCall { pipeline: r.pipelines.far_depth, count: 3u32 }) }
+        if r.stats.boxes > 0u32 { r.graph.draw(platform.DrawCall { pipeline: r.pipelines.box_depth, vertex_data: [pane.camera, platform.Words {}], ..r.boxes_call() }) }
+        r.draw_meshes(.Depth, pane.camera, Maps { shadow: r.white, occlusion: r.white, sky: r.white }, skinned)
+    }
+    flat
+}
+
+priv fn Renderer.draw_shadows(mut r: Renderer, pane: Pane, shadow: platform.TextureId, skinned: [platform.Words; 2]) {
+    let maps = Maps { shadow, occlusion: r.white, sky: r.white }
+    for k in 0u32..pane.cascades.count {
+        let sun = pane.suns[k.to_u64()]
+        r.graph.pass(gpu.Pass { name: "shadow", depth: shadow, view: pane.cascades.tile(k), depth_load: if k == 0u32 { .Clear } else { .Load } })
+        if r.casters.on {
+            r.draw_casters(pane, k.to_u64(), sun, maps, skinned)
+            continue
+        }
+        if r.stats.boxes > 0u32 { r.graph.draw(platform.DrawCall { pipeline: r.pipelines.box_shadow, vertex_data: [sun, platform.Words {}], ..r.boxes_call() }) }
+        r.draw_meshes(.Shadow, sun, maps, skinned)
+    }
+}
+
+/// Everything in 3D, down to the picture that the UI is drawn on.
+priv fn Renderer.draw_scene(mut r: Renderer, image: platform.TextureId, kind: u64, s: Sizes, skinned: [platform.Words; 2]) needs { platform.Gpu } fails { core.Diagnostic } {
+    let sky = r.sky_light()?
+    let flat = if r.needs_flat_depth() { r.draw_flat_depth(s.scene_w, s.scene_h, skinned) } else { r.white }
+    let occlusion = r.draw_occlusion(flat, s.scene_w, s.scene_h)
+    let samples = r.samples
+    let c = r.panes[0].cascades
+    let shadow = if c.count > 0u32 { r.graph.transient(platform.TextureDesc { width: c.width(), height: c.height(), format: DEPTH }) } else { r.white }
+    let maps = Maps { shadow, occlusion, sky }
+    let depth = r.graph.transient(platform.TextureDesc { width: s.scene_w, height: s.scene_h, format: DEPTH, samples })
+    let hdr = r.graph.transient(platform.TextureDesc { width: s.scene_w, height: s.scene_h, format: HDR })
+    // Panes share one target: the first pass clears it, the last resolves it.
+    let color = if samples > 1u32 { r.graph.transient(platform.TextureDesc { width: s.scene_w, height: s.scene_h, format: HDR, samples }) } else { hdr }
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        r.draw_shadows(pane, shadow, skinned)
+        r.graph.pass(gpu.Pass {
+            name: "scene", color, depth, view: pane.view, clear_depth: 0.0f32, color_load: if i == 0 { .Clear } else { .Load },
+            resolve: if samples > 1u32 && i + 1 == r.panes.len() { hdr } else { platform.TextureId {} },
+        })
+        if r.stats.boxes > 0u32 {
+            r.graph.draw(platform.DrawCall {
+                pipeline: r.pipelines.box, vertex_data: [pane.camera, platform.Words {}], fragment_data: [pane.camera, pane.camera], first_bind: r.bind_lit(maps), bind_count: SURFACE.samplers, ..r.boxes_call()
+            })
+        }
+        r.draw_meshes(.Surface, pane.camera, maps, skinned)
+        r.draw_creases(pane, flat)
+        if r.world().outlines.width_px > 0.0f32 { r.draw_meshes(.Ink, pane.camera, maps, skinned) }
+        if r.stats.decals > 0u32 { r.draw_decals(pane, flat) }
+        r.draw_fog(pane, flat)
+        // Last, as it takes back what those three did to samples of the sky at the edges of things.
+        r.draw_sky(pane)
+        r.draw_transparent(i, maps, flat, skinned)
+        // They have to come after everything else in the scene.
+        if r.stats.lines > 0u32 {
+            r.graph.draw(platform.DrawCall {
+                pipeline: r.pipelines.line, vertices: [r.streams[LINES].buffer, platform.BufferId {}], vertex_data: [pane.camera, platform.Words {}],
+                count: 2u32, instances: r.stats.lines,
+            })
+        }
+    }
+    r.draw_post(hdr, flat, occlusion, image, kind, s)?
+}
+
+/// The binds of a surface without textures.
+priv fn Renderer.bind_lit(mut r: Renderer, maps: Maps) -> u32 {
+    let none = platform.TextureBind { texture: r.white, sampler: r.linear }
+    r.graph.bind([platform.TextureBind { texture: maps.shadow, sampler: r.compare }, none, none, none, none, platform.TextureBind { texture: maps.occlusion, sampler: r.linear }, platform.TextureBind { texture: maps.sky, sampler: r.linear }])
 }

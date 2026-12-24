@@ -37,6 +37,6 @@ const CORNERS = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(1, 1), vec2f(
     }
     var clip = lens.view_proj * vec4f(d.pos + rotate(d.rot, p * d.half_size), 1.0);
     // The far side of a box that reaches past the camera's range still has to cover its pixels.
-    clip.z = min(clip.z, clip.w * 0.999999);
+    clip.z = max(clip.z, 0.0);
     return Out(d.pos, d.rot, d.half_size, d.uv, vec4f(to_linear(d.color.rgb), d.color.a), d.normal_fade, d.blend, clip);
 }

@@ -167,7 +167,7 @@ void sausage_sdl_pretend_file(uint64_t ctx, const uint8_t *path, size_t len);
 void sausage_sdl_pretend_window(uint64_t ctx, const SgWindowEvent *events, size_t count);
 
 // platform.Gpu; see gpu.h.
-uint32_t sausage_sdl_gpu_samples(uint64_t ctx);
+void sausage_sdl_gpu_caps(uint64_t ctx, SgGpuCaps *out, size_t count);
 uint32_t sausage_sdl_gpu_buffer(uint64_t ctx, const SgBufferDesc *desc, size_t desc_count, const uint8_t *data, size_t len);
 uint32_t sausage_sdl_gpu_texture(uint64_t ctx, const SgTextureDesc *desc, size_t desc_count, const uint8_t *data, size_t len);
 uint32_t sausage_sdl_gpu_texture_from_png(uint64_t ctx, const uint8_t *png, size_t len, uint32_t srgb, uint32_t mipmaps);

@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 10u
+#define SAUSAGE_API_VERSION 11u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -123,6 +123,10 @@ typedef struct SausageApi {
     uint32_t (*reload_text_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);
     void (*set_frame_extras)(uint64_t ctx, const void *particles, size_t particle_count, const void *ribbons, size_t ribbon_count, const void *spans, size_t span_count, const void *decals, size_t decal_count, const void *glyphs, size_t glyph_count);
     void (*set_frame_light)(uint64_t ctx, const void *light, size_t light_count);
+    void (*set_frame_look)(uint64_t ctx, const void *world, size_t world_count, const void *post, size_t post_count);
+    void (*set_frame_lights)(uint64_t ctx, const void *lights, size_t light_count);
+    uint32_t (*set_quality)(uint64_t ctx, const void *quality, size_t quality_count);
+    void (*graphics_caps)(uint64_t ctx, void *out, size_t out_count);
     void (*set_ui_draws)(uint64_t ctx, const void *cmds, size_t cmd_count, const void *quads, size_t quad_count, const void *verts, size_t vert_count, const uint32_t *indices, size_t index_count, const void *glyphs, size_t glyph_count);
     uint32_t (*add_ui_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*reload_ui_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);

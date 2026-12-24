@@ -1,9 +1,10 @@
 // The built-in stylised light: one soft cel terminator band and a sunlit rim that separates figures from the ground,
 // plus a flat ambient.
 #include "frame"
-
-@slot(0) var shadow_map: texture_depth_2d;
-@slot(0) var shadow_cmp: sampler_comparison;
+#include "shadow"
+#include "ambient"
+#include "occlusion"
+#include "lamp"
 
 const PI: f32 = 3.14159265;
 const CEL: f32 = 0.65;             // 0 = Lambert, 1 = a single soft terminator band
@@ -11,22 +12,8 @@ const RIM_STRENGTH: f32 = 0.45;
 const GLOSS_SPOT: f32 = 1.3;       // toon highlight brightness
 const GLOSS_SPOT_SIZE: f32 = 0.5;  // 0..1: how large the highlight blob is
 
-fn sun_visible(world: vec3f, n: vec3f) -> f32 {
-    let p = frame.sun_view_proj * vec4f(world + n * frame.sun_dir.w, 1.0);
-    let uv = vec2f(p.x, -p.y) * 0.5 + 0.5;
-    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || p.z > 1.0 {
-        return 1.0;
-    }
-    var lit = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            lit += textureSampleCompareLevel(shadow_map, shadow_cmp, uv + vec2f(f32(x), f32(y)) * frame.sun_color.w, p.z);
-        }
-    }
-    return lit / 9.0;
-}
-
-// shine: 0 for cloth and skin, up to 1 for glossy plastic.
+// shine: 0 for cloth and skin, up to 1 for glossy plastic. visible: what sun_visible gave for this place. It keeps the place, from
+// where the lamps, the occlusion and the contact shadows are found; a shader that never asks it gets none of them.
 fn stylised_light(albedo: vec3f, n: vec3f, v: vec3f, shine: f32, visible: f32) -> vec3f {
     let l = frame.sun_dir.xyz;
     let ndl = dot(n, l);
@@ -39,7 +26,14 @@ fn stylised_light(albedo: vec3f, n: vec3f, v: vec3f, shine: f32, visible: f32) -
         let blinn = pow(saturate(dot(n, normalize(l + v))), mix(80.0, 10.0, GLOSS_SPOT_SIZE));
         sun += PI * smoothstep(0.45, 0.55, blinn) * smoothstep(0.0, 0.1, ndl) * shine * GLOSS_SPOT;
     }
-    // The sky's faint reflection on a rough surface. It lifts shadows toward the sky's colour.
-    let sheen = frame.sky.rgb * (0.021 + 0.045 * pow(1.0 - saturate(dot(n, v)), 3.0));
-    return sun * frame.sun_color.rgb * visible + albedo * frame.ambient.rgb + sheen;
+    // The sky's faint reflection on a rough surface. It lifts shadows toward the sky's colour. A glossy one mirrors a sky that
+    // has something to see.
+    let grazing = 1.0 - saturate(dot(n, v));
+    var mirrored = 0.021 + 0.045 * pow(grazing, 3.0);
+    if frame.sky_zenith.w > 0.0 {
+        mirrored = mix(mirrored, 0.05 + 0.75 * pow(grazing, 5.0), saturate(shine));
+    }
+    let sheen = sky_reflection(reflect(-v, n), 1.0 - 0.8 * saturate(shine)) * mirrored;
+    let arrives = select(vec2f(1.0), occlusion_at(lit_world.xyz), lit_world.w > 0.0);
+    return sun * frame.sun_color.rgb * visible * arrives.y + (albedo * ambient_light(n) + sheen) * arrives.x + albedo * lamp_light(lit_world.xyz, n) * lit_world.w;
 }

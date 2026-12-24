@@ -83,6 +83,10 @@ uint32_t sausage_guest_add_text_fx(const uint8_t *cooked, size_t len) { return g
 uint32_t sausage_guest_reload_text_fx(uint32_t fx, const uint8_t *cooked, size_t len) { return g->reload_text_fx(g->ctx, fx, cooked, len); }
 void sausage_guest_set_frame_extras(const void *particles, size_t particle_count, const void *ribbons, size_t ribbon_count, const void *spans, size_t span_count, const void *decals, size_t decal_count, const void *glyphs, size_t glyph_count) { g->set_frame_extras(g->ctx, particles, particle_count, ribbons, ribbon_count, spans, span_count, decals, decal_count, glyphs, glyph_count); }
 void sausage_guest_set_frame_light(const void *light, size_t light_count) { g->set_frame_light(g->ctx, light, light_count); }
+void sausage_guest_set_frame_look(const void *world, size_t world_count, const void *post, size_t post_count) { g->set_frame_look(g->ctx, world, world_count, post, post_count); }
+void sausage_guest_set_frame_lights(const void *lights, size_t light_count) { g->set_frame_lights(g->ctx, lights, light_count); }
+uint32_t sausage_guest_set_quality(const void *quality, size_t quality_count) { return g->set_quality(g->ctx, quality, quality_count); }
+void sausage_guest_graphics_caps(void *out, size_t out_count) { g->graphics_caps(g->ctx, out, out_count); }
 void sausage_guest_set_ui_draws(const void *cmds, size_t cmd_count, const void *quads, size_t quad_count, const void *verts, size_t vert_count, const uint32_t *indices, size_t index_count, const void *glyphs, size_t glyph_count) { g->set_ui_draws(g->ctx, cmds, cmd_count, quads, quad_count, verts, vert_count, indices, index_count, glyphs, glyph_count); }
 uint32_t sausage_guest_add_ui_fx(const uint8_t *cooked, size_t len) { return g->add_ui_fx(g->ctx, cooked, len); }
 uint32_t sausage_guest_reload_ui_fx(uint32_t fx, const uint8_t *cooked, size_t len) { return g->reload_ui_fx(g->ctx, fx, cooked, len); }

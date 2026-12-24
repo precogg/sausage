@@ -15,17 +15,19 @@
 
 #define SG_SCREEN 0x7fffffffu
 
-enum { SG_FMT_NONE, SG_FMT_RGBA8, SG_FMT_RGBA8_SRGB, SG_FMT_RGBA16F, SG_FMT_DEPTH32, SG_FMT_DEPTH_STENCIL, SG_FMT_SCREEN, SG_FMT_COUNT };
+enum { SG_FMT_NONE, SG_FMT_RGBA8, SG_FMT_RGBA8_SRGB, SG_FMT_RGBA16F, SG_FMT_DEPTH32, SG_FMT_R8, SG_FMT_RG8, SG_FMT_RG11B10F, SG_FMT_DEPTH_STENCIL, SG_FMT_SCREEN, SG_FMT_COUNT };
 enum { SG_TEX_SAMPLED = 1, SG_TEX_TARGET = 2 };
 enum { SG_BUF_VERTEX = 1, SG_BUF_INDEX = 2, SG_BUF_STORAGE = 4 };
 enum { SG_BLEND_NONE, SG_BLEND_PREMULTIPLIED, SG_BLEND_ALPHA, SG_BLEND_ADDITIVE, SG_BLEND_MULTIPLY, SG_BLEND_PREMULTIPLIED_ADDITIVE, SG_BLEND_COUNT };
 enum { SG_STENCIL_OFF, SG_STENCIL_INSIDE, SG_STENCIL_PUSH, SG_STENCIL_POP, SG_STENCIL_COUNT };
+enum { SG_COMPARE_LESS, SG_COMPARE_LESS_EQUAL, SG_COMPARE_GREATER, SG_COMPARE_GREATER_EQUAL, SG_COMPARE_ALWAYS, SG_COMPARE_COUNT };
+enum { SG_ADAPTER_UNKNOWN, SG_ADAPTER_INTEGRATED, SG_ADAPTER_DISCRETE, SG_ADAPTER_VIRTUAL, SG_ADAPTER_CPU };
 enum { SG_LOAD_CLEAR, SG_LOAD_LOAD, SG_LOAD_DISCARD };
 enum { SG_BUFFER, SG_TEXTURE, SG_SAMPLER, SG_SHADER, SG_PIPELINE, SG_KIND_COUNT };
 
 typedef struct SgTextureDesc { uint32_t width, height, format, samples, mipmaps, usage; } SgTextureDesc;
 typedef struct SgBufferDesc { uint32_t bytes, usage; } SgBufferDesc;
-typedef struct SgSamplerDesc { uint32_t linear, repeat, compare; } SgSamplerDesc;
+typedef struct SgSamplerDesc { uint32_t linear, repeat, compare, anisotropy; } SgSamplerDesc;
 typedef struct SgShaderDesc { uint32_t stage, samplers, storage_buffers, uniform_buffers; } SgShaderDesc;
 typedef struct SgVertexAttr { uint32_t location, buffer, format, offset; } SgVertexAttr;
 typedef struct SgPipelineDesc {
@@ -36,6 +38,7 @@ typedef struct SgPipelineDesc {
     float depth_bias_slope;
     uint32_t strides[2], per_instance[2];
     uint32_t stencil;
+    uint32_t depth_compare;
 } SgPipelineDesc;
 typedef struct SgWords { uint32_t at, count; } SgWords;
 typedef struct SgBufferWrite { uint32_t buffer; SgWords words; } SgBufferWrite;
@@ -59,6 +62,7 @@ typedef struct SgDrawCall {
     uint32_t clip[4];
     uint32_t stencil_ref;
 } SgDrawCall;
+typedef struct SgGpuCaps { uint32_t samples, sample_mask; } SgGpuCaps;
 typedef struct SgScreenSize { uint32_t width, height, ready; } SgScreenSize;
 
 typedef struct SgGpuStats {
@@ -92,6 +96,7 @@ typedef struct SgGpu SgGpu;
 SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height);
 void sg_gpu_destroy(SgGpu *g);
 SgGpuStats sg_gpu_stats(const SgGpu *g);
+SgGpuCaps sg_gpu_caps(const SgGpu *g);
 
 enum { SG_PRESENT_VSYNC, SG_PRESENT_MAILBOX, SG_PRESENT_IMMEDIATE };
 uint32_t sg_gpu_present_mode(const SgGpu *g);

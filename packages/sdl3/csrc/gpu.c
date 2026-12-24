@@ -25,7 +25,7 @@ struct SgGpu {
     SDL_Window *window;
     SDL_GPUTextureFormat screen_format;
     SDL_GPUTextureFormat stencil_format; // INVALID when the device has none
-    uint32_t samples;
+    uint32_t samples, sample_mask;
     uint32_t present_mode;
     bool present_mode_waits; // for the acquired image to be shown
     Table tables[SG_KIND_COUNT];
@@ -36,6 +36,7 @@ struct SgGpu {
     SDL_GPUTransferBuffer *upload;
     size_t upload_capacity;
     SgGpuStats stats;
+    SgWords pushed[2][2]; // of this frame, by stage and slot
 };
 
 // --- handles ---
@@ -100,7 +101,7 @@ bool sg_gpu_replace_texture(SgGpu *g, uint32_t id, uint32_t with) {
 
 // --- formats ---
 
-static const char *FORMAT_NAMES[SG_FMT_COUNT] = { "None", "Rgba8", "Rgba8Srgb", "Rgba16Float", "Depth32", "DepthStencil", "Screen" };
+static const char *FORMAT_NAMES[SG_FMT_COUNT] = { "None", "Rgba8", "Rgba8Srgb", "Rgba16Float", "Depth32", "R8", "Rg8", "Rg11b10Float", "DepthStencil", "Screen" };
 static const char *format_name(uint32_t f) { return f < SG_FMT_COUNT ? FORMAT_NAMES[f] : "unknown"; }
 
 static SDL_GPUTextureFormat sdl_format(const SgGpu *g, uint32_t f) {
@@ -109,6 +110,9 @@ static SDL_GPUTextureFormat sdl_format(const SgGpu *g, uint32_t f) {
         case SG_FMT_RGBA8_SRGB: return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
         case SG_FMT_RGBA16F: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
         case SG_FMT_DEPTH32: return SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+        case SG_FMT_R8: return SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+        case SG_FMT_RG8: return SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
+        case SG_FMT_RG11B10F: return SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT;
         case SG_FMT_DEPTH_STENCIL: return g->stencil_format;
         case SG_FMT_SCREEN: return g->screen_format;
         default: return SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -116,9 +120,16 @@ static SDL_GPUTextureFormat sdl_format(const SgGpu *g, uint32_t f) {
 }
 
 static bool is_depth(uint32_t f) { return f == SG_FMT_DEPTH32 || f == SG_FMT_DEPTH_STENCIL; }
-static uint32_t pixel_bytes(uint32_t f) { return f == SG_FMT_RGBA16F ? 8 : 4; }
+static uint32_t pixel_bytes(uint32_t f) { return f == SG_FMT_RGBA16F ? 8 : f == SG_FMT_R8 ? 1 : f == SG_FMT_RG8 ? 2 : 4; }
+static SDL_GPUSampleCount sample_count(uint32_t n) {
+    return n == 8 ? SDL_GPU_SAMPLECOUNT_8 : n == 4 ? SDL_GPU_SAMPLECOUNT_4 : n == 2 ? SDL_GPU_SAMPLECOUNT_2 : SDL_GPU_SAMPLECOUNT_1;
+}
+// 1, 2, 4 and 8 are bits of the mask, and other numbers are not a count.
+static bool has_samples(const SgGpu *g, uint32_t n) { return n && !(n & (n - 1)) && (n & g->sample_mask); }
 
 // --- device ---
+
+SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask }; }
 
 SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height) {
     SgGpu *g = calloc(1, sizeof(SgGpu));
@@ -129,9 +140,11 @@ SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height) {
         sg_gpu_destroy(g);
         return NULL;
     }
-    g->samples = SDL_GPUTextureSupportsSampleCount(g->dev, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_SAMPLECOUNT_4)
-            && SDL_GPUTextureSupportsSampleCount(g->dev, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_SAMPLECOUNT_4)
-        ? 4 : 1;
+    g->sample_mask = 1;
+    for (uint32_t n = 2; n <= 8; n *= 2)
+        if (SDL_GPUTextureSupportsSampleCount(g->dev, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, sample_count(n))
+            && SDL_GPUTextureSupportsSampleCount(g->dev, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, sample_count(n))) g->sample_mask |= n;
+    g->samples = g->sample_mask & 4 ? 4 : g->sample_mask & 2 ? 2 : 1;
     // A device has at least one of these, and many have only the second.
     static const SDL_GPUTextureFormat STENCILS[] = { SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT };
     for (size_t i = 0; i < SDL_arraysize(STENCILS) && g->stencil_format == SDL_GPU_TEXTUREFORMAT_INVALID; ++i)
@@ -261,7 +274,7 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
     if (!d->width || !d->height || d->width > 16384 || d->height > 16384)
         return sg_fail("texture.bad_size", "%ux%u is not a texture size", d->width, d->height);
     if (d->format == SG_FMT_NONE || d->format >= SG_FMT_SCREEN) return sg_fail("texture.bad_format", "a texture cannot be %s", format_name(d->format));
-    if (d->samples != 1 && d->samples != g->samples) return sg_fail("texture.bad_format", "%u samples are not supported here", d->samples);
+    if (!has_samples(g, d->samples)) return sg_fail("texture.bad_format", "%u samples are not supported here", d->samples);
     if (multisampled && (d->usage & SG_TEX_SAMPLED || d->mipmaps || len)) return sg_fail("texture.bad_format", "a multisampled texture can only be drawn to");
     if (!(d->usage & (SG_TEX_SAMPLED | SG_TEX_TARGET))) return sg_fail("texture.bad_format", "the texture has no usage");
     if (d->format == SG_FMT_DEPTH_STENCIL && (multisampled || d->usage & SG_TEX_SAMPLED)) return sg_fail("texture.bad_format", "a stencil has one sample per pixel and cannot be sampled");
@@ -281,7 +294,7 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
     t.gpu = SDL_CreateGPUTexture(g->dev, &(SDL_GPUTextureCreateInfo){
         .type = SDL_GPU_TEXTURETYPE_2D, .format = sdl_format(g, d->format), .usage = usage,
         .width = d->width, .height = d->height, .layer_count_or_depth = 1, .num_levels = levels,
-        .sample_count = multisampled ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1,
+        .sample_count = sample_count(d->samples),
     });
     if (!t.gpu) return sg_fail("gpu.out_of_memory", "%s", SDL_GetError());
     if (len) {
@@ -358,6 +371,7 @@ uint32_t sg_gpu_sampler(SgGpu *g, const SgSamplerDesc *d) {
         .address_mode_u = wrap, .address_mode_v = wrap, .address_mode_w = wrap,
         .enable_compare = d->compare != 0, .compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
         .max_lod = d->linear ? 16.0f : 0.0f,
+        .enable_anisotropy = d->linear && d->anisotropy > 1, .max_anisotropy = (float)SDL_min(d->anisotropy, 16u),
     });
     return s ? add_slot(g, SG_SAMPLER, (Slot){ .as.sampler = s }) : sg_fail("gpu.out_of_memory", "%s", SDL_GetError());
 }
@@ -398,8 +412,8 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
     if (is_depth(d->color) || d->color >= SG_FMT_COUNT || (d->depth != SG_FMT_NONE && !is_depth(d->depth)))
         return sg_fail("pipeline.bad_target", "it cannot draw color to %s with depth in %s", format_name(d->color), format_name(d->depth));
     if (d->color == SG_FMT_NONE && d->depth == SG_FMT_NONE) return sg_fail("pipeline.bad_target", "it draws to nothing");
-    if (d->samples != 1 && d->samples != g->samples) return sg_fail("pipeline.bad_target", "%u samples are not supported here", d->samples);
-    if (d->topology > 1 || d->cull > 2 || d->blend >= SG_BLEND_COUNT || d->stencil >= SG_STENCIL_COUNT) return sg_fail("pipeline.bad_state", "an unknown topology, cull, blend or stencil mode");
+    if (!has_samples(g, d->samples)) return sg_fail("pipeline.bad_target", "%u samples are not supported here", d->samples);
+    if (d->topology > 1 || d->cull > 2 || d->blend >= SG_BLEND_COUNT || d->stencil >= SG_STENCIL_COUNT || d->depth_compare >= SG_COMPARE_COUNT) return sg_fail("pipeline.bad_state", "an unknown topology, cull, blend, stencil or compare mode");
     if (d->depth == SG_FMT_DEPTH_STENCIL ? d->samples != 1 || !g->stencil_format : d->stencil != SG_STENCIL_OFF)
         return sg_fail("pipeline.bad_target", "a stencil needs a DepthStencil target of one sample per pixel");
 
@@ -444,6 +458,9 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
         .pass_op = d->stencil == SG_STENCIL_PUSH ? SDL_GPU_STENCILOP_INCREMENT_AND_CLAMP
             : d->stencil == SG_STENCIL_POP ? SDL_GPU_STENCILOP_DECREMENT_AND_CLAMP : SDL_GPU_STENCILOP_KEEP,
     };
+    static const SDL_GPUCompareOp COMPARE[SG_COMPARE_COUNT] = {
+        SDL_GPU_COMPAREOP_LESS, SDL_GPU_COMPAREOP_LESS_OR_EQUAL, SDL_GPU_COMPAREOP_GREATER, SDL_GPU_COMPAREOP_GREATER_OR_EQUAL, SDL_GPU_COMPAREOP_ALWAYS,
+    };
     static const SDL_GPUCullMode CULL[] = { SDL_GPU_CULLMODE_NONE, SDL_GPU_CULLMODE_BACK, SDL_GPU_CULLMODE_FRONT };
     Pipeline p = { .desc = *d, .vertex = vs->as.shader.desc, .fragment = fs->as.shader.desc };
     p.gpu = SDL_CreateGPUGraphicsPipeline(g->dev, &(SDL_GPUGraphicsPipelineCreateInfo){
@@ -455,9 +472,9 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
             .cull_mode = CULL[d->cull], .enable_depth_clip = true,
             .enable_depth_bias = d->depth_bias_slope != 0.0f, .depth_bias_slope_factor = d->depth_bias_slope,
         },
-        .multisample_state.sample_count = d->samples > 1 ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1,
+        .multisample_state.sample_count = sample_count(d->samples),
         .depth_stencil_state = {
-            .enable_depth_test = d->depth_test != 0, .enable_depth_write = d->depth_write != 0, .compare_op = SDL_GPU_COMPAREOP_LESS,
+            .enable_depth_test = d->depth_test != 0, .enable_depth_write = d->depth_write != 0, .compare_op = COMPARE[d->depth_compare],
             .enable_stencil_test = d->stencil != SG_STENCIL_OFF, .front_stencil_state = stencil, .back_stencil_state = stencil,
             .compare_mask = 0xff, .write_mask = 0xff,
         },
@@ -578,6 +595,13 @@ static SDL_Rect intersect(SDL_Rect a, const uint32_t c[4]) {
     return (SDL_Rect){ (int)x0, (int)y0, (int)SDL_max(x1 - x0, 0), (int)SDL_max(y1 - y0, 0) };
 }
 
+// Whether these were the last. They are now.
+static bool same_words(SgWords *last, SgWords now) {
+    if (last->at == now.at && last->count == now.count) return true;
+    *last = now;
+    return false;
+}
+
 static void draw(SgGpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, const SgFrame *f, const Targets *t, const SgDrawCall *d) {
     const Pipeline *p = &find(g, SG_PIPELINE, d->pipeline)->as.pipeline;
     SDL_Rect clip = intersect(t->clip, d->clip);
@@ -596,10 +620,11 @@ static void draw(SgGpu *g, SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass, c
         }
         SDL_BindGPUFragmentSamplers(pass, 0, binds, p->fragment.samplers);
     }
+    // What is pushed stays until the next push, and the frame's data does not change: most draws share the large block of slot 0.
     for (uint32_t i = 0; i < p->vertex.uniform_buffers; ++i)
-        SDL_PushGPUVertexUniformData(cmd, i, f->data + d->vertex_data[i].at, d->vertex_data[i].count * 4);
+        if (!same_words(&g->pushed[0][i], d->vertex_data[i])) SDL_PushGPUVertexUniformData(cmd, i, f->data + d->vertex_data[i].at, d->vertex_data[i].count * 4);
     for (uint32_t i = 0; i < p->fragment.uniform_buffers; ++i)
-        SDL_PushGPUFragmentUniformData(cmd, i, f->data + d->fragment_data[i].at, d->fragment_data[i].count * 4);
+        if (!same_words(&g->pushed[1][i], d->fragment_data[i])) SDL_PushGPUFragmentUniformData(cmd, i, f->data + d->fragment_data[i].at, d->fragment_data[i].count * 4);
     if (d->indices) {
         SDL_BindGPUIndexBuffer(pass, &(SDL_GPUBufferBinding){ buffer_of(g, d->indices)->gpu, 0 }, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         SDL_DrawGPUIndexedPrimitives(pass, d->count, d->instances, d->first, 0, d->first_instance);
@@ -701,6 +726,7 @@ bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     g->stats = (SgGpuStats){ .frames = g->stats.frames + 1, .data_words = (uint32_t)f->data_count };
     SDL_GPUCommandBuffer *cmd = g->acquired ? g->acquired : SDL_AcquireGPUCommandBuffer(g->dev);
     if (!cmd) return sg_fail("gpu.frame_failed", "%s", SDL_GetError());
+    memset(g->pushed, 0, sizeof g->pushed);
     bool ok = upload(g, cmd, f);
     for (size_t i = 0; i < f->pass_count; ++i) ok = run_pass(g, cmd, f, i) && ok;
     if (!SDL_SubmitGPUCommandBuffer(cmd)) ok = sg_fail("gpu.frame_failed", "%s", SDL_GetError());
