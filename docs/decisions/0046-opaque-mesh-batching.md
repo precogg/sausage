@@ -16,7 +16,7 @@ The renderer has always drawn meshes with instancing, but only neighbours in the
 4. **One stream for the whole frame.** Instances go up once, in the order of the batches, and every pane, cascade and pass draws ranges of it. The balls that shadows are culled by have the same order.
 5. **See-through meshes are not grouped.** Their order is their distance, as in ADR 0041, and only neighbours in that order share a draw call.
 
-It is a counting sort: one pass checks each draw and finds its batch, with a map that is asked only when mesh or material change; a second one writes the instances. All room is kept from frame to frame.
+The renderer notes spans of alike neighbours, not single draws, and chains the spans of a batch. A map finds the batch, and is asked only when a span begins. Instances are written as the list is read; only when a batch is gone back to are they written anew, span by span. So a long list that is grouped costs little more than its copy. All room is kept from frame to frame.
 
 ## Seeing what it does
 
@@ -38,14 +38,14 @@ Many batches with a small `mesh_run_max` mean many materials or meshes that coul
 
 | Meshes | List | Draw calls, before → now | CPU, before → now | Whole, before → now |
 |---|---|---|---|---|
-| 1,000 | mixed | 3,004 → 100 | 0.86 → 0.08 | 1.54 → 0.74 |
-| 1,000 | grouped | 100 → 100 | 0.07 → 0.07 | 0.73 → 0.74 |
-| 10,000 | mixed | 30,004 → 100 | 13.9 → 0.23 | 14.9 → 1.02 |
-| 10,000 | grouped | 100 → 100 | 0.16 → 0.18 | 0.95 → 0.97 |
-| 100,000 | mixed | 300,004 → 100 | 174 → 2.4 | 221 → 7.7 |
-| 100,000 | grouped | 100 → 100 | 1.45 → 1.61 | 6.7 → 6.9 |
+| 1,000 | mixed | 3,004 → 100 | 0.87 → 0.08 | 1.55 → 0.79 |
+| 1,000 | grouped | 100 → 100 | 0.07 → 0.07 | 0.74 → 0.79 |
+| 10,000 | mixed | 30,004 → 100 | 14.0 → 0.27 | 15.1 → 1.09 |
+| 10,000 | grouped | 100 → 100 | 0.17 → 0.17 | 0.96 → 1.00 |
+| 100,000 | mixed | 300,004 → 100 | 185 → 2.7 | 227 → 8.0 |
+| 100,000 | grouped | 100 → 100 | 1.48 → 1.61 | 7.2 → 6.9 |
 
-- **A list that was already grouped pays for the bookkeeping**, about 1 to 2 ns a mesh.
+- **The stadiums of the first large game** gain nothing: 17,600 to 84,300 meshes a frame that it already hands over in 190 to 510 groups. The largest takes 1.6 ms of CPU time in `render_frame` before and 1.7 ms after, one of 40,000 meshes 1.16 and 1.15. A first version that noted every draw took 0.24 ms longer there, which the small meshes above did not show.
 - **`render_proof --load`**, the full frame of ADR 0041 with four panes, goes from 1,526 draw calls to 1,206. Its time stays as it was within 2 % (1.12 and 1.14 ms): what costs there is not the draw calls.
 - **The pictures of `render_proof`**, with and without `--glass`, are the same to the last byte as before.
 
@@ -59,6 +59,6 @@ Many batches with a small `mesh_run_max` mean many materials or meshes that coul
 
 ## Limits
 
-- **Every instance is packed and sent again in every frame**, 76 bytes each, also of things that never move. Collections that stay on the GPU are the next step, if a game's numbers ask for them.
+- **Every instance is packed and sent again in every frame**, 76 bytes each, also of things that never move. In a stadium of 84,300 meshes that is 6.4 MB and most of the frame's CPU time. Collections that stay on the GPU are the next step. They have to let the GPU choose the pose: about half of those meshes are fans, and each gets another `first_joint` in every frame.
 - **Solid meshes are not culled by the camera**, only by the shadow cascades. All of them reach the GPU, for each pane.
 - **`DebugView.Batches` shows solid meshes only.** Boxes, which are always one draw call, and see-through things look as usual.
