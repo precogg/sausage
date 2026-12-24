@@ -4,7 +4,7 @@
 - `sim/` has the state and the rules, `game/` the input, camera and HUD. Never edit `.sausage/`.
 - What changes the match goes into `sim.GameState`. What only looks, sounds or shakes goes into `game.Show`, which starts afresh after a rewind; `sim/` must never read it, or loops stop repeating exactly.
 - `shell/` is for the shipped program alone; `sausage dev` does not run it. Its menus are tested in `tests/src/shell_tests.blood`, with every device faked.
-- Two seats must have the same chances. `blood run dev --release` plays bot matches: look at the score of both sides over many of them after a change to `sim/`.
+- Two seats must have the same chances. `sausage x --release balance --matches 20` plays bot matches and fails when one side has better chances: run it after a change to `sim/`.
 - Sounds: `sausage guide audio`. `.sausage/dev/state.json` and a loop's `trace.jsonl` say what was heard.
 - `assets/` has the pictures, meshes, shaders, sounds and figures, by the names `on_reload` reads. Saving one shows it at once, without a build. `sausage guide assets`.
 - While `sausage dev` runs, a saved edit is in the running game within a second. `.sausage/dev/state.json` has the live state.
