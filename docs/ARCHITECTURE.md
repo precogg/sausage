@@ -131,7 +131,7 @@ sausage/
 └── examples/                     # Minimal engine labs & stress tests (zero football logic!)
     ├── sandbox_audio/           # The mixer checked by its samples, and what it costs
     ├── native_backends/          # Jolt, ENet and SDL_GPU together in one headless binary
-    ├── render_proof/             # The renderer with a game's own surface shader and an offscreen target
+    ├── render_proof/             # The renderer with a game's own surface shaders, glass (`-- --glass`), a full frame (`-- --load`) and an offscreen target
     ├── sandbox_ragdoll/          # Articulated active-ragdoll lab + physics oracle
     ├── sandbox_render_graph/     # Custom low-level `sausage_gpu` render-graph demo
     ├── sandbox_ui_seats/         # 4-seat split-screen + focus UI lab
@@ -264,7 +264,7 @@ Ships with the engine and drives the driver game (keeping that game simple while
   4. **2D UI Pass** (quads, rounded rects, textured sprites/icons/portraits, MSDF text, scissor clipping)
   5. **Optional Debug / Agent Overlay Pass** (3D wireframe colliders, joints, contact normals, vectors, meter grid; 2D UI bounding boxes, node IDs, seat focus indicators)
 - **Multi-Viewport Native**: A frame accepts `1..N` `Viewport` specs (e.g., 1–4 split-screen couch panes, each with its own camera, rect, and UI tree, plus offscreen render targets for player portraits or replay thumbnails).
-- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures, four floats and flags per material; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its own surface shaders.
+- **Zero Game-Specific Struct Fields**: Unlike `gamestack`'s prototype `DrawMesh` (which hardcoded `number` and `name_0..3`), `sausage_render` uses **generic Material + Instance Parameter Blocks** (four textures with a filter and a wrap mode each, twelve floats and flags per material, solid, see-through or adding light; four uints and four floats per instance). The driver game gives them its own meaning in `game/` and plugs in its own surface shaders.
 
 ### 6.2 Batched Articulated Physics: `sausage_jolt`
 
@@ -282,7 +282,7 @@ Shapes, layers, joints with motors, removal, casts and debug lines are built, se
   - `capture_contacts(out_contacts)`: detailed per-contact records (`body_a`, `body_b`, world point, normal, impulse magnitude) in a single batched buffer—replacing per-body contact polling.
   - `flush(cmds)`: central impulse, offset impulse (`r × J` torque), torque impulse, set velocity/spin, teleport (respecting exact drain-before-teleport semantics), layer/mass updates.
   - Queries: batched raycasts, sphere/capsule overlaps, swept shape casts.
-- **Text Physics Rig Blueprints** *(built as `packages/rig`, see [ADR 0024](decisions/0024-figures-as-text-files.md))*: `.rig.toml` files with parts, shapes, masses, joints, limits, muscles and pairs that never touch, mirrored from one side, validated with Postel diagnostics, and swapped into a standing figure while the game runs.
+- **Text Physics Rig Blueprints** *(built as `packages/rig`, see [ADR 0024](decisions/0024-figures-as-text-files.md))*: `.rig.toml` files with parts, shapes, masses, joints, limits, muscles and pairs that never touch, mirrored from one side, validated with Postel diagnostics, and swapped into a standing figure while the game runs. A figure follows a clip of `packages/anim` through `rig.PoseMap`, with an effort for each part ([ADR 0039](decisions/0039-gltf-cooking-and-anim-rig-bridge.md)).
 - **Snapshot & Restore** *(built, see [ADR 0009](decisions/0009-physics-snapshots.md) and, for joints, [ADR 0012](decisions/0012-articulated-physics.md))*: Expose Jolt's `SaveState` / `RestoreState` through the shim for deterministic rollback/testing and `sausage dev` warm restart!
 
 ### 6.3 Skeletal Animation: `sausage_anim`
@@ -479,6 +479,6 @@ Each phase delivers general-purpose Sausage subsystems and proves them immediate
 ## 8. Open Decisions to Settle Next (First ADRs in `precogg/sausage`)
 
 1. ~~**Consumer Dependency Mechanics in Blood**~~ — **Settled in [ADR 0004](decisions/0004-consumer-dependencies-and-sync.md)**: 100% static linking for ship/console builds + incremental `sausage sync` into gitignored `.sausage/` (explicitly transitional for Blood sources as Blood's package manager matures; permanent cache for per-target static native archives).
-2. ~~**Shader Authoring & Binding Convention**~~ — **Settled in [ADR 0007](decisions/0007-gpu-and-render-as-built.md)**: a game's shader is a surface that includes `shaders/surface.part.saus.wgsl`, and needs no C changes.
+2. ~~**Shader Authoring & Binding Convention**~~ — **Settled in [ADR 0007](decisions/0007-gpu-and-render-as-built.md)**: a game's shader is a surface that includes `shaders/surface.part.saus.wgsl`, and needs no C changes. Effects for text and for the 2D draw list include `text_fx` or `ui_fx` instead ([ADR 0015](decisions/0015-rich-text-prompts-and-i18n.md), [ADR 0036](decisions/0036-ui-stage-transforms-canvas-and-fx.md)).
 3. **Physics Determinism & Precision Envelope**: Define the exact Jolt solver settings, fixed-step policy, and cross-machine tolerance contract for golden physics oracles (especially matching the driver game's 15-bone active-ragdoll baseline).
 4. **Game Tape Schema**: Choose the compact binary + NDJSON envelope for `sausage_tape` so engine channels (physics, UI, audio, net) and arbitrary game-specific event payloads compose cleanly without tight coupling.
