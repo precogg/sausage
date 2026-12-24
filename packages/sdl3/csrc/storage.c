@@ -132,6 +132,9 @@ static void sync_folder(const char *path) {
 
 static bool exists(const char *path) { return SDL_GetPathInfo(path, NULL); }
 
+// True when it is gone, also when it never was there. SDL on Windows calls it an error when its folder is not there either.
+static bool removed(const char *path) { return !exists(path) || SDL_RemovePath(path); }
+
 // At most `most` bytes from the start. SDL_free it. NULL when there is no such file, or it cannot be read.
 static uint8_t *read_file(const char *path, uint64_t most, size_t *len) {
     SDL_PathInfo info;
@@ -512,9 +515,8 @@ uint32_t sausage_sdl_save_delete(uint64_t store, const uint8_t *profile, size_t 
     char *folder = path_of(s, where.profile, NULL, ""), *main = path_of(s, where.profile, where.name, ".sav"), *backup = path_of(s, where.profile, where.name, ".sav.bak");
     if (folder && main && backup) {
         SDL_LockMutex(s->disk);
-        // SDL is content when there is nothing to remove.
         const bool had = exists(main) || exists(backup);
-        const bool gone = SDL_RemovePath(backup) && SDL_RemovePath(main); // the backup first: half a deletion leaves the slot
+        const bool gone = removed(backup) && removed(main); // the backup first: half a deletion leaves the slot
         SDL_UnlockMutex(s->disk);
         if (had && !gone) sg_fail("save.not_deleted", "cannot delete %s: %s", main, SDL_GetError());
         found = gone && (had || found);
