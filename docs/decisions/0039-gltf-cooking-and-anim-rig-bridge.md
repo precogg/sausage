@@ -100,6 +100,7 @@ doll.drive_pose(plan, map, pose, 1.0f32, effort)
 - `packages/anim/src/mask_tests.blood`: masks, names, exact ends of a blend, the short way, no allocations.
 - `packages/rig/src/pose_tests.blood`: 20 random skeletons and figures whose axes all differ, with joints left out, a part that follows none and stuck ones. At the bind pose every target is the rest, and in 400 random poses the skeleton and the driven figure are turned alike, there and back. Clamping for each kind of joint against 10,000 random turns, and past half a turn.
 - `examples/sandbox_ragdoll`: a skeleton made in code, bound with its arms out and with three joints for the spine, waves above the hips and walks below. With the hips held and legs at a quarter of their strength, the joints are 1° from the clip in the mean and 3° at most. With limp legs those are 31° off and the arms as close as before. On the floor it stands on legs at a quarter and waves for ten seconds. `/tmp/sausage_sandbox_ragdoll_clips.png` has all three next to the clip.
+- `examples/sandbox_ragdoll/src/model_tests.blood`: the same skeleton and clips as a `.glb` in centimetres with z up and its joints in reverse, cooked from a folder. The figure's targets are within 0.002 rad of those from code, and it follows them as closely.
 
 ## Limits
 

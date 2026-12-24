@@ -60,7 +60,7 @@ An agent should never be blind inside a running game:
 Raw screenshots alone hide subtle timing, physics, and layout defects. The engine natively produces **agent-legible visual artifacts**:
 - **PNG everywhere** (replacing raw PPM so multimodal agents and tools inspect outputs directly).
 - **Contact Sheets / Filmstrips**: N keyframes of an action (tackle, jump, pass, menu flow) composited into one annotated grid image with tick numbers, timestamps, and state tags.
-- **Multi-Angle / Orthographic Turntables**: Front, side, top, and 3/4 views of any rig, prop, or scene in one image.
+- **Multi-Angle / Orthographic Turntables**: Front, side, top, and 3/4 views of any rig, prop, or scene in one image. *(Built with perspective cameras: `observe.turntable_cameras`, [ADR 0044](decisions/0044-icon-sheets-turntables-and-baked-portraits.md).)*
 - **Semantic Debug Overlays** (toggleable via CLI/bridge): Colliders, joint limits/axes, contact normals/impulses, velocity vectors, world-space meter grids, camera frustums, and UI node bounding boxes + IDs + per-seat focus rings.
 - **Dual Visual + Semantic Oracles**: Pair pixel diff heatmaps with structured text diffs (*"pixel diff 3.1%; pelvis Y −4.2 cm at tick 86; `resume` button shifted +12 px Y"*).
 
@@ -350,6 +350,7 @@ Different genres require different netcode models (host-authoritative + snapshot
   - **Meshes & Rigs**: `.glb` → `.mesh` (vertex/index/skinning/bounds), `.anim` (skeleton + clips + gait metadata), `.physrig` (validated physics rig).
   - **Textures & Atlases**: `.png` → cooked texture/mipmap blobs or packed atlases.
   - **Fonts**: `.ttf`/`.otf` → MSDF atlas + metrics.
+  - **Icons**: `.svg`/`.png` named in an `.icons.toml` → one color or MSDF sheet + metrics (built, [ADR 0044](decisions/0044-icon-sheets-turntables-and-baked-portraits.md)).
   - **Audio**: `.wav`/`.ogg` → normalized runtime audio assets.
   - **Shaders**: `.saus.wgsl` → SPIR-V behind a header with its resource counts.
 - Supports **game-defined cooker hooks** (e.g., the driver game's composite player-body + hands + eyes assembly) cleanly via `dev/` without polluting core `sausage_cook`.
