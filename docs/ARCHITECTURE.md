@@ -344,7 +344,7 @@ Different genres require different netcode models (host-authoritative + snapshot
 
 ### 6.8 Incremental Asset Cooker: `sausage_cook`
 
-*Built so far: PNG textures, cooked meshes, surface shaders, and WAV and OGG sounds, and where they go in a shipped program. See [ADR 0017](decisions/0017-asset-files.md). The rest of this section is the plan.*
+*Built so far: PNG textures, cooked meshes, glTF models with their skeletons, clips and sockets ([ADR 0039](decisions/0039-gltf-cooking-and-anim-rig-bridge.md)), surface shaders, and WAV and OGG sounds, and where they go in a shipped program. See [ADR 0017](decisions/0017-asset-files.md). The rest of this section is the plan.*
 
 - Generalizes `gamestack/cook` from hardcoded `players.json` into a clean, **content-hashed incremental pipeline** driven by text manifests (`sausage.toml` + asset manifests):
   - **Meshes & Rigs**: `.glb` → `.mesh` (vertex/index/skinning/bounds), `.anim` (skeleton + clips + gait metadata), `.physrig` (validated physics rig).
