@@ -47,7 +47,7 @@ Four concrete gaps remain—explicitly noted in ADR 0012's Limits—that block o
 - **Nothing stale.** `CHANGE_POSE`, `CMD_TELEPORT` and `CHANGE_MOTION` take the body out of the last step's contacts and overlaps, and out of the `contact_count` and `peak_impulse` of both bodies. Jolt's own cache needs no change: it is kept by the two ids, and is the same for every motion.
 - `overlap_sphere` gives each body once, by id. Jolt's own order depends on how its tree came to be.
 
-### 4. Snapshots (format 4)
+### 4. Snapshots (format 5)
 
 - A snapshot has the colliders with their ids and generations, kinematic goals, and motions. It restores bit for bit, also into a world where the same id is another collider.
 - **`World.save` holds the shapes, as Jolt writes them.** A restore builds nothing.
@@ -73,7 +73,7 @@ The timeline keeps a checkpoint for each of its 30 seconds. With that mesh they 
 - Oblong and irregular bodies get their true inertia and uneven bounces.
 - Held things, moving platforms and doors keep their `BodyId`.
 - Terrain and curved walls use the same `Shape` as everything else, and cost the timeline nothing.
-- `platform.Shape`, `ShapeObs`, `BodyChange` and `BodyCmd` grew, so `SAUSAGE_API_VERSION` is 7. Older physics snapshots, and takes with them, are refused as another version. Cooked figures from before still load.
+- `platform.Shape`, `ShapeObs`, `BodyChange` and `BodyCmd` grew, so `SAUSAGE_API_VERSION` went up. Older physics snapshots, and takes with them, are refused as another version. Cooked figures from before still load.
 
 ## Checks
 
@@ -82,13 +82,14 @@ In `packages/jolt/src`:
 - `hull_tests`: a hull of a box's corners weighs and turns as the box. A tilted spindle bounces to one side, spinning, the same after a restore here, and in a world where its id was another hull. Casts and overlaps meet a hull's own faces.
 - `kinematic_tests`: a platform goes exactly where it is told and carries a box; sleep and wake; a kinematic sensor; a joint; what is refused; a body let go against one never held; no contact or overlap left after a teleport, a pose or a motion; zero allocations.
 - `surface_tests`: a bowl, a hill, flat seams, casts from both sides; one order of contacts over runs and worlds, with bits compared.
+- `swept_tests`: 20 balls onto a mesh and a field at 5 to 200 m/s, and the same not swept, of which some fall through; snapshots, also into a world where the body is not swept; a ball held and let go. `examples/sandbox_ragdoll` throws figures at a mesh both ways.
 - `collider_tests`: ids, removal, refusals, light and whole snapshots, mass and pairs of figures that change back and forth, and debug lines within their bound and without allocations.
 
 `packages/runner/src/runner_tests.blood` calls all of it through the game library's table.
 
 ## Limits
 
-- **A fast body can pass through a mesh or heightfield,** which have no thickness. A ball of 20 cm radius did so at 20 m/s in 9 of 20 drops, and never at 10 m/s. Put a box below ground that such bodies hit, or `cast` ahead of them. Jolt could sweep such bodies instead, but that would change how every fast body moves, and is for a decision of its own.
+- **A fast body can pass through a mesh or heightfield,** which have no thickness, unless it is `swept`. A ball of 20 cm radius did so at 20 m/s in 9 of 20 drops, and never at 10 m/s. With `BodyDesc.swept` Jolt casts the body along its way (`LinearCast`), and none did at up to 200 m/s. It is a choice for each body, made with it and kept in snapshots, because it costs more and changes how the body moves: in the step of a fast hit it stops where it touches and loses the rest of its way. `rig.Place.swept` is the same for all parts of a figure.
 - **`TriangleMesh` and `Heightfield` do not move.** Something hollow that moves is made of up to 64 hulls.
 - **A mesh stops only what comes from its front.** `overlap_sphere` finds it from both sides.
 - **A hull has at most 256 corners.** Jolt leaves out points beyond that, and those within a millimetre of the others' hull.

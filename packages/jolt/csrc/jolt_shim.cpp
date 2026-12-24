@@ -331,6 +331,7 @@ struct BodyRecord {
     float mass, friction, restitution, linear_damping, angular_damping, gravity;
     uint32_t layer, mask, group;
     uint32_t is_sensor; // 0 or 1
+    uint32_t swept;     // 0 or 1, as long as the body lives
     uint32_t part_count;
 };
 // Where a kinematic body goes in the next step, or went in the last one.
@@ -385,7 +386,7 @@ struct SnapshotHeader {
     uint32_t collider_slots, collider_cursor, colliders, goals;
 };
 constexpr uint32_t kSnapshotMagic = 0x504a4753; // "SGJP"
-constexpr uint32_t kSnapshotFormat = 4;
+constexpr uint32_t kSnapshotFormat = 5;
 
 uint64_t snapshot_hash(SnapshotHeader h, const uint8_t *body, size_t size) {
     uint64_t hash = 0xcbf29ce484222325u ^ size;
@@ -608,6 +609,7 @@ bool make_body(World &w, uint32_t index, BodyID id, RVec3 pos, Quat rot) {
     const EMotionType type = !moving && !sensor ? EMotionType::Static : e.rec.motion == SG_MOTION_DYNAMIC || e.rec.motion == SG_MOTION_UPRIGHT ? EMotionType::Dynamic : EMotionType::Kinematic;
     BodyCreationSettings settings(shape, pos, rot, type, (ObjectLayer)index);
     settings.mIsSensor = sensor;
+    settings.mMotionQuality = e.rec.swept ? EMotionQuality::LinearCast : EMotionQuality::Discrete;
     // Without it, what rolls over a mesh trips over the seams between its triangles.
     settings.mEnhancedInternalEdgeRemoval = has_surface(e.parts);
     if (moving) {
@@ -673,7 +675,7 @@ uint32_t add_body(World &w, const SgBodyDesc &d, const SgShape *parts, size_t pa
         if (uint32_t why = check(w, s)) return refuse(why);
         if (colliders::is_surface(s.kind) && (d.motion != SG_MOTION_FIXED || d.is_sensor)) return refuse(SG_REJECT_SURFACE);
     }
-    e.rec = { d.motion, d.mass, d.friction, d.restitution, d.linear_damping, d.angular_damping, d.gravity, d.layer, d.mask, d.group, d.is_sensor != 0, (uint32_t)e.parts.size() };
+    e.rec = { d.motion, d.mass, d.friction, d.restitution, d.linear_damping, d.angular_damping, d.gravity, d.layer, d.mask, d.group, d.is_sensor != 0, d.swept && !d.is_sensor && d.motion != SG_MOTION_FIXED, (uint32_t)e.parts.size() };
     if (uint32_t why = check(e.rec)) return refuse(why);
     SgQuat rot = d.rot;
     if (!sane(d.pos)) return refuse(SG_REJECT_NOT_FINITE);
@@ -1723,7 +1725,7 @@ uint32_t sausage_jolt_restore(uint64_t world, const uint8_t *snapshot, size_t si
     }
     auto stays = [&](uint32_t i) {
         return w.body_slots.Live(i) && body_slots.Live(i) && w.body_slots.Id(i) == body_slots.Id(i)
-            && w.bodies[i].rec.motion == wanted[i].rec.motion && w.bodies[i].rec.is_sensor == wanted[i].rec.is_sensor
+            && w.bodies[i].rec.motion == wanted[i].rec.motion && w.bodies[i].rec.is_sensor == wanted[i].rec.is_sensor && w.bodies[i].rec.swept == wanted[i].rec.swept
             && w.bodies[i].parts.size() == wanted[i].parts.size()
             && !std::memcmp(w.bodies[i].parts.data(), wanted[i].parts.data(), wanted[i].parts.size() * sizeof(SgShape))
             // The same id may be another collider here.

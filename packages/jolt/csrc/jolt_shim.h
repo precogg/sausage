@@ -60,6 +60,7 @@ typedef struct SgBodyDesc {
     float mass, friction, restitution, linear_damping, angular_damping, gravity;
     uint32_t layer, mask, group;
     uint32_t is_sensor; // touches nothing, never sleeps, and reports what overlaps it
+    uint32_t swept; // continuous collision, while it is dynamic
 } SgBodyDesc;
 
 enum {
