@@ -6,7 +6,7 @@
 ## Context
 Blood keeps the verdicts of pure tests, but a test that calls C runs every time. That is 585 of the 1,252 tests, so `blood test` with nothing changed still takes 49 s and about 200 s of processor time on a machine with 32 hardware threads. More than half of the 49 s is `examples/render_proof`.
 
-Most changes cannot break most of that. Of the 249 commits so far that are not merges, 149 reach `examples/render_proof` in no way, and the median commit reaches 2 of the 47 packages. Yet the recorded agent sessions on one machine have 158 commands that ran all tests, often several in a row for one small change, and often beside other sessions that did the same.
+Most changes cannot break most of that. Of the 249 commits so far that are not merges, 131 cannot reach `examples/render_proof` by the rules below, and the median commit reaches 2 of the 47 packages. Yet the recorded agent sessions on one machine have 158 commands that ran all tests, often several in a row for one small change, and often beside other sessions that did the same.
 
 ## Decision
 1. **`bun tools/test_changed.ts` runs `blood test` for the packages with a changed file, and for all that use one of those,** however indirectly.
