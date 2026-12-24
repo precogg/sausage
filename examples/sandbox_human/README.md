@@ -92,6 +92,46 @@ The comparison in `build/characters.png` shows five complete character files. Ea
 | [June](june.human.toml), mechanic | Stocky | Puffs, goggles, overalls and boots |
 | [Vera](vera.human.toml), florist and grandmother | Big | Bun, glasses, flower and skirt |
 
+## Eyewear, caps and shoes
+
+Start with one of the five complete looks. Every item works on all five builds. Change `wearables` before the first TOML table and set `shoes` under `[outfit]`.
+
+| Character file | Headwear | Eyewear | Shoes |
+|---|---|---|---|
+| [Kit](kit.human.toml) | Baseball cap | Heart | High-tops |
+| [Nori](nori.human.toml) | Backwards cap | Hexagon | Skate |
+| [Sol](sol.human.toml) | Cycling cap | Shield | Runners |
+| [Ren](ren.human.toml) | Trucker | Aviator | Hiking |
+| [Iris](iris.human.toml) | Flat cap | Cat-eye | Mary Janes |
+
+```toml
+preset = "standard"
+crown = "braids"
+wearables = ["snapback", "browline"]
+
+[outfit]
+top = "hoodie"
+bottom = "cuffed"
+shoes = "high_tops"
+```
+
+Run `bun examples/sandbox_human/motion.ts lookbook` for a rotating preview of all five characters in `build/lookbook.mp4`. The left view shows the whole figure. The two detail views share its pose and rotation. For a single comparison, use `blood run examples/sandbox_human -- --eyewear` or substitute a flag below. The full `--presets` run includes all four comparisons.
+
+| Flag | Output under `build/` |
+|---|---|
+| `--eyewear` | `eyewear.png` and `eyewear-side.png` |
+| `--caps` | `caps.png` with front, side and back views of the eight cap cuts |
+| `--shoes` | `shoes.png` with all twelve pairs |
+| `--styles` | `styles.png` with portraits, waves and strides |
+
+The mesh details share swatches. Changing `gear` can recolor both a cap bill and a pair of frames.
+
+- **Glasses.** Use `frame` for rectangular and browline rims, `top_accent` for hexagonal and aviator metalwork, and `gear` for cat-eye, heart, shield and wraparound rims. The trapezoid uses `frame` for the rim and `gear` for its lenses. Other dark lenses use `frame`. Clear frames leave the eyes visible through an open rim. Dark lenses use opaque geometry and painted highlights.
+- **Caps.** Use `hat` for the crown, `gear` for contrasting panels or bills, `detail` for light panels, `top_accent` for trim and `frame` for vents. The trucker uses dark vent details on a solid shell. Hats tuck the upper hair away. Bobs and braids extend below the brim, and buns and ponytails tie at the nape.
+- **Shoes.** Set `shoes` and `sole` for the main colors. Styles also use `detail` for laces and `top_accent` for straps and accents. Sandals expose the foot. Boot shafts follow the calf and the front of each shoe bends with the toes.
+
+The shape references include [Clarity Vision Centre’s frame guide](https://www.clarityvision.ca/whats-new/glasses-frame-types-guide) for rim contours and bridges, [New Era’s fit guide](https://www.neweracap.com/blogs/stories/find-your-fit-which-new-era-cap-is-right-for-you) for crown height and visor curvature, [Altra’s sole guide](https://www.altrarunning.com/en-us/blogs/run-better-blog/what-are-rocker-bottom-shoes) for the runner profile and [G.H.BASS’s loafer guide](https://www.ghbass.com/pages/loafer-guide) for the strap over the instep.
+
 ## Wardrobe
 
 Try [Rowan](rowan.human.toml) from the workspace root. The second command records the same outfit to `build/rowan-motion.mp4`.
@@ -107,7 +147,7 @@ Mix any of the three choices independently. The first entry in each row is the d
 |---|---|
 | `top` | `tee`, `hoodie`, `jacket`, `overalls`, `apron`, `bare`, `blouse` |
 | `bottom` | `shorts`, `pants`, `cuffed`, `leggings`, `skirt` |
-| `shoes` | `sneakers`, `boots`, `slip_on`, `bare` |
+| `shoes` | `sneakers`, `boots`, `slip_on`, `high_tops`, `runners`, `skate`, `hiking`, `rain_boots`, `loafers`, `mary_janes`, `sandals`, `clogs`, `bare` |
 
 The skirt follows the upper thighs and includes leggings in the `socks` color. Standalone leggings use `bottom`. Overalls provide the bib and straps. Choose pants for full-length overalls or shorts for shortalls. The apron uses the accent color for the bib. Bare feet also remove the socks. Outfit changes require rebuilding the skinned parts, including both forearms for long sleeves.
 
@@ -142,12 +182,12 @@ gear = "d04d36"
 frame = "30273a"
 ```
 
-Each socket accepts one built-in item. The prefix is optional. A single string also works. A clip retains the hairstyle. A hat replaces the upper crown for that build. The `gear` color covers the pack, scarf, bands and goggle rims. The `frame` color covers glasses and straps.
+For an in-game picker, iterate over `human.CLOSET` for each `(item, name)` and group by `item.socket()`. Each socket accepts one built-in item. The prefix is optional. A single string also works. A clip retains the hairstyle. A hat replaces the upper crown for that build. The `gear` color covers the pack, scarf, bands and goggle rims. The `frame` color covers glasses and straps.
 
 | Socket | Built-in choices |
 |---|---|
-| `head_top` | `hat:beanie`, `hat:bucket`, `hat:chef`, `hat:top_hat`, `hair:bow`, `hair:flower` |
-| `face` | `gear:glasses`, `gear:sunglasses`, `gear:goggles` |
+| `head_top` | `hat:beanie`, `hat:bucket`, `hat:chef`, `hat:top_hat`, `hat:baseball_cap`, `hat:snapback`, `hat:trucker`, `hat:dad_cap`, `hat:five_panel`, `hat:cycling_cap`, `hat:backwards_cap`, `hat:flat_cap`, `hair:bow`, `hair:flower` |
+| `face` | `gear:glasses`, `gear:sunglasses`, `gear:goggles`, `gear:rectangle`, `gear:browline`, `gear:cat_eye`, `gear:hexagon`, `gear:aviator`, `gear:trapezoid`, `gear:heart`, `gear:shield`, `gear:wraparound` |
 | `chin` | `face:mustache` |
 | `back`, `chest_front` | `gear:backpack`, `gear:scarf` respectively |
 | `left_wrist`, `right_wrist` | `gear:wristband_left`, `gear:wristband_right` respectively |

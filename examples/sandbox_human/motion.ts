@@ -13,7 +13,7 @@ import { basename, join } from "node:path";
 import { ROOT, fail, program, run } from "../../tools/lib/run";
 
 const MODES = [
-  "motion", "physics", "recovery", "locomotion", "terrain", "response", "jump", "air", "navigation", "traversal", "mantle", "platforms", "play", "carry",
+  "motion", "physics", "recovery", "locomotion", "terrain", "response", "jump", "air", "navigation", "traversal", "mantle", "platforms", "play", "carry", "lookbook",
 ];
 const mode = process.argv[2] ?? "motion";
 if (!MODES.includes(mode)) fail(`usage: motion.ts [${MODES.join("|")}] [PRESET]`, 2);
@@ -31,5 +31,5 @@ run([join(ROOT, lab), flag, frames, ...captureArgs], { cwd: ROOT });
 run([
   "ffmpeg", "-loglevel", "error", "-y", "-f", "image2", "-vcodec", "rawvideo", "-pixel_format", "rgba", "-video_size", "768x512",
   "-framerate", "48", "-i", join(frames, "%d.rgba"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16",
-  "-movflags", "+faststart", join("build", `${output}-${mode}.mp4`),
+  "-movflags", "+faststart", join("build", mode === "lookbook" ? "lookbook.mp4" : `${output}-${mode}.mp4`),
 ], { cwd: ROOT });
