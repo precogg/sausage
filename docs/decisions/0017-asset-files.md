@@ -23,7 +23,7 @@ pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets 
 | `*.png` | the same bytes, once they are seen to be a whole PNG |
 | `*.mesh` | the same bytes, once they are seen to be a mesh in the engine's format |
 | `*.ogg`, `*.wav` | the same bytes, once every page or chunk is seen to be whole and of a kind the mixer plays |
-| `*.vfx.toml`, `*.fx.toml`, `*.sfx.toml`, `*.synth.toml`, `*.mix.toml`, `*.cam.toml`, `*.face.json` | the file itself, once its package has read it without a mistake: [ADR 0043](0043-show-and-data-assets.md) |
+| `*.vfx.toml`, `*.fx.toml`, `*.sfx.toml`, `*.synth.toml`, `*.mix.toml`, `*.cam.toml`, `*.theme.toml`, `*.face.json` | the file itself, once its package has read it without a mistake: [ADR 0043](0043-show-and-data-assets.md) |
 | `*.font.toml` | the measures and the atlas of the font it names, as one file; see [ADR 0037](0037-typography-precision-font-cooking-and-studio-harness.md) |
 | `*.rig.toml` | the figure for `rig.load`, once it is seen to be one that can stand: [ADR 0024](0024-figures-as-text-files.md) |
 | `*.saus.wgsl` | the compiled surface shader. It may include `surface`, and `.part.saus.wgsl` files of its own: [ADR 0035](0035-wgsl-shaders.md) |

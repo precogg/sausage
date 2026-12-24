@@ -51,48 +51,52 @@ pub struct UiCmd {
 - **Broken input** never reaches the GPU. A command with a value that is no number, a range past the end, a count that makes no whole triangles, an index without a vertex, or a texture or effect that is not there is left out whole and counted in `skipped_ui_cmds`. The first one of a frame is told in `last_error`, with its number in `path`: `ui_draw.bad_range`, `not_finite`, `unknown_texture`, `unknown_fx`, `bad_glyph`, `bad_count`, `bad_index`, and for masks `mask_depth`, `nested_shape` and `no_mask`.
 - **No allocation** in the steady state: the lists are copied into vectors that keep their room (`@budget(max_heap_allocs: 0)`).
 
-### 2. Virtual Design-Space `Stage` Container (`packages/ui`)
+### 2. `packages/ui`: One View, the List or the Older Quads, and Stages
 
-Add a `Stage` container to `packages/ui`:
+*As built.* A view is declared as before and ended in one of two ways:
+
+- **`v.finish_draws(seats, mut msgs)`** fills `ctx.draws`, a `ui.DrawList`, in the order things were declared. `ctx.draws.submit()` hands it to `platform.Render.set_ui_draws`; `append` puts one view's list on top of another's, since a frame has one list. All of this ADR is for this way.
+- **`v.finish(seats, mut msgs, mut quads)`** goes on making `platform.UiQuad`s and `ctx.glyphs` for `render_frame`, and no caller of it had to change. Both ways run the same layout, focus and drawing code; only the last step writes a quad as the older kind. Upright boxes, text, stages and shadows come through. What those quads cannot say (a canvas, a clip, a mask, a turn, a shader, a border that is not inside) is left out and told once a frame as `ui.needs_draw_list` in `ctx.faults`.
+
+`packages/ui` joins neighbours with one look into one command itself, and gives a clip command only where a clip changes. `ctx.faults` has every mistake of a frame as a `core.Diagnostic` with the widget's key in `path`, each once.
 
 ```blood
-@derive(Copy, Eq, std.Json)
-pub enum StageFit { Fit, Cover }
-
-@derive(Copy, Eq, std.Json)
-pub struct StageSpec {
-    pub design_w: f32 = 1920.0f32
-    pub design_h: f32 = 1080.0f32
-    pub fit: StageFit = .Fit
-    pub safe: Insets = Insets {}
-}
+v.stage("menu", ui.StageSpec { design_w: 1920.0, design_h: 1080.0, fit: .Fit, safe: ui.Insets.all(40.0) }) { mut v => ... }
 ```
 
-- `v.stage(key, spec) { ... }` maps child layout coordinates in `[0..design_w] × [0..design_h]` onto the active viewport/pane using uniform aspect-preserving scale (`Fit` letterboxes cleanly; `Cover` fills the pane), applying safe-area insets in design units.
-- Pointer coordinates (`SeatNav.mouse_x/y`) are automatically unprojected through the inverse stage transform so hit-testing works identically at `1280×720`, `1920×1080`, `2560×1440`, ultrawide, and 4-way split-screen panes.
+- A stage fills the pane it is in, and what sticks out of the pane is cut off. `Fit` shows all of it in the middle; `Cover` fills the pane and loses what is too much. `StageSpec.place(area)` is that map.
+- Anchors keep to what shows: with `Cover` to the part that is not cut off. They keep `safe` free, in design units, and the unsafe edges of the output where those reach further in.
+- Layout inside is in design units and knows of no other. After layout each stage and each transform is a `Space` with its way to the target and back; the pointer goes back through it, and directions of a gamepad are those on the target.
+- A size that is none gives `ui.bad_stage` and 1920 by 1080. In a pane without any room the stage is left out.
 
-### 3. 2D Affine Transform Stack (`Transform2D`)
+### 3. Transforms (`core.Transform2D`)
 
-Introduce a value-type `core.Transform2D` (or `ui.Transform2D`, 6 floats `[a, b, c, d, tx, ty]`, `@repr(C) @derive(Copy, Eq, std.Json, bind.Pack, core.HotState)`):
-- Constructors & composition: `identity()`, `translate(x, y)`, `rotate_deg(deg)`, `scale(sx, sy)`, `skew_deg(sx_deg, sy_deg)`, `around_pivot(pivot, inner)`, `mul(other)`, and `inverse() -> Option<Transform2D>`.
-- `v.transform(key, xform, pivot_norm) { ... }` pushes a transform onto the UI stack:
-  - **Quads (`UiQuad2`)** carry their 2D affine basis (or pre-transformed 4 corners + local rect/UV) so rounded corners, borders, and drop shadows remain crisp under rotation and shear.
-  - **Glyphs (`GlyphQuad`)** compose cleanly with the active `Transform2D` (extending ADR 0015's per-glyph `rot_rad`/`skew_x`).
-  - **Vector Canvas (`ui.Canvas`)** transforms generated vertices through the active matrix.
-  - **Hit-testing** transforms the pointer through `world_to_local = xform.inverse()`, so clicking a slanted or rotated button hits the exact visual shape.
+*As built.* `core.Transform2D` has six floats and `identity`, `translate`, `scale`, `rotate_deg`, `skew_deg`, `around_pivot`, `mul`, `point`, `determinant`, `inverse` and `is_finite`. `v.transform(key, xform, pivot) { ... }` turns, slants or grows what is inside about a share of its box. Layout does not notice.
 
-### 4. Zero-Alloc 2D Vector Canvas (`ui.Canvas`)
+- **Boxes** carry the matrix in `UiQuad2.xf`, so corners, borders and shadows go with it.
+- **Glyphs** need no new field. The glyph shader slants a quad and then turns it, and every map that is not flat can be written so: the turn is where the x axis goes, and a mirrored map has a height below 0. `ui.glyph_through(glyph, t)` does it, and tests compare it with the matrix at the corners, mirrored and doubled ones too. Outline, glow and shadow of the built-in look are in px, so they grow with it.
+- **Canvases** are moved corner by corner, when layout knows where they are.
+- **Hits** go through the inverse, clips and masks count, and what is declared last is on top.
+- A flat transform, such as a scale of 0, shows nothing and nothing in it takes the focus. One with a part that is no number is left out and told (`ui.bad_transform`).
 
-Composable inside any UI slot via `v.canvas(key, box) { mut c => ... }`, tessellating directly into the frame's pre-allocated `UiVert2` (`pos: [f32; 2], uv: [f32; 2], color: [f32; 4]`) and `u32` index arenas:
-- **Filled polygons:** convex and concave polygons (deterministic ear-clipping triangulator for concave shapes, fan for convex) with flat or per-vertex colors (supporting 2-corner/4-corner gradients, stars, hexagons, arrows, starbursts).
-- **Anti-aliased polylines & curves:** variable-width stroked paths with `Miter` (clamped miter limit), `Bevel`, or `Round` joins; `Butt` or `Round` caps; optional dash intervals; and **`progress: f32` (`0.0..1.0`)** partial arc-length stroke reveal for animated hand-drawn strokes and route diagrams. 1 px feather fringe provides smooth anti-aliasing even without MSAA.
-- **Circles, discs, rings & radial sweep arcs:** filled discs, stroked rings, and `[start_angle..end_angle]` wedges/arcs for circular timers and gauges.
-- **First-class drop shadow & border placement on `Style`:** add `shadow_offset: core.V2`, `shadow_color: Color`, `shadow_spread: f32`, and `border_mode: Inside | Center | Outside` to `ui.Style` so stylized sticker/card surfaces do not hand-emit three stacked quads.
+### 4. Canvas and `Style`
+
+*As built.* `v.canvas(key, box) { mut c => ... }` runs at once and writes `UiVert2`s and indices into the frame's own vectors. (0, 0) is the box's top left, in the units of the stage.
+
+- **Filled:** `polygon` (convex or with bays, whichever way round, by ear clipping), `polygon_colors`, `gradient` (a color for each corner of a box), `disc`, `wedge`, `ngon` and `star`. A `Fill` is `Flat` or `Linear` between two points.
+- **Strokes:** `polyline`, `polyline_widths`, `curve` (through all points), `bezier`, `arc` and `ring`, with a `Stroke { width, color, join, miter_limit, cap, dash, dash_offset, progress, closed }`. `progress` and dashes go by the length of the line. The pieces lie side by side, so a stroke that lets light through is even at its bends.
+- **The soft edge** is a strip that fades from full to nothing, half inside and half outside. It is one pixel of the *screen*: its width comes from the inverse of the stage and transforms around it, for each edge's own direction. A line thinner than a pixel is as faint as it is thin.
+- `set_paint` gives the shapes after it a texture, a shader or a blend. They see 0 to 1 across the shape, or along a stroke.
+- A canvas with fixed sizes knows them. Any other is drawn before layout, so it has the size of the frame before; the first time it takes the pane's, and is stretched into its place.
+- Shapes that cannot be (too few points, a number that is none, an outline that crosses itself) are told as `ui.bad_shape`.
+- **`Style`** has `shadow_color`, `shadow_offset`, `shadow_spread`, `border_mode` (`Inside`, `Center`, `Outside`), a `font` of `ctx.fonts` with its `size`, and `paint` for a shader, textures and a blend.
 
 ### 5. Scissor Clipping, Scroll Containers, and Stencil Shape Masks
 
-- **Scissor clipping:** `v.clip_rect(key, box) { ... }` and `v.scroll(key, box, mut scroll_state) { ... }` intersect the active pixel scissor rect (accounting for `Stage` transform) and emit `UiCmdKind.Clip`, routed directly to `platform.DrawCall.clip`.
-- **Stencil shape masks:** `v.clip_shape(key, box, |mut mask| { ... }) { ... }` emits `PushMask` → the shape → clipped children → `PopMask`.
+*As built in `packages/ui`:*
+
+- **`v.clip_rect(key, box) { ... }`** and `v.scroll` cut to a rectangle of whole pixels, inside the ones around them. What is wholly outside is not put in the list. A clip is always upright: **in a transform that turns or slants it is the box around the box**, so things stick out at the corners. For the exact shape put it in a `clip_shape`, as the cards of `examples/sandbox_ui_stage` do.
+- **`v.clip_shape(key, box, { mut c => ... }) { ... }`** takes its shape from a canvas. It turns with everything else, and cuts the pointer as well as the picture. The ninth in each other is told (`ui.mask_overflow`) and does not cut.
 
 *As built in the renderer:*
 
@@ -131,24 +135,38 @@ struct UiFrag {
 - **Cooking:** a `.saus.wgsl` in `assets/` that includes `ui_fx` is checked against that part (`shader.interface`), and including two of `surface`, `text_fx` and `ui_fx` is refused (`shader.two_kinds`). It is still an asset of the kind `Surface`, as text effects are, so it is read by name and is not in a scope.
 - **Hot reload:** `sausage dev` puts a saved effect under the id that the game has. For a file that is not there the game gets the missing surface, which a box cannot show; the renderer draws the same stripes with `ui_missing.frag` instead.
 
-### 7. Standard Controls and Token-Driven Themes (`packages/ui`)
+### 7. Controls and Themes (`packages/ui`)
 
-- **Controls:**
-  - `v.image(key, box, tex, ImageSpec { uv, tint, fit: Stretch | Fit | Cover | NineSlice(Insets), fx })`
-  - `v.stepper(key, label, value_text, on_prev, on_next)` (left/right choice selector for gamepad + mouse)
-  - `v.slider(key, label, value_01, step, on_change)`
-  - `v.toggle(key, label, checked, on_toggle)`
-  - `v.tabs(key, labels, active_idx, on_select)`
-  - `v.grid(key, cols, box) { ... }` (uniform column grid / table)
-  - `v.scroll(key, box, mut offset) { ... }` (mouse wheel + focus auto-scroll-into-view)
-  - `v.text_input(key, box, mut text_buf, opts)` (reads `InputFrame.text_utf8` and `KeyEvent` from [ADR 0033](0033-sdl3-input-and-os-wrappers.md))
-- **Focus & visibility hygiene:** Conditional UI elements that are omitted simply do not register in `focus_items`; `v.focus_override(id, dir, target_id)` allows explicit neighbor overrides when spatial heuristics are ambiguous.
-- **Hot-reloadable Theme Tokens (`.theme.toml`):** Dual-parity `ui.ThemeTokens` struct (named color roles, font roles, radii, outline widths, shadow offsets, motion curve durations) constructible in Blood code or loaded from `.theme.toml` via [ADR 0043](0043-show-and-data-assets.md)'s `Data` asset kind with Postel diagnostics (`theme.unknown_token`, `did_you_mean`) and Tier-0 reload in `sausage dev`.
+*As built.*
+
+- **Controls:** `image(key, box, tex, ImageSpec { uv, tint, fit, tex_w, tex_h, slice_scale, fx })` with `Stretch`, `Fit`, `Cover` and `NineSlice(Insets)`; `stepper(key, label, value_text, on_prev, on_next)`; `slider(key, label, shown, value_01, step, on_change)`; `toggle(key, label, checked, on_toggle)`; `tabs(key, labels, active, on_select)`; `grid(key, cols, box)`; `scroll(key, box, mut state)`; `text_input(key, box, mut buf, opts)`; `pressable(key, box, msg)`, a button made of other widgets; and `rich(key, layout, effects, typed)` for what `text.Kit` laid out, in its place among the rest. All but `tex_w` and `tex_h` can be left out of `ImageSpec`; the fits other than `Stretch` need those two.
+- **Each control is one thing to focus.** Left and right change a stepper or a slider and never leave it by accident; the mouse uses its parts. The game keeps the value and gets a message. `ctx.look` is how controls look.
+- **A slider needs what it shows in words** (`shown`), which only the game can say, and may be empty. The mouse holds it until it is let go, also beside it. Where the mouse is on it is known after layout, so its message comes with the next frame.
+- **Scrolling** is by the wheel (`SeatNav.scroll_x`, `scroll_y`; the innermost list that can still go that way) and by the focus, which is brought into view through every list around it. The game keeps a `ScrollState`, hears of a move a frame later, and may set it.
+- **Text:** `ui.TextBuf` is UTF-8 at all times, and its cursor goes over whole characters: an accent with its letter, a joined picture sign as one. Confirm or a click opens the box, `v.keyboard(input, seat)` gives it the keys, and Enter, Escape, the cancel button or a click elsewhere closes it. Meanwhile that seat's moves are not taken for menu moves. `v.editing()` says where to put the system's own input window.
+- **Focus:** the nearest that way is measured between boxes on the target, not between their middles: what is straight ahead comes first, and a wide row is ahead of everything above and below it. This holds for every view. `v.focus_override(id, dir, target)` goes before that. When its target is not there, the nearest is taken.
+- **Themes:** `ui.ThemeTokens { colors, fonts, radii, outlines, shadows, motion, extra }`, in Blood or as a `.theme.toml`:
+
+```toml
+[colors]
+accent = "#ffc44d"
+[fonts]
+title = { font = "display", size = 64 }   # a name of ctx.fonts; `body = 18` is a size alone
+[radii]
+medium = 12
+[shadows]
+high = [4, 6]
+[motion]
+quick = { duration = "9f", ease = "back-out" }
+[extra]
+moss = "#44aa77"
+```
+
+  Every token that is left out has its default. `from_toml(text, path, tick_hz)` and `to_toml()` lose nothing either way. A mistake says where it is and what was meant: `theme.unknown_token`, `bad_value`, `given_twice`, `unknown_font`, `bad_toml`, and `time.*` for durations and eases. `text(role, fonts)`, `panel()`, `button(fonts)` and `controls(fonts)` make styles of it. The file is an asset of the kind `Data` ([ADR 0043](0043-show-and-data-assets.md)): checked when it is saved, and `on_reload` runs again.
 
 ### 8. Observability
 
-- `ui.dump_tree()` includes stage-space and screen-space bounding boxes, active `Transform2D`, scissor/mask depth, `ui_fx` id, and per-seat focus/hover state as canonical JSON.
-- `ui.emit_debug_overlay()` draws transformed widget outlines (respecting skew/rotation), clip rect borders, and seat focus badges.
+*As built.* `v.dump_tree()` has for each node its box in the units of its stage and its upright box on the target, `transform`, `clip`, `mask_depth`, `visible`, `fx`, `parent`, and who can focus it, does, hovers over it or writes in it; and the frame's `faults`. `v.emit_debug_draws()` draws outlines on top of `ctx.draws`, turned and slanted as the widgets are, with clips in violet and a badge for each seat; `emit_debug_overlay(mut quads)` is the same for the older quads, where a turned box shows as the box around it. `ctx.draws.view()` has the commands with the clip and the mask depth that hold for each.
 
 ## Consequences
 
@@ -159,10 +177,12 @@ struct UiFrag {
 ## Checks
 
 - `packages/ui` unit tests:
-  - `Stage` `Fit`/`Cover` math and pointer unprojection across `16:9`, `16:10`, `21:9`, and split-screen rects.
-  - `Transform2D` composition, inversion, and hit-testing on rotated/skewed buttons (including degenerate singular-matrix guard with zero `NaN`).
-  - `ui.Canvas` triangulation (convex + concave polygons), polyline join/cap/progress `0..1` tessellation, radial arcs, and `@budget(max_heap_allocs: 0)` on a complex 200-widget + vector-canvas frame.
-  - All new widgets (`image`, `stepper`, `slider`, `toggle`, `tabs`, `grid`, `scroll`, `text_input`) with 4-seat focus navigation.
+  - Stages at 16:9, 16:10, 21:9 and in split-screen panes, `Fit` and `Cover`, with the pointer in the middle of a button; safe areas.
+  - Turned, slanted, mirrored and flat transforms with hits at the edge of the shape; `glyph_through` against the matrix.
+  - The area of polygons with bays, stars, discs, every join and cap, dashes and `progress`; soft edges of one pixel on the screen; no place of a stroke drawn twice; every shape that cannot be.
+  - Every widget with a gamepad and the mouse, four seats at once, lists in lists, text with accents and joined signs.
+  - The order of the list, clips and masks in each other, `append`, and `@budget(max_heap_allocs: 0)` on a frame of more than 200 nodes with canvases, a mask, a list and all controls.
+- `examples/sandbox_ui_stage`: five screens, in one pane and in four, drawn by the renderer and beside it by a small rasteriser on the CPU (`raster.blood`) that knows only what `ui_draw.blood` promises. It leaves both as pictures in `/tmp` and says how much of them differs: 0.3 % of the pixels, two thirds of them in the shader that the CPU does not have, and most others on the hard edges that the renderer gives to upright square boxes.
 - `packages/render` & `packages/cook` tests:
   - On a probe (`ui_tests.blood`): order and joining, clips, blends, masks to depth 8 and the ninth, every kind of broken command, an effect's life with nothing left on the GPU, and `@budget(max_heap_allocs: 0)`.
   - On real pixels, on the screen and in a target (`examples/render_proof/src/ui_gpu_tests.blood`): quad, triangles, glyph, additive effect and quad in order; clip; every blend; nested slanted masks and turned boxes with a border and a shadow, each pixel compared with the geometry; seams; effects with their numbers, clock and textures. `blood run examples/render_proof` leaves `/tmp/sausage_ui_proof.png` to look at.
@@ -172,7 +192,11 @@ struct UiFrag {
 
 - **No arbitrary vector SVG runtime parser in `packages/ui`.** Complex vector illustrations are cooked into icon/texture atlases ([ADR 0044](0044-icon-sheets-turntables-and-baked-portraits.md)); `ui.Canvas` targets procedural and dynamic 2D geometry (polygons, polylines, arcs, charts, strokes, wipes).
 - **No GPU blur/backdrop-filter pass in v1.** Frosted glass / multi-pass Kawase blur behind UI panels is deferred until a game needs it (`ui_fx` can sample an already-captured `TextureId` from `Render.render_to` when needed).
-- **Stencil mask nesting capped at depth 8.** Deeper nesting gives `ui_draw.mask_depth` and leaves out the excess mask cleanly.
+- **Stencil mask nesting capped at depth 8.** `packages/ui` tells the ninth as `ui.mask_overflow` and never sends it; in a list from elsewhere it gives `ui_draw.mask_depth` and is left out cleanly.
 - **The edge of a mask is hard.** 2D is drawn with one sample per pixel, and a stencil is yes or no, so a slanted mask shows steps. Draw a border over its edge where that matters.
 - **Canvas triangles have no smooth edge of their own.** `ui.Canvas` adds a fringe that fades out.
 - **A broken value costs the whole command,** and with it all quads or glyphs that `packages/ui` put into it.
+- **Clips are upright rectangles.** In a turned transform a clip or a list is cut at the box around it; put it in a `clip_shape` for the exact edge.
+- **Some things are a frame late:** the size of a canvas that is not fixed, the message of a dragged slider, and the state of a scrolled list.
+- **An outline that crosses itself** is told and drawn only in part. A stroke whose bends are nearer to each other than it is wide covers itself there, which shows when it lets light through.
+- **Text boxes** have one line, no selection and no clipboard, and hear one seat at a time.
