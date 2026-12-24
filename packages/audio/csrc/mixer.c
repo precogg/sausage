@@ -1,3 +1,4 @@
+#define _USE_MATH_DEFINES /* M_PI and M_SQRT2 from the Windows <math.h>; must come before any include */
 #include "streams.h"
 
 #if !__has_include(<SDL3/SDL.h>)
