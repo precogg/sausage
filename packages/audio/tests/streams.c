@@ -1,0 +1,213 @@
+/* Run with python3 packages/audio/tests/streams.py. Uses the same mono OGG
+ * fixture as sounds_tests.blood and SDL's dummy audio device for live tests. */
+#include "streams.h"
+#include <SDL3/SDL.h>
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+uint64_t sausage_audio_open(uint32_t speakers);
+void sausage_audio_close(uint64_t h);
+uint32_t sausage_audio_render(uint64_t h, float *out, size_t count);
+void sausage_audio_skip(uint64_t h, uint32_t frames);
+uint32_t sausage_audio_load(uint64_t h, const uint8_t *file, size_t len, uint64_t hash);
+uint32_t sausage_audio_load_samples(uint64_t h, const float *samples, size_t count, uint32_t channels, uint32_t rate, uint64_t hash);
+uint32_t sausage_audio_play(uint64_t h, const SaCue *cues, size_t count);
+uint64_t sausage_audio_save(uint64_t h, uint8_t *out, size_t out_len);
+uint32_t sausage_audio_restore(uint64_t h, const uint8_t *bytes, size_t len);
+void sausage_audio_stats(uint64_t h, SaStats *out, size_t count);
+void sausage_audio_unload(uint64_t h, uint32_t id);
+
+#define CAP SA_STREAM_CAPACITY
+static uint8_t tone[4096], saved[65536];
+static size_t bytes;
+static float out[CAP * 2], other[CAP * 2];
+static SaStreamDesc desc = { .bus = 3, .gain = 1, .target_frames = 257 };
+
+static SaStats stats(uint64_t h) {
+    SaStats s;
+    sausage_audio_stats(h, &s, 1);
+    return s;
+}
+
+static SaStreamView view(uint64_t h) {
+    SaStreamView v;
+    assert(sausage_audio_streams(h, &v, 1) == 1);
+    assert(v.capacity == CAP && v.free_frames + v.queued == CAP && v.target_frames == desc.target_frames);
+    return v;
+}
+
+static uint32_t ogg(uint64_t h, SaStreamPlayback p) {
+    return sausage_audio_open_ogg_stream(h, tone, bytes, &desc, 1, &p, 1);
+}
+
+static void pcm(void) {
+    uint64_t h = sausage_audio_open(0);
+    SaStreamDesc bad = desc;
+    bad.target_frames = CAP + 1;
+    assert(!sausage_audio_open_pcm_stream(h, 2, SA_RATE, &bad, 1));
+    assert(!sausage_audio_open_pcm_stream(h, 3, SA_RATE, &desc, 1));
+    uint32_t id = sausage_audio_open_pcm_stream(h, 2, SA_RATE, &desc, 1);
+    sausage_audio_skip(h, 400);
+    assert(view(h).state == STREAM_PRIMING && !stats(h).underruns);
+    assert(!sausage_audio_push_pcm(h, id, (float[]){1}, 1));
+    assert(!sausage_audio_push_pcm(h, id, (float[]){1, NAN}, 2));
+    assert(!sausage_audio_push_pcm(h, id, (float[]){2, 0}, 2));
+    for (unsigned i = 0; i < CAP; ++i) {
+        other[2 * i] = (float)i / (CAP * 2);
+        other[2 * i + 1] = -other[2 * i];
+    }
+    assert(sausage_audio_push_pcm(h, id, other, 614) == 307);
+    assert(sausage_audio_push_pcm(h, id, other, CAP * 2) == CAP - 307);
+    assert(!sausage_audio_push_pcm(h, id, other, 2) && !sausage_audio_stream_room(h, id));
+    sausage_audio_skip(h, 307);
+    assert(sausage_audio_push_pcm(h, id, other + 2 * (CAP - 307), 614) == 307);
+    assert(sausage_audio_render(h, out, CAP * 2));
+    for (unsigned i = 0; i < CAP * 2; ++i) assert(out[i] == other[i]);
+    assert(view(h).consumed == CAP + 307 && !stats(h).underruns);
+    assert(sausage_audio_render(h, out, 2000) && out[0] > 0 && out[480] == 0);
+    assert(view(h).state == STREAM_STARVED && view(h).underruns == 1 && stats(h).underruns == 1);
+    for (int i = 0; i < 2000; ++i) other[i] = 0.25f;
+    assert(sausage_audio_push_pcm(h, id, other, 2000) == 1000);
+    assert(sausage_audio_render(h, out, 500) && out[0] == 0 && out[480] == 0.25f);
+    size_t len = sausage_audio_save(h, saved, sizeof saved);
+    assert(len && view(h).queued == 750);
+    sausage_audio_close_stream(h, id, 0, 0);
+    assert(!sausage_audio_push_pcm(h, id, other, 2));
+    sausage_audio_skip(h, 240);
+    uint32_t newer = sausage_audio_open_pcm_stream(h, 1, 44100, &desc, 1);
+    assert(newer && newer != id && !sausage_audio_stream_room(h, id));
+    assert(sausage_audio_restore(h, saved, len));
+    assert(!sausage_audio_stream_room(h, newer) && sausage_audio_stream_room(h, id) == CAP);
+    assert(!view(h).consumed);
+    sausage_audio_close(h);
+}
+
+static void timing(void) {
+    uint64_t h = sausage_audio_open(0);
+    float data[5000];
+    for (unsigned i = 0; i < 5000; ++i) data[i] = 0.125f;
+    uint32_t sound = sausage_audio_load_samples(h, data, 5000, 1, SA_RATE, 1);
+    SaCue cue = { .sound = sound, .gain = 1, .pitch = 1, .start_frame = 293 };
+    SaStreamDesc at = desc;
+    at.start_frame = cue.start_frame;
+    uint32_t id = sausage_audio_open_pcm_stream(h, 1, SA_RATE, &at, 1);
+    uint32_t voice = sausage_audio_play(h, &cue, 1);
+    assert(voice && id && sausage_audio_push_pcm(h, id, data, 5000) == 5000);
+    sausage_audio_stop_at(h, voice, 0, 511);
+    sausage_audio_close_stream(h, id, 0, 511);
+    sausage_audio_skip(h, 127);
+    assert(view(h).state == STREAM_SCHEDULED && !stats(h).underruns);
+    size_t n = sausage_audio_save(h, saved, sizeof saved);
+    assert(n && sausage_audio_render(h, out, 2000));
+    assert(!out[2 * 165] && out[2 * 166] == 0.25f && out[2 * 384] == 0.25f);
+    assert(fabsf(out[2 * 504] - 0.125f) < 1e-5f && out[2 * 624] == 0);
+    assert(sausage_audio_restore(h, saved, n));
+    assert(sausage_audio_push_pcm(h, id, data, 5000) == 5000);
+    assert(sausage_audio_render(h, other, 2000));
+    for (int i = 0; i < 2000; ++i) assert(fabsf(other[i] - out[i]) < 1e-5f);
+    assert(sausage_audio_mix_frame(h) == 2127);
+    voice = sausage_audio_play(h, &cue, 1);
+    assert(voice);
+    sausage_audio_stop_at(h, voice, 0, 510);
+    assert(sausage_audio_open_pcm_stream(h, 1, SA_RATE, &at, 1));
+    sausage_audio_skip(h, 300);
+    assert(stats(h).late_events == 3 && stats(h).underruns == 1);
+    sausage_audio_close(h);
+}
+
+static void vorbis(void) {
+    uint64_t h = sausage_audio_open(0);
+    SaCue cue = { .sound = sausage_audio_load(h, tone, bytes, 42), .gain = 1, .pitch = 1 };
+    assert(sausage_audio_play(h, &cue, 1));
+    assert(sausage_audio_render(h, out, 26000));
+    assert(ogg(h, (SaStreamPlayback){0}));
+    assert(sausage_audio_render(h, other, 26000) && !memcmp(out, other, 26000 * sizeof(float)));
+    assert(stats(h).underruns == 0 && !stats(h).decoder_bytes && !stats(h).stream_bytes);
+    assert(!ogg(h, (SaStreamPlayback){ .start_frame = 2000 }));
+    assert(!ogg(h, (SaStreamPlayback){ .looping = 1, .loop_start = 7, .loop_end = 10, .crossfade_frames = 2 }));
+    for (uint32_t cross = 0; cross <= 140; cross += 140) {
+        SaStreamPlayback p = { 37, 1, 200, 700, cross };
+        uint32_t id = ogg(h, p);
+        assert(id && stats(h).decoder_bytes && stats(h).stream_bytes == bytes);
+        tone[0] ^= 1; // the caller's buffer can be discarded or replaced
+        assert(sausage_audio_render(h, out, 16000));
+        tone[0] ^= 1;
+        unsigned period = 6 * (500 - cross);
+        for (unsigned i = 4100; i < 8000 - period; ++i) assert(fabsf(out[2*i] - out[2*(i + period)]) < 1e-6f);
+        sausage_audio_skip(h, 171);
+        size_t n = sausage_audio_save(h, saved, sizeof saved);
+        assert(n && sausage_audio_render(h, out, 18000));
+        sausage_audio_close_stream(h, id, 0, 0);
+        sausage_audio_skip(h, 300);
+        assert(!stats(h).decoder_bytes && stats(h).stream_bytes == bytes);
+        assert(sausage_audio_restore(h, saved, n));
+        for (unsigned i = 0; i < 9000; i += 45) assert(sausage_audio_render(h, other + i * 2, 90));
+        assert(!memcmp(out, other, 18000 * sizeof(float)));
+        sausage_audio_close_stream(h, id, 0, 0);
+        sausage_audio_skip(h, 300);
+    }
+    sausage_audio_close(h);
+}
+
+static void live(void) {
+    uint64_t h = sausage_audio_open(1);
+    desc.target_frames = 1024;
+    uint32_t id = ogg(h, (SaStreamPlayback){ 20, 1, 32, 1999, 50 });
+    assert(id);
+    for (int i = 0; i < 100 && !view(h).consumed; ++i) SDL_Delay(5);
+    assert(view(h).consumed && stats(h).callbacks);
+    size_t len = sausage_audio_save(h, saved, sizeof saved);
+    SDL_Delay(35);
+    uint64_t before = view(h).consumed;
+    assert(len && sausage_audio_restore(h, saved, len));
+    assert(view(h).consumed >= before);
+    for (int i = 0; i < 20; ++i) {
+        uint32_t sound = sausage_audio_load(h, tone, bytes, 42);
+        assert(sound);
+        sausage_audio_unload(h, sound);
+        uint32_t other_id = ogg(h, (SaStreamPlayback){ .looping = 1 });
+        assert(other_id && other_id != id);
+        SDL_Delay(3);
+        sausage_audio_close_stream(h, other_id, 0, 0);
+        assert(sausage_audio_restore(h, saved, len));
+        assert(view(h).stream == id);
+    }
+    sausage_audio_close(h);
+}
+
+static void benchmark(void) {
+    uint64_t h = sausage_audio_open(0);
+    uint32_t streams[SA_STREAMS];
+    for (int i = 0; i < SA_STREAMS; ++i) streams[i] = sausage_audio_open_pcm_stream(h, 2, 48000, &desc, 1);
+    assert(!sausage_audio_open_pcm_stream(h, 2, 48000, &desc, 1));
+    uint64_t ns[1000];
+    for (int k = 0; k < 1000; ++k) {
+        for (int i = 0; i < SA_STREAMS; ++i) assert(sausage_audio_push_pcm(h, streams[i], other, 512) == 256);
+        uint64_t start = SDL_GetTicksNS();
+        assert(sausage_audio_render(h, out, 512));
+        ns[k] = SDL_GetTicksNS() - start;
+        for (int j = k; j > 0 && ns[j] < ns[j-1]; --j) {
+            uint64_t temp = ns[j];
+            ns[j] = ns[j-1];
+            ns[j-1] = temp;
+        }
+    }
+    assert(!stats(h).underruns);
+    printf("8 PCM streams, 256 frames, 1000 blocks: median %.1f us, p99 %.1f us, worst %.1f us\n",
+           ns[500] / 1e3, ns[989] / 1e3, ns[999] / 1e3);
+    sausage_audio_close(h);
+}
+
+int main(void) {
+    bytes = fread(tone, 1, sizeof tone, stdin);
+    assert(bytes > 0);
+    pcm();
+    timing();
+    vorbis();
+    live();
+    benchmark();
+    puts("stream tests passed");
+}
