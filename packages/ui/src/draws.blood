@@ -1,0 +1,175 @@
+/// The ordered 2D draw list as it is built (ADR 0036). Everything goes on top of what came before. The vectors keep their
+/// room from frame to frame.
+namespace ui
+
+@derive(std.Default)
+pub struct DrawList {
+    pub cmds: Vec<platform.UiCmd> = []
+    pub quads: Vec<platform.UiQuad2> = []
+    pub verts: Vec<platform.UiVert2> = []
+    pub indices: Vec<u32> = []
+    pub glyphs: Vec<platform.GlyphQuad> = []
+    /// For the shaders of `Paint.fx`.
+    pub time: f32 = 0.0f32
+    pub reduced_motion: bool = false
+    /// The clip that the next draw wants, and the one that the last command left.
+    priv clip: [u32; 4] = [0u32; 4]
+    priv clip_set: [u32; 4] = [0u32; 4]
+    /// Set by `View.finish`: quads go to `old` as `platform.UiQuad`, and what those cannot show is counted.
+    priv plain: bool = false
+    priv old: Vec<platform.UiQuad> = []
+    priv lost: u32 = 0u32
+    /// Commands before this one take no more: the shape of a mask ends where it ends, and so does what a glide drew.
+    priv sealed: u64 = 0u64
+    /// What each glide drew, for a copy of it when it leaves.
+    priv marks: Vec<GlideMark> = []
+}
+
+pub fn DrawList.clear(mut d: DrawList) {
+    d.cmds.clear()
+    d.quads.clear()
+    d.verts.clear()
+    d.indices.clear()
+    d.glyphs.clear()
+    d.clip = [0u32; 4]
+    d.clip_set = [0u32; 4]
+    d.lost = 0u32
+    d.sealed = 0u64
+    d.marks.clear()
+}
+
+/// Hands the list to the renderer, for the next `render_frame` or `render_to`.
+pub fn DrawList.submit(d: DrawList) needs { platform.Render } {
+    platform.Render.set_ui_draws(d.cmds.view_of(), d.quads.view_of(), d.verts.view_of(), d.indices.view_of(), d.glyphs.view_of())
+}
+
+/// Adds all of another list on top: a frame has one list, and may have several views.
+pub fn DrawList.append(mut d: DrawList, other: DrawList) {
+    d.clip = [0u32; 4]
+    end_clip(mut d)
+    let (quads, verts, indices, glyphs) = (d.quads.len().to_u32(), d.verts.len().to_u32(), d.indices.len().to_u32(), d.glyphs.len().to_u32())
+    for c in other.cmds {
+        let by = match c.kind { .Quads => quads, .Triangles => indices, .Glyphs => glyphs, .Clip | .PushMask | .PopMask => 0u32 }
+        d.cmds.push(platform.UiCmd { first: c.first + by, ..c })
+    }
+    d.quads.append_copy(other.quads)
+    d.verts.append_copy(other.verts)
+    d.glyphs.append_copy(other.glyphs)
+    for i in other.indices { d.indices.push(i + verts) }
+    // The other may end inside a clip, which is not for what follows.
+    d.clip_set = other.clip_set
+}
+
+/// Clips what follows to a rectangle of whole pixels. All zero is no clip.
+pub fn DrawList.set_clip(mut d: DrawList, px: [u32; 4]) { d.clip = px }
+
+priv fn end_clip(mut d: DrawList) {
+    if d.clip == d.clip_set { return }
+    d.clip_set = d.clip
+    d.cmds.push(platform.UiCmd { kind: .Clip, clip: d.clip })
+}
+
+priv fn same_paint(c: platform.UiCmd, p: Paint, time: f32, reduced: u32) -> bool {
+    c.tex == p.tex.raw && c.tex_1 == p.tex_1.raw && c.fx == p.fx.raw && c.blend == p.blend && (c.fx == 0u32 || c.params == p.params && c.time == time && c.reduced_motion == reduced)
+}
+
+/// Draws `count` more of a kind from `first`: with the command before it, where the two look the same.
+priv fn add_run(mut d: DrawList, kind: platform.UiCmdKind, first: u64, count: u64, p: Paint) {
+    if count == 0 { return }
+    end_clip(mut d)
+    let (n, reduced) = (d.cmds.len(), if d.reduced_motion { 1u32 } else { 0u32 })
+    if n > d.sealed {
+        let c = d.cmds[n - 1]
+        if c.kind == kind && (c.first + c.count).to_u64() == first && same_paint(c, p, d.time, reduced) {
+            d.cmds[n - 1].count = c.count + count.to_u32()
+            return
+        }
+    }
+    d.cmds.push(platform.UiCmd {
+        kind, first: first.to_u32(), count: count.to_u32(), tex: p.tex.raw, tex_1: p.tex_1.raw, fx: p.fx.raw, blend: p.blend, params: p.params, time: d.time, reduced_motion: reduced,
+    })
+}
+
+pub fn DrawList.add_quad(mut d: DrawList, q: platform.UiQuad2, paint: Paint = Paint {}) {
+    if d.plain { add_old(mut d, q, paint); return }
+    d.quads.push(q)
+    let at = d.quads.len() - 1
+    add_run(mut d, .Quads, at, 1, paint)
+}
+
+/// The quad as the older list has them, if it is one.
+priv fn add_old(mut d: DrawList, q: platform.UiQuad2, paint: Paint) {
+    let (t, r) = (q.xf, q.rect)
+    let whole = q.uv == [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    if t.b != 0.0f32 || t.c != 0.0f32 || t.a != t.d || !(t.a > 0.0f32) || !whole || paint.fx.valid() || paint.blend != .Alpha || q.border_px > 0.0f32 && q.border_mode != .Inside { d.lost += 1u32; return }
+    let s = t.a
+    let at = core.Rect.new(r.x * s + t.tx, r.y * s + t.ty, r.w * s, r.h * s)
+    if q.shadow.a > 0.0f32 {
+        let (grow, c) = (q.shadow_spread * s, q.shadow)
+        d.old.push(platform.UiQuad {
+            x: at.x + q.shadow_x * s - grow, y: at.y + q.shadow_y * s - grow, w: at.w + grow * 2.0f32, h: at.h + grow * 2.0f32, r: c.r, g: c.g, b: c.b, a: c.a,
+            radius: if q.radius > 0.0f32 { std.f32.max(0.0f32, q.radius * s + grow) } else { 0.0f32 },
+        })
+    }
+    d.old.push(platform.UiQuad {
+        x: at.x, y: at.y, w: at.w, h: at.h, r: q.fill.r, g: q.fill.g, b: q.fill.b, a: q.fill.a, br: q.border.r, bg: q.border.g, bb: q.border.b, ba: q.border.a,
+        border_px: q.border_px * s, radius: q.radius * s, tex: paint.tex.raw,
+    })
+}
+
+/// `count` of `indices`, from `first`.
+priv fn add_triangles(mut d: DrawList, first: u64, count: u64, paint: Paint) {
+    if d.plain { if count > 0 { d.lost += 1u32 }; return }
+    add_run(mut d, .Triangles, first, count, paint)
+}
+
+/// `g`, which is laid out in the space of `xf`. One that `xf` makes flat is left out.
+pub fn DrawList.add_glyph(mut d: DrawList, g: platform.GlyphQuad, xf: core.Transform2D = core.Transform2D {}) {
+    let .Some(at) = glyph_through(g, xf) else { return }
+    d.glyphs.push(at)
+    let i = d.glyphs.len() - 1
+    if !d.plain { add_run(mut d, .Glyphs, i, 1, Paint {}) }
+}
+
+/// A glyph after a transform. glyph.vert slants a quad, turns it and puts its middle in place, which is
+/// `turn * (1, -skew; 0, 1) * (w, 0; 0, h)`. Every map that is not flat can be written so: the turn is where the x axis
+/// goes, and the rest is above the diagonal. A mirrored one has a height below 0.
+pub fn glyph_through(g: platform.GlyphQuad, t: core.Transform2D) -> Option<platform.GlyphQuad> {
+    if t.b == 0.0f32 && t.c == 0.0f32 && t.a == 1.0f32 && t.d == 1.0f32 { return .Some(platform.GlyphQuad { x: g.x + t.tx, y: g.y + t.ty, ..g }) }
+    let (s, c) = (std.f32.sin(g.rot_rad), std.f32.cos(g.rot_rad))
+    // The axes after the glyph's own slant and turn, and then after `t`.
+    let (jx, jy) = (0.0f32 - g.skew_x * c - s, c - g.skew_x * s)
+    let (ax, ay) = (t.a * c + t.c * s, t.b * c + t.d * s)
+    let (bx, by) = (t.a * jx + t.c * jy, t.b * jx + t.d * jy)
+    let wide = std.f32.sqrt(ax * ax + ay * ay)
+    if !(wide > 1.0e-6f32) || !std.f32.is_finite(wide) { return .None }
+    let (co, si) = (ax / wide, ay / wide)
+    let tall = by * co - bx * si
+    if !(std.f32.abs(tall) > 1.0e-6f32) || !std.f32.is_finite(tall) { return .None }
+    let mid = t.point(core.V2.new(g.x + g.w * 0.5f32, g.y + g.h * 0.5f32))
+    let (w, h) = (g.w * wide, g.h * tall)
+    let out = platform.GlyphQuad { x: mid.x - w * 0.5f32, y: mid.y - h * 0.5f32, w, h, rot_rad: std.f32.atan2(ay, ax), skew_x: 0.0f32 - (bx * co + by * si) / tall, ..g }
+    // The built-in look has an outline, a glow and a shadow in pixels.
+    if g.fx == 0u32 {
+        let by_size = std.f32.sqrt(std.f32.abs(wide * tall))
+        out.p0 = g.p0 * by_size
+        out.p1 = g.p1 * by_size
+        out.p2 = g.p2 * by_size
+    }
+    .Some(out)
+}
+
+@derive(Copy, std.Json)
+pub struct DrawCmdView { pub kind: platform.UiCmdKind, pub first: u32, pub count: u32, pub tex: u32, pub fx: u32, pub blend: platform.UiBlend, pub clip: core.Rect, pub depth: u32 }
+
+/// The commands in order, for tests and tools.
+pub fn DrawList.view(d: DrawList) -> Vec<DrawCmdView> {
+    let (out, depth, clip): (Vec<DrawCmdView>, u32, [u32; 4]) = ([], 0u32, [0u32; 4])
+    for c in d.cmds {
+        if c.kind == .Clip { clip = c.clip }
+        if c.kind == .PopMask && depth > 0u32 { depth -= 1u32 }
+        out.push(DrawCmdView { kind: c.kind, first: c.first, count: c.count, tex: c.tex, fx: c.fx, blend: c.blend, clip: px_rect(clip), depth })
+        if c.kind == .PushMask { depth += 1u32 }
+    }
+    out
+}

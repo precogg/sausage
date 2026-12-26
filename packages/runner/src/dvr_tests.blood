@@ -1,0 +1,503 @@
+namespace runner
+
+priv fn wide(n: u64) -> platform.InputFrame { platform.InputFrame { view_w: (100u64 + n * 7u64 % 90u64).to_u32(), view_h: 64u32 } }
+
+@budget(max_heap_allocs: 0)
+priv fn push_many(mut d: Dvr, from: u64, n: u64) { for i in from..from + n { d.push(wide(i)) } }
+
+test "the DVR keeps the last ticks, and drops a checkpoint whose inputs are gone" {
+    let d = Dvr.new(10u64, 5u64)
+    assert d.is_on() && d.wants_key() && d.oldest() is .None && d.nearest(0u64) is .None
+    d.start(100u64)
+    d.keep(host.Checkpoint { tick: 100u64 }, 0u64)
+    for tick in 101u64..141u64 {
+        d.push(wide(tick))
+        assert d.wants_key() == (tick % 5u64 == 0u64)
+        if d.wants_key() { d.keep(host.Checkpoint { tick }, 0u64) }
+        // Every tick from the oldest checkpoint on can be reached, and ten of them always.
+        let oldest = d.oldest() ?? 0u64
+        assert tick < 110u64 || oldest <= tick - 10u64
+        for t in oldest + 1u64..=tick { assert d.input(t).view_w == wide(t).view_w }
+        assert d.keys.len() <= 4
+    }
+    assert d.newest() == 140u64 && d.oldest() == .Some(130u64) || d.oldest() == .Some(125u64)
+    let .Some(i) = d.nearest(138u64) else { assert false; return }
+    assert d.keys[i].at.tick == 135u64 && d.nearest(141u64) is .None && d.nearest(3u64) is .None
+
+    d.cut(137u64)
+    assert d.newest() == 137u64 && d.keys[d.keys.len() - 1u64].at.tick == 135u64 && d.nearest(138u64) is .None
+    assert d.follow(136u64) && d.newest() == 136u64
+    // Somewhere that is not kept: all begins anew.
+    assert !d.follow(12u64) && d.newest() == 12u64 && d.oldest() is .None && d.wants_key()
+    push_many(mut d, 13u64, 1000u64)
+    let off = Dvr.new(0u64, 60u64)
+    off.push(wide(1u64))
+    assert !off.is_on() && !off.wants_key() && off.newest() == 1u64
+}
+
+test "a part of the past is what was meant" {
+    let d = Dvr.new(100u64, 10u64)
+    assert (try { let _ = part_of(d, .None, .None)?; "" } catch { e => e.code }) == "dvr.empty"
+    d.start(50u64)
+    d.keep(host.Checkpoint { tick: 50u64 }, 0u64)
+    for t in 51u64..91u64 { d.push(wide(t)) }
+    assert part_of(d, .None, .None)? == (50u64, 90u64) && part_of(d, .Some(80u64), .Some(60u64))? == (60u64, 80u64) && part_of(d, .Some(1u64), .Some(70u64))? == (50u64, 70u64)
+    let e = try { let _ = part_of(d, .Some(200u64), .Some(300u64))?; core.Diagnostic {} } catch { e => e }
+    assert e.code == "dvr.out_of_range" && e.expected == "ticks between 50 and 90" && e.actual == "200 to 300"
+    assert plain_name(" the big/bang! ") == "the_big_bang_" && plain_name("../..") == "_.._.." || plain_name("../..").starts_with("_")
+    assert plain_name("") == "take"
+}
+
+/// What the runner says, one event for each.
+priv layer Said(box_id: u64): std.sys.Stdio {
+    fn read_in(mut b: std.bytes.Bytes) -> u64 { 0u64 }
+    fn write_out(bytes: [u8]) { std.hot.with_box_mut<std.bytes.Bytes, ()>(box_id) { mut b => b.push_bytes(bytes) } }
+    fn write_err_bytes(bytes: [u8]) {}
+    fn eprintln(line: str) {}
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+@derive(Copy, Eq)
+priv enum Part { Seek, Branch, Export, Crash, Reload, Quiet, Keys, Request, NoRequest, Editor, NoEditor, Held, Undo, Cut, LastTick, Frame, Loop, ShowTrap, Replayed, LoopFrom, StepKeys, Rumble, EditBefore, UndoGeneration, ChurnTrap, TrappedSteps, LoopEdit, ScrubRumble, FailedUndo, Paste, OtherPacks, LoopStart, RewindLoads, StateRead, StatePanel, Keeper(KeeperPart), Pictures(u64, bool), OtherBlood, Commits }
+
+/// Compiles packages/runner/tests/game.c and tex.c once per source hash into build/.runner_test_cache, then copies them into `dir`.
+priv fn build_game(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let h = std.hash.wyhash(std.sys.Fs.read("packages/runner/tests/game.c")?.view_of(), 0u64)
+    h = std.hash.wyhash(std.sys.Fs.read("packages/runner/tests/tex.c")?.view_of(), h)
+    h = std.hash.wyhash(std.sys.Fs.read("packages/guest/csrc/sausage_api.h")?.view_of(), h)
+    let cache = "build/.runner_test_cache/v2-${h}"
+    std.sys.Fs.make_dir_all(cache)?
+    let pic = !(std.path.host_flavor() is .Windows)
+    let specs: [(str, str, [str])] = [
+        ("a", "packages/runner/tests/game.c", []),
+        ("trap", "packages/runner/tests/game.c", ["-DTRAP_ON_RELOAD"]),
+        ("show", "packages/runner/tests/game.c", ["-DSHOW"]),
+        ("frame", "packages/runner/tests/game.c", ["-DFRAME"]),
+        ("frame_show", "packages/runner/tests/game.c", ["-DFRAME", "-DSHOW"]),
+        ("none", "packages/runner/tests/game.c", ["-DNO_REQUEST"]),
+        ("seats", "packages/runner/tests/game.c", ["-DSEATS"]),
+        ("window_seats", "packages/runner/tests/game.c", ["-DSEATS", "-DWINDOW_SEATS"]),
+        ("tex", "packages/runner/tests/tex.c", []),
+        ("tex_show", "packages/runner/tests/tex.c", ["-DSHOW"]),
+    ]
+    for (name, src, defs) in specs {
+        let cached = "${cache}/${name}.so"
+        let bytes = try { std.sys.Fs.read(cached)? } catch { std.sys.IoError { .. } => {
+            let out = "${dir}/${name}.so"
+            let cmd = std.sys.command("clang")
+            cmd.args = ["-std=c11", "-shared", "-O1", "-o", out.clone(), src.clone()].to_vec()
+            for def in defs { cmd.args.push(def.clone()) }
+            // All code can move on Windows, and clang refuses to be asked for it.
+            if pic { cmd.args.push("-fPIC") }
+            let _ = std.sys.Process.run(cmd)?
+            let made = std.sys.Fs.read(out)?
+            // Best-effort atomic publish; another parallel test may have published first.
+            let _ = try { std.sys.Fs.write_atomic(cached, made.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            made
+        } }
+        std.sys.Fs.write_atomic("${dir}/${name}.so", bytes)?
+    }
+    let a = std.sys.Fs.read("${dir}/a.so")?
+    for name in ["b", "c", "d"] { std.sys.Fs.write_atomic("${dir}/${name}.so", a)? }
+    let seats = std.sys.Fs.read("${dir}/seats.so")?
+    for name in ["seats2", "seats3", "seats4"] { std.sys.Fs.write_atomic("${dir}/${name}.so", seats)? }
+    std.sys.Fs.write_atomic("${dir}/window_seats2.so", std.sys.Fs.read("${dir}/window_seats.so")?)?
+}
+
+/// Lets that game play `ticks` ticks, and goes on with one of the tests.
+priv fn with_play(ticks: u64, part: Part, builds: str) needs { Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let window = sdl3.Session.open_without_gpu("test", 64u32, 64u32)?
+    defer window.close()
+    let world = jolt.World.open()
+    defer world.close()
+    let mixer = audio.Mixer.open(.Offline)
+    defer mixer.close()
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    let said = std.hot.box_new<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.hot.box_drop<std.bytes.Bytes>(said)
+    let ctx = std.hot.box_new(Kept { handles: Handles { window: window.handle, world: world.handle, mixer: mixer.handle, probe }, modules: Modules { all: [Module { name: "ear", table: Raw.test_module() }] }, told: Told.new(Raw.telemetry(), observe.Channels {}, 360u64) })
+    defer std.hot.box_drop<Kept>(ctx)
+    provide { gpu.Probe(probe), Going(world.handle, mixer.handle, ctx), std.sys.MemFs, Said(said) } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.handles.view = view.handle }
+        provide { render.Live(view.handle) } {
+            let p = Play { game: host.Session.empty(table(ctx), "of the tests"), ctx, state_file: "dev/state.json", headless: true, dvr: Dvr.new(300u64, 60u64) }
+            std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.input = wide(1u64) }
+            let first = p.load("${builds}/${first_build(part)}")
+            if !first.ok { fail first.diagnostics[0].clone() }
+            for t in 2u64..=ticks { p.tick(wide(t))? }
+            match part {
+                .Seek => play_seek(mut p, builds, said)?,
+                .Branch => play_branch(mut p, builds, said)?,
+                .Export => play_export(mut p, builds, said)?,
+                .Crash => play_crash(mut p, builds, said)?,
+                .Reload => play_reload(mut p, builds, said)?,
+                .Quiet => play_quiet(mut p, builds, said)?,
+                .Keys => play_keys(mut p, builds, said)?,
+                .Request => play_request(mut p, builds, said)?,
+                .NoRequest => play_no_request(mut p, builds, said)?,
+                .Editor => play_editor(mut p, said)?,
+                .NoEditor => play_no_editor(mut p, builds, said)?,
+                .Held => play_held(mut p, builds, said, window, view, world, mixer)?,
+                .Undo => play_undo(mut p, builds, said)?,
+                .Cut => play_cut(mut p, builds, said)?,
+                .LastTick => play_last_tick(mut p, builds, said)?,
+                .Frame => play_frame(mut p, said, window, view, world, mixer)?,
+                .Loop => play_loop(mut p, said, view)?,
+                .ShowTrap => play_show_trap(mut p, builds, view)?,
+                .Replayed => play_replayed(mut p, builds)?,
+                .LoopFrom => play_loop_from(mut p)?,
+                .StepKeys => play_step_keys(mut p)?,
+                .Rumble => play_rumble(mut p, builds, window)?,
+                .EditBefore => play_edit_before(mut p)?,
+                .UndoGeneration => play_undo_generation(mut p, view)?,
+                .ChurnTrap => play_churn_trap(mut p, view)?,
+                .TrappedSteps => play_trapped_steps(mut p, view)?,
+                .LoopEdit => play_loop_edit(mut p)?,
+                .ScrubRumble => play_scrub_rumble(mut p)?,
+                .FailedUndo => play_failed_undo(mut p, builds)?,
+                .Paste => play_paste(mut p, window, view, world, mixer)?,
+                .OtherPacks => play_other_packs(mut p, view, mixer)?,
+                .LoopStart => play_loop_start(mut p, view)?,
+                .RewindLoads => play_rewind_loads(mut p, view)?,
+                .StateRead => play_state_read(mut p, builds, said)?,
+                .StatePanel => play_state_panel(mut p, builds, said)?,
+                .Keeper(what) => play_keeper(mut p, what, builds, said)?,
+                .OtherBlood => play_other_blood(mut p, builds)?,
+                .Commits => play_commits(mut p, builds)?,
+                .Pictures(seed, show) => play_pictures(mut p, seed, show, builds, view)?,
+            }
+            p.game.close()
+        }
+    }
+}
+/// The build a test begins with: game.c, or tex.c for those that keep pictures.
+priv fn first_build(part: Part) -> str {
+    match part { .UndoGeneration | .TrappedSteps | .Pictures(_, _) => "tex.so", .ChurnTrap | .LoopStart | .RewindLoads => "tex_show.so", .Keeper(_) => "k.so", .Commits => "frame.so", _ => "a.so" }
+}
+priv fn state(p: Play) -> str needs { host.Raw } fails { core.Diagnostic } { p.game.inspect()? }
+
+priv fn play_seek(mut p: Play, builds: str, said: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let there: Vec<(u64, str, Vec<u8>)> = []
+    // The states as they were, looked at while they happened.
+    for t in 201u64..=320u64 {
+        p.tick(wide(t))?
+        if t % 7u64 == 0u64 { there.push((t, state(p)?, host.Outside.save())) }
+    }
+    let (end, outside) = (state(p)?, host.Outside.save())
+    stand_still(mut p)?
+    assert p.dvr_view().paused && p.dvr_view().at == 320u64
+    for (t, was, body) in there {
+        scrub_to(mut p, t)?
+        assert state(p)? == was && p.game.tick_count() == t && p.scrub.at == t
+        // The mixer is silent now, so its part is another; the physics are the same.
+        assert jolt.save_world(std.hot.with_box<Kept, u64>(p.ctx) { k => k.handles.world }).view_of() == body[0..split(body).0]
+    }
+    // One tick on is one tick.
+    scrub_to(mut p, 250u64)?
+    let before = ran(p)
+    scrub_to(mut p, 251u64)?
+    assert ran(p) == before + 1u64
+    scrub_to(mut p, 99_999u64)?
+    assert p.scrub.at == 320u64
+    scrub_to(mut p, 0u64)?
+    assert p.scrub.at == (p.dvr.oldest() ?? 0u64)
+    go_on(mut p)?
+    assert state(p)? == end && host.Outside.save() == outside && p.game.tick_count() == 320u64
+    p.tick(wide(321u64))?
+    assert p.dvr.newest() == 321u64
+}
+test "any tick can be gone back to, and the game goes on as if nothing had been" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .Seek, dir.path())?
+    }
+}
+
+priv fn play_branch(mut p: Play, builds: str, said: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    stand_still(mut p)?
+    scrub_to(mut p, 131u64)?
+    let was = state(p)?
+    p.set_tape(.Recording)?
+    assert !p.scrub.on && p.tape.mode == .Recording && p.dvr.newest() == 131u64 && state(p)? == was
+    for t in 0u64..30u64 { p.tick(wide(t * 3u64))? }
+    let end = state(p)?
+    // Older checkpoints are as they were, and lead to the new end.
+    stand_still(mut p)?
+    scrub_to(mut p, 100u64)?
+    scrub_to(mut p, 161u64)?
+    assert state(p)? == end
+    go_on(mut p)?
+    assert std.hot.with_box<Kept, bool>(p.ctx) { k => k.told.records(0u64, 9999u64).all({ r => r.tick <= 161u64 }) }
+    // The recording is of the new way only, and repeats it.
+    p.set_tape(.Looping)?
+    // The GPU of this test takes no pictures.
+    p.pictures = ""
+    for _ in 0u64..30u64 { p.tick(wide(5u64))? }
+    assert state(p)? == end && p.tape.view().ticks == 30u64
+}
+test "from a tick in the past it goes on another way, and what came after is forgotten" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .Branch, dir.path())?
+    }
+}
+
+priv fn play_export(mut p: Play, builds: str, said: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let end = state(p)?
+    save_take(mut p, .Some(60u64), .Some(140u64), "big bang")?
+    // It did not disturb the game.
+    assert !p.scrub.on && state(p)? == end && p.game.tick_count() == 200u64
+    assert std.hot.with_box<std.bytes.Bytes, str>(said) { b => std.text.from_utf8_lossy(b.view_of()) } == "{\"event\":\"dvr.saved\",\"take\":\"dev/takes/big_bang\",\"from\":60,\"to\":140}\n"
+    let made = export_take(mut p, .Some(60u64), .Some(140u64), "big bang")?
+    assert made.take == "dev/takes/big_bang_2"
+
+    let dir = "dev/takes/big_bang"
+    let timeline = observe.from_lines<observe.TimelineRecord>(std.sys.Fs.read_text("${dir}/timeline.jsonl")?, "timeline")?
+    let expected = [t for t in 61u64..=140u64 if wide(t).view_w % 10u32 == 5u32]
+    assert [r.tick for r in timeline] == expected && !expected.is_empty()
+    let perf = observe.from_lines<observe.PerfLine>(std.sys.Fs.read_text("${dir}/perf.jsonl")?, "perf")?
+    assert perf.len() == 80 && perf[0].tick == 61u64 && perf[79].tick == 140u64 && perf[0].ms("sim.fixed_step") == 0.1f32
+    let summary: observe.PerfSummary = std.json.decode(std.sys.Fs.read_text("${dir}/perf_summary.json")?)?
+    assert summary.ticks == 80u64 && summary.channels.contains("physics") && summary.spans.any({ s => s.name == "sim.game_tick" && s.max > 0.0f32 })
+
+    // Played, it ends where the original was at tick 140.
+    stand_still(mut p)?
+    scrub_to(mut p, 140u64)?
+    let there = state(p)?
+    go_on(mut p)?
+    p.fetch(dir)?
+    p.set_tape(.Looping)?
+    // The GPU of this test takes no pictures.
+    p.pictures = ""
+    for _ in 0u64..80u64 { p.tick(wide(1u64))? }
+    assert state(p)? == there && p.game.tick_count() == 140u64
+    // And what happens in it is the same again.
+    assert std.hot.with_box<Kept, Vec<u64>>(p.ctx) { k => [r.tick for r in k.told.records(61u64, 140u64)] } == expected
+}
+test "a part of the past becomes a take that plays the same, with what happened in it" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .Export, dir.path())?
+    }
+}
+
+priv fn play_crash(mut p: Play, builds: str, said: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let bad = platform.InputFrame { view_w: 666u32, view_h: 64u32 }
+    let d = try { p.tick(bad)?; core.Diagnostic {} } catch { std.sys.IoError { .. } => core.Diagnostic {}, d => d }
+    assert d.code == "hot.trap" && p.game.is_halted() && p.pending is .Some(_)
+    let dir = write_crash(mut p, d, p.pending)?
+    assert dir == "dev/crashes/tick_331"
+    let report: observe.CrashReport = std.json.decode(std.sys.Fs.read_text("${dir}/crash.json")?)?
+    assert report.tick == 331u64 && report.why.code == "hot.trap" && report.inside == ["sim.fixed_step"] && report.take == dir && report.flight.frames > 200u64
+    let file: TakeFile = std.json.decode(std.sys.Fs.read_text("${dir}/take.json")?)?
+    assert file.start.tick <= 60u64 && Tape.from_file(file)?.view().ticks == 331u64 - file.start.tick
+    let timeline = observe.from_lines<observe.TimelineRecord>(std.sys.Fs.read_text("${dir}/timeline.jsonl")?, "timeline")?
+    assert timeline[timeline.len() - 1].show() == "trap:hot.trap" && timeline[timeline.len() - 1].tick == 331u64
+    assert std.sys.Fs.read_text("${dir}/trace.jsonl")?.contains("\"ticks\":302")
+
+    // Nothing is saved from a stopped game, which that would start again. But F8 shows its last good tick.
+    let refused = try { let _ = export_take(mut p, .None, .None, "")?; "" } catch { std.sys.IoError { .. } => "sys.io", d => d.code }
+    assert refused == "dvr.game_stopped" && p.game.is_halted()
+    // It goes back as for new code: `on_reload` runs in a new instance, also in this game without a show (ADR 0071).
+    let before = loads(p)
+    stand_still(mut p)?
+    assert !p.game.is_halted() && p.game.tick_count() == 330u64 && loads(p) == before + 1u64
+    go_on(mut p)?
+
+    // The take traps in the same tick.
+    p.fetch(dir)?
+    p.set_tape(.Looping)?
+    // The GPU of this test takes no pictures.
+    p.pictures = ""
+    let again = try { for _ in 0u64..400u64 { p.tick(wide(1u64))? }; "" } catch { std.sys.IoError { .. } => "sys.io", d => d.code }
+    assert again == "hot.trap" && p.game.tick_count() == 330u64
+}
+test "a trap leaves a folder with the way to it" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(330u64, .Crash, dir.path())?
+    }
+}
+
+priv fn play_reload(mut p: Play, builds: str, said: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    // The build before bound keys of its own; this one binds none, and has the default ones (ADR 0058).
+    let window = std.hot.with_box<Kept, u64>(p.ctx) { k => k.handles.window }
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.keys_bound = true }
+    assert sdl3.Raw.bind_keys(window, [platform.KeyBinding.key(8u16, platform.BTN_SOUTH)]) == 1u32 && live_keys(window).len() == 1
+    // While it plays: the build runs a tick of its own.
+    assert p.load("${builds}/b.so").ok && p.game.tick_count() == 151u64 && p.dvr.newest() == 151u64 && p.dvr.wants_key()
+    assert live_keys(window) == platform.default_keys()
+    p.tick(wide(152u64))?
+    assert !p.dvr.wants_key()
+    stand_still(mut p)?
+    scrub_to(mut p, 90u64)?
+    let was = state(p)?
+    assert p.load("${builds}/c.so").ok && p.scrub.on && p.game.tick_count() == 90u64 && state(p)? == was && p.dvr.newest() == 152u64
+    // on_reload ran for the build, and for the checkpoint that another one had made.
+    assert loads(p) == 2u64
+    scrub_to(mut p, 80u64)?
+    assert loads(p) == 2u64
+    go_on(mut p)?
+    assert p.game.tick_count() == 152u64
+    // A trap, and the fix: from the last checkpoint on, the rest has not happened.
+    let trapped = try { p.tick(platform.InputFrame { view_w: 666u32 })?; "" } catch { std.sys.IoError { .. } => "sys.io", d => d.code }
+    assert trapped == "hot.trap"
+    let safe = p.game.last_checkpoint().tick
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input = wide(1u64) }
+    assert p.game.is_halted() && p.load("${builds}/d.so").ok && p.game.tick_count() == safe + 1u64 && p.dvr.newest() == safe + 1u64
+}
+test "a new build keeps the past, and shows the same tick of it" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(150u64, .Reload, dir.path())?
+    }
+}
+
+priv fn play_quiet(mut p: Play, builds: str, said: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let mixer = mixer_of(p)
+    audio.Raw.set_bus_gain(mixer, 0u32, 0.6f32)
+    let before = std.hot.with_box<Kept, u64>(p.ctx) { k => k.told.perf_lines(1u64, 100u64).len() }
+    stand_still(mut p)?
+    scrub_to(mut p, 70u64)?
+    assert is_replaying(p.ctx) && is_repeating(p.ctx)
+    assert master(mixer) == 0.0f32 && p.scrub.gain == 0.6f32
+    assert std.hot.with_box<Kept, u64>(p.ctx) { k => k.told.perf_lines(1u64, 100u64).len() } == before
+    go_on(mut p)?
+    assert master(mixer) == 0.6f32
+    stand_still(mut p)?
+    branch(mut p)?
+    assert master(mixer) == 0.6f32
+}
+test "a game that stands still is silent and untouched, and then as loud as before" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(100u64, .Quiet, dir.path())?
+    }
+}
+
+// The game tells with a motor.
+priv fn ran(p: Play) -> u64 { std.hot.with_box<Kept, u64>(p.ctx) { k => std.f32.round(k.rumble[0].high * 10_000.0f32).to_u64() } }
+priv fn loads(p: Play) -> u64 { std.hot.with_box<Kept, u64>(p.ctx) { k => std.f32.round(k.rumble[0].low * 100.0f32).to_u64() } }
+priv fn master(mixer: u64) -> f32 needs { audio.Raw } {
+    let buses = [audio.BusView {}; 5]
+    audio.Raw.buses(mixer, mut buses)
+    buses[0].gain
+}
+
+/// A tick that binds E to `button`: game.c does it for a window 700 to 715 wide.
+priv fn binding(button: u32) -> platform.InputFrame {
+    let bit = 0u32
+    while button >> bit > 1u32 { bit += 1u32 }
+    platform.InputFrame { view_w: 700u32 + bit, view_h: 64u32 }
+}
+priv fn e_is(p: Play) -> u32 needs { sdl3.Raw } {
+    let keys = live_keys(std.hot.with_box<Kept, u64>(p.ctx) { k => k.handles.window })
+    if keys.len() == 1 && keys[0].scancode == 8u16 { keys[0].buttons } else { 0u32 }
+}
+
+priv fn play_keys(mut p: Play, builds: str, said: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    p.tick(binding(platform.BTN_NORTH))?
+    assert e_is(p) == platform.BTN_NORTH
+    // A build that binds E to West and traps in on_reload is refused, and the game goes on with its keys.
+    let refused = p.load("${builds}/trap.so")
+    assert !refused.ok && !p.game.is_halted() && e_is(p) == platform.BTN_NORTH
+    for t in 202u64..=210u64 { p.tick(wide(t))? }
+    p.tick(binding(platform.BTN_EAST))?
+    assert e_is(p) == platform.BTN_EAST && p.game.tick_count() == 211u64
+
+    // Back on the timeline: the ticks that run again bound North at 201, but the live keys stay as they are.
+    stand_still(mut p)?
+    scrub_to(mut p, 205u64)?
+    assert p.game.tick_count() == 205u64 && e_is(p) == platform.BTN_EAST
+    scrub_to(mut p, 211u64)?
+    scrub_to(mut p, 203u64)?
+    assert e_is(p) == platform.BTN_EAST
+    // Back to the newest tick, and then on from an earlier one, forgetting what came after it: the keys are those bound
+    // last in play, until the game binds others.
+    go_on(mut p)?
+    assert p.game.tick_count() == 211u64 && e_is(p) == platform.BTN_EAST
+    stand_still(mut p)?
+    scrub_to(mut p, 203u64)?
+    branch(mut p)?
+    assert p.game.tick_count() == 203u64 && e_is(p) == platform.BTN_EAST
+    p.tick(binding(platform.BTN_WEST))?
+    assert e_is(p) == platform.BTN_WEST
+
+    // A loop: what was recorded binds as it happens, and its passes do not again.
+    p.set_tape(.Recording)?
+    p.tick(binding(platform.BTN_L1))?
+    p.tick(binding(platform.BTN_R1))?
+    assert e_is(p) == platform.BTN_R1
+    p.set_tape(.Looping)?
+    // The GPU of this test takes no pictures.
+    p.pictures = ""
+    p.tick(wide(1u64))?
+    assert e_is(p) == platform.BTN_R1
+    p.set_tape(.Off)?
+
+    // A tick of the player's: what the game binds now is live again.
+    p.tick(wide(1u64))?
+    assert e_is(p) == platform.BTN_R1
+    // `on_reload` again in the same build, for a saved asset, binds West and traps: the keys stay as they were.
+    let _ = p.edit("{\"set\":424242}")?
+    let failed = try { p.start_again()?; "" } catch { d => d.code.clone() }
+    assert failed == "hot.trap" && p.game.is_halted() && e_is(p) == platform.BTN_R1
+}
+
+/// Ticks that load the same twice, played in a loop: what they took stays with whoever took it, and once that passes the
+/// limit, the next pass begins in a new instance, whose `on_reload` runs, and the rest is free (ADR 0071). The game of this
+/// test loads nothing itself, so the test loads after each recorded tick, as the tick would.
+priv fn play_loop(mut p: Play, said: u64, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.most_undone = 6u64 }
+    p.set_tape(.Recording)?
+    for t in 0u64..10u64 {
+        p.tick(wide(t))?
+        let _ = provide { Memory(p.ctx) } { [platform.Render.load_rgba(RED, 1u32, false), platform.Render.load_rgba(RED, 1u32, false)] }
+    }
+    assert view.stats().loaded_textures == 20u32
+    let before = loads(p)
+    // The loop begins: what the recorded ticks took is counted, and stays.
+    p.set_tape(.Looping)?
+    assert memory_of(p.ctx).undone == 20u64 && memory_of(p.ctx).held == 20u64 && loads(p) == before
+    // The GPU of this test takes no pictures.
+    p.pictures = ""
+    let _ = heard(said)
+    for _ in 0u64..25u64 { p.tick(wide(1u64))? }
+    // The second pass began in a new instance, the third did not.
+    let told = heard(said)
+    assert loads(p) == before + 1u64 && memory_of(p.ctx).undone == 0u64 && memory_of(p.ctx).free == 20u64 && view.stats().loaded_textures == 20u32
+    assert p.tape.view().passes == 2u64 && told.contains("\"same\":true") && !told.contains("\"same\":false")
+    p.set_tape(.Off)?
+}
+
+test "a loop whose ticks loaded goes into a new instance past the limit, and frees what they left" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .Loop, dir.path())?
+    }
+}
+test "keys a game binds stay live when a build is refused and while ticks run again" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-dvr")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .Keys, dir.path())?
+    }
+}

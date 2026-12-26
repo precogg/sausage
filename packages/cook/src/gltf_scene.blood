@@ -1,0 +1,306 @@
+/// The nodes of a glTF file, and the skeleton that they hold.
+///
+/// packages/anim knows joints that turn and sit at a fixed place on their parent. A glTF joint may also be scaled, and
+/// may hang from nodes that are none, as Blender's armature is. So each joint gets a frame of the same place and turn in
+/// the scene, without the scale, and what is left of its transform goes into its inverse bind matrix. That is exact for
+/// every scale that is the same all ways, and for a mirror.
+namespace cook
+
+/// What a joint's number has to fit in: a byte of each vertex, with one left for none.
+priv const MOST_JOINTS: u64 = 255u64
+/// Matrices of all skins of a file. One accessor may be named by many skins, and have more than a skin has joints.
+priv const MOST_MATRICES: u64 = 1_000_000u64
+priv const NO_JOINT: u32 = 0xffff_ffffu32
+
+/// A node's own transform.
+pub struct Local {
+    pub at: core.V3 = core.V3 {}
+    pub turn: core.Quat = core.Quat {}
+    pub size: core.V3 = core.V3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+    /// A matrix from the file, in place of the others, until a clip moves the node.
+    pub matrix: Option<anim.Affine> = .None
+}
+
+pub fn Local.whole(l: Local) -> anim.Affine {
+    if l.matrix is .Some(m) { return m }
+    let m = anim.Affine.rigid(l.at, l.turn)
+    anim.Affine { x: m.x.scale(l.size.x), y: m.y.scale(l.size.y), z: m.z.scale(l.size.z), o: m.o }
+}
+
+/// A place and a turn.
+@derive(Copy)
+pub struct Frame { pub at: core.V3 = core.V3 {}, pub turn: core.Quat = core.Quat {} }
+
+pub fn Frame.whole(f: Frame) -> anim.Affine { anim.Affine.rigid(f.at, f.turn) }
+/// `f` as seen from `from`.
+pub fn Frame.seen(from: Frame, f: Frame) -> Frame {
+    let back = from.turn.conjugated()
+    Frame { at: back.rotate(f.at.sub(from.at)), turn: back.mul(f.turn).normalized() }
+}
+pub fn Frame.back(f: Frame) -> anim.Affine { let g = f.seen(Frame {}); g.whole() }
+
+priv fn determinant(m: anim.Affine) -> f32 { m.x.dot(m.y.cross(m.z)) }
+
+/// The place and turn in a transform. A mirrored one has the turn of its opposite.
+priv fn frame_of(m: anim.Affine) -> Frame {
+    let s = if determinant(m) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let (z, y) = (m.z.scale(s).normalized(), m.y.scale(s).normalized())
+    if z == core.V3.zero() || y == core.V3.zero() { return Frame { at: m.o } }
+    Frame { at: m.o, turn: core.Quat.look_rotation(z, y).normalized() }
+}
+
+/// Farther or larger than this, sums of 32 bits go wrong.
+priv const FAR: f32 = 1.0e9f32
+priv fn is_near(v: core.V3) -> bool { std.f32.abs(v.x) <= FAR && std.f32.abs(v.y) <= FAR && std.f32.abs(v.z) <= FAR }
+priv fn is_whole(m: anim.Affine) -> bool { is_near(m.x) && is_near(m.y) && is_near(m.z) && is_near(m.o) }
+
+/// Whether it makes everything larger by the same, up to a hundredth.
+priv fn is_even(m: anim.Affine) -> bool {
+    let (x, y, z) = (m.x.len(), m.y.len(), m.z.len())
+    let most = std.num.max(x, std.num.max(y, z))
+    let slack = most * 0.01f32
+    most - std.num.min(x, std.num.min(y, z)) <= slack && std.f32.abs(m.x.dot(m.y)) <= slack * most && std.f32.abs(m.y.dot(m.z)) <= slack * most && std.f32.abs(m.z.dot(m.x)) <= slack * most
+}
+
+/// None for a transform that makes things flat, or so small that nothing is left.
+priv fn inverted(m: anim.Affine) -> Option<anim.Affine> {
+    let d = determinant(m)
+    let size = m.x.len() * m.y.len() * m.z.len()
+    if !(std.f32.abs(d) > size * 1.0e-5f32) || !(size > 1.0e-24f32) || !std.f32.is_finite(1.0f32 / d) { return .None }
+    // The rows of the inverse.
+    let (a, b, c) = (m.y.cross(m.z).scale(1.0f32 / d), m.z.cross(m.x).scale(1.0f32 / d), m.x.cross(m.y).scale(1.0f32 / d))
+    let r = anim.Affine { x: core.V3.new(a.x, b.x, c.x), y: core.V3.new(a.y, b.y, c.y), z: core.V3.new(a.z, b.z, c.z) }
+    r.o = r.dir(m.o).scale(-1.0f32)
+    if is_whole(r) { .Some(r) } else { .None }
+}
+
+/// All nodes, seen to be a forest.
+priv struct Tree {
+    /// By node; NO_JOINT for a root.
+    parent: Vec<u32> = []
+    /// Every node after its parent.
+    order: Vec<u64> = []
+    locals: Vec<Local> = []
+    /// From a node's space to the scene's, at rest.
+    wholes: Vec<anim.Affine> = []
+    /// Whether it is in the scene that the file shows.
+    shown: Vec<bool> = []
+}
+
+priv fn read_tree(doc: GltfDoc) -> Tree fails { core.Diagnostic } {
+    let n = doc.nodes.len()
+    let t = Tree {}
+    for i in 0..n {
+        t.parent.push(NO_JOINT)
+        t.shown.push(false)
+        t.wholes.push(anim.Affine {})
+        t.locals.push(read_local(doc.nodes[i], "nodes[${i}]")?)
+    }
+    for i in 0..n {
+        for c in doc.nodes[i].children {
+            let child = gltf_index(c, n, "nodes[${i}].children", "node")?
+            if child == i { fail bad_gltf("bad_tree", "nodes[${i}].children", "node ${i} hangs from itself", "a way to a root", "nodes[${i}] in nodes[${i}]", EXPORT_AGAIN) }
+            if t.parent[child] != NO_JOINT { fail bad_gltf("bad_tree", "nodes[${i}].children", "node ${child} hangs from two nodes", "one parent for each node", "nodes[${t.parent[child]}] and nodes[${i}]", EXPORT_AGAIN) }
+            t.parent[child] = i.to_u32()
+        }
+    }
+    let stack: Vec<u64> = []
+    for i in 0..n { if t.parent[n - 1 - i] == NO_JOINT { stack.push(n - 1 - i) } }
+    while !stack.is_empty() {
+        let i = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        t.order.push(i)
+        let kids = doc.nodes[i].children
+        for k in 0..kids.len() { stack.push(kids[kids.len() - 1 - k].to_u64()) }
+    }
+    // One that no root leads to is in a circle.
+    if t.order.len() < n {
+        let reached: Vec<bool> = [false for _ in 0..n]
+        for i in t.order { reached[i] = true }
+        fail bad_gltf("bad_tree", "nodes[${reached.find_index({ x => !x }) ?? 0}]", "these nodes hang from each other in a circle", "a way to a root", "none", EXPORT_AGAIN)
+    }
+    if doc.scenes.is_empty() { for i in 0..n { t.shown[i] = true } } else {
+        for r in doc.scenes[gltf_index(doc.scene, doc.scenes.len(), "scene", "scene")?].nodes { t.shown[gltf_index(r, n, "scenes[${doc.scene}].nodes", "node")?] = true }
+    }
+    for i in t.order {
+        let local = t.locals[i].whole()
+        t.wholes[i] = if t.parent[i] == NO_JOINT { local } else { t.wholes[t.parent[i].to_u64()].then_apply(local) }
+        if !is_whole(t.wholes[i]) { fail bad_gltf("not_finite", "nodes[${i}]", "this node is too far away or too large", "less than ${FAR} metres", "more", "look at the scale of the objects, and export the model again") }
+        if t.parent[i] != NO_JOINT && t.shown[t.parent[i].to_u64()] { t.shown[i] = true }
+    }
+    t
+}
+
+/// The numbers under one key of a node: none of them, or `count`.
+priv fn node_numbers(xs: Vec<f32>, count: u64, field: str) -> bool fails { core.Diagnostic } {
+    if xs.is_empty() { return false }
+    if xs.len() != count || !xs.all({ x => std.f32.is_finite(x) }) { fail bad_gltf("bad_node", field, "this is no such transform", "${count} finite numbers", "${xs.len()} numbers", EXPORT_AGAIN) }
+    true
+}
+
+priv fn read_local(n: GltfNode, field: str) -> Local fails { core.Diagnostic } {
+    let l = Local {}
+    if node_numbers(n.matrix, 16, "${field}.matrix")? {
+        let v = n.matrix.view_of()
+        let m = anim.Affine { x: core.V3.new(v[0], v[1], v[2]), y: core.V3.new(v[4], v[5], v[6]), z: core.V3.new(v[8], v[9], v[10]), o: core.V3.new(v[12], v[13], v[14]) }
+        let s = if determinant(m) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        return Local { at: m.o, turn: frame_of(m).turn, size: core.V3.new(m.x.len(), m.y.len(), m.z.len()).scale(s), matrix: .Some(m) }
+    }
+    if node_numbers(n.translation, 3, "${field}.translation")? { l.at = three_at(n.translation, 0) }
+    if node_numbers(n.rotation, 4, "${field}.rotation")? { l.turn = core.Quat.new(n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3]).normalized() }
+    if node_numbers(n.scale, 3, "${field}.scale")? { l.size = three_at(n.scale, 0) }
+    l
+}
+
+// -------- the skeleton --------
+
+/// The joints of all skins that the scene uses, parents first.
+priv struct Skeleton {
+    names: Vec<str> = []
+    /// The node of each joint, and the joint it hangs from.
+    nodes: Vec<u64> = []
+    parent: Vec<u32> = []
+    /// Where each is at rest.
+    rest: Vec<Frame> = []
+    inverse_bind: Vec<anim.Affine> = []
+    /// By node: the joint that it is or hangs from.
+    above: Vec<u32> = []
+    /// By node: whether it moves joints.
+    carries: Vec<bool> = []
+    /// By skin: from its meshes' space to the bind pose. None for one that is not used.
+    skins: Vec<Option<anim.Affine>> = []
+}
+
+/// At most 32 bytes, which is what packages/anim keeps of a name.
+priv fn short_joint(name: str) -> str { if name.len() <= 32 { name.clone() } else { name[0..name.floor_char_boundary(32)].clone() } }
+
+priv fn is_joint(s: Skeleton, node: u64) -> bool { s.above[node] != NO_JOINT && s.nodes[s.above[node].to_u64()] == node }
+
+priv fn read_skeleton(g: Gltf, t: Tree, mut warnings: Vec<core.Diagnostic>) -> Skeleton fails { core.Diagnostic } {
+    let s = Skeleton {}
+    let doc = g.doc
+    let used: Vec<bool> = [false for _ in 0..doc.skins.len()]
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].skin is .Some(k) { let at = gltf_index(k, doc.skins.len(), "nodes[${i}].skin", "skin")?; if t.shown[i] && doc.nodes[i].mesh is .Some(_) { used[at] = true } }
+        s.above.push(NO_JOINT)
+        s.carries.push(false)
+    }
+    // A file of clips alone may have a skeleton without a mesh.
+    if !used.contains(true) { for x in mut used { x = true } }
+    let joints: Vec<bool> = [false for _ in 0..doc.nodes.len()]
+    for k in 0..doc.skins.len() {
+        s.skins.push(.None)
+        if !used[k] { continue }
+        let mine = doc.skins[k].joints
+        if mine.is_empty() || mine.len() > MOST_JOINTS { fail joint_count("skins[${k}].joints", mine.len()) }
+        let seen: Vec<u64> = []
+        for j in 0..mine.len() {
+            let node = gltf_index(mine[j], doc.nodes.len(), "skins[${k}].joints[${j}]", "node")?
+            if seen.contains(node) { fail bad_gltf("bad_skin", "skins[${k}].joints[${j}]", "a joint is there twice", "each once", "node ${node}", EXPORT_AGAIN) }
+            joints[node] = true
+            seen.push(node)
+        }
+    }
+    for i in t.order {
+        let from = if t.parent[i] == NO_JOINT { NO_JOINT } else { s.above[t.parent[i].to_u64()] }
+        s.above[i] = from
+        if !joints[i] { continue }
+        s.above[i] = s.nodes.len().to_u32()
+        s.nodes.push(i)
+        s.parent.push(from)
+        s.rest.push(frame_of(t.wholes[i]))
+        s.inverse_bind.push(anim.Affine {})
+        let name = if doc.nodes[i].name.is_empty() { "joint_${i}" } else { doc.nodes[i].name.clone() }
+        let short = short_joint(name)
+        if short.len() < name.len() { warnings.push(gltf_warning("long_name", "nodes[${i}].name", "the joint ${name} is called ${short} in the game, as a name has 32 bytes there", "give it a shorter name")) }
+        if s.names.contains(short) { warnings.push(gltf_warning("same_name", "nodes[${i}].name", "two joints are called ${short}, and the game finds only the first", "give them different names, of at most 32 bytes")) }
+        if !is_even(t.wholes[i]) { warnings.push(gltf_warning("uneven_scale", "nodes[${i}].scale", "the joint ${name} is stretched more one way than another, which is right at rest, but not when it turns", "apply the scale of the armature and its bones, and export the model again")) }
+        s.names.push(short)
+    }
+    if s.nodes.len() > MOST_JOINTS { fail joint_count("skins", s.nodes.len()) }
+    for k in 0..t.order.len() {
+        let i = t.order[t.order.len() - 1 - k]
+        if joints[i] { s.carries[i] = true }
+        if s.carries[i] && t.parent[i] != NO_JOINT { s.carries[t.parent[i].to_u64()] = true }
+    }
+    bind_skins(g, t, used, mut s)?
+    s
+}
+
+priv fn joint_count(field: str, count: u64) -> core.Diagnostic {
+    bad_gltf(if count == 0 { "bad_skin" } else { "too_many_joints" }, field, if count == 0 { "this skin has no joints" } else { "a skeleton has at most ${MOST_JOINTS} joints" }, "1 to ${MOST_JOINTS}", "${count}", if count == 0 { EXPORT_AGAIN } else { "export only the bones that deform the mesh, or split the model" })
+}
+
+/// Finds one bind pose for all skins, in the scene's space, and each joint's inverse bind matrix for it.
+priv fn bind_skins(g: Gltf, t: Tree, used: Vec<bool>, mut s: Skeleton) fails { core.Diagnostic } {
+    let bound: Vec<bool> = [false for _ in 0..s.nodes.len()]
+    let asked = 0u64
+    for k in 0..used.len() {
+        if !used[k] { continue }
+        let skin = g.doc.skins[k]
+        let field = "skins[${k}].inverseBindMatrices"
+        asked += if skin.inverse_bind_matrices is .Some(a) { g.count_of(a) } else { 0 }
+        if asked > MOST_MATRICES { fail bad_gltf("too_large", field, "the skins of this file have too many matrices together", "at most ${MOST_MATRICES}, one for each joint", "more", EXPORT_AGAIN) }
+        let given = if skin.inverse_bind_matrices is .Some(a) { g.reals(a, field, ["MAT4"])? } else { [] }
+        if skin.inverse_bind_matrices is .Some(_) && given.len() / 16 < skin.joints.len() { fail bad_gltf("bad_skin", field, "some joints have no matrix", "${skin.joints.len()} matrices", "${given.len() / 16}", EXPORT_AGAIN) }
+        // From this skin's meshes to each joint's frame, and the joint to start from: one that other skins share, or the first.
+        let own: Vec<(u64, anim.Affine)> = []
+        let first: Option<u64> = .None
+        for j in 0..skin.joints.len() {
+            let node = skin.joints[j].to_u64()
+            let joint = s.above[node].to_u64()
+            let m = if given.is_empty() { anim.Affine {} } else { anim.Affine { x: three_from(given, j * 16), y: three_from(given, j * 16 + 4), z: three_from(given, j * 16 + 8), o: three_from(given, j * 16 + 12) } }
+            own.push((joint, s.rest[joint].back().then_apply(t.wholes[node].then_apply(m))))
+            let better = if first is .Some(f) { let (old, _) = own[f]; (bound[joint] && !bound[old]) || (bound[joint] == bound[old] && joint < old) } else { true }
+            if better { first = .Some(j) }
+        }
+        let (start, there) = own[first ?? 0]
+        let from = if bound[start] { inverted(s.inverse_bind[start]) ?? fail flat_skin(field, s.names[start]) } else { s.rest[start].whole() }
+        let mesh = from.then_apply(there)
+        let back = inverted(mesh) ?? fail flat_skin(field, s.names[start])
+        for (joint, m) in own {
+            let mine = m.then_apply(back)
+            if !is_whole(mine) { fail flat_skin(field, s.names[joint]) }
+            if !bound[joint] { s.inverse_bind[joint] = mine; bound[joint] = true; continue }
+            if !alike(mine, s.inverse_bind[joint]) {
+                fail bad_gltf("skins_differ", field, "two meshes on one skeleton were bound in different poses, at the joint ${s.names[joint]}", "one rest pose for all", "another one", "set the rest pose again for all meshes of the armature, and export the model again")
+            }
+        }
+        s.skins[k] = .Some(mesh)
+    }
+}
+
+priv fn three_from(xs: [f32], at: u64) -> core.V3 { core.V3.new(xs[at], xs[at + 1], xs[at + 2]) }
+
+priv fn flat_skin(field: str, joint: str) -> core.Diagnostic {
+    bad_gltf("bad_skin", field, "the joint ${joint} is scaled to nothing, so the mesh has no size", "a scale above 0", "0", "look at the scale of the armature and its bones, and export the model again")
+}
+
+/// Whether two transforms are the same, but for what rounding does: a thousandth of a turn and of the distance.
+priv fn alike(a: anim.Affine, b: anim.Affine) -> bool {
+    let size = std.num.max(b.x.len(), std.num.max(b.y.len(), b.z.len())) * 0.005f32
+    let reach = std.num.max(0.002f32, b.o.len() * 0.005f32)
+    a.x.distance(b.x) <= size && a.y.distance(b.y) <= size && a.z.distance(b.z) <= size && a.o.distance(b.o) <= reach
+}
+
+// -------- sockets --------
+
+/// The named nodes that hold nothing: places for things to be attached to.
+priv fn read_sockets(doc: GltfDoc, t: Tree, s: Skeleton) -> Vec<assets.Socket> {
+    let holds: Vec<bool> = [false for _ in 0..doc.nodes.len()]
+    for k in 0..t.order.len() {
+        let i = t.order[t.order.len() - 1 - k]
+        if doc.nodes[i].mesh is .Some(_) { holds[i] = true }
+        if holds[i] && t.parent[i] != NO_JOINT { holds[t.parent[i].to_u64()] = true }
+    }
+    let out: Vec<assets.Socket> = []
+    for i in t.order {
+        let n = doc.nodes[i]
+        if !t.shown[i] || holds[i] || s.carries[i] || n.name.is_empty() || n.camera is .Some(_) || n.extensions.get_view("KHR_lights_punctual") is .Some(_) { continue }
+        let joint = s.above[i]
+        let from = if joint == NO_JOINT { Frame {} } else { s.rest[joint.to_u64()] }
+        let f = from.seen(frame_of(t.wholes[i]))
+        out.push(assets.Socket { name: n.name.clone(), parent_joint: if joint == NO_JOINT { "" } else { s.names[joint.to_u64()].clone() }, joint, local_pos: f.at, local_rot: f.turn })
+    }
+    out
+}

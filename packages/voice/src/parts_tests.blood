@@ -1,0 +1,224 @@
+namespace voice
+
+// The parts by themselves: packets, the jitter buffer, who may talk, places, and the codec for tests.
+
+test "a head of speech goes over the wire, and only the right way" {
+    let w: Vec<u8> = []
+    let payload = [7u8, 8u8, 9u8]
+    for s in [
+        Speech { press: 255u32, sequence: 65535u32, channel: 65535u32 }, Speech { press: 1u32, sequence: 2u32 },
+        Speech { talker: 4294967295u32, press: 3u32, sequence: 4u32, channel: 9u32, collision: true }, Speech { talker: 127u32 }, Speech { talker: 128u32 },
+    ] {
+        write_speech(s, true, payload, mut w)
+        assert w.len() <= HEAD_BYTES + 3u64
+        let .Some((got, from)) = read_speech(w, true, 3u32) else { assert false; return }
+        assert got == s && w[from] == 7u8 && w.len() - from == 3u64
+        // Too long, cut short, and as if a guest had sent it.
+        assert read_speech(w, true, 2u32).is_none() && read_speech(w, false, 3u32).is_none()
+        for n in 0u64..from { assert read_speech(w[0u64..n], true, 3u32).is_none() }
+        write_speech(Speech { collision: false, ..s }, false, payload, mut w)
+        assert read_speech(w, true, 3u32).is_none()
+        let .Some((up, _)) = read_speech(w, false, 3u32) else { assert false; return }
+        assert up == (Speech { talker: 0u32, collision: false, ..s })
+    }
+    // A radio without a channel, an end with sound, and sound without any.
+    assert read_speech([40u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8], false, 9u32).is_none()
+    write_speech(Speech { end: true }, false, payload, mut w)
+    assert read_speech(w, false, 9u32).is_none()
+    write_speech(Speech {}, false, [], mut w)
+    assert read_speech(w, false, 9u32).is_none()
+    for c in [Control.Hi { version: 1u32, known: true, frame_bytes: 200u32, talker: 70000u32 }, .Sorry { why: .Again, press: 3u32, channel: 500u32, holder: 9u32 }] {
+        write_control(c, mut w)
+        assert read_control(w, true) == .Some(c) && read_control(w, false).is_none()
+        w.push(0u8)
+        assert read_control(w, true).is_none()
+    }
+    let here = Control.Here { version: 1u32, count: 2u32, tuned: [5u32, 6u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32] }
+    write_control(here, mut w)
+    assert read_control(w, false) == .Some(here) && read_control(w, true).is_none()
+    w[2] = 200u8
+    assert read_control(w, false).is_none()
+}
+
+test "no bytes trap a reader" (seed: u64) {
+    let (rng, read) = (core.Rng.from_seed(seed), 0u32)
+    for _ in 0u32..4000u32 {
+        let n = (rng.f32_01() * 24.0f32).to_u64()
+        let data: Vec<u8> = []
+        for _ in 0u64..n { data.push((rng.f32_01() * 255.9f32).to_u8()) }
+        if n > 0u64 && rng.f32_01() < 0.5f32 { data[0] = (data[0] & 31u8) | 32u8 }
+        for down in [true, false] {
+            if read_speech(data, down, 12u32) is .Some((s, from)) { read += 1u32; assert from <= n && n - from <= 12u64 && s.sequence < 65536u32 && (down || s.talker == 0u32) }
+            let _ = read_control(data, down)
+        }
+    }
+    // Some of them were speech, or nothing was checked.
+    assert read > 0u32
+}
+
+pub fn played(mut j: Jitter, now: u64) -> i64 { match j.pull(now) { .Frame { slot } => j.payload(slot)[0].to_i64(), .Lost => -1i64, .Quiet => -2i64, .Last => -3i64, .Idle => -4i64 } }
+
+test "frames come out in order, once each, whatever the order they came in" (seed: u64) {
+    let rng = core.Rng.from_seed(seed)
+    let j = Jitter.sized(8u32, 60u32, 200u32)
+    // The wrap of the sequence is in the middle.
+    let first = 65000u32
+    let coming: Vec<(u64, u32)> = []
+    for i in 0u32..1200u32 {
+        let at = i.to_u64() * FRAME_US + (rng.f32_01() * 45000.0f32).to_u64()
+        if rng.f32_01() < 0.95f32 { coming.push((at, i)) }
+        if rng.f32_01() < 0.05f32 { coming.push((at + 3000u64, i)) }
+    }
+    let (last, count, gone) = (-1i64, 0u64, 0u64)
+    for t in 0u64..1210u64 {
+        for (at, i) in coming { if at / FRAME_US == t { let _ = j.take((first + i) & 0xFFFFu32, .Speech, [(i % 251u32).to_u8(), (i / 251u32).to_u8()], t * FRAME_US) } }
+        match j.pull(t * FRAME_US) {
+            .Frame { slot } => {
+                let p = j.payload(slot)
+                let i = p[0].to_i64() + p[1].to_i64() * 251i64
+                assert i > last && p.len() == 2u64
+                gone += (i - last - 1i64).to_u64()
+                last = i
+                count += 1u64
+            },
+            _ => {},
+        }
+    }
+    assert count > 1100u64 && count + gone >= 1190u64 && j.counts.twice > 20u64 && j.counts.skipped == 0u64
+}
+
+test "a gap is guessed and then silent, and a talker that begins anew is heard again" {
+    let j = Jitter.sized(8u32, 20u32, 200u32)
+    for i in 0u32..4u32 { assert j.take(i, .Speech, [i.to_u8()], 0u64) }
+    for i in 0i64..4i64 { assert played(mut j, 0u64) == i }
+    for _ in 0u32..5u32 { assert played(mut j, 0u64) == -1i64 }
+    assert played(mut j, 0u64) == -4i64 && !j.playing
+    // What is far ahead plays from there, and what is far behind only when it goes on.
+    assert j.take(30000u32, .Speech, [9u8], 0u64)
+    assert played(mut j, 100000u64) == 9i64
+    for i in 0u32..11u32 { assert !j.take(100u32 + i, .Speech, [1u8], 0u64) }
+    assert j.take(111u32, .Speech, [2u8], 0u64) && played(mut j, 100000u64) == 2i64
+    // More than it has room for is no frame.
+    assert !j.take(112u32, .Speech, [0u8; 9], 0u64)
+}
+
+test "a pause is silence without a loss, and an end waits for the next word" {
+    let j = Jitter.sized(8u32, 20u32, 200u32)
+    assert j.take(1u32, .Speech, [1u8], 0u64) && j.take(2u32, .Quiet, [], 0u64) && j.take(5u32, .Speech, [6u8], 0u64) && j.take(6u32, .End, [], 0u64)
+    assert [played(mut j, 0u64) for _ in 0u32..8u32] == [1i64, -2i64, -2i64, -2i64, 6i64, -3i64, -4i64, -4i64]
+    assert j.counts.missing == 0u64
+    assert j.take(8u32, .Speech, [8u8], 50000u64)
+    // The first one of a word waits for those behind it.
+    assert played(mut j, 50000u64) == -4i64 && played(mut j, 70000u64) == 8i64
+    // Nothing more of a pause for half a second: nobody is there.
+    assert j.take(9u32, .Quiet, [], 70000u64) && played(mut j, 70000u64) == -2i64
+    for _ in 0u32..25u32 { assert played(mut j, 70000u64) == -2i64 }
+    assert played(mut j, 70000u64) == -4i64
+}
+
+test "what piled up while nobody played it is not played late" {
+    let j = Jitter.sized(8u32, 60u32, 200u32)
+    for i in 0u32..12u32 { assert j.take(i, .Speech, [i.to_u8()], 0u64) }
+    assert played(mut j, 0u64) == 8i64 && j.counts.skipped == 8u64 && played(mut j, 0u64) == 9i64
+    // Later it is told to catch up by as many as are too many, and not by one in two seconds.
+    let k = Jitter.sized(8u32, 20u32, 200u32)
+    for i in 0u32..2u32 { let _ = k.take(i, .Speech, [0u8], 0u64) }
+    let _ = k.pull(0u64)
+    for i in 2u32..7u32 { let _ = k.take(i, .Speech, [0u8], 0u64) }
+    for i in 7u32..112u32 { let _ = k.pull(0u64); let _ = k.take(i, .Speech, [0u8], 0u64) }
+    assert k.adjust == -4i32
+    for _ in 0u32..4u32 { k.took_out() }
+    assert k.adjust == 0i32 && k.measured == 0u32
+}
+
+pub fn rules() -> FloorRules { FloorRules { lease: 500u64, longest: 10000u64, turn: 1000u64 } }
+pub fn ok(first: bool, collision: bool) -> Claim { .Yes { first, collision } }
+
+test "one talks at a time, and nobody for ever" {
+    let f = Floor { channel: Channel { id: 1u32 } }
+    let r = rules()
+    assert f.claim(1u32, 7u32, 0u64, r) == ok(true, false) && f.claim(1u32, 7u32, 400u64, r) == ok(false, false)
+    assert f.claim(2u32, 1u32, 500u64, r) == .No { why: .Busy, holder: 1u32 }
+    // Another press's end does not free it.
+    assert !f.release(1u32, 6u32, 500u64, r) && !f.release(2u32, 1u32, 500u64, r) && f.release(1u32, 7u32, 600u64, r)
+    // Somebody waited, so who talked last cannot take it again at once, and the other can.
+    assert f.claim(1u32, 8u32, 700u64, r) == .No { why: .Again, holder: 1u32 } && f.claim(2u32, 2u32, 800u64, r) == ok(true, false)
+    // It vanishes.
+    assert f.claim(3u32, 1u32, 1300u64, r) == .No { why: .Busy, holder: 2u32 } && f.claim(3u32, 2u32, 1301u64, r) == ok(true, false)
+    // It holds on, with press after press.
+    for t in 0u64..25u64 { assert f.claim(3u32, 3u32 + t.to_u32(), 1301u64 + t * 400u64, r) == ok(false, false) }
+    assert f.claim(3u32, 90u32, 11302u64, r) == .No { why: .TooLong, holder: 3u32 }
+    assert f.claim(3u32, 91u32, 12301u64, r) == .No { why: .Again, holder: 3u32 } && f.claim(3u32, 92u32, 12302u64, r) == ok(true, false)
+    f.forget(3u32)
+    assert f.holders() == 0u32 && f.claim(3u32, 93u32, 12303u64, r) == ok(true, false)
+}
+test "who talks alone and is not waited for may begin again at once" {
+    let f = Floor { channel: Channel { id: 1u32 } }
+    assert f.claim(1u32, 1u32, 0u64, rules()) == ok(true, false) && f.release(1u32, 1u32, 10u64, rules()) && f.claim(1u32, 2u32, 20u64, rules()) == ok(true, false)
+}
+test "on a mixed channel all are heard, four at once, and each is a collision" {
+    let f = Floor { channel: Channel { id: 1u32, mode: .Mix } }
+    assert f.claim(0u32, 1u32, 0u64, rules()) == ok(true, false)
+    for s in 1u32..4u32 { assert f.claim(s, 1u32, 0u64, rules()) == ok(true, true) }
+    assert f.claim(4u32, 1u32, 0u64, rules()) == .No { why: .Busy, holder: 0u32 }
+    assert f.claim(0u32, 1u32, 0u64, rules()) == ok(false, true)
+    for s in 1u32..4u32 { assert f.release(s, 1u32, 0u64, rules()) }
+    assert f.claim(0u32, 1u32, 0u64, rules()) == ok(false, false) && f.collisions == 3u64
+}
+
+test "a voice fades as a cue of the mixer does, and is heard on its side" {
+    assert loudness(0.0f32, 2.0f32, 10.0f32) == 1.0f32 && loudness(2.0f32, 2.0f32, 10.0f32) == 1.0f32 && loudness(6.0f32, 2.0f32, 10.0f32) == 0.25f32
+    assert loudness(10.0f32, 2.0f32, 10.0f32) == 0.0f32 && loudness(std.f32.NAN, 2.0f32, 10.0f32) == 0.0f32
+    let ear = platform.Listener {}
+    let right = heard_from(core.V3.new(2.0f32, 0.0f32, 0.0f32), [ear], 2.0f32, 10.0f32)
+    assert right.right == 1.0f32 && std.f32.abs(right.left - 0.2f32) < 0.0001f32
+    let left = heard_from(core.V3.new(-2.0f32, 0.0f32, 0.0f32), [ear], 2.0f32, 10.0f32)
+    assert left.left == right.right && left.right == right.left
+    // The nearest of two.
+    let two = heard_from(core.V3.new(50.0f32, 0.0f32, 0.0f32), [ear, platform.Listener { x: 50.0f32 }], 2.0f32, 10.0f32)
+    assert two == (Sides { left: 1.0f32, right: 1.0f32 })
+    let far = Option.Some(core.V3.new(11.0f32, 0.0f32, 0.0f32))
+    assert !in_earshot(far, [core.V3 {}], 10.0f32, 2.0f32, false) && in_earshot(far, [core.V3 {}], 10.0f32, 2.0f32, true)
+    assert !in_earshot(.None, [core.V3 {}], 10.0f32, 2.0f32, true) && !in_earshot(far, [], 10.0f32, 2.0f32, true)
+}
+
+test "the codec for tests keeps the shape of a sound in few bytes" {
+    let b = std.hot.box_new(PcmCodecState {})
+    let pcm = [sound_of(.Hum { hz: 200.0f32, loud: 0.5f32 }, i) for i in 0u64..FRAME]
+    let (out, back) = (Vec.filled<u8>(1000u64, 0u8), Vec.filled<f32>(FRAME, 0.0f32))
+    provide { PcmCodec(b) } {
+        let (e, d) = (Codec.open_encoder(EncoderOptions {})?, Codec.open_decoder()?)
+        for (room, want) in [(1000u64, 960u32), (500u64, 480u32), (200u64, 160u32), (60u64, 60u32), (59u64, 0u32)] {
+            let n = Codec.encode(e, pcm, mut out[0u64..room])
+            assert n == want
+            if n == 0u32 { continue }
+            Codec.reset_decoder(d)
+            assert Codec.decode(d, out[0u64..n.to_u64()], mut back) == 960u32
+            let (a, c) = (0.0f32, 0.0f32)
+            for i in 100u64..FRAME { a = std.num.max(a, std.f32.abs(back[i])); c += back[i] * back[i] }
+            assert a > 0.4f32 && a < 0.55f32 && c > 80.0f32 && c < 130.0f32
+        }
+        assert Codec.encode(e, Vec.filled<f32>(FRAME, 0.0f32), mut out) == 0u32
+        // What nobody can read, and what nobody has opened.
+        assert Codec.decode(d, out[0u64..7u64], mut back) == 0u32 && Codec.decode(DecoderId { raw: 9u32 }, out[0u64..160u64], mut back) == 0u32
+        assert Codec.decode(d, [], mut back) == 960u32 && Codec.recover(d, out[0u64..160u64], mut back) == 960u32
+        Codec.close_encoder(e)
+        Codec.close_decoder(d)
+    }
+    assert std.hot.with_box<PcmCodecState, u32>(b) { s => s.open() } == 0u32
+    std.hot.box_drop<PcmCodecState>(b)
+}
+
+pub fn refused(o: Options) -> str { try { let _ = Options { channels: o.channels.clone(), ..o }.checked()?; "" } catch { d => "${d.code} ${d.field}" } }
+test "options that cannot be used are refused by name, and a short bitrate is understood" {
+    assert Options {}.checked()?.bitrate_bps == 20000u32 && Options { bitrate_bps: 24u32 }.checked()?.bitrate_bps == 24000u32
+    assert refused(Options { bitrate_bps: 5000u32 }) == "voice.bad_bitrate bitrate_bps" && refused(Options { bitrate_bps: 200000u32 }) == "voice.bad_bitrate bitrate_bps"
+    assert refused(Options { far_m: 2.0f32 }) == "voice.bad_distance far_m" && refused(Options { near_m: std.f32.NAN }) == "voice.bad_distance near_m"
+    assert refused(Options { edge_m: std.f32.NAN }) == "voice.bad_distance edge_m" && refused(Options { far_m: std.f32.INFINITY }) == "voice.bad_distance far_m"
+    assert refused(Options { voices: 0u32 }) == "voice.bad_option voices" && refused(Options { most_delay_ms: 40u32 }) == "voice.bad_option most_delay_ms"
+    assert refused(Options { gate_db: .Some(3.0f32) }) == "voice.bad_option gate_db" && refused(Options { longest_hold_s: std.f32.NAN }) == "voice.bad_option longest_hold_s"
+    assert refused(Options { channels: [Channel { id: 0u32 }] }) == "voice.bad_channel channels[0].id"
+    assert refused(Options { channels: [Channel { id: 3u32 }, Channel { id: 3u32 }] }) == "voice.bad_channel channels[1].id"
+    let d = try { let _ = Options { frame_bytes: 2000u32 }.checked()?; core.Diagnostic {} } catch { d => d }
+    assert !d.expected.is_empty() && !d.fix.is_empty() && d.actual == "2000"
+}

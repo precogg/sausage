@@ -1,0 +1,85 @@
+/// Plays a take once at full speed with no window, GPU or audio device, and writes down every state: what `sausage loop run`
+/// and `sausage test --max-allocs` start. See docs/decisions/0084-headless-replay.md.
+namespace runner
+
+/// The most ticks that are played without a take: five minutes.
+priv const MOST_IDLE: u64 = 18_000u64
+
+/// Puts `p` at the start of what there is to play, and returns the number of ticks: those of `o.tape`, or `o.ticks` with
+/// nothing pressed from the game's first state.
+priv fn prepare(mut p: Play, o: Options) -> u64 needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.sys.Fs } fails { core.Diagnostic } {
+    if o.tape.is_empty() {
+        p.tape.record(mut p.game, p.dvr.build, loads_of(p.ctx))?
+        p.tape.packs = pack_set_of(p.ctx)
+        return o.ticks
+    }
+    p.fetch(o.tape)?
+    p.check_packs()?
+    p.tape.play(mut p.game)?
+    p.tape.look_closely()
+    p.rewind()?
+    p.tape.view().ticks
+}
+
+/// Plays it, and says how that went. A trap ends it and is in the report; what fails before the first tick fails here.
+///
+/// With `o.out` the pass is written as a take of its own, which starts with the state that `on_reload` of this build left.
+/// Without it no state is looked at.
+pub fn replay(mut p: Play, o: Options, mixer: audio.Mixer) -> observe.ReplayReport needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    let ticks = prepare(mut p, o)?
+    let start = p.game.tick_count()
+    if o.out.is_empty() { p.tape.look_never() }
+    let counts = is_recording(p.ctx, platform.CHAN_ALLOCS)
+    let out = observe.ReplayReport { from: start + 1u64, ticks }
+    // What the game told while it was loaded is of no tick here.
+    let _ = drain(p.ctx, 0u32)
+    for _ in 0u64..ticks {
+        let failed = try { p.tick(platform.InputFrame { view_w: o.width, view_h: o.height })?; Option<core.Diagnostic>.None } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            d => .Some(d),
+        }
+        // The game's ticks are the mixer's clock.
+        mixer.skip(audio.RATE / 60u32)
+        let _ = drain(p.ctx, 0u32)
+        if failed is .Some(d) { out.trap = .Some(d); break }
+        out.played += 1u64
+        if counts {
+            let (n, hook) = std.hot.with_box<Kept, (Option<f32>, Option<f32>)>(p.ctx) { k => (k.told.perf.value(start + out.played, platform.CHAN_ALLOCS, 0u16), k.told.perf.value(start + out.played, platform.CHAN_ALLOCS, 3u16)) }
+            out.allocs.push(match n { .Some(x) => .Some(x.to_u64() + (hook ?? 0.0f32).to_u64()), .None => .None })
+        }
+    }
+    for d in std.mem.take(mut p.refused) { out.refused.push(d.clone()) }
+    let (fault, at, problems) = std.hot.with_box_mut<Kept, (Option<core.Diagnostic>, u64, Vec<core.Diagnostic>)>(p.ctx) { mut k => (k.keeper.fault.clone(), k.keeper.fault_tick, k.keeper.take_problems()) }
+    out.bytes = fault
+    out.bytes_tick = at
+    for d in problems { if !(d.code is "loop.no_tick_bytes" | "loop.other_tick_bytes") { out.refused.push(d.clone()) } }
+    if !o.out.is_empty() {
+        std.sys.Fs.make_dir_all(o.out)?
+        // A game that a trap stopped has the state of its last checkpoint, and not of the tick before the trap.
+        p.tape.write_played(o.out, p.game, p.title, out.trap is .None)?
+        gather(p.ctx, out.from, start + out.played).write(o.out)?
+    }
+    out
+}
+
+/// Loads the game, plays, and tells of it in one `replayed` event.
+priv fn run_replay(o: Options, ctx: u64, mixer: audio.Mixer) needs { Raw, host.Raw, host.Outside, sdl3.Raw, audio.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, core.Diagnostic } {
+    let p = Play { game: host.Session.empty(table(ctx), o.blood), ctx, state_file: "", title: o.title.clone(), headless: true, dvr: Dvr.new(0u64, o.keyframe) }
+    let told = Told.new(Raw.telemetry(), read_channels_of(o)?, TAPE_LIMIT)
+    let k: Kept = std.hot.box_take(ctx)
+    k.told = told
+    k.keeper.offline = !o.tape.is_empty()
+    std.hot.box_put(ctx, move k)
+    let first = p.load(o.lib)
+    for d in first.diagnostics { if first.ok { emit_diagnostic("diagnostic", d)? } }
+    if !first.ok {
+        p.game.close()
+        fail if first.diagnostics.is_empty() { core.Diagnostic { code: "loop.load_failed", path: o.lib.clone(), message: "the game could not be started", fix: "run `sausage dev`, which says more" } } else { first.diagnostics[0].clone() }
+    }
+    let done: Result<observe.ReplayReport, core.Diagnostic> = try { .Ok(replay(mut p, o, mixer)?) } catch {
+        std.sys.IoError { path, kind } => .Err(core.Diagnostic { code: "loop.io_error", path, message: "the replay could not be written: ${kind}", fix: "check that the disk has room and that you may write to that folder" }),
+        d => .Err(d),
+    }
+    p.game.close()
+    match done { .Ok(r) => emit("replayed", ",\"replay\":${std.json.encode(r)}")?, .Err(d) => fail d }
+}

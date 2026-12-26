@@ -1,0 +1,474 @@
+namespace cli
+
+/// What `sausage build` and `sausage run` were asked for.
+@derive(Eq)
+pub struct BuildArgs {
+    pub release: bool = false
+    /// All in one program, as `layout = "single-file"` says it.
+    pub single_file: bool = false
+    /// Such a program may also have in it what is delivered on its own otherwise.
+    pub bundle_optional: bool = false
+    pub out: str = ""
+}
+
+/// What Windows needs at the end of a program's name to start it.
+pub fn program_name(name: str) -> str { "${name}${std.os.EXE_SUFFIX}" }
+
+pub fn parse_build_args(p: Project, verb: str, args: [str]) -> BuildArgs fails { core.Diagnostic } {
+    let a = BuildArgs { out: join_path(p.dir, "build/${program_name(p.name)}") }
+    let known = ["--release", "--single-file", "--bundle-optional"].to_vec()
+    if verb == "build" { known.push("-o") }
+    let i = 0u64
+    while i < args.len() {
+        if !known.contains(args[i]) {
+            let near = core.suggest_closest(args[i], known.view_of()) ?? ""
+            fail core.Diagnostic {
+                code: "cli.unknown_arg", field: "sausage ${verb}", message: "unknown argument '${args[i]}'",
+                expected: "--release, --single-file${if verb == "build" { ", --bundle-optional or -o PATH" } else { " or --bundle-optional" }}", actual: args[i].clone(),
+                fix: if verb == "run" { "put the game's own arguments after --" } else if near.len() > 0 { "use ${near}" } else { "remove it" },
+                did_you_mean: near,
+            }
+        }
+        if args[i] == "-o" {
+            i += 1
+            if i == args.len() { fail core.Diagnostic { code: "cli.missing_arg", field: "sausage ${verb}", message: "-o needs a path", fix: "write -o build/my_game" } }
+            a.out = args[i].clone()
+        } else if args[i] == "--release" { a.release = true } else if args[i] == "--single-file" { a.single_file = true } else { a.bundle_optional = true }
+        i += 1
+    }
+    a
+}
+
+/// One package of the ship build, or of the library that `sausage dev` reloads.
+pub struct Shipped {
+    pub name: str = ""
+    /// Its folder in the project.
+    pub path: str = ""
+    /// How the package that `[targets]` names reaches it: "app -> game -> sim".
+    pub chain: str = ""
+    /// Where it comes from, when that is not a folder of the project. `path` is then where Blood keeps its copy, "" before it has one.
+    pub url: str = ""
+}
+
+@derive(std.Json)
+priv struct PkgSource { path: str = "", url: str = "" }
+
+/// The part of `blood --json pkg info` used here.
+@derive(std.Json)
+priv struct PkgInfo { source: PkgSource = PkgSource {}, cache_path: str = "", deps: Vec<str> = [], error: str = "" }
+
+/// The ship package and all it depends on.
+priv fn shipped_packages(dir: str, ship: str) -> Vec<Shipped> needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } { reached_packages(dir, [ship.clone()].to_vec())? }
+
+/// These packages and all they depend on, as Blood itself resolves them, without those in `leave_out`. Tests' dependencies are not
+/// among them.
+pub fn reached_packages(dir: str, from: Vec<str>, leave_out: Vec<str> = []) -> Vec<Shipped> needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    let found = [Shipped { name: n.clone(), chain: n.clone() } for n in from]
+    let i = 0u64
+    while i < found.len() {
+        let r = run_blood_in(if dir == "." { "" } else { dir }, "pkg", ["--json", "pkg", "info", found[i].name.clone()].to_vec())?
+        let info = try { std.json.decode<PkgInfo>(r.stdout)? } catch { std.json.Bad { .. } => PkgInfo { error: "blood said: ${r.stdout}${r.stderr}" } }
+        if !r.ok || info.error.len() > 0 {
+            fail core.Diagnostic {
+                code: "build.bad_package", path: found[i].name.clone(), message: info.error.clone(),
+                fix: "check workspace.blood, the package.blood files, and the names under [targets] in sausage.toml",
+            }
+        }
+        found[i].path = if info.source.url.is_empty() { info.source.path.clone() } else { info.cache_path.clone() }
+        found[i].url = info.source.url.clone()
+        for d in info.deps {
+            if !leave_out.contains(d) && !(found.any { f => f.name == d }) { found.push(Shipped { name: d.clone(), chain: "${found[i].chain} -> ${d}" }) }
+        }
+        i += 1
+    }
+    found
+}
+
+/// The first package that must not ship: one of the engine's for development, what is in dev/ or editor/, the game's own commands,
+/// or `editor`, the package of `[targets] editor`.
+pub fn dev_in_ship(shipped: [Shipped], commands: [DevCommand], editor: str) -> Option<core.Diagnostic> {
+    for s in shipped {
+        let engine_dev = s.name is "host" | "guest" | "runner" | "bridge" | "netlab" | "net_dev" | "voice_dev" | "content_dev" | "edit" && s.path == "${STAGED}/${s.name}"
+        let edits = "${s.path}/".starts_with("editor/") || (!editor.is_empty() && s.name == editor)
+        if engine_dev || edits || "${s.path}/".starts_with(".sausage/dev/") || "${s.path}/".starts_with("dev/") || commands.any({ c => c.package == s.path }) {
+            return .Some(core.Diagnostic {
+                code: "check.ship_imports_dev", path: s.path.clone(), message: "a development package would ship with the game",
+                expected: "only packages the player needs", actual: s.chain.clone(),
+                fix: "remove the last step of that chain from its package.blood; what both need goes into a package of its own",
+            })
+        }
+    }
+    .None
+}
+
+/// What to do when a package links native libraries that are not built.
+pub fn missing_archive(project: str, name: str, path: str) -> Option<core.Diagnostic> needs { std.sys.Fs } {
+    let vendor = join_path(project, "${path}/vendor")
+    if !file_exists(vendor) || file_exists("${vendor}/lib") { return .None }
+    .Some(core.Diagnostic {
+        code: "build.missing_archives", path: std.sys.Fs.read_link(vendor) ?? vendor,
+        message: "the native libraries of ${name} are not built", fix: "in the engine's folder, run ${builds(name)}",
+    })
+}
+
+/// The first of these packages that is without its libraries.
+priv fn missing_archives(p: Project, shipped: [Shipped]) -> Option<core.Diagnostic> needs { std.sys.Fs } {
+    for s in shipped { if missing_archive(p.dir, s.name, s.path) is .Some(d) { return .Some(d) } }
+    .None
+}
+
+/// The same for what `sausage dev` runs, before a long build fails on it.
+pub fn missing_dev_archives(p: Project) -> Option<core.Diagnostic> needs { std.sys.Fs } {
+    let names = ["sdl3", "jolt", "audio"].to_vec()
+    for m in modules_of(p) { names.push(m.name.clone()) }
+    for name in names { if missing_archive(p.dir, name, "${STAGED}/${name}") is .Some(d) { return .Some(d) } }
+    .None
+}
+
+/// The file packages/steam loads beside the program (ADR 0068). It is Valve's, so the owner puts it there.
+pub fn steam_library(os: std.os.Os) -> str {
+    match os { .Windows => "steam_api64.dll", .MacOs => "libsteam_api.dylib", _ => "libsteam_api.so" }
+}
+
+/// A line for a game that ships with Steam but has no libsteam_api beside its program yet; "" otherwise.
+pub fn steam_note(shipped: [Shipped], program: str, os: std.os.Os) -> str needs { std.sys.Fs } {
+    if !shipped.any({ s => s.name == "steam" }) { return "" }
+    let lib = join_path(std.path.parent_in(std.path.host_flavor(), program) ?? ".", steam_library(os))
+    if file_exists(lib) { return "" }
+    "steam: no ${lib}; put the Steamworks SDK's redistributable ${steam_library(os)} there, or the game plays offline (ADR 0068)\n"
+}
+
+/// Checks what would ship, writes its packs, compiles it, and puts both at `a.out`. What is there stays until all of it is made.
+priv fn build_ship(p: Project, a: BuildArgs, s: cook.Setup) -> CommandReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { core.Diagnostic } {
+    let c = p.content.clone()
+    if a.single_file { c.layout = .SingleFile }
+    if p.id.is_empty() {
+        fail core.Diagnostic { code: "project.no_id", path: join_path(p.dir, "sausage.toml"), field: "project.id", message: "the name of the game has nothing that its id could be made of", expected: "small letters, digits, _ and dots", actual: p.name.clone(), fix: "write id = \"my_game\" under [project]" }
+    }
+    let shipped = shipped_packages(p.dir, p.ship)?
+    if dev_in_ship(shipped.view_of(), p.dev.commands, p.editor) is .Some(d) { fail d }
+    if missing_archives(p, shipped.view_of()) is .Some(d) { fail d }
+    let licenses = project_licenses(p, shipped.view_of())?
+    if missing_license(licenses) is .Some(d) { fail d }
+    cook_all(s)?
+    let plan = plan_ship_packs(p, c, s, shipped.view_of(), a.bundle_optional)?
+    let place = ship_place(a.out)
+    try { std.sys.Fs.make_dir_all(place.folder)?; if file_exists(place.next_packs) { std.sys.Fs.remove_tree(place.next_packs)? } } catch { e => fail not_written(e) }
+    defer { if file_exists(place.next_packs) { std.sys.Fs.remove_tree(place.next_packs) ?? () } }
+    let made = cook.write_packs(c, plan, p.id, p.version, s.out, place.next_packs)?
+    let sdk: Option<assets.ModSdk> = if c.mods.enabled { .Some(cook.mod_sdk(c, p.id, p.version, if s.schema.is_empty() { "" } else { std.sys.Fs.read_text(s.schema) ?? "" }, .Some(plan.file_names()))) } else { .None }
+    let own = assets.OwnBuild { game_id: p.id.clone(), build_id: made.catalog.build_id.clone(), packs: if c.layout == .SingleFile { "" } else { place.packs_name.clone() } }
+    // Blood keeps its own output, so that it links only when the code or the assets changed.
+    let bare = join_path(p.dir, ".sausage/build/${if a.release { "release" } else { "dev" }}/${program_name(p.name)}")
+    try { std.sys.Fs.make_dir_all(std.path.parent(bare) ?? ".")? } catch { e => fail core.Diagnostic {
+        code: "build.io_error", path: e.path, message: "cannot create the folder for the build: ${e.kind}", fix: "check that you may write to .sausage/",
+    } }
+    let r = compile_as(p, own, shipped.view_of(), ["build", "${p.ship}.main", if a.release { "--release" } else { "--dev" }, "-o", bare.clone()].to_vec())?
+    if !r.ok { return r }
+    let packed = 0u64
+    let beside = ""
+    try {
+        let _ = std.sys.Fs.copy_file(bare, place.next)?
+        if c.layout == .SingleFile { packed = assets.embed_pack(place.next, made.written[0].path)? }
+        // Before the program, so that it is never there without them.
+        beside = ship_licenses(licenses, a.out)?
+        beside = "${beside}${ship_mod_sdk(sdk, place)?}"
+        swap_in(place, a.out, if c.layout == .SingleFile { [] } else { [w.id.clone() for w in made.written] })?
+    } catch { std.sys.IoError { path, kind } => fail not_written(std.sys.IoError { path, kind }), d => fail d }
+    // People look for the program where they asked for it.
+    let size = try { std.sys.Fs.stat(a.out)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let told = "${tell_left_out(plan, words_for_left_out(c))}${tell_ship(plan, made, a.out, size, packed, place)}"
+    for d in plan.warnings { if d.code == "pack.grows" { told = "${told}${d.format_human()}\n" } }
+    CommandReport { stdout: "${r.stdout.replace(bare, a.out)}${told}${beside}${steam_note(shipped.view_of(), a.out, std.os.target())}", stderr: r.stderr.replace(bare, a.out), ..r }
+}
+
+priv fn not_written(e: std.sys.IoError) -> core.Diagnostic {
+    core.Diagnostic { code: "build.io_error", path: e.path.clone(), message: "cannot write the program and its packs: ${e.kind}", fix: "check that the disk has room and that the game does not run, or choose another path with -o" }
+}
+
+/// Writes what whoever makes a mod has to know of the game, and says where. The one of an earlier build goes when the game takes no mods
+/// any more.
+priv fn ship_mod_sdk(sdk: Option<assets.ModSdk>, place: ShipPlace) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = join_path(place.folder, "${place.packs_name[0..place.packs_name.len() - assets.PACKS_ENDING.len()]}${assets.MOD_SDK_ENDING}")
+    let .Some(k) = sdk else { if file_exists(path) { std.sys.Fs.remove(path)? }; return "" }
+    std.sys.Fs.write(path, std.bytes.of_str("${std.json.encode(k)}\n"))?
+    "mods: ${path} is for who makes them: sausage pack MOD_FOLDER --sdk ${std.path.file_name_in(std.path.host_flavor(), path) ?? path}\n"
+}
+
+/// Where a program and its packs go, and where they wait until both are whole.
+pub struct ShipPlace { pub folder: str = "", pub next: str = "", pub packs: str = "", pub packs_name: str = "", pub next_packs: str = "" }
+pub fn ship_place(out: str) -> ShipPlace {
+    let flavor = std.path.host_flavor()
+    let folder = std.path.parent_in(flavor, out) ?? "."
+    let name = assets.packs_name(std.path.file_name_in(flavor, out) ?? "game")
+    ShipPlace { next: "${out}${assets.NEXT_ENDING}", packs: join_path(folder, name), packs_name: name.clone(), next_packs: join_path(folder, "${name}${assets.NEXT_ENDING}"), folder }
+}
+
+/// Puts the packs `ids` and then the program in place of those that are there, and takes out the packs of an earlier build. Another
+/// file in the folder stays, as nobody here made it.
+pub fn swap_in(place: ShipPlace, out: str, ids: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !ids.is_empty() { std.sys.Fs.make_dir_all(place.packs)? }
+    for id in ids { std.sys.Fs.rename("${place.next_packs}/${id}${assets.PACK_ENDING}", "${place.packs}/${id}${assets.PACK_ENDING}")? }
+    std.sys.Fs.rename(place.next, out)?
+    if !file_exists(place.packs) { return }
+    let left = 0u64
+    for e in std.sys.Fs.list(place.packs)? {
+        let id = if e.name.ends_with(assets.PACK_ENDING) { e.name[0..e.name.len() - assets.PACK_ENDING.len()].clone() } else { "" }
+        if !assets.is_game_pack(id) || ids.contains(id) { left += 1; continue }
+        std.sys.Fs.remove("${place.packs}/${e.name}")?
+    }
+    if left == 0 { std.sys.Fs.remove_tree(place.packs)? }
+}
+
+/// The file that says which build a program is.
+priv const OWN_BUILD: str = "${STAGED}/assets/src/own_build.blood"
+
+/// Compiles the game with `own` in it. The engine that is staged for the game has the answer only for so long, so that a program
+/// that is built in another way claims to be nothing.
+priv fn compile_as(p: Project, own: assets.OwnBuild, shipped: [Shipped], move args: Vec<str>) -> CommandReport needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    // A game that reads no assets has nothing to know.
+    if !shipped.any({ x => x.name == "assets" }) { return run_blood("build", move args)? }
+    let file = join_path(p.dir, OWN_BUILD)
+    let wrong = core.Diagnostic { code: "build.no_own_build", path: file.clone(), message: "the engine's packages changed while the game was built", expected: "the file that `sausage build` wrote", actual: "another one, or none", fix: "run it again, and nothing else of `sausage` in this folder at the same time" }
+    let usual = std.sys.Fs.read(file) ?? fail wrong
+    let mine = std.bytes.of_str(own_build_code(own))
+    std.sys.Fs.write(file, mine) ?? fail wrong
+    defer { std.sys.Fs.write(file, usual) ?? () }
+    let r = run_blood("build", move args)?
+    // A sync of another command puts the usual one back, and then this program would know nothing.
+    if r.ok && (std.sys.Fs.read(file) ?? []) != mine { fail wrong }
+    r
+}
+
+/// packages/assets/src/own_build.blood with an answer in it.
+pub fn own_build_code(b: assets.OwnBuild) -> str {
+    "/// Written by `sausage build` for one program.\nnamespace assets\n\npub fn own_build() -> OwnBuild { OwnBuild { game_id: ${text_in_code(b.game_id)}, build_id: ${text_in_code(b.build_id)}, packs: ${text_in_code(b.packs)} } }\n"
+}
+/// A text as Blood code has it. A program may be called anything that a file can be.
+pub fn text_in_code(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c >= 32u32 && c < 127u32 && c != 34u32 && c != 36u32 && c != 92u32 { std.text.push_scalar(mut out, c) } else {
+            let hex = std.bytes.Bytes.new()
+            hex.push_hex(c.to_u64(), 6u64, .Lower)
+            out.push("\\u{${std.text.from_utf8_lossy(hex)}}")
+        }
+    }
+    "${out}\""
+}
+
+/// The packs that ship. The first thing that is wrong with them fails the build: what is missing is found here, not by a player.
+priv fn plan_ship_packs(p: Project, c: cook.Content, s: cook.Setup, shipped: [Shipped], bundle_optional: bool) -> cook.PackPlan needs { std.sys.Fs } fails { core.Diagnostic } {
+    let plan = plan_content(p, c, s, shipped, bundle_optional)?
+    if plan.problems.is_empty() { return plan }
+    let d = plan.problems[0].clone()
+    if plan.problems.len() > 1 { d.fix = "${d.fix}; there are ${plan.problems.len() - 1} more like it" }
+    fail d
+}
+
+/// Which asset goes into which pack, with all that is wrong: what packages/cook finds in the files whose formats it knows, any
+/// name in quotes of what stays out, and those in the game's code of what may not be there.
+priv fn plan_content(p: Project, c: cook.Content, s: cook.Setup, shipped: [Shipped], bundle_optional: bool = false) -> cook.PackPlan needs { std.sys.Fs } fails { core.Diagnostic } {
+    let l = assets.Library.open_folder(s.out)?
+    let out = cook.plan_packs(c, cook.cooked_assets(s.out)?.view_of(), s.source, join_path(p.dir, "sausage.toml"), bundle_optional)
+    let left = assets.plan_ship(l.now.files.view_of(), c.excluded().view_of())
+    // The text files that ship, of any format: a name in quotes is a name.
+    for i in 0..l.now.files.len() {
+        let f = l.now.files[i]
+        if left.left.is_empty() { break }
+        if !(f.kind is .Data | .Blueprint | .Scene | .Scope) || left.left.any({ x => x.name == f.name }) { continue }
+        let text = std.text.from_utf8_lossy(l.fetch(i)?.view_of())
+        let path = "${s.source}/${f.name}"
+        let found = assets.left_out_names(left, text)
+        // The game's own data in a scene is JSON in a text of its own.
+        if f.kind != .Data { for inner in assets.quoted_in(text) { if inner.starts_with("{") { for x in assets.left_out_names(left, inner) { found.push(x.clone()) } } } }
+        for (name, by) in found {
+            if out.problems.any({ d => d.code == "build.left_out_named" && d.path == path && d.actual == name }) { continue }
+            out.problems.push(cook.left_out_named(c, path, "", name, by))
+        }
+    }
+    // What the code may name though it is not always there. In place of a pattern this has the pack.
+    let maybe = assets.ShipPlan {}
+    for x in out.packs {
+        let home = if x.decl.install == .Patch { c.pack(x.decl.patches) ?? x.decl.clone() } else { x.decl.clone() }
+        if home.install == .Optional { for a in x.assets { maybe.left.push(a.file.clone()); maybe.by.push(home.id.clone()) } }
+    }
+    if left.left.is_empty() && maybe.left.is_empty() { return out }
+    // The game's own code that ships, less its comments. The engine's names no game's files. A name that the code also asks
+    // about is one it can do without, and so is one that the manifest says so of.
+    let code: Vec<(str, str)> = []
+    for pkg in shipped {
+        if !pkg.url.is_empty() || pkg.path.starts_with(".sausage/") || pkg.path.starts_with("../") || pkg.path.is_empty() { continue }
+        for file in code_files(join_path(p.dir, pkg.path)) { code.push((file.clone(), without_comments(std.sys.Fs.read_text(file) ?? continue))) }
+    }
+    let asked: Vec<str> = []
+    for (_, text) in code { for name in asked_about(text) { if !asked.contains(name) { asked.push(name.clone()) } } }
+    for f in l.now.files {
+        let file = assets.file_of(f.name)
+        if c.optional_refs.any({ x => assets.pattern_matches(x, file) }) { asked.push(f.name.clone()); if !asked.contains(file) { asked.push(file) } }
+    }
+    for (file, text) in code {
+        for (name, by) in assets.left_out_names(left, text, asked) { out.problems.push(cook.left_out_named(c, file, "", name, by)) }
+        for (name, pack) in assets.left_out_names(maybe, text, asked) {
+            out.problems.push(core.Diagnostic {
+                code: "build.optional_named", path: file.clone(), message: "this names an asset of the optional pack \"${pack}\", which may not be there", expected: "code that asks first", actual: name.clone(),
+                fix: "ask platform.Assets.has(\"${name}\") before; or, where the code knows that the pack is there, write optional_refs = [\"${assets.file_of(name)}\"] under [content] in sausage.toml",
+            })
+        }
+    }
+    out
+}
+
+/// What keeps assets out of the program, in the words of sausage.toml.
+priv fn words_for_left_out(c: cook.Content) -> str {
+    std.text.join([if x.id == cook.LEAVE_OUT { "[assets] leave_out" } else { "[content.packs.${x.id}]" } for x in c.packs if x.install == .Exclude], " and ")
+}
+
+/// What of `platform.Assets` says that a file is not there, and gives no stand-in.
+priv const ASKS: [str; 4] = ["has(", "stat(", "try_read(", "read_range("]
+
+/// The names that `text` asks about with a name in quotes: `platform.Assets.has("lab/a.png")`.
+priv fn asked_about(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (at, q) in assets.quoted_at(text) {
+        let before = text[0..at].trim_end()
+        if !ASKS.any({ a => before.ends_with(a) }) { continue }
+        out.push(assets.plain_name(q) ?? continue)
+    }
+    out
+}
+
+/// Blood code with its comments blank, so that what they name is not taken for a name. Lines stay where they are.
+priv fn without_comments(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let next = if i + 1 < b.len() { b[i + 1] } else { 0u8 }
+        if c == '"' {
+            // A text, with its escapes, to its end or its line's.
+            out.push_byte(c)
+            i += 1
+            while i < b.len() && b[i] != '"' && b[i] != '\n' {
+                if b[i] == '\\' && i + 1 < b.len() { out.push_byte(b[i]); i += 1 }
+                out.push_byte(b[i])
+                i += 1
+            }
+            if i < b.len() { out.push_byte(b[i]); i += 1 }
+        } else if c == '/' && next == '/' {
+            while i < b.len() && b[i] != '\n' { out.push_byte(' '); i += 1 }
+        } else if c == '/' && next == '*' {
+            let depth = 0u64
+            loop {
+                if i + 1 < b.len() && b[i] == '/' && b[i + 1] == '*' { depth += 1; out.push_str("  "); i += 2 }
+                else if i + 1 < b.len() && b[i] == '*' && b[i + 1] == '/' { depth -= 1; out.push_str("  "); i += 2 }
+                else if i < b.len() { out.push_byte(if b[i] == '\n' { '\n' } else { ' ' }); i += 1 }
+                if depth == 0 || i >= b.len() { break }
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The Blood files below `dir`, but for tests.
+priv fn code_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with(".") || e.name == "build" { continue }
+        let path = "${dir}/${e.name}"
+        if e.kind is .Dir { for x in code_files(path) { out.push(x.clone()) } } else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") { out.push(path) }
+    }
+    out
+}
+
+/// What stays out of the program.
+pub fn tell_left_out(plan: cook.PackPlan, by: str) -> str {
+    let shown: Vec<str> = []
+    let bytes = 0u64
+    for p in plan.left_out { for a in p.assets { let file = assets.file_of(a.file.name); if !shown.contains(file) { shown.push(file) } }; bytes += p.bytes }
+    if shown.is_empty() { return "" }
+    let first = std.text.join(shown.view_of()[0..std.num.min(shown.len(), 8u64)].to_vec(), ", ")
+    let more = if shown.len() > 8 { " and ${shown.len() - 8} more" } else { "" }
+    "left out ${shown.len()} asset files of ${size_text(bytes)} by ${by}: ${first}${more}\n"
+}
+
+/// How big the program is, and its packs.
+pub fn tell_ship(plan: cook.PackPlan, made: cook.ShipPacks, program: str, size: u64, packed: u64, place: ShipPlace) -> str {
+    let count = 0u64
+    for p in plan.packs { count += p.assets.len() }
+    if packed > 0 { return "${program}: ${size_text(size)}, of which ${size_text(packed)} are ${plural(count, "asset")}\n" }
+    let bytes = 0u64
+    for w in made.written { bytes += w.bytes }
+    let each = ["${w.id} ${size_text(w.bytes)}" for w in made.written]
+    "${program}: ${size_text(size)}\n${place.packs}: ${size_text(bytes)} with ${plural(count, "asset")}, to go wherever the program does: ${std.text.join(each, ", ")}\n"
+}
+
+/// 1.1 GB, 54.3 MB, 12 kB.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1_000_000u64 { return "${(bytes + 999u64) / 1000u64} kB" }
+    let (unit, scale) = if bytes < 1_000_000_000u64 { ("MB", 1_000_000u64) } else { ("GB", 1_000_000_000u64) }
+    let tenths = (bytes * 10u64 + scale / 2u64) / scale
+    "${tenths / 10u64}.${tenths % 10u64} ${unit}"
+}
+
+/// Whether nothing for development would ship, for `sausage check`. Returns what only costs the player something.
+pub fn check_ship(p: Project) -> Vec<core.Diagnostic> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    let shipped = shipped_packages(p.dir, p.ship)?
+    if dev_in_ship(shipped.view_of(), p.dev.commands, p.editor) is .Some(d) { fail d }
+    let code = [(file.clone(), without_comments(std.sys.Fs.read_text(file) ?? "")) for file in code_files(join_path(p.dir, shipped[0].path))]
+    if late_sounds(code) is .Some(d) { [d] } else { [] }
+}
+
+/// A program that was made before the loader could decode sounds opens a loader and a mixer, and does not tell the one of the
+/// other (ADR 0027). Nothing else would say so.
+priv fn late_sounds(code: Vec<(str, str)>) -> Option<core.Diagnostic> {
+    if code.any({ c => c.1.contains("decode_sounds_with") }) || !code.any({ c => c.1.contains("audio.Mixer.open") }) { return .None }
+    let i = code.find_index({ c => c.1.contains("sdl3.Loader.open") })?
+    .Some(core.Diagnostic {
+        code: "check.sounds_on_main", severity: "warning", path: code[i].0.clone(), message: "the loader does not decode sounds here, so the game stops for each sound of a scope, for up to 180 ms",
+        expected: "loader.decode_sounds_with(..) after sdl3.Loader.open", actual: "nothing", fix: "add the line: loader.decode_sounds_with(audio.sound_decoder())",
+    })
+}
+
+/// `sausage build [--release] [-o PATH]`: the ship binary. Returns the exit code.
+pub fn run_build(p: Project, s: cook.Setup, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    try {
+        emit_report(build_ship(p, parse_build_args(p, "build", args)?, s)?, json_out)
+    } catch { d => { emit_diag(d, json_out); 2u8 } }
+}
+
+/// `sausage run [--release] [-- ARGS]`: builds, then runs with `rest`; the exit code is the game's.
+pub fn run_run(p: Project, s: cook.Setup, args: [str], rest: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let a = parse_build_args(p, "run", args)?
+        let built = build_ship(p, a, s)?
+        if !built.ok { return emit_report(built, json_out) }
+        play(a.out, rest)?
+    } catch { d => { emit_diag(d, json_out); 2u8 } }
+}
+
+/// The game gets this terminal, and stdout is all its own.
+priv fn play(program: str, args: [str]) -> u8 needs { std.sys.Process } fails { core.Diagnostic } {
+    let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))].to_vec()
+    for x in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(x))) }
+    let ended = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(argv), inherit())? } catch { e => fail core.Diagnostic {
+        code: "run.no_start", path: program.clone(), message: "the game did not start: ${e.kind}", fix: "run `sausage build` and look at the file",
+    } }
+    exit_of(ended)
+}
+
+/// The same terminal for a program that this one starts.
+priv fn inherit() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true } }
+
+priv fn exit_of(ended: std.sys.Exit) -> u8 {
+    match ended {
+        .Code { code } => code,
+        // What a shell reports.
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}

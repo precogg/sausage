@@ -1,0 +1,334 @@
+/// Decals, ribbons and particles (ADR 0022), between the opaque scene and the debug lines.
+namespace render
+
+/// What the next frame draws beside the arguments of `render_frame`. The vectors keep their room.
+priv struct Extras {
+    particles: Vec<platform.DrawParticle> = []
+    ribbons: Vec<platform.DrawRibbonVert> = []
+    spans: Vec<platform.DrawRibbonSpan> = []
+    decals: Vec<platform.DrawDecal> = []
+    glyphs: Vec<platform.GlyphQuad> = []
+}
+
+priv fn refill<T: std.Copy>(mut v: Vec<T>, from: [T]) {
+    v.clear()
+    for x in from { v.push(x.clone()) }
+}
+
+/// Takes the place of what was set before.
+pub fn Renderer.set_extras(
+    mut r: Renderer, particles: [platform.DrawParticle], ribbons: [platform.DrawRibbonVert], spans: [platform.DrawRibbonSpan], decals: [platform.DrawDecal],
+    glyphs: [platform.GlyphQuad],
+) {
+    refill(mut r.extras.particles, particles)
+    refill(mut r.extras.ribbons, ribbons)
+    refill(mut r.extras.spans, spans)
+    refill(mut r.extras.decals, decals)
+    refill(mut r.extras.glyphs, glyphs)
+}
+
+pub fn Renderer.clear_extras(mut r: Renderer) { 
+    r.set_extras([], [], [], [], [])
+    r.frame_light = .None
+    r.looks.world = .None
+    r.looks.post.clear()
+    r.looks.lamps.clear()
+    r.kept_draws.clear()
+    r.kept_refused = 0u32
+    r.kept_live.clear()
+    r.shapes.clear()
+}
+
+/// Instances, or indices of a ribbon, that share a texture. `how` is the blend and the softness of a ribbon, and `after` how
+/// many see-through meshes are drawn before particles.
+@derive(Copy)
+priv struct Batch { pane: u64 = 0, after: u32 = 0u32, tex: u32 = 0u32, first: u32 = 0u32, count: u32 = 0u32, how: [u32; 2] = [0u32; 2] }
+
+/// A particle's place in the order of one pane.
+@derive(Copy)
+priv struct Place { after: u32, group: u32, metres: f32, at: u32 }
+
+/// All particles of one texture in one pane.
+@derive(Copy)
+priv struct Group { tex: u32, far: f32 }
+
+/// The draws of this frame, and what working them out needs.
+priv struct VfxDraws {
+    particles: Vec<Batch> = []
+    /// One for each ribbon, where its middle is, and which viewports draw it (`DrawRibbonSpan.panes`).
+    ribbons: Vec<Batch> = []
+    ribbon_middles: Vec<core.V3> = []
+    ribbon_panes: Vec<u32> = []
+    /// How many the frame was given, those left out included: a ribbon names them.
+    viewports: u64 = 0
+    decals: Vec<Batch> = []
+    order: Vec<Place> = []
+    groups: Vec<Group> = []
+    soft: bool = false
+}
+
+priv fn blend_word(b: platform.VfxBlend) -> u32 { match b { .Alpha => 0u32, .Premultiplied => 1u32, .Additive => 2u32 } }
+
+/// Whether all are numbers.
+priv fn all_finite(xs: [f32]) -> bool {
+    for x in xs { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+/// Adds to the last batch if it is alike.
+priv fn extend(mut batches: Vec<Batch>, b: Batch) {
+    let n = batches.len()
+    if n > 0 && batches[n - 1].pane == b.pane && batches[n - 1].after == b.after && batches[n - 1].tex == b.tex && batches[n - 1].how == b.how { batches[n - 1].count += b.count } else { batches.push(b) }
+}
+
+/// `Lens` in shaders/vfx.part.saus.wgsl.
+priv fn push_lens(mut g: gpu.Graph, v: platform.Viewport) -> platform.Words {
+    let c = v.camera
+    let axes = c.axes() ?? platform.ViewAxes {}
+    let half = std.f32.tan(c.fov_deg * 0.5f32 * PI / 180.0f32)
+    let (right, up, ahead) = (axes.right.scale(half * v.rect.w / v.rect.h), axes.up.scale(half), axes.forward)
+    let at = g.data.len()
+    for x in camera_view_proj(c, v.rect.w / v.rect.h) { g.push(x) }
+    for x in [
+        c.eye_x, c.eye_y, c.eye_z, 0.0f32,
+        right.x, right.y, right.z, 0.0f32,
+        up.x, up.y, up.z, 0.0f32,
+        ahead.x, ahead.y, ahead.z, 0.0f32,
+        v.rect.x, v.rect.y, v.rect.w, v.rect.h,
+        c.near, c.far, 0.0f32, 0.0f32,
+    ] { g.push(x) }
+    g.since(at)
+}
+
+/// Uploads what can be drawn and groups it. Without any there is nothing to upload, and no pass later.
+pub fn Renderer.prepare_vfx(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    r.vfx.particles.clear()
+    r.vfx.ribbons.clear()
+    r.vfx.ribbon_middles.clear()
+    r.vfx.ribbon_panes.clear()
+    r.glass.strips.clear()
+    r.vfx.decals.clear()
+    r.vfx.soft = false
+    r.check_ribbon_panes()
+    if r.panes.is_empty() || (r.extras.particles.is_empty() && r.extras.spans.is_empty() && r.extras.decals.is_empty()) { return }
+    r.push_decals()?
+    r.push_ribbons()?
+    r.push_particles()?
+    if r.stats.particles + r.stats.ribbons + r.stats.decals == 0u32 { return }
+    for i in 0..r.panes.len() { r.panes[i].lens = push_lens(mut r.graph, r.panes[i].seen) }
+}
+
+priv fn Renderer.push_decals(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    let at = r.graph.data.len()
+    for i in 0..r.extras.decals.len() {
+        let d = r.extras.decals[i]
+        let turn = core.Quat.new(d.rot_x, d.rot_y, d.rot_z, d.rot_w)
+        let len = turn.dot(turn)
+        let words = [d.pos_x, d.pos_y, d.pos_z, d.hx, d.hy, d.hz, d.u0, d.v0, d.u1, d.v1, d.r, d.g, d.b, d.a, d.normal_fade, len]
+        if !all_finite(words) || d.hx <= 0.0f32 || d.hy <= 0.0f32 || d.hz <= 0.0f32 || len < 1.0e-8f32 || (d.tex != 0u32 && !r.has_texture(d.tex)) {
+            r.stats.skipped_vfx += 1u32
+            continue
+        }
+        extend(mut r.vfx.decals, Batch { tex: d.tex, first: r.stats.decals, count: 1u32 })
+        r.stats.decals += 1u32
+        let q = turn.normalized()
+        for x in [d.pos_x, d.pos_y, d.pos_z, q.x, q.y, q.z, q.w, d.hx, d.hy, d.hz, d.u0, d.v0, d.u1, d.v1, d.r, d.g, d.b, d.a] { r.graph.push(x) }
+        r.graph.data.push(d.tex)
+        r.graph.data.push(blend_word(d.blend))
+        r.graph.push(std.f32.clamp(d.normal_fade, 0.0f32, 1.0f32))
+    }
+    let _ = r.fill(DECALS, platform.BUF_VERTEX, at)?
+}
+
+/// Whether a span names only viewports the frame has.
+priv fn panes_fit(panes: u32, viewports: u64) -> bool { viewports >= platform.RIBBON_PANES.to_u64() || panes.to_u64() >> viewports == 0 }
+
+/// Counts each span that names a viewport the frame does not have, and tells of the first. Before all else, so that a frame
+/// with nothing to draw, or a span that is wrong in other ways too, still tells it.
+priv fn Renderer.check_ribbon_panes(mut r: Renderer) {
+    for i in 0..r.extras.spans.len() {
+        let s = r.extras.spans[i]
+        if panes_fit(s.panes, r.vfx.viewports) { continue }
+        r.stats.skipped_vfx += 1u32
+        if r.error is .Some(_) { continue }
+        let n = r.vfx.viewports
+        r.error = .Some(core.Diagnostic {
+            code: "render.ribbon_panes", path: "ribbon_spans[${i}]", field: "panes", message: "the ribbon is for a viewport that the frame does not have",
+            expected: "bits of the ${n} viewports, below ${1u64 << n}, or 0 for all", actual: "${s.panes}",
+            fix: "give the frame a viewport for each eye the ribbons were made for, or make them for as many eyes as there are viewports",
+        })
+    }
+}
+
+/// Whether a span lies inside the vertices, is long enough for a triangle, and is made of numbers.
+priv fn Renderer.good_span(r: Renderer, s: platform.DrawRibbonSpan) -> bool {
+    let (first, count) = (s.first_vert.to_u64(), s.vert_count.to_u64())
+    if count < 3 || first + count > r.extras.ribbons.len() || (s.tex != 0u32 && !r.has_texture(s.tex)) { return false }
+    for i in first..first + count {
+        let v = r.extras.ribbons[i]
+        if !all_finite([v.x, v.y, v.z, v.u, v.v, v.r, v.g, v.b, v.a]) { return false }
+    }
+    true
+}
+
+priv fn Renderer.ribbon_middle(r: Renderer, s: platform.DrawRibbonSpan) -> core.V3 {
+    let v = r.extras.ribbons[s.first_vert.to_u64()]
+    let low = core.V3.new(v.x, v.y, v.z)
+    let high = low
+    for i in s.first_vert.to_u64()..(s.first_vert + s.vert_count).to_u64() {
+        let v = r.extras.ribbons[i]
+        low = low.min(core.V3.new(v.x, v.y, v.z))
+        high = high.max(core.V3.new(v.x, v.y, v.z))
+    }
+    low.lerp(high, 0.5f32)
+}
+
+priv fn Renderer.push_ribbons(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    let at = r.graph.data.len()
+    let count = 0u32
+    for i in 0..r.extras.spans.len() {
+        let s = r.extras.spans[i]
+        // Counted and told already.
+        if !panes_fit(s.panes, r.vfx.viewports) { continue }
+        if !r.good_span(s) {
+            r.stats.skipped_vfx += 1u32
+            continue
+        }
+        // Each vertex of a strip after the second makes a triangle with the two before it. Both sides show, so which way
+        // round it goes does not matter.
+        for k in s.first_vert..s.first_vert + s.vert_count - 2u32 { for j in 0u32..3u32 { r.graph.data.push(k + j) } }
+        let n = (s.vert_count - 2u32) * 3u32
+        let soft = s.flags & platform.PARTICLE_SOFT_DEPTH
+        if soft != 0u32 { r.vfx.soft = true }
+        r.vfx.ribbons.push(Batch { tex: s.tex, first: count, count: n, how: [blend_word(s.blend), soft] })
+        r.vfx.ribbon_middles.push(r.ribbon_middle(s))
+        r.vfx.ribbon_panes.push(s.panes)
+        count += n
+    }
+    if count == 0u32 { return }
+    r.place_ribbons()
+    let _ = r.fill(RIBBON_INDICES, platform.BUF_INDEX, at)?
+    at = r.graph.data.len()
+    for v in r.extras.ribbons { for x in [v.x, v.y, v.z, v.u, v.v, v.r, v.g, v.b, v.a] { r.graph.push(x) } }
+    let _ = r.fill(RIBBONS, platform.BUF_VERTEX, at)?
+}
+
+/// Every pane gets its own copy, as what is behind what depends on the camera. Those of one texture are drawn together, the
+/// farthest first; the textures follow each other by their farthest particle. That is wrong where particles of two
+/// textures mingle, and the price of a draw call per texture instead of one per particle. A see-through mesh parts them, and
+/// each part is ordered by itself.
+priv fn Renderer.push_particles(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    let at = r.graph.data.len()
+    let first = 0u32
+    for i in 0..r.panes.len() {
+        let camera = r.panes[i].seen.camera
+        let (eye, ahead) = (camera.eye(), (camera.axes() ?? platform.ViewAxes {}).forward)
+        r.vfx.order.clear()
+        r.vfx.groups.clear()
+        let group = 0u64
+        let skipped = 0u32
+        for k in 0..r.extras.particles.len() {
+            let p = r.extras.particles[k]
+            let good = all_finite([p.pos_x, p.pos_y, p.pos_z, p.size, p.vel_x, p.vel_y, p.vel_z, p.rot_rad, p.r, p.g, p.b, p.a, p.u0, p.v0, p.u1, p.v1])
+            // One that has shrunk to nothing is no mistake.
+            if good && p.size == 0.0f32 { continue }
+            if !good || p.size < 0.0f32 || (p.tex != 0u32 && !r.has_texture(p.tex)) {
+                skipped += 1u32
+                continue
+            }
+            let metres = core.V3.new(p.pos_x, p.pos_y, p.pos_z).sub(eye).dot(ahead)
+            if group >= r.vfx.groups.len() || r.vfx.groups[group].tex != p.tex {
+                group = 0
+                while group < r.vfx.groups.len() && r.vfx.groups[group].tex != p.tex { group += 1 }
+                if group == r.vfx.groups.len() { r.vfx.groups.push(Group { tex: p.tex, far: metres }) }
+            }
+            r.vfx.groups[group].far = std.num.max(r.vfx.groups[group].far, metres)
+            let after = if r.glass.draws.is_empty() { 0u32 } else { drawn_before(r.glass, i, metres) }
+            r.vfx.order.push(Place { after, group: p.tex, metres, at: k.to_u32() })
+            if p.flags & platform.PARTICLE_SOFT_DEPTH != 0u32 { r.vfx.soft = true }
+        }
+        r.vfx.groups.sort_unstable_by { a, b => if a.far == b.far { a.tex.cmp(b.tex) } else if a.far > b.far { .Less } else { .Greater } }
+        let last = 0u64
+        for k in 0..r.vfx.order.len() {
+            let tex = r.vfx.order[k].group
+            if r.vfx.groups[last].tex != tex {
+                last = 0
+                while r.vfx.groups[last].tex != tex { last += 1 }
+            }
+            r.vfx.order[k].group = last.to_u32()
+        }
+        r.vfx.order.sort_unstable_by { a, b =>
+            if a.after != b.after { a.after.cmp(b.after) } else if a.group != b.group { a.group.cmp(b.group) } else if a.metres == b.metres { a.at.cmp(b.at) } else if a.metres > b.metres { .Less } else { .Greater }
+        }
+        for k in 0..r.vfx.order.len() {
+            let p = r.extras.particles[r.vfx.order[k].at.to_u64()]
+            for x in [p.pos_x, p.pos_y, p.pos_z, p.size, p.vel_x, p.vel_y, p.vel_z, p.rot_rad, p.r, p.g, p.b, p.a, p.u0, p.v0, p.u1, p.v1] { r.graph.push(x) }
+            for x in [p.tex, blend_word(p.blend), p.flags] { r.graph.data.push(x) }
+            extend(mut r.vfx.particles, Batch { pane: i, after: r.vfx.order[k].after, tex: p.tex, first, count: 1u32 })
+            first += 1u32
+        }
+        if i == 0 {
+            r.stats.particles = r.vfx.order.len().to_u32()
+            r.stats.skipped_vfx += skipped
+        }
+    }
+    let _ = r.fill(PARTICLES, platform.BUF_VERTEX, at)?
+}
+
+/// The scene's depth, and then the batch's picture.
+priv fn Renderer.bind_vfx(mut r: Renderer, depth: platform.TextureId, tex: u32, smooth: platform.SamplerId) -> u32 {
+    r.graph.bind([platform.TextureBind { texture: depth, sampler: r.nearest }, platform.TextureBind { texture: r.texture_or_white(tex), sampler: smooth }])
+}
+
+pub fn Renderer.draw_decals(mut r: Renderer, pane: Pane, depth: platform.TextureId) {
+    for i in 0..r.vfx.decals.len() {
+        let b = r.vfx.decals[i]
+        r.graph.draw(platform.DrawCall {
+            pipeline: r.pipelines.decal, vertices: [r.streams[DECALS].buffer, platform.BufferId {}, platform.BufferId {}], vertex_data: [pane.lens, platform.Words {}, platform.Words {}],
+            fragment_data: [pane.lens, platform.Words {}], first_bind: r.bind_vfx(depth, b.tex, r.linear), bind_count: 2u32,
+            count: 36u32, instances: b.count, first_instance: b.first,
+        })
+    }
+}
+
+/// Draws the ribbons from `from` on that go between the same two meshes, and returns the first one after them.
+pub fn Renderer.draw_ribbons(mut r: Renderer, pane: u64, from: u64, depth: platform.TextureId) -> u64 {
+    let lens = r.panes[pane].lens
+    let i = from
+    while i < r.glass.strips.len() && r.glass.strips[i].pane == pane && r.glass.strips[i].after == r.glass.strips[from].after {
+        let b = r.vfx.ribbons[r.glass.strips[i].at.to_u64()]
+        i += 1
+        // Those that follow each other in the indices and are alike share a draw call.
+        while i < r.glass.strips.len() && r.glass.strips[i].pane == pane && r.glass.strips[i].after == r.glass.strips[from].after {
+            let next = r.vfx.ribbons[r.glass.strips[i].at.to_u64()]
+            if next.first != b.first + b.count || next.tex != b.tex || next.how != b.how { break }
+            b.count += next.count
+            i += 1
+        }
+        let at = r.graph.data.len()
+        for x in [b.how[0], b.how[1], 0u32, 0u32] { r.graph.data.push(x) }
+        // Their pictures repeat along them.
+        r.graph.draw(platform.DrawCall {
+            pipeline: r.pipelines.ribbon, vertices: [r.streams[RIBBONS].buffer, platform.BufferId {}, platform.BufferId {}], indices: r.streams[RIBBON_INDICES].buffer,
+            vertex_data: [lens, r.graph.since(at), platform.Words {}], fragment_data: [r.panes[pane].camera, platform.Words {}], first_bind: r.bind_vfx(depth, b.tex, r.repeat), bind_count: 2u32,
+            count: b.count, first: b.first,
+        })
+    }
+    i
+}
+
+/// The same for particles.
+pub fn Renderer.draw_particles(mut r: Renderer, pane: u64, from: u64, depth: platform.TextureId) -> u64 {
+    let lens = r.panes[pane].lens
+    let i = from
+    while i < r.vfx.particles.len() && r.vfx.particles[i].pane == pane && r.vfx.particles[i].after == r.vfx.particles[from].after {
+        let b = r.vfx.particles[i]
+        r.graph.draw(platform.DrawCall {
+            pipeline: r.pipelines.particle, vertices: [r.streams[PARTICLES].buffer, platform.BufferId {}, platform.BufferId {}], vertex_data: [lens, platform.Words {}, platform.Words {}],
+            fragment_data: [r.panes[pane].camera, platform.Words {}], first_bind: r.bind_vfx(depth, b.tex, r.linear), bind_count: 2u32,
+            count: 6u32, instances: b.count, first_instance: b.first,
+        })
+        i += 1
+    }
+    i
+}

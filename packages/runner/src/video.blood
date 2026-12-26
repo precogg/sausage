@@ -1,0 +1,91 @@
+/// Replays a recorded take once at full unthrottled speed in headless mode and pipes raw RGBA8 frames
+/// (plus deterministic offline audio) straight into FFmpeg via `observe.VideoWriter`.
+namespace runner
+
+/// Reads the take's recorded viewport dimensions (rounded to even >= 2 for yuv420p), if available.
+pub fn tape_size(take: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${take}/take.json") ?? return .None
+    let file = try { std.json.decode<TakeFile>(text)? } catch { std.json.Bad { .. } => return .None }
+    if file.input.is_empty() { return .None }
+    let first = file.input[0]
+    if first.view_w == 0u32 || first.view_h == 0u32 { return .None }
+    .Some((observe.even_size(first.view_w), observe.even_size(first.view_h)))
+}
+
+/// Runs one headless, unthrottled pass of `o.tape` and writes the encoded video to `o.video`.
+pub fn record_video(
+    o: Options,
+    ctx: u64,
+    window: sdl3.Session,
+    mixer: audio.Mixer,
+) -> observe.VideoReport needs { Raw, host.Raw, host.Outside, sdl3.Raw, audio.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
+    std.hot.with_box_mut<Kept, ()>(ctx) { mut k => { k.clean = true; k.keeper.offline = true } }
+    let p = Play { game: host.Session.empty(table(ctx), o.blood), ctx, state_file: "", headless: true, dvr: Dvr.new(0u64, o.keyframe) }
+    let first = p.load(o.lib)
+    if !first.ok {
+        p.game.close()
+        if !first.diagnostics.is_empty() { fail first.diagnostics[0].clone() }
+        fail core.Diagnostic { code: "video.load_failed", path: o.lib.clone(), message: "could not load the game library for video export", fix: "check `sausage check` or `sausage dev`" }
+    }
+    let prepared = try {
+        p.fetch(o.tape)?
+        p.tape.show_at(o.width, o.height)
+        p.tape.play(mut p.game)?
+        p.rewind()?
+        Option<core.Diagnostic>.None
+    } catch { d => .Some(d) }
+    if prepared is .Some(d) {
+        p.game.close()
+        fail d
+    }
+
+    let spec = observe.VideoSpec {
+        width: o.width,
+        height: o.height,
+        fps: o.fps,
+        crf: o.crf,
+        audio_rate: if o.silent { 0u32 } else { audio.RATE },
+    }
+    let writer = try { observe.VideoWriter.open(o.video, spec)? } catch { d => { p.game.close(); fail d } }
+
+    let ticks = p.tape.view().ticks
+    let audio_per_tick = audio.RATE.to_u64() / 60u64
+    let acc = 0u32
+    let fault = try {
+        for _ in 0..ticks {
+            // The runner's own tick, so that a video has the requests, the pads and the seats of the take as a loop has them.
+            p.tick(platform.InputFrame {})?
+            let tick = p.game.tick_count()
+            if o.silent {
+                mixer.skip(audio_per_tick.to_u32())
+            } else {
+                let pcm = mixer.render(audio_per_tick)
+                if !pcm.is_empty() { writer.write_audio(pcm.view_of())? }
+            }
+            acc += o.fps
+            if acc >= 60u32 {
+                acc -= 60u32
+                settle(ctx)
+                aim(ctx, tick)
+                std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.presented = false }
+                p.game.draw(o.width.to_f32(), o.height.to_f32())?
+                let presented = std.hot.with_box<Kept, bool>(ctx) { k => k.presented }
+                if !presented { let _ = present(ctx) }
+                writer.write_frame(window.read_pixels().view_of())?
+            }
+        }
+        Option<core.Diagnostic>.None
+    } catch {
+        std.sys.IoError { path, kind } => .Some(core.Diagnostic { code: "video.io_error", path, message: "could not write while the take was played: ${kind}", fix: "check free disk space, and that whoever reads the output is still there" }),
+        d => .Some(d),
+    }
+
+    p.game.close()
+    if fault is .Some(d) {
+        writer.abort()
+        fail d
+    }
+    let report = writer.finish()?
+    emit("video", ",\"video\":${std.json.encode(report)}")?
+    report
+}

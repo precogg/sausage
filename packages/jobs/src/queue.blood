@@ -1,0 +1,599 @@
+/// A queue of jobs that take many steps. It lives in the game's state: a checkpoint, a tape and a replay have it in them.
+///
+/// All jobs are in one list and hold the numbers of their neighbours, so nothing here looks for a job or takes memory, but
+/// `new_with_root`, `ensure_room` and a submit with `Grow`. Place 0 of `slots` and of `scopes` is never used, so that 0 means none.
+/// `problem` in check.blood says what must be true between any two calls. See ADR 0100.
+namespace jobs
+
+pub const DEFAULT_ROOM: u32 = 64u32
+/// More jobs than this are not queued at once.
+pub const MAX_ROOM: u32 = 0x0100_0000u32
+/// One each second at 60 ticks.
+pub const DEFAULT_TICKS_PER_RANK: u32 = 60u32
+
+/// The lanes of the priorities are 0 to 3, by rank.
+priv const YIELDED: u64 = 4u64
+priv const LANES: u64 = 5u64
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv enum SlotState {
+    Free
+    /// In the lane of its priority, and never stepped.
+    Pending
+    /// Another job with its key has begun, and it waits in no lane until that one has ended.
+    Parked
+    /// In the lane of its priority, and stepped at least once.
+    Started
+    /// The same, but in the lane `YIELDED` until `finish_pump`.
+    Yielded
+    /// In no lane, and its job is with the caller.
+    Running
+    Done
+    Failed(u32)
+}
+
+@derive(std.Json, core.HotState)
+priv struct JobSlot<J> {
+    pub state: SlotState = .Free
+    /// Another one for each job that is here.
+    pub gen: u32 = 1u32
+    pub payload: Option<J> = .None
+    pub scope: ScopeToken = ScopeToken {}
+    pub priority: Priority = .Normal
+    /// 0 when it has none, or when its key counts no more.
+    pub key: u64 = 0u64
+    /// The value of `age_tick`, and the number of the turn, when it came to the end of its lane. In each lane both only grow.
+    pub since: u64 = 0u64
+    pub turn: u64 = 0u64
+    /// Its neighbours in the lane. `next` is also that of the free places.
+    pub prev: u32 = 0u32
+    pub next: u32 = 0u32
+    pub scope_prev: u32 = 0u32
+    pub scope_next: u32 = 0u32
+    /// The parked job that waits for this one, which is then superseded, and the job that a parked one waits for.
+    pub successor: JobId = JobId {}
+    pub predecessor: JobId = JobId {}
+    pub cancelled: bool = false
+    pub done: u32 = 0u32
+    pub total: u32 = 0u32
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Lane { pub head: u32 = 0u32, pub tail: u32 = 0u32, pub len: u32 = 0u32 }
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct ScopeSlot { pub gen: u32 = 1u32, pub open: bool = false, pub head: u32 = 0u32, pub len: u32 = 0u32, pub next: u32 = 0u32 }
+
+/// What has happened since the queue was made.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct JobTotals {
+    pub accepted: u64 = 0u64, pub coalesced: u64 = 0u64, pub duplicates: u64 = 0u64, pub refused: u64 = 0u64, pub steps: u64 = 0u64
+    /// How the jobs ended. `evicted` ones made room; `cancelled` counts those too that a scope took with it.
+    pub done: u64 = 0u64, pub failed: u64 = 0u64, pub cancelled: u64 = 0u64, pub evicted: u64 = 0u64
+}
+
+/// See the head of this file. The game keeps it in its state, and calls `ensure_room` in `on_reload`. As the default of a field, Blood
+/// wants all three arguments:
+///
+///     pub work: jobs.JobQueue<Dig> = jobs.JobQueue.new_with_root(64u32, 8u32, 60u32)
+@derive(std.Json, core.HotState)
+pub struct JobQueue<J> {
+    priv room: u32 = 0u32
+    priv slots: Vec<JobSlot<J>> = []
+    /// The first free place, and how many are not free.
+    priv free: u32 = 0u32
+    priv used: u32 = 0u32
+    priv lanes: Vec<Lane> = []
+    /// The job with the caller.
+    priv active: JobId = JobId {}
+    priv scope_room: u32 = 0u32
+    priv scopes: Vec<ScopeSlot> = []
+    priv free_scope: u32 = 0u32
+    priv root: ScopeToken = ScopeToken {}
+    /// Where the job with a key is: a hash table of places, 0 for none. Twice as large as `room` at least, so it is never full. A
+    /// parked job is not in it, but found by the one it waits for.
+    priv table: Vec<u32> = []
+    priv ticks_per_rank: u32 = 0u32
+    priv age_tick: u64 = 0u64
+    priv next_turn: u64 = 0u64
+    priv totals: JobTotals = JobTotals {}
+}
+
+/// Room for that many jobs, those that nobody has taken yet included, and for that many scopes beside the root. A job that waits
+/// rises by one priority in `ticks_per_rank` calls of `advance_aging`; 0 for never.
+pub fn JobQueue.new_with_root<J>(room: u32, scopes: u32 = 8u32, ticks_per_rank: u32 = DEFAULT_TICKS_PER_RANK) -> JobQueue<J> {
+    let q: JobQueue<J> = JobQueue { ticks_per_rank }
+    start_over(mut q, room, scopes)
+    q
+}
+
+/// An empty queue. Ids and tokens from before mean nothing in it.
+priv fn start_over<J>(mut q: JobQueue<J>, room: u32, scopes: u32) {
+    q.room = std.num.clamp(room, 1u32, MAX_ROOM)
+    q.scope_room = std.num.clamp(scopes, 0u32, MAX_ROOM) + 1u32
+    q.slots.truncate(q.room.to_u64() + 1u64)
+    if q.slots.is_empty() { q.slots.push(JobSlot {}) }
+    q.scopes.truncate(q.scope_room.to_u64() + 1u64)
+    if q.scopes.is_empty() { q.scopes.push(ScopeSlot {}) }
+    q.used = 0u32
+    q.free = 0u32
+    for i in 1u64..q.slots.len() { q.slots[i] = JobSlot { gen: after(q.slots[i].gen), next: q.free }; q.free = i.to_u32() }
+    q.free_scope = 0u32
+    for i in 1u64..q.scopes.len() { q.scopes[i] = ScopeSlot { gen: after(q.scopes[i].gen), next: q.free_scope }; q.free_scope = i.to_u32() }
+    q.lanes = [Lane {} for _ in 0u64..LANES]
+    q.active = JobId {}
+    make_table(mut q)
+    reserve(mut q)
+    q.root = new_scope(mut q)
+}
+
+/// The memory for a full queue.
+priv fn reserve<J>(mut q: JobQueue<J>) {
+    let (slots, scopes) = (q.slots.len(), q.scopes.len())
+    q.slots.reserve(q.room.to_u64() + 1u64 - slots)
+    q.scopes.reserve(q.scope_room.to_u64() + 1u64 - scopes)
+}
+
+/// The number for the next job in a place. After the last one they begin again with 1, as 0 means none.
+priv fn after(gen: u32) -> u32 { if gen == 0xffff_ffffu32 { 1u32 } else { gen + 1u32 } }
+
+priv fn rank_of(p: Priority) -> u64 {
+    match p {
+        .Background => 0u64,
+        .Normal => 1u64,
+        .Interactive => 2u64,
+        .Critical => 3u64,
+    }
+}
+priv fn place(i: u32) -> u64 { i.to_u64() }
+
+/// Where the job is, or 0.
+priv fn place_of<J>(q: JobQueue<J>, id: JobId) -> u32 {
+    if id.gen != 0u32 && id.slot != 0u32 && place(id.slot) < q.slots.len() && q.slots[place(id.slot)].gen == id.gen && !(q.slots[place(id.slot)].state is .Free) { id.slot } else { 0u32 }
+}
+priv fn id_at<J>(q: JobQueue<J>, i: u32) -> JobId { JobId { slot: i, gen: q.slots[place(i)].gen } }
+
+// -------- lanes --------
+
+priv fn append<J>(mut q: JobQueue<J>, lane: u64, i: u32) {
+    let last = q.lanes[lane].tail
+    q.slots[place(i)].prev = last
+    q.slots[place(i)].next = 0u32
+    if last == 0u32 { q.lanes[lane].head = i } else { q.slots[place(last)].next = i }
+    q.lanes[lane].tail = i
+    q.lanes[lane].len += 1u32
+}
+priv fn unlink<J>(mut q: JobQueue<J>, lane: u64, i: u32) {
+    let (prev, next) = (q.slots[place(i)].prev, q.slots[place(i)].next)
+    if prev == 0u32 { q.lanes[lane].head = next } else { q.slots[place(prev)].next = next }
+    if next == 0u32 { q.lanes[lane].tail = prev } else { q.slots[place(next)].prev = prev }
+    q.slots[place(i)].prev = 0u32
+    q.slots[place(i)].next = 0u32
+    q.lanes[lane].len -= 1u32
+}
+/// To the end of the lane of its priority. Its wait begins now, so nobody in the lane has waited longer than the first.
+priv fn enqueue<J>(mut q: JobQueue<J>, i: u32) {
+    q.slots[place(i)].since = q.age_tick
+    q.slots[place(i)].turn = q.next_turn
+    q.next_turn += 1u64
+    append(mut q, rank_of(q.slots[place(i)].priority), i)
+}
+/// Gives a job a higher priority, and takes it to the end of that lane. Never a lower one.
+priv fn raise<J>(mut q: JobQueue<J>, i: u32, to: Priority) {
+    let from = rank_of(q.slots[place(i)].priority)
+    if rank_of(to) <= from { return }
+    let waits = q.slots[place(i)].state is .Pending | .Started
+    if waits { unlink(mut q, from, i) }
+    q.slots[place(i)].priority = to
+    if waits { enqueue(mut q, i) }
+}
+
+/// The job whose turn it is, or 0: the first of the lane with the highest rank, where waiting lifts a rank up to that of `Interactive`.
+/// Between two that are the same, the one that came to its lane first.
+priv fn next_up<J>(q: JobQueue<J>) -> u32 {
+    let (best, best_rank, best_turn) = (0u32, 0u64, 0u64)
+    for lane in 0u64..YIELDED {
+        let i = q.lanes[lane].head
+        if i == 0u32 { continue }
+        let rank = lane
+        let top = rank_of(.Interactive)
+        if rank < top && q.ticks_per_rank != 0u32 { rank = std.num.min(top, rank + (q.age_tick - q.slots[place(i)].since) / q.ticks_per_rank.to_u64()) }
+        let turn = q.slots[place(i)].turn
+        if best == 0u32 || rank > best_rank || rank == best_rank && turn < best_turn { best = i; best_rank = rank; best_turn = turn }
+    }
+    best
+}
+
+// -------- scopes --------
+
+priv fn new_scope<J>(mut q: JobQueue<J>) -> ScopeToken {
+    let s = q.free_scope
+    if s != 0u32 { q.free_scope = q.scopes[place(s)].next } else if q.scopes.len() <= q.scope_room.to_u64() { s = q.scopes.len().to_u32(); q.scopes.push(ScopeSlot {}) } else { return ScopeToken {} }
+    q.scopes[place(s)] = ScopeSlot { gen: q.scopes[place(s)].gen, open: true }
+    ScopeToken { slot: s, gen: q.scopes[place(s)].gen }
+}
+
+/// A scope for jobs that end together. Close it when what they work for is gone.
+pub fn JobQueue.open_scope<J>(mut q: JobQueue<J>) -> Result<ScopeToken, FullReason> {
+    let t = new_scope(mut q)
+    if t.gen == 0u32 { .Err(.ScopeTableFull) } else { .Ok(t) }
+}
+
+/// The scope that is always open, for jobs that belong to nothing smaller than the queue. Who closes it gets another one here.
+pub fn JobQueue.root_scope<J>(q: JobQueue<J>) -> ScopeToken { q.root }
+
+pub fn JobQueue.is_scope_alive<J>(q: JobQueue<J>, t: ScopeToken) -> bool {
+    t.gen != 0u32 && t.slot != 0u32 && place(t.slot) < q.scopes.len() && q.scopes[place(t.slot)].open && q.scopes[place(t.slot)].gen == t.gen
+}
+
+/// Ends all jobs of a scope, with what they brought out. Those that have begun get one last step, where `info.cancelled` is true.
+/// False when the scope was not open.
+pub fn JobQueue.close_scope<J>(mut q: JobQueue<J>, t: ScopeToken) -> bool {
+    if !q.is_scope_alive(t) { return false }
+    let i = q.scopes[place(t.slot)].head
+    while i != 0u32 {
+        let next = q.slots[place(i)].scope_next
+        if q.slots[place(i)].state is .Started | .Yielded | .Running {
+            // It lives on for its last step, so nothing of it may be left where a new scope or a new job with this key would find it.
+            q.slots[place(i)].cancelled = true
+            forget_key(mut q, i)
+            leave_scope(mut q, i)
+        } else { stop(mut q, i) }
+        i = next
+    }
+    q.scopes[place(t.slot)] = ScopeSlot { gen: after(t.gen), next: q.free_scope }
+    q.free_scope = t.slot
+    if t == q.root { q.root = new_scope(mut q) }
+    true
+}
+
+priv fn join_scope<J>(mut q: JobQueue<J>, i: u32, t: ScopeToken) {
+    let first = q.scopes[place(t.slot)].head
+    q.slots[place(i)].scope = t
+    q.slots[place(i)].scope_prev = 0u32
+    q.slots[place(i)].scope_next = first
+    if first != 0u32 { q.slots[place(first)].scope_prev = i }
+    q.scopes[place(t.slot)].head = i
+    q.scopes[place(t.slot)].len += 1u32
+}
+priv fn leave_scope<J>(mut q: JobQueue<J>, i: u32) {
+    let s = q.slots[place(i)].scope.slot
+    if s == 0u32 { return }
+    let (prev, next) = (q.slots[place(i)].scope_prev, q.slots[place(i)].scope_next)
+    if prev == 0u32 { q.scopes[place(s)].head = next } else { q.slots[place(prev)].scope_next = next }
+    if next != 0u32 { q.slots[place(next)].scope_prev = prev }
+    q.slots[place(i)].scope = ScopeToken {}
+    q.slots[place(i)].scope_prev = 0u32
+    q.slots[place(i)].scope_next = 0u32
+    q.scopes[place(s)].len -= 1u32
+}
+
+// -------- keys --------
+
+/// SplitMix64's. Not from the standard library, as the table is saved with the queue.
+priv fn mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let b = (a ^ (a >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    b ^ (b >> 31u64)
+}
+/// Where the search for a key begins. The key counts in its scope alone.
+priv fn home<J>(q: JobQueue<J>, t: ScopeToken, key: u64) -> u64 { mix(key ^ mix(t.slot.to_u64() << 32u64 | t.gen.to_u64())) & (q.table.len() - 1u64) }
+priv fn home_of<J>(q: JobQueue<J>, i: u32) -> u64 { home(q, q.slots[place(i)].scope, q.slots[place(i)].key) }
+
+priv fn table_size(room: u32) -> u64 {
+    let n = 8u64
+    while n < room.to_u64() * 2u64 { n *= 2u64 }
+    n
+}
+priv fn make_table<J>(mut q: JobQueue<J>) { q.table = Vec.filled<u32>(table_size(q.room), 0u32) }
+
+/// The job with that key that is not done, or 0. A parked one is its successor.
+priv fn find_key<J>(q: JobQueue<J>, t: ScopeToken, key: u64) -> u32 {
+    let at = home(q, t, key)
+    while q.table[at] != 0u32 {
+        let i = q.table[at]
+        if q.slots[place(i)].key == key && q.slots[place(i)].scope == t { return i }
+        at = (at + 1u64) & (q.table.len() - 1u64)
+    }
+    0u32
+}
+priv fn put_key<J>(mut q: JobQueue<J>, i: u32) {
+    if q.slots[place(i)].key == 0u64 { return }
+    let at = home_of(q, i)
+    while q.table[at] != 0u32 { at = (at + 1u64) & (q.table.len() - 1u64) }
+    q.table[at] = i
+}
+/// Takes a job out of the table, for good. Those behind it move up, so that no search ends at the hole and none is left to go around.
+priv fn forget_key<J>(mut q: JobQueue<J>, i: u32) {
+    if q.slots[place(i)].key == 0u64 { return }
+    let last = q.table.len() - 1u64
+    let hole = home_of(q, i)
+    while q.table[hole] != i { hole = (hole + 1u64) & last }
+    let at = (hole + 1u64) & last
+    while q.table[at] != 0u32 {
+        // How far it is from its home, and how far from the hole. It may move there when its home is not on the way.
+        let from_home = (at + last + 1u64 - home_of(q, q.table[at])) & last
+        if from_home >= ((at + last + 1u64 - hole) & last) { q.table[hole] = q.table[at]; hole = at }
+        at = (at + 1u64) & last
+    }
+    q.table[hole] = 0u32
+    q.slots[place(i)].key = 0u64
+}
+
+// -------- places --------
+
+/// A free place, which takes memory only with `Grow`. 0 when there is none.
+priv fn admit<J>(mut q: JobQueue<J>, how: OverflowPolicy) -> u32 {
+    if q.used == q.room {
+        match how {
+            .Reject => { return 0u32 },
+            .EvictBackground => {
+                let i = q.lanes[rank_of(.Background)].head
+                while i != 0u32 && !(q.slots[place(i)].state is .Pending) { i = q.slots[place(i)].next }
+                if i == 0u32 { return 0u32 }
+                drop_pending(mut q, i)
+                q.totals.evicted += 1u64
+            },
+            .Grow => {
+                if q.room >= MAX_ROOM { return 0u32 }
+                q.room = std.num.min(q.room * 2u32, MAX_ROOM)
+                make_table(mut q)
+                for i in 1u64..q.slots.len() { if q.slots[i].state is .Pending | .Started | .Yielded | .Running { put_key(mut q, i.to_u32()) } }
+                reserve(mut q)
+            },
+        }
+    }
+    let i = q.free
+    if i != 0u32 { q.free = q.slots[place(i)].next; q.slots[place(i)].next = 0u32 } else { i = q.slots.len().to_u32(); q.slots.push(JobSlot {}) }
+    q.used += 1u32
+    i
+}
+
+/// Empties a place that is in no lane and not in the table. Its id means nothing from now on.
+priv fn free_place<J>(mut q: JobQueue<J>, i: u32) {
+    leave_scope(mut q, i)
+    q.slots[place(i)] = JobSlot { gen: after(q.slots[place(i)].gen), next: q.free }
+    q.free = i
+    q.used -= 1u32
+}
+
+priv fn drop_pending<J>(mut q: JobQueue<J>, i: u32) {
+    unlink(mut q, rank_of(q.slots[place(i)].priority), i)
+    forget_key(mut q, i)
+    free_place(mut q, i)
+}
+
+/// Ends a job that is not `Free`. One that has begun is told in its last step.
+priv fn stop<J>(mut q: JobQueue<J>, i: u32) {
+    match q.slots[place(i)].state {
+        .Pending => { q.totals.cancelled += 1u64; drop_pending(mut q, i) },
+        .Parked => { q.slots[place(q.slots[place(i)].predecessor.slot)].successor = JobId {}; q.totals.cancelled += 1u64; free_place(mut q, i) },
+        .Started => { q.slots[place(i)].cancelled = true },
+        .Yielded => { q.slots[place(i)].cancelled = true },
+        .Running => { q.slots[place(i)].cancelled = true },
+        .Done => { free_place(mut q, i) },
+        .Failed(_) => { free_place(mut q, i) },
+        .Free => (),
+    }
+}
+
+/// A job that had begun has ended. The one that waited for it takes its key and goes to its lane. Its scope is open: closing it would
+/// have ended that one too.
+priv fn hand_on<J>(mut q: JobQueue<J>, i: u32) {
+    let next = q.slots[place(i)].successor.slot
+    forget_key(mut q, i)
+    q.slots[place(i)].successor = JobId {}
+    if next == 0u32 { return }
+    q.slots[place(next)].predecessor = JobId {}
+    q.slots[place(next)].state = .Pending
+    put_key(mut q, next)
+    enqueue(mut q, next)
+}
+
+// -------- from outside --------
+
+/// Puts a job into the queue, or says why not and gives it back.
+///
+/// With `ReplacePending`, a job with the same key that has not begun gets this one's data, keeps its id and its place, and rises when
+/// this one is more urgent. If one with this key has begun, the new one waits for it to end, and lends it its priority, or something
+/// urgent would wait for something that never gets its turn.
+pub fn JobQueue.submit<J: std.Storable>(mut q: JobQueue<J>, move job: J, spec: SubmitSpec) -> SubmitOut<J> {
+    if !q.is_scope_alive(spec.scope) { q.totals.refused += 1u64; return .Refused { reason: .DeadScope, job } }
+    // The job with this key that is in the table, and the one of both that has not begun.
+    let first = if spec.coalesce_key == 0u64 { 0u32 } else { find_key(q, spec.scope, spec.coalesce_key) }
+    if first != 0u32 {
+        let waiting = if q.slots[place(first)].state is .Pending { first } else { q.slots[place(first)].successor.slot }
+        // One that is about to end for nothing does not do the work of the new one.
+        if spec.coalesce is .DropDuplicate && (waiting != 0u32 || !q.slots[place(first)].cancelled) {
+            q.totals.duplicates += 1u64
+            return .Duplicate { existing: id_at(q, if waiting != 0u32 { waiting } else { first }), job }
+        }
+        if waiting != 0u32 {
+            q.slots[place(waiting)].payload = .Some(move job)
+            raise(mut q, waiting, spec.priority)
+            raise(mut q, first, spec.priority)
+            q.totals.coalesced += 1u64
+            return .Coalesced(id_at(q, waiting))
+        }
+    }
+    let i = admit(mut q, spec.overflow)
+    if i == 0u32 { q.totals.refused += 1u64; return .Refused { reason: .QueueFull, job } }
+    q.slots[place(i)].payload = .Some(move job)
+    q.slots[place(i)].priority = spec.priority
+    q.slots[place(i)].key = spec.coalesce_key
+    join_scope(mut q, i, spec.scope)
+    let id = id_at(q, i)
+    if first == 0u32 {
+        q.slots[place(i)].state = .Pending
+        put_key(mut q, i)
+        enqueue(mut q, i)
+    } else {
+        q.slots[place(i)].state = .Parked
+        q.slots[place(i)].predecessor = id_at(q, first)
+        q.slots[place(first)].successor = id
+        raise(mut q, first, spec.priority)
+    }
+    q.totals.accepted += 1u64
+    .Accepted(id)
+}
+
+/// Ends one job. When it has begun it gets one last step, where `info.cancelled` is true, and is gone after that. False when the
+/// queue does not know it.
+pub fn JobQueue.cancel<J>(mut q: JobQueue<J>, id: JobId) -> bool {
+    let i = place_of(q, id)
+    if i == 0u32 { return false }
+    stop(mut q, i)
+    true
+}
+
+/// Once in each tick, so that jobs of a low priority do not wait for ever.
+pub fn JobQueue.advance_aging<J>(mut q: JobQueue<J>) { q.age_tick += 1u64 }
+
+/// Takes the next job out for one step, or none when all have had enough or the budget has. Give it back with `end_step`, and call
+/// `finish_pump` after the last one. `pump` does all of that, for steps that cannot fail:
+///
+///     defer s.work.finish_pump()
+///     while s.work.begin_step(mut budget) is .Some(a) {
+///         let out = try { dig(mut a.job, mut budget, a.info)? } catch { e => { s.work.end_step(move a, budget, .Failed(1u32)); fail e } }
+///         s.work.end_step(move a, budget, out)
+///     }
+pub fn JobQueue.begin_step<J: std.Storable>(mut q: JobQueue<J>, mut budget: WorkBudget) -> Option<ActiveStep<J>> {
+    give_up_active(mut q)
+    while budget.has_room() {
+        let i = next_up(q)
+        if i == 0u32 { return .None }
+        unlink(mut q, rank_of(q.slots[place(i)].priority), i)
+        let payload: Option<J> = std.mem.replace(mut q.slots[place(i)].payload, .None)
+        // Only a reload can lose it, when the type of the job has changed.
+        let .Some(job) = payload else { fail_job(mut q, i, CODE_LOST); continue }
+        budget.dispatches_used += 1u32
+        q.totals.steps += 1u64
+        q.slots[place(i)].state = .Running
+        q.active = id_at(q, i)
+        let info = StepInfo {
+            id: q.active, scope: q.slots[place(i)].scope, priority: q.slots[place(i)].priority, cancelled: q.slots[place(i)].cancelled, superseded: q.slots[place(i)].successor.gen != 0u32,
+        }
+        return .Some(ActiveStep { job, info, units_before: budget.units_used })
+    }
+    .None
+}
+
+/// Ends the step that `begin_step` began, with the budget that it had. A step that comes back after the next one has begun is too late:
+/// its job has failed with `CODE_ABANDONED`.
+pub fn JobQueue.end_step<J: std.Storable>(mut q: JobQueue<J>, move step: ActiveStep<J>, budget: WorkBudget, out: StepOut) {
+    let ActiveStep { job, info, units_before } = move step
+    let i = info.id.slot
+    if info.id != q.active || !info.id.valid() { return }
+    q.active = JobId {}
+    // What was cancelled while it ran, and is not at its end, still gets its last step. After that one nothing is left to say.
+    let cancelled = q.slots[place(i)].cancelled
+    match out {
+        .Working { done, total } if !info.cancelled => { keep(mut q, i, move job, done, total, budget.units_used > units_before) },
+        .Yielded { done, total } if !info.cancelled => { keep(mut q, i, move job, done, total, false) },
+        .Done if !cancelled => {
+            hand_on(mut q, i)
+            q.slots[place(i)].payload = .Some(move job)
+            q.slots[place(i)].state = .Done
+            q.totals.done += 1u64
+        },
+        .Failed(code) if !cancelled => { fail_job(mut q, i, code) },
+        _ => { hand_on(mut q, i); q.totals.cancelled += 1u64; free_place(mut q, i) },
+    }
+}
+
+priv fn keep<J: std.Storable>(mut q: JobQueue<J>, i: u32, move job: J, done: u32, total: u32, again: bool) {
+    q.slots[place(i)].payload = .Some(move job)
+    q.slots[place(i)].done = done
+    q.slots[place(i)].total = total
+    if again { q.slots[place(i)].state = .Started; enqueue(mut q, i) } else { q.slots[place(i)].state = .Yielded; append(mut q, YIELDED, i) }
+}
+
+/// Nobody wants to hear why a cancelled job failed, and no scope would ever free it.
+priv fn fail_job<J>(mut q: JobQueue<J>, i: u32, code: u32) {
+    hand_on(mut q, i)
+    if q.slots[place(i)].cancelled { q.totals.cancelled += 1u64; free_place(mut q, i); return }
+    q.slots[place(i)].payload = .None
+    q.slots[place(i)].state = .Failed(code)
+    q.totals.failed += 1u64
+}
+
+/// The caller lost the step that it was given, and the job with it.
+priv fn give_up_active<J>(mut q: JobQueue<J>) {
+    if !q.active.valid() { return }
+    let i = q.active.slot
+    q.active = JobId {}
+    fail_job(mut q, i, CODE_ABANDONED)
+}
+
+/// Ends a round of `begin_step`: whoever yielded may be stepped again in the next one.
+pub fn JobQueue.finish_pump<J>(mut q: JobQueue<J>) {
+    give_up_active(mut q)
+    while q.lanes[YIELDED].head != 0u32 {
+        let i = q.lanes[YIELDED].head
+        unlink(mut q, YIELDED, i)
+        q.slots[place(i)].state = .Started
+        enqueue(mut q, i)
+    }
+}
+
+/// Steps jobs, the most urgent first, until all have had enough or the budget has. `step` may ask services, but it cannot reach the
+/// queue: what it wants to submit, it gives to the caller.
+pub fn JobQueue.pump<J: std.Storable>(mut q: JobQueue<J>, mut budget: WorkBudget, step: (mut J, mut WorkBudget, StepInfo) -> StepOut) {
+    while q.begin_step(mut budget) is .Some(a) {
+        let out = step(mut a.job, mut budget, a.info)
+        q.end_step(move a, budget, out)
+    }
+    q.finish_pump()
+}
+
+/// The result of a job that is `Done`, once. None for any other.
+pub fn JobQueue.take<J: std.Storable>(mut q: JobQueue<J>, id: JobId) -> Option<J> {
+    let i = place_of(q, id)
+    if i == 0u32 || !(q.slots[place(i)].state is .Done) { return .None }
+    let job: Option<J> = std.mem.replace(mut q.slots[place(i)].payload, .None)
+    free_place(mut q, i)
+    job
+}
+
+/// The code of a job that has failed, once, and frees its place. None for any other.
+pub fn JobQueue.ack_failed<J>(mut q: JobQueue<J>, id: JobId) -> Option<u32> {
+    let i = place_of(q, id)
+    if i == 0u32 { return .None }
+    let .Failed(code) = q.slots[place(i)].state else { return .None }
+    free_place(mut q, i)
+    .Some(code)
+}
+
+/// Frees all that are `Done` or `Failed` and that nobody took. Says how many. It looks at every place.
+pub fn JobQueue.discard_terminal<J>(mut q: JobQueue<J>) -> u32 {
+    let n = 0u32
+    for i in 1u64..q.slots.len() { if q.slots[i].state is .Done | .Failed(_) { free_place(mut q, i.to_u32()); n += 1u32 } }
+    n
+}
+
+pub fn JobQueue.status<J>(q: JobQueue<J>, id: JobId) -> JobStatus {
+    let i = place_of(q, id)
+    if i == 0u32 { return .Unknown }
+    match q.slots[place(i)].state {
+        .Pending => .Pending,
+        .Parked => .Pending,
+        .Started => .Started,
+        .Yielded => .Started,
+        .Running => .Running,
+        .Done => .Done,
+        .Failed(code) => .Failed(code),
+        .Free => .Unknown,
+    }
+}
+
+/// What the last step said of how far the job is: `(done, total)`. Nothing for one that has not begun, or that is not known.
+pub fn JobQueue.progress<J>(q: JobQueue<J>, id: JobId) -> (u32, u32) {
+    let i = place_of(q, id)
+    if i == 0u32 { (0u32, 0u32) } else { (q.slots[place(i)].done, q.slots[place(i)].total) }
+}
+
+/// Whether nothing is left to step. Results that nobody took do not count.
+pub fn JobQueue.is_idle<J>(q: JobQueue<J>) -> bool { !q.active.valid() && q.lanes.all({ l => l.head == 0u32 }) }
+/// How many places are taken: by jobs, and by results that nobody took.
+pub fn JobQueue.used<J>(q: JobQueue<J>) -> u32 { q.used }
+pub fn JobQueue.room<J>(q: JobQueue<J>) -> u32 { q.room }

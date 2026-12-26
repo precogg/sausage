@@ -1,0 +1,332 @@
+namespace camera
+
+priv const TICK: time.SimTime = time.SimTime { subticks: 600i64 }
+priv const NAN: f32 = 0.0f32 / 0.0f32
+priv fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+priv fn v3(x: f32, y: f32, z: f32) -> core.V3 { core.V3.new(x, y, z) }
+
+/// A rig and the clocks it runs on.
+priv struct Stage { clocks: time.ClockTree, rig: CameraRig }
+priv fn stage() -> Stage { Stage { clocks: time.ClockTree.new(), rig: CameraRig.new() } }
+priv fn run(mut s: Stage, ticks: u64) {
+    for _ in 0..ticks {
+        s.clocks.step(TICK)
+        s.rig.step(s.clocks, 1.0f32)
+    }
+}
+
+/// A camera that stands at `x` and looks at a point below it.
+priv fn still(x: f32, priority: i32, blend_ms: i64) -> VirtualCamera {
+    VirtualCamera {
+        priority, follow: .Fixed { at: v3(x, 5.0f32, 10.0f32) }, aim: .Fixed { at: v3(x, 0.0f32, 0.0f32) },
+        blend_in: BlendSpec { duration: time.SimTime.ms(blend_ms), ease: .Linear },
+    }
+}
+
+priv fn survives<T: std.Json + core.HotState>(x: T) -> bool {
+    let text = std.json.encode(x)
+    let packed: T = try { core.unpack_state(core.pack_state(x))? } catch { std.Malformed { .. } => return false }
+    let (moved, report) = core.migrate_state<T>(text, core.layout_of<T>())
+    let .Some(back) = moved else { return false }
+    std.json.encode(packed) == text && std.json.encode(back) == text && report.diagnostics.is_empty()
+}
+
+// -------- who is shown, and blends --------
+
+test "the highest enabled priority wins, and a tie goes to the lower index" {
+    let s = stage()
+    let a = s.rig.add(still(0.0f32, 5i32, 0i64))?
+    let b = s.rig.add(still(1.0f32, 5i32, 0i64))?
+    let c = s.rig.add(still(2.0f32, 9i32, 0i64))?
+    run(mut s, 1)
+    assert s.rig.active == c
+    s.rig.set_enabled(c, false)?
+    run(mut s, 1)
+    assert s.rig.active == a
+    // Removing one turns the pool's order round, which changes nothing.
+    assert s.rig.remove(c)
+    s.rig.set_priority(a, 4i32)?
+    run(mut s, 1)
+    assert s.rig.active == b
+    let d = s.rig.add(still(3.0f32, 5i32, 0i64))?
+    assert d.index == c.index && d != c && !s.rig.remove(c)
+    run(mut s, 1)
+    assert s.rig.active == b
+}
+
+test "a blend goes from the old picture to the new one in its time" {
+    let s = stage()
+    let _ = s.rig.add(still(0.0f32, 1i32, 0i64))?
+    run(mut s, 3)
+    let b = s.rig.add(still(10.0f32, 2i32, 1000i64))?
+    run(mut s, 1)
+    assert s.rig.active == b && s.rig.blend.active && !s.rig.cut_this_tick
+    assert near(s.rig.curr_pose.eye.x, 10.0f32 / 60.0f32, 1.0e-4f32)
+    run(mut s, 29)
+    assert near(s.rig.curr_pose.eye.x, 5.0f32, 1.0e-3f32) && near(s.rig.view().blend_progress, 0.5f32, 1.0e-4f32)
+    run(mut s, 30)
+    assert s.rig.curr_pose.eye.x == 10.0f32 && !s.rig.blend.active
+}
+
+test "a blend that is interrupted goes on from the picture it had" {
+    let s = stage()
+    let a = s.rig.add(still(0.0f32, 1i32, 1000i64))?
+    run(mut s, 1)
+    let b = s.rig.add(still(10.0f32, 2i32, 1000i64))?
+    run(mut s, 30)
+    let half = s.rig.curr_pose.eye.x
+    s.rig.set_enabled(b, false)?
+    run(mut s, 1)
+    assert s.rig.active == a && s.rig.blend.from_vcam == b && near(s.rig.curr_pose.eye.x, half * 59.0f32 / 60.0f32, 1.0e-3f32)
+}
+
+test "no duration is a hard cut, for one tick" {
+    let s = stage()
+    let _ = s.rig.add(still(0.0f32, 1i32, 0i64))?
+    run(mut s, 1)
+    assert s.rig.cut_this_tick // the first picture
+    run(mut s, 1)
+    assert !s.rig.cut_this_tick
+    let _ = s.rig.add(still(10.0f32, 2i32, 0i64))?
+    run(mut s, 1)
+    assert s.rig.cut_this_tick && s.rig.curr_pose.eye.x == 10.0f32
+    for alpha in [0.0f32, 0.5f32, 1.0f32] { assert s.rig.sample(alpha).eye_x == 10.0f32 }
+    run(mut s, 1)
+    assert !s.rig.cut_this_tick
+}
+
+test "with nothing enabled the picture stands still, and blends on from there" {
+    let s = stage()
+    run(mut s, 2)
+    assert s.rig.sample(0.5f32).axes() is .Some(_) && !s.rig.active.valid()
+    let a = s.rig.add(still(4.0f32, 1i32, 1000i64))?
+    run(mut s, 1)
+    assert s.rig.cut_this_tick
+    s.rig.set_enabled(a, false)?
+    run(mut s, 5)
+    assert s.rig.curr_pose.eye.x == 4.0f32 && !s.rig.active.valid() && s.rig.view().active_vcam.is_empty()
+    let _ = s.rig.add(still(8.0f32, 1i32, 1000i64))?
+    run(mut s, 1)
+    assert !s.rig.cut_this_tick && s.rig.curr_pose.eye.x < 4.2f32
+}
+
+test "a camera on the real clock blends in a pause, and one on the world's stands" {
+    let s = stage()
+    let w = s.rig.add(VirtualCamera { follow_offset: v3(0.0f32, 5.0f32, 10.0f32) })?
+    run(mut s, 1)
+    s.clocks.set_paused(.WORLD, true)?
+    s.rig.track(w, Subject { pos: v3(9.0f32, 0.0f32, 0.0f32) })?
+    run(mut s, 10)
+    assert s.rig.curr_pose.eye.x == 0.0f32
+    let _ = s.rig.add(VirtualCamera { clock: .REAL, ..still(10.0f32, 2i32, 100i64) })?
+    run(mut s, 6)
+    assert near(s.rig.curr_pose.eye.x, 10.0f32, 1.0e-4f32)
+}
+
+// -------- following and aiming --------
+
+test "a follow is a spring that does not depend on the tick rate" {
+    let at = [0.0f32; 2]
+    for (i, rate) in [(0u64, 1i64), (1u64, 4i64)] {
+        let s = stage()
+        let id = s.rig.add(VirtualCamera { follow_offset: v3(0.0f32, 4.0f32, 8.0f32) })?
+        run(mut s, 1)
+        s.rig.track(id, Subject { pos: v3(10.0f32, 0.0f32, 0.0f32) })?
+        for _ in 0..12i64 * rate {
+            s.clocks.step(time.SimTime { subticks: 600i64 / rate })
+            s.rig.step(s.clocks, 1.0f32)
+        }
+        at[i] = s.rig.curr_pose.eye.x
+    }
+    assert at[0] > 5.0f32 && at[0] < 10.0f32 && near(at[0], at[1], 1.0e-3f32)
+}
+
+test "cut takes everything to its goal at once" {
+    let s = stage()
+    let id = s.rig.add(VirtualCamera { follow_offset: v3(0.0f32, 4.0f32, 8.0f32) })?
+    run(mut s, 1)
+    s.rig.track(id, Subject { pos: v3(500.0f32, 0.0f32, 0.0f32) })?
+    s.rig.cut()
+    run(mut s, 1)
+    assert s.rig.cut_this_tick && s.rig.curr_pose.eye.x == 500.0f32 && s.rig.curr_pose.target.x == 500.0f32
+    run(mut s, 1)
+    assert !s.rig.cut_this_tick
+}
+
+test "an orbit turns about its subject, and facing forward looks along" {
+    let s = stage()
+    let id = s.rig.add(VirtualCamera { follow: .Orbit { yaw: 0.0f32, pitch: 0.0f32, dist: 8.0f32 } })?
+    run(mut s, 1)
+    assert s.rig.curr_pose.eye.distance(v3(0.0f32, 0.0f32, 8.0f32)) < 1.0e-4f32
+    s.rig.set_orbit(id, 90.0f32, 0.0f32, 8.0f32)?
+    run(mut s, 1)
+    assert s.rig.curr_pose.eye.distance(v3(8.0f32, 0.0f32, 0.0f32)) < 1.0e-4f32
+    s.rig.set_orbit(id, 0.0f32, 500.0f32, 8.0f32)?
+    run(mut s, 1)
+    assert s.rig.curr_pose.eye.y > 7.99f32 && s.rig.sample(1.0f32).axes() is .Some(_)
+    s.rig.set(id, VirtualCamera { aim: .MatchFollowForward })?
+    s.rig.track(id, Subject { forward: v3(1.0f32, 0.0f32, 0.0f32) })?
+    run(mut s, 200)
+    assert way_of(s.rig.curr_pose, core.V3 {}).distance(v3(1.0f32, 0.0f32, 0.0f32)) < 1.0e-3f32
+}
+
+/// Where something is in the picture: 1 is the right edge.
+priv fn across(p: CameraPose, at: core.V3, aspect: f32) -> f32 {
+    let axes = platform.view_axes(way_of(p, core.V3 {}), p.roll_deg)
+    let to = at.sub(p.eye)
+    to.dot(axes.right) / (to.dot(axes.forward) * half_tangents(p.fov_deg, aspect).0)
+}
+
+test "a dead zone lets the subject move, and the soft zone does not let it go" {
+    let s = stage()
+    let zone = Deadzone { half_w: 0.2f32, half_h: 0.2f32, soft_w: 0.6f32, soft_h: 0.6f32 }
+    let id = s.rig.add(VirtualCamera { follow: .Fixed { at: v3(0.0f32, 0.0f32, 10.0f32) }, deadzone: zone })?
+    run(mut s, 1)
+    let way = way_of(s.rig.curr_pose, core.V3 {})
+    s.rig.track(id, Subject { pos: v3(1.0f32, 0.0f32, 0.0f32) })?
+    run(mut s, 60)
+    assert way_of(s.rig.curr_pose, core.V3 {}).distance(way) < 1.0e-4f32
+    // Out of the dead zone, it is brought back to its edge.
+    let off = v3(5.0f32, 0.0f32, 0.0f32)
+    s.rig.track(id, Subject { pos: off })?
+    run(mut s, 300)
+    assert near(across(s.rig.curr_pose, off, s.rig.aspect), 0.2f32, 0.01f32)
+    // Far out in one tick.
+    let far = v3(-9.0f32, 0.0f32, 0.0f32)
+    s.rig.track(id, Subject { pos: far })?
+    run(mut s, 1)
+    let seen = across(s.rig.curr_pose, far, s.rig.aspect)
+    assert seen < -0.2f32 && seen >= -0.601f32
+}
+
+test "looking ahead leads what moves, up to a limit" {
+    let s = stage()
+    let id = s.rig.add(VirtualCamera { follow_offset: v3(0.0f32, 4.0f32, 8.0f32), lookahead: Lookahead { time_secs: 0.5f32, max_dist: 3.0f32 } })?
+    s.rig.track(id, Subject { vel: v3(4.0f32, 0.0f32, 0.0f32) })?
+    run(mut s, 1)
+    assert near(s.rig.curr_pose.target.x, 2.0f32, 1.0e-4f32)
+    s.rig.track(id, Subject { vel: v3(-400.0f32, 0.0f32, 0.0f32) })?
+    run(mut s, 1)
+    assert s.rig.curr_pose.target.x > 1.5f32 // smoothly
+    run(mut s, 300)
+    assert near(s.rig.curr_pose.target.x, -3.0f32, 1.0e-2f32)
+}
+
+test "a confiner holds the eye, which leaves the wall as soon as the subject does" {
+    let s = stage()
+    let box = Confiner.Aabb { min: v3(-5.0f32, 0.0f32, -20.0f32), max: v3(5.0f32, 10.0f32, 20.0f32) }
+    let id = s.rig.add(VirtualCamera { follow_offset: v3(0.0f32, 4.0f32, 8.0f32), confiner: box })?
+    run(mut s, 1)
+    assert !s.rig.view().confiner_clamped
+    s.rig.track(id, Subject { pos: v3(100.0f32, 0.0f32, 0.0f32) })?
+    run(mut s, 300)
+    assert near(s.rig.curr_pose.eye.x, 5.0f32, 1.0e-3f32) && s.rig.view().confiner_clamped
+    s.rig.track(id, Subject {})?
+    run(mut s, 6)
+    assert s.rig.curr_pose.eye.x < 4.0f32 && !s.rig.view().confiner_clamped
+    let planes = PlaneSet.of([core.Plane { normal: v3(0.0f32, 2.0f32, 0.0f32), d: 12.0f32 }, core.Plane { normal: v3(-1.0f32, 0.0f32, 0.0f32), d: 1.0f32 }])?
+    let (at, held) = confine(.PlaneBounds { planes }, v3(3.0f32, 0.0f32, 2.0f32))
+    assert held && at.distance(v3(-1.0f32, 6.0f32, 2.0f32)) < 1.0e-4f32
+}
+
+// -------- zones --------
+
+priv const HALL: time.AreaId = time.AreaId { raw: 7u64 }
+
+test "a zone turns its camera on while anybody is inside, and cannot stick" {
+    let s = stage()
+    let base = s.rig.add(still(0.0f32, 5i32, 0i64))?
+    let hall = s.rig.add(still(10.0f32, 0i32, 0i64))?
+    s.rig.add_zone(CameraZone { area: HALL, vcam: hall, priority_boost: 10i32 })?
+    let (tracker, events) = (time.OverlapTracker.with_capacity(8), Vec.new<time.OverlapEvent>())
+    // Who is inside in each tick, and what is shown. In the end both are gone without a word: a teleport.
+    for (inside, shown) in [(0u64, base), (1u64, hall), (2u64, hall), (2u64, hall), (1u64, hall), (2u64, hall), (0u64, base), (0u64, base)] {
+        for k in 0..inside { tracker.add(HALL, 100u64 + k, TICK) }
+        events.clear()
+        tracker.finish(mut events)
+        s.rig.apply_overlaps(events)
+        run(mut s, 1)
+        assert s.rig.active == shown && s.rig.zones()[0].occupants.to_u64() == inside
+        assert (s.rig.get(hall) ?? VirtualCamera {}).enabled == (inside > 0)
+    }
+    assert survives(s.rig)
+}
+
+test "zones: only some count, late ones catch up, and removing one lets go" {
+    let s = stage()
+    let a = s.rig.add(still(0.0f32, 0i32, 0i64))?
+    s.rig.add_zone(CameraZone { area: HALL, vcam: a, only: 5u64 })?
+    s.rig.apply_overlaps([time.OverlapEvent { area: HALL, other: 6u64 }, time.OverlapEvent { area: time.AreaId { raw: 8u64 }, other: 5u64 }])
+    assert s.rig.zones()[0].occupants == 0u32
+    let stay = time.OverlapEvent { area: HALL, other: 5u64, kind: .Stay }
+    s.rig.apply_overlaps([stay])
+    s.rig.apply_overlaps([stay])
+    assert s.rig.zones()[0].occupants == 1u32 && (s.rig.get(a) ?? VirtualCamera {}).enabled
+    let twice = try { s.rig.add_zone(CameraZone { area: HALL, vcam: a, only: 5u64 })?; "" } catch { d => d.code.clone() }
+    assert twice == "camera.zone_exists"
+    assert s.rig.remove_zones(HALL) == 1 && !(s.rig.get(a) ?? VirtualCamera { enabled: true }).enabled
+    s.rig.add_zone(CameraZone { area: HALL, vcam: a })?
+    assert s.rig.remove(a) && s.rig.zones().len() == 0
+}
+
+// -------- groups --------
+
+priv fn target(id: u64, x: f32) -> Target { Target { id, pos: v3(x, 0.0f32, 0.0f32) } }
+
+test "a group knows its middle, and refuses what it cannot hold" {
+    let g = TargetGroup.new()
+    assert g.bounds() is .None
+    g.put(target(1u64, 0.0f32))?
+    g.put(Target { weight: 3.0f32, ..target(2u64, 8.0f32) })?
+    g.put(Target { weight: 0.0f32, ..target(3u64, 900.0f32) })?
+    let ball = g.bounds() ?? core.Sphere {}
+    assert near(ball.center.x, 6.0f32, 1.0e-4f32) && near(ball.radius, 6.5f32, 1.0e-4f32)
+    g.put(target(2u64, 4.0f32))?
+    assert g.len() == 3 && near((g.bounds() ?? core.Sphere {}).center.x, 2.0f32, 1.0e-4f32)
+    assert g.remove(1u64) && !g.remove(1u64) && g.targets()[0].id == 2u64
+    for id in 10u64..16u64 { g.put(target(id, 0.0f32))? }
+    let codes: Vec<str> = []
+    for t in [target(99u64, 0.0f32), Target { pos: v3(NAN, 0.0f32, 0.0f32) }, Target { weight: -1.0f32 }, Target { radius: NAN }] { try { g.put(t)? } catch { d => codes.push(d.code.clone()) } }
+    assert codes == ["camera.targets_full", "camera.bad_target", "camera.bad_target", "camera.bad_target"] && g.len() == MAX_TARGETS
+}
+
+test "the framing distance puts the outermost target at the edge" {
+    let (g, lens, open) = (TargetGroup.new(), Lens { fov_deg: 50.0f32 }, GroupFraming { pad_m: 0.0f32, min_dist: 1.0f32, max_dist: 500.0f32 })
+    for (id, at) in [(1u64, v3(-6.0f32, 0.0f32, 3.0f32)), (2u64, v3(6.0f32, 1.0f32, -3.0f32))] { g.put(Target { id, pos: at, radius: 0.0f32 })? }
+    for aspect in [0.5f32, 1.0f32, 1.7777778f32] {
+        for side in [v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 2.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32)] {
+            let f = g.frame(side, lens, aspect, open) ?? GroupFrame {}
+            let eye = f.centroid.add(side.normalized().scale(f.dist))
+            let axes = platform.view_axes(side.normalized().scale(-1.0f32), 0.0f32)
+            let (w, h) = half_tangents(50.0f32, aspect)
+            let most = 0.0f32
+            for t in g.targets() {
+                let to = t.pos.sub(eye)
+                let depth = to.dot(axes.forward)
+                most = std.num.max(most, std.num.max(std.f32.abs(to.dot(axes.right)) / w, std.f32.abs(to.dot(axes.up)) / h) / depth)
+            }
+            assert near(most, 1.0f32, 1.0e-3f32)
+        }
+    }
+    let clamped = g.frame(v3(0.0f32, 0.0f32, 1.0f32), lens, 1.0f32, GroupFraming { min_dist: 2.0f32, max_dist: 5.0f32 }) ?? GroupFrame {}
+    assert clamped.dist == 5.0f32
+}
+
+test "a group zooms out quickly and in slowly" {
+    let s = stage()
+    let id = s.rig.add(VirtualCamera { follow: .TargetGroup, aim: .LookAtGroup, framing: GroupFraming { max_dist: 100.0f32 } })?
+    s.rig.group.put(target(1u64, -2.0f32))?
+    s.rig.group.put(target(2u64, 2.0f32))?
+    run(mut s, 1)
+    let close = (s.rig.get(id) ?? VirtualCamera {}).state.zoom.value
+    for x in [-20.0f32, 20.0f32] { s.rig.group.put(target(if x < 0.0f32 { 1u64 } else { 2u64 }, x))? }
+    run(mut s, 12)
+    let wide = (s.rig.get(id) ?? VirtualCamera {}).state.zoom
+    let out = (wide.value - close) / (wide.target - close)
+    run(mut s, 300)
+    for x in [-2.0f32, 2.0f32] { s.rig.group.put(target(if x < 0.0f32 { 1u64 } else { 2u64 }, x))? }
+    run(mut s, 12)
+    let back = (s.rig.get(id) ?? VirtualCamera {}).state.zoom
+    let in_again = (wide.target - back.value) / (wide.target - close)
+    assert out > 0.8f32 && in_again > 0.0f32 && in_again < 0.25f32
+}

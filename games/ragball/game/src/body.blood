@@ -1,0 +1,361 @@
+/// The physics of it all. A player is a ragdoll that forces hold up at the pelvis, turn upright and push along, while its
+/// legs run by its muscles. Knock the forces out, and it is only a ragdoll.
+namespace game
+
+priv const GRAVITY: f32 = 9.81f32
+priv const RUN: f32 = 6.5f32
+priv const DASH: f32 = 13.0f32
+priv const JUMP: f32 = 6.0f32
+/// A ball that comes at someone faster than this knocks them over.
+pub const KNOCK: f32 = 4.5f32
+priv const TACKLE: f32 = 6.5f32
+priv const BALL_MASS: f32 = 22.0f32
+
+priv fn v(x: f32, y: f32, z: f32) -> core.V3 { core.V3.new(x, y, z) }
+priv fn flat(p: core.V3) -> core.V3 { v(p.x, 0.0f32, p.z) }
+priv fn at_most(p: core.V3, most: f32) -> core.V3 { let n = p.len(); if n > most { p.scale(most / n) } else { p } }
+
+pub fn build_arena(mut s: sim.GameState) needs { platform.Physics } {
+    let _ = platform.Physics.remove_bodies(s.arena.view_of())
+    let _ = platform.Physics.remove_bodies(s.nets.view_of())
+    let venue = sim.VENUES[s.venue.to_u64() % sim.VENUES.len()]
+    let all = [platform.BodyDesc { motion: .Fixed, shape: platform.Shape.box(b.half), pos: b.pos, rot: b.rot, friction: venue.friction, restitution: venue.bounce } for b in sim.slabs()]
+    s.arena = [0u32 for _ in all]
+    let _ = platform.Physics.add_bodies(all.view_of(), [], mut s.arena.slice_mut(0u64, all.len()))
+    s.posts.clear()
+    let slabs = sim.slabs()
+    for k in 0..slabs.len() { if slabs[k].frame { s.posts.push(s.arena[k]) } }
+    let zones = [platform.BodyDesc { motion: .Fixed, shape: platform.Shape.box(z.half), pos: z.pos, is_sensor: 1u32 } for z in sim.zones()]
+    s.nets = [0u32 for _ in zones]
+    let _ = platform.Physics.add_bodies(zones.view_of(), [], mut s.nets.slice_mut(0u64, zones.len()))
+}
+
+/// What the timeline calls the players.
+priv const NAMES: [str; 4] = ["p1", "p2", "p3", "p4"]
+
+/// The ball's number in `GameState.inside`. A player's is its seat.
+priv const BALL: u64 = 100
+/// The number of a sensor there: the nets are 1 and 2 by who scores in them, and the ground before them 3 and 4.
+priv fn area(k: u64) -> time.AreaId { time.AreaId.from_raw(k + 1) }
+
+priv fn holder(s: sim.GameState, body: u32) -> Option<u64> { if body == s.ball { return .Some(BALL) }; owner(s, body) }
+
+/// Asks physics what is in the goals and before them.
+pub fn notice(mut s: sim.GameState) needs { platform.Physics, platform.Telemetry } {
+    let pairs = [platform.OverlapPair {}; 128]
+    let n = std.num.min(platform.Physics.capture_overlaps(mut pairs).to_u64(), 128)
+    let dt = s.clocks.step_of(.WORLD).dt
+    let seen = [false; 32]
+    for p in pairs[0..n] {
+        let .Some(k) = s.nets.find_index({ id => id == p.sensor }) else { continue }
+        // A figure has many parts, and counts once.
+        let .Some(who) = holder(s, p.other) else { continue }
+        let slot = k * 5 + if who == BALL { 4 } else { who }
+        if slot >= 32 || seen[slot] { continue }
+        seen[slot] = true
+        s.inside.add(area(k), who, dt)
+    }
+    s.crossed.clear()
+    s.inside.finish(mut s.crossed)
+    for e in s.crossed {
+        if e.kind == .Stay { continue }
+        let place = match e.area.raw { 1 => "orange net", 2 => "blue net", 3 => "orange box", _ => "blue box" }
+        observe.area(place, if e.other == BALL { "ball" } else { NAMES[e.other % 4] }, e.kind == .Enter)
+    }
+}
+
+/// The team whose ball is in the net.
+pub fn scored(s: sim.GameState) -> Option<u32> {
+    for k in 0u64..2 { if s.inside.dwell(area(k), BALL) is .Some(_) { return .Some(k.to_u32()) } }
+    .None
+}
+
+/// Everyone to their places, and the ball to the middle.
+pub fn kickoff(mut s: sim.GameState) needs { platform.Physics } {
+    let _ = platform.Physics.remove_bodies([s.ball])
+    let ball = platform.BodyDesc {
+        shape: platform.Shape.sphere(sim.BALL_RADIUS), pos: v(0.0f32, sim.BALL_RADIUS + 1.5f32, 0.0f32), mass: BALL_MASS, friction: 0.5f32, restitution: 0.72f32, linear_damping: 0.12f32, angular_damping: 0.3f32,
+    }
+    let ids = [0u32]
+    let _ = platform.Physics.add_bodies([ball], [], mut ids)
+    s.ball = ids[0]
+    while s.players.len() < sim.PLAYERS { s.players.push(sim.Player {}) }
+    for i in 0..s.players.len() {
+        s.players[i].doll.remove()
+        let (at, yaw) = sim.start_of(i)
+        // Its own parts do not touch each other, so that no leg trips over the other one.
+        let doll = s.plan.stand(rig.Place { at, turn: core.Quat.from_axis_angle(v(0.0f32, 1.0f32, 0.0f32), yaw), group: i.to_u32() + 1u32 })
+        let old = s.players[i]
+        s.players[i] = sim.Player { doll, yaw, human: old.human, goals: old.goals, falls: old.falls, tackles: old.tackles, shots: old.shots, boost: 40.0f32 }
+    }
+    s.inside = time.OverlapTracker.with_capacity(32)
+    s.shot = sim.Shot {}
+    s.last = 9u32
+    look_around(mut s)
+}
+
+/// Reads where everything is.
+pub fn look_around(mut s: sim.GameState) needs { platform.Physics } {
+    let one = [platform.BodyObs {}]
+    let _ = platform.Physics.capture([s.ball], mut one)
+    s.ball_at = sim.Bone { pos: one[0].position(), rot: one[0].rotation() }
+    s.ball_vel = one[0].velocity()
+    let seen = [platform.BodyObs {}; 64]
+    for p in mut s.players {
+        let n = std.num.min(p.doll.bodies.len(), 64)
+        let _ = platform.Physics.capture(p.doll.bodies.view_of(), mut seen[0..n])
+        p.bones.clear()
+        let (sum, mass) = (core.V3 {}, 0.0f32)
+        for k in 0..std.num.min(n, s.plan.parts.len()) {
+            p.bones.push(sim.Bone { pos: seen[k].position(), rot: seen[k].rotation() })
+            sum = sum.add(seen[k].velocity().scale(s.plan.parts[k].mass))
+            mass += s.plan.parts[k].mass
+        }
+        p.pos = seen[0].position()
+        p.vel = sum.scale(1.0f32 / std.num.max(mass, 0.001f32))
+    }
+}
+
+/// Lets a player go limp for a while, and throws it: `push` is a speed.
+pub fn knock(mut s: sim.GameState, i: u64, seconds: f32, push: core.V3) needs { platform.Physics } {
+    let spin = s.spread(9.0f32)
+    let p = s.players[i]
+    let cmds = [platform.BodyCmd {}; 65]
+    let n = std.num.min(p.doll.bodies.len(), sim.MOST_PARTS)
+    for k in 0..n {
+        let j = push.scale(s.plan.parts[k].mass)
+        cmds[k] = platform.BodyCmd { id: p.doll.bodies[k], flags: platform.CMD_IMPULSE, ix: j.x, iy: j.y, iz: j.z }
+    }
+    cmds[n] = platform.BodyCmd { id: p.doll.bodies[0], flags: platform.CMD_SET_SPIN, tx: spin.x, ty: spin.y, tz: spin.z }
+    platform.Physics.flush(cmds[0..n + 1])
+    s.players[i].down = seconds
+    s.players[i].up = 0.0f32
+    s.players[i].jetting = false
+    s.players[i].dashing = false
+}
+
+/// A goal goes off like a bomb. The world stands still, and then takes its time.
+pub fn blast(mut s: sim.GameState) needs { platform.Physics } {
+    let at = s.ball_at.pos
+    s.shot.speed = std.num.max(s.shot.speed, s.ball_vel.len())
+    s.tell(sim.Moment { what: .Goal, at: core.V3.new(at.x, 2.4f32, at.z), power: 1.0f32, seat: s.hero })
+    s.jolt(core.V3.new(sim.heading(s.scorer), 0.3f32, 0.0f32), 1.0f32)
+    s.hitstop(8u32)
+    s.slow(0.22f32, 1.9f32)
+    for i in 0..s.players.len() {
+        let away = s.players[i].pos.sub(at)
+        let force = 13.0f32 - away.len() * 0.9f32
+        if force > 2.0f32 { knock(mut s, i, 1.6f32, flat(away).normalized().scale(force).add(v(0.0f32, force * 0.6f32, 0.0f32))) }
+    }
+}
+
+/// One tick of one player: its muscles, and the forces that hold it up and push it.
+pub fn move_player(mut s: sim.GameState, i: u64, wish: sim.Wish) needs { platform.Physics } {
+    let dt = s.dt()
+    let grippy = sim.VENUES[s.venue.to_u64() % sim.VENUES.len()].grip
+    // Taken out of the state and put back at the end: a copy of its bodies and bones would take memory in every tick.
+    let p = std.mem.replace(mut s.players[i], sim.Player {})
+    let (was_jetting, was_dashing, was_down) = (p.jetting, p.dashing, !p.on_ground)
+    p.since_kick += dt
+    p.since_jump += dt
+    if p.down > 0.0f32 {
+        p.down = std.num.max(0.0f32, p.down - dt)
+        // Nobody gets up while they still tumble, but nobody lies there forever either.
+        if p.down == 0.0f32 && p.vel.len() > 3.0f32 && p.up > -2.0f32 { p.down = dt; p.up -= dt }
+        p.held_jump = wish.jump
+        p.on_ground = false
+        p.fall = 0.0f32
+        p.doll.drive(s.plan, 0.03f32)
+        s.players[i] = move p
+        return
+    }
+    p.up = std.num.min(1.0f32, std.num.max(0.0f32, p.up) + dt / 0.6f32)
+    let hit = [platform.CastHit {}]
+    let _ = platform.Physics.cast([platform.Cast { from: p.pos, to: p.pos.sub(v(0.0f32, 3.0f32, 0.0f32)), ignore_group: i.to_u32() + 1u32 }], mut hit)
+    let height = if hit[0].body != 0u32 { hit[0].fraction * 3.0f32 } else { 3.0f32 }
+    let stand = s.plan.parts[0].at.y - 0.02f32
+    p.on_ground = height < stand + 0.18f32 && p.since_jump > 0.2f32
+    let feet = v(p.pos.x, 0.03f32, p.pos.z)
+    if p.on_ground {
+        if was_down && p.fall > 3.5f32 { s.tell(sim.Moment { what: .Land, at: feet, power: std.num.clamp((p.fall - 3.0f32) / 9.0f32, 0.1f32, 1.0f32), seat: i.to_u32() }) }
+        p.fall = 0.0f32
+    } else { p.fall = std.num.max(-p.vel.y, p.fall * 0.8f32) }
+
+    let push = core.V3 {}
+    let lift = 0.0f32
+    let pressed = wish.jump && !p.held_jump
+    p.held_jump = wish.jump
+    if pressed && p.on_ground {
+        push.y += JUMP - std.num.min(0.0f32, p.vel.y)
+        p.since_jump = 0.0f32
+        p.on_ground = false
+        s.tell(sim.Moment { what: .Jump, at: feet, seat: i.to_u32() })
+    }
+    // The jetpack: up, along, or both.
+    let empty = p.boost < 1.0f32
+    p.jetting = wish.jump && !p.on_ground && p.since_jump > 0.22f32 && !empty
+    let want = at_most(v(wish.x, 0.0f32, wish.z), 1.0f32)
+    p.dashing = wish.dash && !empty && want.len() > 0.2f32
+    if p.dashing && !was_dashing { s.tell(sim.Moment { what: .Dash, at: feet, dir: v(-wish.x, 0.6f32, -wish.z).normalized(), seat: i.to_u32() }) }
+    else if p.jetting && !was_jetting { s.tell(sim.Moment { what: .Takeoff, at: feet, seat: i.to_u32() }) }
+    if p.jetting { p.boost -= 32.0f32 * dt; if p.vel.y < 7.5f32 { lift += GRAVITY + 14.0f32 } }
+    if p.dashing { p.boost -= 30.0f32 * dt; if !p.on_ground { lift += GRAVITY * 0.7f32 } }
+    p.boost = std.num.max(0.0f32, p.boost)
+    // The legs hold the pelvis up like a spring.
+    if p.on_ground { lift += std.num.clamp(GRAVITY + 220.0f32 * (stand - height) - 22.0f32 * p.vel.y, 0.0f32, 45.0f32) }
+    else if p.up < 1.0f32 && height < stand { lift += GRAVITY + 12.0f32 }
+
+    let goal = want.scale(if p.dashing { DASH } else { RUN })
+    let grip = if p.dashing { 32.0f32 * (0.4f32 + 0.6f32 * grippy) } else if p.on_ground { 42.0f32 * grippy } else { 14.0f32 }
+    // In the air without a wish it flies on.
+    if p.on_ground || want.len() > 0.1f32 { push = push.add(at_most(goal.sub(flat(p.vel)).scale(9.0f32), grip).scale(dt * p.up)) }
+    push.y += lift * dt * p.up
+
+    if want.len() > 0.15f32 {
+        let turn = std.f32.atan2(want.x, want.z) - p.yaw
+        while turn > 3.1415927f32 { turn -= 6.2831855f32 }
+        while turn < -3.1415927f32 { turn += 6.2831855f32 }
+        p.yaw += std.num.clamp(turn, -11.0f32 * dt, 11.0f32 * dt)
+    }
+    p.stride += flat(p.vel).len() * dt * 2.3f32
+    if p.stride > 6.2831855f32 { p.stride -= 6.2831855f32 }
+
+    // Pelvis and chest turn upright, leaning into the run.
+    let speed = flat(p.vel).len()
+    let lean = if p.dashing && !p.on_ground { 1.15f32 } else if p.dashing { 0.55f32 } else { speed * 0.035f32 }
+    let upright = core.Quat.from_axis_angle(v(0.0f32, 1.0f32, 0.0f32), p.yaw).mul(core.Quat.from_axis_angle(v(1.0f32, 0.0f32, 0.0f32), lean))
+    let seen = [platform.BodyObs {}; 2]
+    let _ = platform.Physics.capture(p.doll.bodies.view_of()[0..2], mut seen)
+    let cmds = [platform.BodyCmd {}; 64]
+    let parts = std.num.min(p.doll.bodies.len(), sim.MOST_PARTS)
+    for k in 0..parts {
+        let j = push.scale(s.plan.parts[k].mass)
+        let c = platform.BodyCmd { id: p.doll.bodies[k], flags: platform.CMD_IMPULSE, ix: j.x, iy: j.y, iz: j.z }
+        if k < 2 {
+            let off = upright.mul(seen[k].rotation().conjugated())
+            let toward = v(off.x, off.y, off.z).scale(if off.w < 0.0f32 { -2.0f32 } else { 2.0f32 })
+            let spin = seen[k].spin()
+            let next = spin.add(toward.scale(800.0f32 * dt).sub(spin.scale(48.0f32 * dt)).scale(p.up))
+            c.flags = c.flags | platform.CMD_SET_SPIN
+            c.tx = next.x; c.ty = next.y; c.tz = next.z
+        }
+        cmds[k] = c
+    }
+    platform.Physics.flush(cmds[0..parts])
+    let cheer = s.phase is .Goal | .Over && s.score(sim.team_of(i)) >= s.score(1u32 - sim.team_of(i)) && (s.phase == .Over || s.scorer == sim.team_of(i))
+    let pose = sim.pose(s.plan, p, cheer, s.tick + i * 7)
+    p.doll.drive_to(s.plan, 0.2f32 + 0.8f32 * p.up, pose[0..std.num.min(s.plan.parts.len(), sim.MOST_PARTS)])
+    let facing = v(std.f32.sin(p.yaw), 0.0f32, std.f32.cos(p.yaw))
+    s.players[i] = move p
+    if wish.flop { s.tell(sim.Moment { what: .Flop, at: feet, seat: i.to_u32() }); knock(mut s, i, 0.7f32, facing.scale(4.0f32).add(v(0.0f32, 3.0f32, 0.0f32))) }
+}
+
+/// The field throws a wedged ball back to the middle.
+pub fn spit(mut s: sim.GameState) needs { platform.Physics } {
+    let to = flat(s.ball_at.pos).scale(-1.0f32).normalized().scale(8.0f32)
+    platform.Physics.flush([platform.BodyCmd { id: s.ball, flags: platform.CMD_SET_VEL, ix: to.x, iy: 8.0f32, iz: to.z }])
+    s.tell(sim.Moment { what: .Spit, at: flat(s.ball_at.pos) })
+}
+
+/// The ball against the wood, a wall or the ground: only a real blow counts, not that it rolls.
+priv fn ring_out(mut s: sim.GameState, wood: bool, wall: bool, at: core.V3, out: core.V3) {
+    s.since_ring += s.dt()
+    let coming = -s.ball_vel.dot(out)
+    if !wall || coming < 3.0f32 || s.since_ring < 0.12f32 { return }
+    s.since_ring = 0.0f32
+    let power = std.num.clamp((coming - 2.0f32) / 14.0f32, 0.05f32, 1.0f32)
+    s.tell(sim.Moment { what: if wood { .Post } else { .Bounce }, at, dir: out, power })
+    if wood && power > 0.15f32 && s.phase == .Play { s.jolt(out, 0.3f32 + power * 0.4f32); s.hitstop(5u32); s.hype = 1.0f32 }
+}
+
+/// Who holds that body.
+priv fn owner(s: sim.GameState, body: u32) -> Option<u64> { s.players.find_index { p => p.doll.bodies.contains(body) } }
+
+/// What counts when two run into each other.
+@derive(Copy)
+priv struct Charge { pos: core.V3, vel: core.V3, dashing: bool, down: f32 }
+priv fn charge_of(p: sim.Player) -> Charge { Charge { pos: p.pos, vel: p.vel, dashing: p.dashing, down: p.down } }
+
+/// After a step: who the ball ran over, who kicked it, and who ran into whom. The speeds are still those before it.
+pub fn collide(mut s: sim.GameState, touches: [platform.ContactObs]) needs { platform.Physics } {
+    let hit = [false; 4]
+    let (wood, wall) = (false, false)
+    let (spot, out_of) = (core.V3 {}, core.V3 { y: 1.0f32 })
+    for c in touches {
+        if c.body_a != s.ball && c.body_b != s.ball { continue }
+        let other = if c.body_a == s.ball { c.body_b } else { c.body_a }
+        if owner(s, other) is .Some(i) { hit[i] = true; continue }
+        if !s.arena.contains(other) { continue }
+        wall = true
+        // The last of several wins, but a post before all.
+        if wood { continue }
+        spot = v(c.px, c.py, c.pz)
+        out_of = s.ball_at.pos.sub(spot).normalized()
+        wood = s.posts.contains(other)
+    }
+    ring_out(mut s, wood, wall, spot, out_of)
+    for i in 0..s.players.len() {
+        if !hit[i] { continue }
+        let (p, ball) = (s.players[i].vel, s.ball_vel)
+        let away = s.ball_at.pos.sub(s.players[i].pos)
+        let out = away.normalized()
+        // Lying on the ground, it is only an obstacle.
+        if s.players[i].down > 0.0f32 { continue }
+        let coming = -ball.dot(out)
+        if coming > KNOCK && coming > p.dot(out) {
+            let power = std.num.clamp((coming - KNOCK) / 12.0f32, 0.1f32, 1.0f32)
+            s.players[i].falls += 1u32
+            // A shot of the other side that hits is a tackle too.
+            if s.last.to_u64() < s.players.len() && sim.team_of(s.last.to_u64()) != sim.team_of(i) { s.players[s.last.to_u64()].tackles += 1u32 }
+            knock(mut s, i, 1.4f32, out.scale(-coming * 0.6f32).add(v(0.0f32, 2.5f32, 0.0f32)))
+            s.tell(sim.Moment { what: .Bonk, at: s.players[i].pos.add(out.scale(0.3f32)), dir: out.scale(-1.0f32), power, seat: i.to_u32() })
+            s.jolt(out.scale(-1.0f32), 0.25f32 + power * 0.5f32)
+            s.hitstop(3u32 + (power * 4.0f32).to_u32())
+            s.hype = std.num.min(1.0f32, s.hype + 0.2f32)
+        } else if s.players[i].since_kick > 0.25f32 {
+            let closing = std.num.max(0.0f32, p.sub(ball).dot(out))
+            // The jetpack pushes too, so whoever boosts wins a scrum.
+            if s.players[i].dashing {
+                let j = flat(away).normalized().scale(BALL_MASS * 30.0f32 * s.dt())
+                platform.Physics.flush([platform.BodyCmd { id: s.ball, flags: platform.CMD_IMPULSE, ix: j.x, iz: j.z }])
+            }
+            if closing < 1.0f32 { continue }
+            s.players[i].since_kick = 0.0f32
+            s.last = i.to_u32()
+            s.shot = sim.Shot { from: s.ball_at.pos, flying: !s.players[i].on_ground && s.players[i].pos.y > 2.2f32, fresh: true }
+            // More than physics gives, and a little up: it should feel like a kick.
+            let j = flat(away).normalized().add(v(0.0f32, 0.42f32, 0.0f32)).scale(BALL_MASS * (1.0f32 + closing * 0.75f32))
+            platform.Physics.flush([platform.BodyCmd { id: s.ball, flags: platform.CMD_IMPULSE, ix: j.x, iy: j.y, iz: j.z }])
+            let power = std.num.clamp((closing - 1.0f32) / 13.0f32, 0.05f32, 1.0f32)
+            s.tell(sim.Moment { what: .Kick, at: s.ball_at.pos.sub(out.scale(sim.BALL_RADIUS)), dir: out, power, seat: i.to_u32() })
+            if power > 0.5f32 {
+                s.players[i].shots += 1u32
+                s.hitstop(2u32 + (power * 3.0f32).to_u32())
+                s.jolt(out, power * 0.45f32)
+                s.hype = std.num.min(1.0f32, s.hype + 0.15f32)
+            }
+        }
+    }
+    for i in 0..s.players.len() {
+        for k in 0..s.players.len() {
+            if i == k { continue }
+            let (a, b) = (charge_of(s.players[i]), charge_of(s.players[k]))
+            if !a.dashing || a.down > 0.0f32 || b.down > 0.0f32 { continue }
+            let gap = b.pos.sub(a.pos)
+            if gap.len() > 0.95f32 || a.vel.sub(b.vel).dot(gap.normalized()) < TACKLE { continue }
+            // When both charge, the faster one wins, and not whoever is looked at first.
+            if b.dashing && -b.vel.dot(gap) > a.vel.dot(gap) { continue }
+            s.players[k].falls += 1u32
+            if sim.team_of(i) != sim.team_of(k) { s.players[i].tackles += 1u32 }
+            knock(mut s, k, 1.2f32, a.vel.scale(0.6f32).add(v(0.0f32, 3.0f32, 0.0f32)))
+            s.tell(sim.Moment { what: .Tackle, at: a.pos.lerp(b.pos, 0.6f32), dir: gap.normalized(), power: 0.7f32, seat: k.to_u32() })
+            s.jolt(gap.normalized(), 0.4f32)
+            s.hitstop(4u32)
+        }
+    }
+    let speed = s.ball_vel.len()
+    if speed > 24.0f32 {
+        let slow = s.ball_vel.scale(24.0f32 / speed)
+        platform.Physics.flush([platform.BodyCmd { id: s.ball, flags: platform.CMD_SET_VEL, ix: slow.x, iy: slow.y, iz: slow.z }])
+    }
+}
