@@ -1,0 +1,985 @@
+/// What the runner remembers for the game across reloads.
+namespace runner
+
+@derive(Copy, Eq, Hash)
+priv enum Kind { Mesh, Png, Rgba, RgbaMips, Surface, Pair, Material, Sound, TextFx, UiFx, Cursor, CursorVariant, Poses, Kept, Target, Baked }
+
+/// Something loaded, by its content. `origin` is the file it came from (see assets.blood), or 0 for bytes of the code: two
+/// files with the same content stay two things, as the next edit may change one of them. A pair of shaders has its
+/// fragment shader in `with` and `with_origin`. A target and a baked picture have their size for a content.
+@derive(Copy, Eq, Hash)
+priv struct Asset { kind: Kind, how: u32, content: assets.Content, origin: u64, with: assets.Content = assets.Content {}, with_origin: u64 = 0u64 }
+
+priv fn Kept.asset(k: Kept, kind: Kind, how: u32, content: [u8]) -> Asset {
+    let c = assets.content_of(content)
+    Asset { kind, how, content: c, origin: k.files.origins.lookup(c) ?? 0u64 }
+}
+
+/// An id, and what it is of. Kinds that share their ids are one here.
+@derive(Copy, Eq, Hash)
+priv struct Owner { kind: Kind, id: u32 }
+
+priv fn owner(kind: Kind, id: u32) -> Owner {
+    let k = match kind { .Rgba | .RgbaMips | .Target | .Baked => Kind.Png, .Pair => Kind.Surface, _ => kind }
+    Owner { kind: k, id }
+}
+
+/// Who has one of the things loaded with a content.
+@derive(Copy, Eq)
+priv enum Hold {
+    /// Nobody: the next load of its content gets it. Only a build that took over leaves such, as its show is new.
+    Free,
+    /// The game has it, so nothing else gets it until the game releases it, or a new show takes over.
+    Held,
+}
+
+/// One of the things loaded with the same content.
+@derive(Copy)
+priv struct Slot {
+    id: u32
+    hold: Hold = Hold.Held
+    /// The tick that took it, which load of the game's that was (`Kept.loads`), and its size, for what the game took after a
+    /// checkpoint that it goes back to.
+    at: u64 = 0u64
+    nth: u64 = 0u64
+    bytes: u64 = 0u64
+    /// Counted in `Kept.undone` already.
+    spent: bool = false
+    /// What the game changed of it, `FRAG` and `VERT`. Such a thing is not handed out again: a load of its content gets
+    /// a new one.
+    changed: u8 = 0u8
+    /// Which thing it is, for a material or kept set that names it: the renderer may give its id to another later.
+    serial: u64 = 0u64
+    /// While a build takes over: whether it may have this, has it, or let go of it. Until it took over, the build before
+    /// has all it had.
+    offered: bool = false
+    taken: bool = false
+    parted: bool = false
+    /// Made while a build takes over. A build that fails releases it.
+    fresh: bool = false
+}
+
+/// What `replace_rgba`, `reload_surface`, `reload_text_fx`, `reload_ui_fx` and drawing into a target change, and what
+/// `reload_surface_vertex` does.
+priv const FRAG: u8 = 1u8
+priv const VERT: u8 = 2u8
+
+/// What a material or kept set was made with.
+@derive(Copy)
+priv struct Named { of: Owner, serial: u64 }
+
+/// What a build that takes over does to what the build before has, done with the renderer when it took over. The record
+/// knows of it from then on.
+priv enum Due {
+    Release(Owner),
+    Rgba(platform.TextureId, Vec<u8>, u32, bool),
+    Surface(platform.SurfaceId, Vec<u8>),
+    Vertex(platform.SurfaceId, Vec<u8>),
+    TextFx(platform.TextFxId, Vec<u8>),
+    UiFx(platform.UiFxId, Vec<u8>),
+    Rebake(platform.TextureId, platform.TextureId, bool),
+}
+
+/// The record as it was when a build began to take over, and the frame to show again, for one that fails.
+priv struct Record {
+    assets: Map<Asset, Vec<Slot>> = Map.new<Asset, Vec<Slot>>()
+    owners: Map<Owner, Asset> = Map.new<Owner, Asset>()
+    names: Map<Owner, Vec<Named>> = Map.new<Owner, Vec<Named>>()
+    tick: u64 = 0u64
+    frame: Frame = Frame {}
+    extras: Extras = Extras {}
+}
+
+/// How much ticks that the game went back from may have loaded before the next time it goes back takes a new instance
+/// (ADR 0071): each such load is a new thing, which whoever took it may still have.
+pub const UNDONE_LOADS: u64 = 256u64
+pub const UNDONE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// For the state file: what `Memory` keeps for the game (ADR 0071).
+@derive(Copy, std.Json)
+pub struct MemoryView {
+    /// The contents, and what was loaded with them.
+    pub contents: u64 = 0u64
+    pub loaded: u64 = 0u64
+    /// What the game has, and what nobody has and the next load gets.
+    pub held: u64 = 0u64
+    pub free: u64 = 0u64
+    /// What the game changed since it loaded it.
+    pub changed: u64 = 0u64
+    /// What was loaded after the checkpoints that the game went back to, since a build last took over, and its bytes. All of it stays, as
+    /// whoever took it may still have it. Past `UNDONE_LOADS` or `UNDONE_BYTES` the next time the game goes back, it goes
+    /// into a new instance, whose show is new, and frees it.
+    pub undone: u64 = 0u64
+    pub undone_bytes: u64 = 0u64
+    /// Sounds and cursors, which the shipped game shares by content too.
+    pub shared: u64 = 0u64
+}
+
+/// A picture the runner draws into.
+@derive(Copy)
+priv struct Canvas { width: u32, height: u32, id: platform.TextureId }
+
+/// What a frame has beside its lists: `platform.Render.set_frame_extras`, `set_ui_draws`, `set_frame_light`,
+/// `set_frame_look`, `set_frame_lights`, `set_frame_kept`, `set_frame_kept_live` and `set_frame_shapes`.
+pub struct Extras {
+    pub particles: Vec<platform.DrawParticle> = []
+    pub ribbons: Vec<platform.DrawRibbonVert> = []
+    pub spans: Vec<platform.DrawRibbonSpan> = []
+    pub decals: Vec<platform.DrawDecal> = []
+    pub glyphs: Vec<platform.GlyphQuad> = []
+    pub ui: UiDraws = UiDraws {}
+    pub light: Option<platform.SceneLight> = .None
+    pub world: Option<platform.Environment> = .None
+    pub post: Vec<platform.PostProcess> = []
+    pub lamps: Vec<platform.PointLight> = []
+    pub kept: Vec<platform.DrawKept> = []
+    pub live: Vec<platform.KeptLive> = []
+    pub shapes: Vec<f32> = []
+}
+
+/// The ordered 2D draw list.
+pub struct UiDraws {
+    pub cmds: Vec<platform.UiCmd> = []
+    pub quads: Vec<platform.UiQuad2> = []
+    pub verts: Vec<platform.UiVert2> = []
+    pub indices: Vec<u32> = []
+    pub glyphs: Vec<platform.GlyphQuad> = []
+}
+
+pub fn UiDraws.supply(u: UiDraws) needs { platform.Render } { platform.Render.set_ui_draws(u.cmds, u.quads, u.verts, u.indices, u.glyphs) }
+pub fn UiDraws.clear(mut u: UiDraws) {
+    u.cmds.clear()
+    u.quads.clear()
+    u.verts.clear()
+    u.indices.clear()
+    u.glyphs.clear()
+}
+/// For a target of another size.
+pub fn UiDraws.scaled(u: UiDraws, sx: f32, sy: f32) -> UiDraws {
+    UiDraws {
+        cmds: [c.scaled(sx, sy) for c in u.cmds], quads: [q.scaled(sx, sy) for q in u.quads], verts: [v.scaled(sx, sy) for v in u.verts],
+        indices: u.indices.clone(), glyphs: [g.scaled(sx, sy) for g in u.glyphs],
+    }
+}
+
+pub fn Extras.supply(e: Extras) needs { platform.Render } {
+    platform.Render.set_frame_extras(e.particles, e.ribbons, e.spans, e.decals, e.glyphs)
+    e.ui.supply()
+    e.supply_look()
+}
+pub fn Extras.supply_look(e: Extras) needs { platform.Render } {
+    if e.light is .Some(l) { platform.Render.set_frame_light(l) }
+    if e.world is .Some(w) { platform.Render.set_frame_look(w, e.post) }
+    platform.Render.set_frame_lights(e.lamps)
+    platform.Render.set_frame_kept(e.kept)
+    platform.Render.set_frame_kept_live(e.live)
+    platform.Render.set_frame_shapes(e.shapes)
+}
+pub fn Extras.clear(mut e: Extras) {
+    e.particles.clear()
+    e.ribbons.clear()
+    e.spans.clear()
+    e.decals.clear()
+    e.glyphs.clear()
+    e.ui.clear()
+    e.light = .None
+    e.world = .None
+    e.post.clear()
+    e.lamps.clear()
+    e.kept.clear()
+    e.live.clear()
+    e.shapes.clear()
+}
+
+/// The last frame the game drew, to show again while it cannot.
+pub struct Frame {
+    pub viewports: Vec<platform.Viewport> = []
+    pub boxes: Vec<platform.DrawBox> = []
+    pub meshes: Vec<platform.DrawMesh> = []
+    pub joints: Vec<platform.JointMatrix> = []
+    pub lines: Vec<platform.DebugLine> = []
+    pub quads: Vec<platform.UiQuad> = []
+    pub extras: Extras = Extras {}
+}
+
+/// The open native sessions.
+@derive(Copy)
+pub struct Handles {
+    pub window: u64 = 0u64, pub view: u64 = 0u64, pub world: u64 = 0u64, pub mixer: u64 = 0u64
+    /// A GPU that only counts (`gpu.Probe`), which the game reaches in place of the window's, for a view that was opened on
+    /// it: in a replay, which has no other, and in tests. 0 in `sausage dev`.
+    pub probe: u64 = 0u64
+}
+
+/// Lives in a `std.hot` box, whose id is the table's `ctx`.
+pub struct Kept {
+    pub handles: Handles = Handles {}
+    pub input: platform.InputFrame = platform.InputFrame {}
+    /// The pads of the tick, and what a game that seats them made of them (seats.blood).
+    pub seating: Seating = Seating {}
+    /// Drawn over every frame: something is wrong.
+    pub banner: Option<core.Color> = .None
+    /// Shown in a corner while recording, and along the bottom while looping.
+    pub tape: TapeView = TapeView {}
+    /// Drawn over every frame, each over the ones before: the timeline, the perf HUD, and what an agent asks for.
+    pub layers: [Layer; 4] = [Layer {}, Layer {}, Layer {}, Layer {}]
+    /// Whether the screen was drawn to since this was last cleared.
+    pub presented: bool = false
+    /// Whether the game draws for a picture, which the screen does not show.
+    pub still: bool = false
+    /// When true, `present` omits dev overlays (banners, tape bar, HUD panels) for clean video capture.
+    pub clean: bool = false
+    /// Whether a build is taking over.
+    pub starting: bool = false
+    /// Whether the build bound keys of its own since it began to take over (ADR 0058), and the keys there were then.
+    pub keys_bound: bool = false
+    pub keys_before: Vec<platform.KeyBinding> = []
+    /// And the seats then (seats.blood).
+    pub seats_before: SeatingBefore = SeatingBefore {}
+    /// Whether another build is taking over, in `Play.load`: what it binds is new, also while a moment repeats.
+    pub loading_build: bool = false
+    /// Whether ticks run again to get somewhere in the past. The desktop and the measurements must not notice.
+    pub replaying: bool = false
+    /// What the motors of the gamepads should do, and whether the game asked for it since the pads last felt it (`feel`).
+    pub rumble: [platform.RumbleState; 4] = [platform.RumbleState {}; 4]
+    pub rumble_due: bool = false
+    pub told: Told = Told.none()
+    /// The game's files, and what it was given of them.
+    pub files: Files = Files {}
+    /// What the game loaded, by its content, in the order it was loaded (ADR 0071).
+    priv assets: Map<Asset, Vec<Slot>> = Map.new<Asset, Vec<Slot>>()
+    /// Where each id is in `assets`.
+    priv owners: Map<Owner, Asset> = Map.new<Owner, Asset>()
+    /// What each material and kept set names.
+    priv names: Map<Owner, Vec<Named>> = Map.new<Owner, Vec<Named>>()
+    /// Sounds and cursors, which the shipped game shares by content too.
+    priv shared: Map<Asset, u32> = Map.new<Asset, u32>()
+    /// The last thing loaded.
+    priv serial: u64 = 0u64
+    /// How many loads the game has made, also of what was there already. It never goes back, so a checkpoint that notes it
+    /// (`Keyframe.loads`) knows which loads came after it, also those of its own tick.
+    priv loads: u64 = 0u64
+    /// While a build takes over: the record before, and whether its first tick began.
+    priv before: Record = Record {}
+    priv ticked: bool = false
+    /// What a build that takes over does to what the one before has, until it took over.
+    priv pending: Vec<Due> = []
+    /// What is left to do with the renderer. The record knows of it already.
+    priv due: Vec<Due> = []
+    /// What was loaded after the checkpoints that the game went back to, since a build last took over.
+    priv undone: u64 = 0u64
+    priv undone_bytes: u64 = 0u64
+    /// The limits of that, for tests: `UNDONE_LOADS` and `UNDONE_BYTES`.
+    pub most_undone: u64 = UNDONE_LOADS
+    pub most_undone_bytes: u64 = UNDONE_BYTES
+    /// What the renderer refused of a change that the game was told had worked, as it waited for a build to take over.
+    priv refused: Vec<core.Diagnostic> = []
+    /// The tick that runs, or the one the game is at between ticks. What is loaded then is known by it.
+    pub tick: u64 = 0u64
+    /// For the next frame of the game.
+    priv extras: Extras = Extras {}
+    /// What pictures are drawn into, one for each size.
+    priv canvases: Vec<Canvas> = []
+    pub frame: Frame = Frame {}
+    /// The cues played since the last tick ended.
+    pub heard: Vec<platform.HeardCue> = []
+    /// What outlives a build for the game's sessions, and what ticks were given from outside (keeper.blood).
+    pub keeper: Keeping = Keeping {}
+    /// The optional native modules (modules.blood).
+    pub modules: Modules = Modules {}
+}
+
+/// Call it before a new build takes over, and `started` and `settle` after (ADR 0071). Also before `on_reload` runs again in the build there
+/// is, as each time it does in a new instance with a new show: `tick` is the tick the game is at then.
+///
+/// Until the build took over, what the build before has does not change: what the new one releases, replaces or reloads of
+/// it waits until then, and if it fails, all it made is released, and the record and the frame are as they were. What
+/// nobody changed is offered to it: the nth load of a content gets the nth thing loaded with it. A load of what was changed
+/// gets a new one. Once it took over, what it did not take is free for the next loads, and what was changed is released:
+/// the build before had it, or its show, and they are gone.
+pub fn Kept.take_over(mut k: Kept, tick: u64) {
+    if k.starting { k.started(false) }
+    k.before = Record {
+        assets: k.assets.clone(), owners: k.owners.clone(), names: k.names.clone(), tick: k.tick, frame: k.frame.clone(), extras: k.extras.clone(),
+    }
+    k.starting = true
+    k.ticked = false
+    k.tick = tick
+    k.pending = []
+    for i in 0..k.assets.len() {
+        k.assets.with_value_mut(i) { slots => for s in mut slots {
+            s.offered = s.changed == 0u8
+            s.taken = false
+            s.parted = false
+            s.fresh = false
+        } }
+    }
+}
+
+/// The game goes back to a checkpoint of `tick` in the instance it has, and `on_reload` does not run. Nothing is handed out
+/// again in an instance: what was taken after the checkpoint stays with whoever took it, and is counted (ADR 0071). That is
+/// what a later tick took, and what was taken at `tick` itself after the first `loads` loads, which the checkpoint has behind
+/// it: by `on_rewind`, or by a request that a loop makes again at its start.
+pub fn Kept.go_back(mut k: Kept, tick: u64, loads: u64) {
+    k.tick = tick
+    let (n, bytes) = (0u64, 0u64)
+    for i in 0..k.assets.len() {
+        k.assets.with_value_mut(i) { slots => for s in mut slots {
+            if s.hold == .Held && (s.at > tick || s.nth > loads) && !s.spent {
+                s.spent = true
+                n += 1u64
+                bytes += s.bytes
+            }
+        } }
+    }
+    k.undone += n
+    k.undone_bytes += bytes
+}
+
+/// For a checkpoint made now: `Keyframe.loads`.
+pub fn loads_of(ctx: u64) -> u64 { std.hot.with_box<Kept, u64>(ctx) { k => k.loads } }
+
+/// Whether the next time the game goes back, it is to go into a new instance, which frees what ticks that it went back
+/// from loaded.
+pub fn Kept.over_limit(k: Kept) -> bool { k.undone > k.most_undone || k.undone_bytes > k.most_undone_bytes }
+
+/// A tick begins.
+pub fn Kept.ticking(mut k: Kept, tick: u64) { k.tick = tick }
+
+/// The build took over, or failed to: then the one before goes on with all it had. `settle` does with the renderer what
+/// that takes. Either way the record is as it is to be from now on.
+pub fn Kept.started(mut k: Kept, ok: bool) {
+    if !k.starting { return }
+    k.starting = false
+    let pending = std.mem.take(mut k.pending)
+    if !ok {
+        let made: Vec<Owner> = []
+        for i in 0..k.assets.len() {
+            let kind = k.assets.keys_view()[i].kind
+            for s in k.assets.values_view()[i] { if s.fresh { made.push(owner(kind, s.id)) } }
+        }
+        let b = std.mem.replace(mut k.before, Record {})
+        k.assets = move b.assets
+        k.owners = move b.owners
+        k.names = move b.names
+        k.tick = b.tick
+        k.frame = move b.frame
+        k.extras = move b.extras
+        for o in made { k.due.push(Due.Release(o)) }
+        return
+    }
+    k.before = Record {}
+    k.undone = 0u64
+    k.undone_bytes = 0u64
+    // What the build released goes, and what it changed of what it took is so.
+    for d in pending.view_of() {
+        match d {
+            .Release(o) => k.lose(o.kind, o.id),
+            .Rgba(id, _, _, _) => k.change(.Png, id.raw, FRAG),
+            .Surface(id, _) => k.change(.Surface, id.raw, FRAG),
+            .Vertex(id, _) => k.change(.Surface, id.raw, VERT),
+            .TextFx(id, _) => k.change(.TextFx, id.raw, FRAG),
+            .UiFx(id, _) => k.change(.UiFx, id.raw, FRAG),
+            .Rebake(_, _, _) => (),
+        }
+    }
+    for d in pending.view_of() { k.due.push(d.clone()) }
+    // What names something that goes is made again when it is asked for: its error is then told.
+    let gone: Vec<Owner> = []
+    for pass in 0..3 {
+        for i in 0..k.assets.len() {
+            let kind = k.assets.keys_view()[i].kind
+            if pass != match kind { .Material => 1, .Kept => 2, _ => 0 } { continue }
+            let slots = k.assets.values_view()[i].clone()
+            for s in mut slots {
+                let o = owner(kind, s.id)
+                if s.taken && !s.parted { s.hold = .Held }
+                else if !s.parted {
+                    if s.changed != 0u8 || (pass > 0 && !k.ready(o)) { s.parted = true; gone.push(o) } else { s.hold = .Free }
+                }
+                s.offered = false
+                s.taken = false
+                s.fresh = false
+                s.spent = false
+            }
+            k.assets.with_value_mut(i) { v => std.mem.swap(mut v, mut slots) }
+        }
+    }
+    for o in gone {
+        k.lose(o.kind, o.id)
+        k.due.push(Due.Release(o))
+    }
+}
+
+pub fn Kept.memory(k: Kept) -> MemoryView {
+    let v = MemoryView { contents: k.assets.len(), shared: k.shared.len(), undone: k.undone, undone_bytes: k.undone_bytes }
+    for slots in k.assets.values_view() {
+        for s in slots {
+            v.loaded += 1u64
+            match s.hold { .Held => v.held += 1u64, .Free => v.free += 1u64 }
+            if s.changed != 0u8 { v.changed += 1u64 }
+        }
+    }
+    v
+}
+
+/// What the renderer refused of what waited for a build to take over, since it was last asked.
+pub fn Kept.take_refused(mut k: Kept) -> Vec<core.Diagnostic> { std.mem.take(mut k.refused) }
+
+/// One of what was loaded with a content, for a load of it: what a build that takes over is offered, else what is free.
+/// What cannot be had as it is goes: at once, or when the build took over. A material or kept set whose parts went or are
+/// others now is such.
+priv fn Kept.take(mut k: Kept, a: Asset) -> (Option<u32>, Vec<Owner>) {
+    let gone: Vec<Owner> = []
+    if !k.assets.contains(a) { return (.None, gone) }
+    let slots = k.assets.take_or(a, [])
+    let named = a.kind == .Material || a.kind == .Kept
+    let pick: Option<u64> = .None
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if s.parted || (if k.starting { !s.offered || s.taken } else { s.hold != .Free }) { continue }
+        if named && !k.ready(owner(a.kind, s.id)) {
+            if k.starting { slots[i].parted = true; k.pending.push(Due.Release(owner(a.kind, s.id))) } else { gone.push(owner(a.kind, s.id)) }
+            continue
+        }
+        pick = .Some(i)
+        break
+    }
+    let out: Option<u32> = .None
+    if pick is .Some(i) {
+        slots[i].hold = .Held
+        k.loads += 1u64
+        slots[i].at = k.tick
+        slots[i].nth = k.loads
+        slots[i].taken = k.starting
+        out = .Some(slots[i].id)
+    }
+    if !gone.is_empty() { slots.retain({ s => !gone.any({ o => o.id == s.id }) }) }
+    if !slots.is_empty() { k.assets.insert(a, move slots) }
+    for o in gone {
+        let _ = k.owners.remove(o)
+        let _ = k.names.remove(o)
+    }
+    (out, gone)
+}
+
+/// The id a load of `a` gets, or 0 for a new one. What goes, goes now.
+priv fn Kept.found(mut k: Kept, a: Asset) -> u32 needs { platform.Render } {
+    let (id, gone) = k.take(a)
+    for o in gone { release_owner(o) }
+    id ?? 0u32
+}
+
+/// Remembers something new, which the build has. `changed` for a target, which the game draws into.
+priv fn Kept.keep(mut k: Kept, a: Asset, id: u32) { k.keep_as(a, id, 0u8, a.content.bytes + a.with.bytes) }
+
+priv fn Kept.keep_as(mut k: Kept, a: Asset, id: u32, changed: u8, bytes: u64) {
+    if id == 0u32 { return }
+    k.serial += 1u64
+    k.loads += 1u64
+    k.assets.push_entry(a, Slot { id, at: k.tick, nth: k.loads, bytes, changed, serial: k.serial, taken: k.starting, fresh: k.starting })
+    k.owners.insert(owner(a.kind, id), a)
+}
+
+/// What a new material or kept set names, as it is now.
+priv fn Kept.name(mut k: Kept, of: Owner, parts: [Owner]) {
+    let named: Vec<Named> = []
+    for p in parts { if p.id != 0u32 { named.push(Named { of: p, serial: k.serial_of(p) ?? 0u64 }) } }
+    k.names.insert(of, move named)
+}
+
+/// Whether all a material or kept set names is there, and the same as when it was made.
+priv fn Kept.ready(k: Kept, o: Owner) -> bool {
+    for n in k.names.lookup(o) ?? [] { if k.serial_of(n.of) != .Some(n.serial) { return false } }
+    true
+}
+
+priv fn Kept.serial_of(k: Kept, o: Owner) -> Option<u64> {
+    let .Some(a) = k.owners.lookup(o) else { return .None }
+    for s in k.assets.lookup(a) ?? [] { if s.id == o.id && !s.parted { return .Some(s.serial) } }
+    .None
+}
+
+/// Forgets what has that id: it was released.
+priv fn Kept.lose(mut k: Kept, kind: Kind, id: u32) {
+    let o = owner(kind, id)
+    let _ = k.names.remove(o)
+    let .Some(a) = k.owners.remove(o) else { return }
+    let slots = k.assets.take_or(a, [])
+    slots.retain({ s => s.id != id })
+    if !slots.is_empty() { k.assets.insert(a, move slots) }
+}
+
+/// The game releases that id. While a build takes over, that waits until it did. Whether to release it now.
+priv fn Kept.part(mut k: Kept, kind: Kind, id: u32) -> bool {
+    if !k.starting { k.lose(kind, id); return true }
+    let o = owner(kind, id)
+    k.pending.push(Due.Release(o))
+    if k.owners.lookup(o) is .Some(a) {
+        let slots = k.assets.take_or(a, [])
+        for s in mut slots { if s.id == id { s.parted = true; s.taken = false } }
+        k.assets.insert(a, move slots)
+    }
+    false
+}
+
+/// Whether a change to that id waits until the build that takes over did: it is not its own yet, or it let go of it.
+priv fn Kept.waits(k: Kept, kind: Kind, id: u32) -> bool {
+    if !k.starting { return false }
+    let .Some(a) = k.owners.lookup(owner(kind, id)) else { return false }
+    for s in k.assets.lookup(a) ?? [] { if s.id == id { return !s.fresh || s.parted } }
+    false
+}
+
+/// The game changed what has that id. Its other loads stay as they are.
+priv fn Kept.change(mut k: Kept, kind: Kind, id: u32, what: u8) {
+    let .Some(a) = k.owners.lookup(owner(kind, id)) else { return }
+    let slots = k.assets.take_or(a, [])
+    for s in mut slots { if s.id == id { s.changed = s.changed | what } }
+    k.assets.insert(a, move slots)
+}
+
+/// Does with the renderer what a build that took over, or failed to, left to do: releases, and the changes it made to what
+/// it took. The record knows of it already, so it may be done at any time. `Memory` does it before anything else the game
+/// asks for, `swap_assets` does it first, and `Play.frame` does it after a build commits and once a frame.
+///
+/// The game was told that such a change worked. When the renderer refuses it after all, that is told as a problem of its
+/// own, beside what the renderer says (ADR 0071).
+pub fn settle(ctx: u64) needs { platform.Render, platform.Gpu } {
+    let any = std.hot.with_box<Kept, bool>(ctx) { k => !k.due.is_empty() }
+    if !any { return }
+    let (due, view) = std.hot.with_box_mut<Kept, (Vec<Due>, u64)>(ctx) { mut k => (std.mem.take(mut k.due), k.handles.view) }
+    for d in due {
+        let (ok, what, id) = match d {
+            .Release(o) => { release_owner(o); (true, "", 0u32) },
+            .Rgba(id, rgba, width, mipmaps) => (platform.Render.replace_rgba(id, rgba.view_of(), width, mipmaps), "replace_rgba", id.raw),
+            .Surface(id, cooked) => (platform.Render.reload_surface(id, cooked.view_of()), "reload_surface", id.raw),
+            .Vertex(id, cooked) => (platform.Render.reload_surface_vertex(id, cooked.view_of()), "reload_surface_vertex", id.raw),
+            .TextFx(id, cooked) => (platform.Render.reload_text_fx(id, cooked.view_of()), "reload_text_fx", id.raw),
+            .UiFx(id, cooked) => (platform.Render.reload_ui_fx(id, cooked.view_of()), "reload_ui_fx", id.raw),
+            .Rebake(id, target, mipmaps) => (view != 0u64 && render.rebake_target(view, id, target, mipmaps), "bake_target", id.raw),
+        }
+        if !ok { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.refused.push(late_refusal(what, id)) } }
+    }
+}
+
+priv fn late_refusal(what: str, id: u32) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "memory.change_refused", field: what.clone(),
+        message: "`${what}` of ${id} in `on_reload` waited until the build took over, and was then refused, though it had answered true",
+        expected: "a change the renderer takes", actual: "${id} as it was before",
+        fix: "see the renderer's diagnostic beside this one, fix what it names, and save again",
+    }
+}
+
+/// A target of that size, for pictures only.
+pub fn Kept.canvas(mut k: Kept, width: u32, height: u32) -> platform.TextureId needs { platform.Render } {
+    for t in k.canvases { if t.width == width && t.height == height { return t.id } }
+    let id = platform.Render.add_target(width, height)
+    if id.valid() { k.canvases.push(Canvas { width, height, id }) }
+    id
+}
+
+/// Shows the last frame again, with the banner if there is one.
+pub fn present(ctx: u64) -> bool needs { platform.Render } {
+    let k: Kept = std.hot.box_take(ctx)
+    let marks: Vec<platform.UiQuad> = []
+    if !k.clean {
+        if k.banner is .Some(c) {
+            marks.push(platform.UiQuad { w: k.input.view_w.to_f32(), h: std.num.max(8.0f32, k.input.view_h.to_f32() / 40.0f32), r: c.r, g: c.g, b: c.b })
+        }
+        let (w, h) = (k.input.view_w.to_f32(), k.input.view_h.to_f32())
+        match k.tape.mode {
+            .Off => (),
+            .Recording => marks.push(platform.UiQuad { x: w - 40.0f32, y: 20.0f32, w: 20.0f32, h: 20.0f32, radius: 10.0f32, r: 0.95f32, g: 0.15f32, b: 0.15f32 }),
+            .Looping => marks.push(platform.UiQuad { y: h - 6.0f32, w: w * k.tape.at.to_f32() / k.tape.ticks.to_f32(), h: 6.0f32, r: 0.3f32, g: 0.7f32, b: 1.0f32 }),
+        }
+    }
+    let f = k.frame
+    f.extras.supply()
+    if !k.clean {
+        render.add_overlay(k.handles.view, marks, [])
+        for l in k.layers { render.add_overlay(k.handles.view, l.quads, l.glyphs) }
+    }
+    let ok = platform.Render.render_frame(f.viewports, f.boxes, f.meshes, f.joints, f.lines, f.quads)
+    k.presented = true
+    std.hot.box_put(ctx, move k)
+    ok
+}
+
+/// Remembers what a game loads, so that `on_reload` can ask for it all again after every edit without filling the GPU.
+///
+/// Each load is a thing of its own, as in the shipped game, which goes when it is released and changes alone. A build
+/// that takes over and asks for the same again gets the same ids, and nothing is loaded anew, as long as nobody changed
+/// them: the nth load of a content gets the nth thing loaded with it (ADR 0071). A target is drawn into, so a build that
+/// takes over gets new ones; a baked picture is the nth of its size, and gets the new picture when the build took over.
+pub layer Memory(ctx: u64): platform.Render needs { platform.Render, platform.Gpu } {
+    fn load_mesh(cooked: [u8]) -> platform.MeshId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(.Mesh, 0u32, cooked)
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.load_mesh(cooked).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.MeshId { raw: id }
+    }
+
+    fn load_png(png: [u8], srgb: bool, mipmaps: bool) -> platform.TextureId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(.Png, if srgb { 1u32 } else { 0u32 } | if mipmaps { 2u32 } else { 0u32 }, png)
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.load_png(png, srgb, mipmaps).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.TextureId { raw: id }
+    }
+
+    fn load_rgba(rgba: [u8], width: u32, mipmaps: bool) -> platform.TextureId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(if mipmaps { .RgbaMips } else { .Rgba }, width, rgba)
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.load_rgba(rgba, width, mipmaps).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.TextureId { raw: id }
+    }
+
+    fn replace_rgba(id: platform.TextureId, rgba: [u8], width: u32, mipmaps: bool) -> bool {
+        settle(ctx)
+        if delays(ctx, .Png, id.raw) { delay(ctx, Due.Rgba(id, rgba.to_vec(), width, mipmaps)); return true }
+        if !platform.Render.replace_rgba(id, rgba, width, mipmaps) { return false }
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.change(.Png, id.raw, FRAG) }
+        true
+    }
+
+    fn add_target(width: u32, height: u32) -> platform.TextureId {
+        settle(ctx)
+        let id = platform.Render.add_target(width, height)
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => { let a = k.asset(.Target, 0u32, size_bytes(width, height).view_of()); k.keep_as(a, id.raw, FRAG, width.to_u64() * height.to_u64() * 4u64) } }
+        id
+    }
+
+    fn add_surface(cooked: [u8]) -> platform.SurfaceId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(.Surface, 0u32, cooked)
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.add_surface(cooked).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.SurfaceId { raw: id }
+    }
+
+    fn add_surface_pair(vert: [u8], frag: [u8]) -> platform.SurfaceId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let f = k.asset(.Pair, 0u32, frag)
+        let a = Asset { with: f.content, with_origin: f.origin, ..k.asset(.Pair, 0u32, vert) }
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.add_surface_pair(vert, frag).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.SurfaceId { raw: id }
+    }
+
+    fn reload_surface_vertex(surface: platform.SurfaceId, vert: [u8]) -> bool {
+        settle(ctx)
+        if delays(ctx, .Surface, surface.raw) { delay(ctx, Due.Vertex(surface, vert.to_vec())); return true }
+        let ok = platform.Render.reload_surface_vertex(surface, vert)
+        if ok { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.change(.Surface, surface.raw, VERT) } }
+        ok
+    }
+
+    fn reload_surface(surface: platform.SurfaceId, cooked: [u8]) -> bool {
+        settle(ctx)
+        if delays(ctx, .Surface, surface.raw) { delay(ctx, Due.Surface(surface, cooked.to_vec())); return true }
+        let ok = platform.Render.reload_surface(surface, cooked)
+        if ok { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.change(.Surface, surface.raw, FRAG) } }
+        ok
+    }
+
+    fn add_material(desc: platform.MaterialDesc) -> platform.MaterialId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(.Material, 0u32, std.bytes.of_str(std.json.encode(desc)))
+        let id = k.found(a)
+        if id == 0u32 {
+            id = platform.Render.add_material(desc).raw
+            k.keep(a, id)
+            if id != 0u32 {
+                let parts = [owner(.Surface, desc.surface), owner(.Png, desc.tex_0), owner(.Png, desc.tex_1), owner(.Png, desc.tex_2), owner(.Png, desc.tex_3)]
+                k.name(owner(.Material, id), parts)
+            }
+        }
+        std.hot.box_put(ctx, move k)
+        platform.MaterialId { raw: id }
+    }
+
+    // What is released is gone for its owner alone, and has to be loaded anew when the game asks again. A second release
+    // reaches the renderer, which refuses it and tells. While a build takes over, that waits until it did.
+    fn release_mesh(id: platform.MeshId) { settle(ctx); if let_go(ctx, .Mesh, id.raw) { platform.Render.release_mesh(id) } }
+    fn release_texture(id: platform.TextureId) { settle(ctx); if let_go(ctx, .Png, id.raw) { platform.Render.release_texture(id) } }
+    fn release_surface(id: platform.SurfaceId) { settle(ctx); if let_go(ctx, .Surface, id.raw) { platform.Render.release_surface(id) } }
+    fn release_material(id: platform.MaterialId) { settle(ctx); if let_go(ctx, .Material, id.raw) { platform.Render.release_material(id) } }
+
+    fn add_text_fx(cooked: [u8]) -> platform.TextFxId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(.TextFx, 0u32, cooked)
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.add_text_fx(cooked).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.TextFxId { raw: id }
+    }
+
+    fn reload_text_fx(fx: platform.TextFxId, cooked: [u8]) -> bool {
+        settle(ctx)
+        if delays(ctx, .TextFx, fx.raw) { delay(ctx, Due.TextFx(fx, cooked.to_vec())); return true }
+        let ok = platform.Render.reload_text_fx(fx, cooked)
+        if ok { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.change(.TextFx, fx.raw, FRAG) } }
+        ok
+    }
+
+    fn release_text_fx(id: platform.TextFxId) { settle(ctx); if let_go(ctx, .TextFx, id.raw) { platform.Render.release_text_fx(id) } }
+
+    fn set_frame_extras(
+        particles: [platform.DrawParticle],
+        ribbons: [platform.DrawRibbonVert],
+        ribbon_spans: [platform.DrawRibbonSpan],
+        decals: [platform.DrawDecal],
+        glyph_quads: [platform.GlyphQuad],
+    ) {
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k =>
+            refill(mut k.extras.particles, particles)
+            refill(mut k.extras.ribbons, ribbons)
+            refill(mut k.extras.spans, ribbon_spans)
+            refill(mut k.extras.decals, decals)
+            refill(mut k.extras.glyphs, glyph_quads)
+        }
+    }
+
+
+    fn add_ui_fx(cooked: [u8]) -> platform.UiFxId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(.UiFx, 0u32, cooked)
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.add_ui_fx(cooked).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.UiFxId { raw: id }
+    }
+
+    fn reload_ui_fx(fx: platform.UiFxId, cooked: [u8]) -> bool {
+        settle(ctx)
+        if delays(ctx, .UiFx, fx.raw) { delay(ctx, Due.UiFx(fx, cooked.to_vec())); return true }
+        let ok = platform.Render.reload_ui_fx(fx, cooked)
+        if ok { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.change(.UiFx, fx.raw, FRAG) } }
+        ok
+    }
+
+    fn release_ui_fx(id: platform.UiFxId) { settle(ctx); if let_go(ctx, .UiFx, id.raw) { platform.Render.release_ui_fx(id) } }
+
+    fn bake_target(target: platform.TextureId, mipmaps: bool) -> platform.TextureId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let id = 0u32
+        // What is no target of the game's, the renderer refuses, and tells.
+        let size: Option<(u32, u32)> = if k.is_target(target.raw) { render.texture_size(k.handles.view, target) } else { .None }
+        if size is .Some((width, height)) {
+            let a = k.asset(.Baked, if mipmaps { 1u32 } else { 0u32 }, size_bytes(width, height).view_of())
+            let reuse = k.found(a)
+            if reuse != 0u32 {
+                let b = platform.TextureId { raw: reuse }
+                if k.starting { k.pending.push(Due.Rebake(b, target, mipmaps)); id = reuse }
+                else if render.rebake_target(k.handles.view, b, target, mipmaps) { id = reuse }
+                // The renderer has the reason. Nobody had it.
+                else { k.lose(.Png, reuse); platform.Render.release_texture(b) }
+            }
+            if id == 0u32 { id = platform.Render.bake_target(target, mipmaps).raw; k.keep_as(a, id, 0u8, width.to_u64() * height.to_u64() * 4u64) }
+        } else { id = platform.Render.bake_target(target, mipmaps).raw }
+        std.hot.box_put(ctx, move k)
+        platform.TextureId { raw: id }
+    }
+
+    fn set_ui_draws(cmds: [platform.UiCmd], quads: [platform.UiQuad2], verts: [platform.UiVert2], indices: [u32], glyphs: [platform.GlyphQuad]) {
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k =>
+            refill(mut k.extras.ui.cmds, cmds)
+            refill(mut k.extras.ui.quads, quads)
+            refill(mut k.extras.ui.verts, verts)
+            refill(mut k.extras.ui.indices, indices)
+            refill(mut k.extras.ui.glyphs, glyphs)
+        }
+    }
+
+    fn set_frame_light(light: platform.SceneLight) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.extras.light = .Some(light) } }
+    fn set_frame_look(world: platform.Environment, post: [platform.PostProcess]) {
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k =>
+            k.extras.world = .Some(world)
+            refill(mut k.extras.post, post)
+        }
+    }
+    fn set_frame_lights(lights: [platform.PointLight]) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => refill(mut k.extras.lamps, lights) } }
+    fn set_frame_kept(draws: [platform.DrawKept]) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => refill(mut k.extras.kept, draws) } }
+    fn set_frame_kept_live(values: [platform.KeptLive]) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => refill(mut k.extras.live, values) } }
+    fn set_frame_shapes(weights: [f32]) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => refill(mut k.extras.shapes, weights) } }
+
+    fn keep_poses(joints: [platform.JointMatrix], row_joints: u32) -> platform.PosesId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let a = k.asset(.Poses, row_joints, render.pose_bytes(joints).view_of())
+        let id = k.found(a)
+        if id == 0u32 { id = platform.Render.keep_poses(joints, row_joints).raw; k.keep(a, id) }
+        std.hot.box_put(ctx, move k)
+        platform.PosesId { raw: id }
+    }
+
+    fn keep_meshes(meshes: [platform.KeptMesh], parts: [platform.KeptPart], poses: platform.PosesId) -> platform.KeptId {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        let content = render.kept_bytes(meshes)
+        for p in parts { for x in [p.mesh, p.material, p.first, p.count, std.f32.to_bits(p.near), std.f32.to_bits(p.far)] { content.push_u32_le(x) } }
+        // Without it, the last mesh of one set could look like parts of another.
+        content.push_u64_le(parts.len())
+        let a = k.asset(.Kept, poses.raw, content.view_of())
+        let id = k.found(a)
+        if id == 0u32 {
+            id = platform.Render.keep_meshes(meshes, parts, poses).raw
+            k.keep(a, id)
+            if id != 0u32 {
+                let named = [owner(.Poses, poses.raw)].to_vec()
+                for p in parts { named.push(owner(.Mesh, p.mesh)); named.push(owner(.Material, p.material)) }
+                k.name(owner(.Kept, id), named.view_of())
+            }
+        }
+        std.hot.box_put(ctx, move k)
+        platform.KeptId { raw: id }
+    }
+
+    fn release_poses(id: platform.PosesId) { settle(ctx); if let_go(ctx, .Poses, id.raw) { platform.Render.release_poses(id) } }
+    fn release_kept(id: platform.KeptId) { settle(ctx); if let_go(ctx, .Kept, id.raw) { platform.Render.release_kept(id) } }
+    fn set_quality(quality: platform.RenderQuality) -> bool { platform.Render.set_quality(quality) }
+    fn prepare_pipeline(use: platform.PipelineUse) -> platform.PrepareStep { platform.Render.prepare_pipeline(use) }
+    fn prepare_quality(quality: platform.RenderQuality) -> platform.PrepareStep { platform.Render.prepare_quality(quality) }
+    fn finish_pipelines() -> bool { platform.Render.finish_pipelines() }
+    fn graphics_caps() -> platform.GpuCaps { platform.Render.graphics_caps() }
+
+    fn render_frame(
+        viewports: [platform.Viewport],
+        boxes: [platform.DrawBox],
+        meshes: [platform.DrawMesh],
+        joints: [platform.JointMatrix],
+        debug_lines: [platform.DebugLine],
+        ui_quads: [platform.UiQuad],
+    ) -> bool {
+        settle(ctx)
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k =>
+            refill(mut k.frame.viewports, viewports)
+            refill(mut k.frame.boxes, boxes)
+            refill(mut k.frame.meshes, meshes)
+            refill(mut k.frame.joints, joints)
+            refill(mut k.frame.lines, debug_lines)
+            refill(mut k.frame.quads, ui_quads)
+            std.mem.swap(mut k.frame.extras, mut k.extras)
+            k.extras.clear()
+        }
+        let still = std.hot.with_box<Kept, bool>(ctx) { k => k.still }
+        still || present(ctx)
+    }
+
+    fn render_to(
+        target: platform.TextureId,
+        viewports: [platform.Viewport],
+        boxes: [platform.DrawBox],
+        meshes: [platform.DrawMesh],
+        joints: [platform.JointMatrix],
+        debug_lines: [platform.DebugLine],
+        ui_quads: [platform.UiQuad],
+    ) -> bool {
+        settle(ctx)
+        let k: Kept = std.hot.box_take(ctx)
+        k.extras.supply()
+        k.extras.clear()
+        std.hot.box_put(ctx, move k)
+        platform.Render.render_to(target, viewports, boxes, meshes, joints, debug_lines, ui_quads)
+    }
+}
+
+/// A game's sound file. The same file gives the same id, as the mixer of the shipped game does too: so it is after every
+/// reload, and `unload_sound` ends it for all.
+pub fn keep_sound(ctx: u64, file: [u8]) -> platform.SoundId needs { audio.Raw } {
+    let k: Kept = std.hot.box_take(ctx)
+    let a = k.asset(.Sound, 0u32, file)
+    let id = k.shared.lookup(a) ?? audio.load_from(k.handles.mixer, file, a.origin).raw
+    if id != 0u32 { k.shared.insert(a, id) }
+    std.hot.box_put(ctx, move k)
+    platform.SoundId { raw: id }
+}
+
+/// The cursor made of these pixels. Every `on_reload` makes its cursors again, and a window can have only so many. The
+/// window of the shipped game shares them by their pixels too, and none is ever released.
+pub fn keep_cursor(ctx: u64, rgba: [u8], w: u32, h: u32, hot_x: u32, hot_y: u32) -> u32 needs { sdl3.Raw } {
+    let k: Kept = std.hot.box_take(ctx)
+    let a = k.asset(.Cursor, shape([w, h, hot_x, hot_y]), rgba)
+    let id = k.shared.lookup(a) ?? sdl3.Raw.create_cursor(k.handles.window, rgba, w, h, hot_x, hot_y)
+    if id != 0u32 { k.shared.insert(a, id) }
+    std.hot.box_put(ctx, move k)
+    id
+}
+
+pub fn keep_variant(ctx: u64, id: u32, rgba: [u8], w: u32, h: u32) -> bool needs { sdl3.Raw } {
+    let k: Kept = std.hot.box_take(ctx)
+    let a = k.asset(.CursorVariant, shape([id, w, h]), rgba)
+    let ok = k.shared.contains(a) || sdl3.Raw.cursor_variant(k.handles.window, id, rgba, w, h) != 0u32
+    if ok { k.shared.insert(a, id) }
+    std.hot.box_put(ctx, move k)
+    ok
+}
+
+priv fn shape(numbers: [u32]) -> u32 {
+    let b = std.bytes.Bytes.new()
+    for n in numbers { b.push_u32_le(n) }
+    (std.hash.wyhash(b.view_of(), 0u64) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Whatever of those kinds was shared as `id` is gone.
+priv fn forget(ctx: u64, kinds: [Kind], id: u32) {
+    let k: Kept = std.hot.box_take(ctx)
+    let gone = [a for a in k.shared.keys() if kinds.any({ x => x == a.kind }) && k.shared.lookup(a) == .Some(id)]
+    for a in gone { let _ = k.shared.remove(a) }
+    std.hot.box_put(ctx, move k)
+}
+
+/// Releases what has that id, whichever kind of release it takes.
+priv fn release_owner(o: Owner) needs { platform.Render } {
+    match o.kind {
+        .Mesh => platform.Render.release_mesh(platform.MeshId { raw: o.id }),
+        .Surface => platform.Render.release_surface(platform.SurfaceId { raw: o.id }),
+        .Material => platform.Render.release_material(platform.MaterialId { raw: o.id }),
+        .TextFx => platform.Render.release_text_fx(platform.TextFxId { raw: o.id }),
+        .UiFx => platform.Render.release_ui_fx(platform.UiFxId { raw: o.id }),
+        .Poses => platform.Render.release_poses(platform.PosesId { raw: o.id }),
+        .Kept => platform.Render.release_kept(platform.KeptId { raw: o.id }),
+        _ => platform.Render.release_texture(platform.TextureId { raw: o.id }),
+    }
+}
+
+priv fn let_go(ctx: u64, kind: Kind, id: u32) -> bool { std.hot.with_box_mut<Kept, bool>(ctx) { mut k => k.part(kind, id) } }
+priv fn delays(ctx: u64, kind: Kind, id: u32) -> bool { std.hot.with_box<Kept, bool>(ctx) { k => k.waits(kind, id) } }
+priv fn delay(ctx: u64, move d: Due) {
+    let k: Kept = std.hot.box_take(ctx)
+    k.pending.push(move d)
+    std.hot.box_put(ctx, move k)
+}
+
+/// The content of a target or a baked picture.
+priv fn size_bytes(width: u32, height: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(width)
+    b.push_u32_le(height)
+    b
+}
+
+priv fn Kept.is_target(k: Kept, id: u32) -> bool { (k.owners.lookup(owner(.Png, id)) ?? Asset { kind: .Png, how: 0u32, content: assets.Content {}, origin: 0u64 }).kind == .Target }
+
+priv fn refill<T: Copy>(mut v: Vec<T>, from: [T]) {
+    v.clear()
+    for x in from { v.push(x.clone()) }
+}

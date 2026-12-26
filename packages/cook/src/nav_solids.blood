@@ -1,0 +1,130 @@
+/// What a level is to somebody who walks (ADR 0096, part 4): out of the things of a resolved scene, the solids and zones that
+/// `packages/nav_bake` takes. The cooker goes this way with a `.scene.toml`, and so can a tool with a level that is made in code:
+///
+///     let out = scene.resolve_scene("yard.scene.toml", files, opts)?
+///     let input = cook.nav_input(out.scene.entries, out.nav ?? scene.NavTable.new(), meshes)?
+///     let level = nav_bake.bake(input, cook.nav_body(table.bodies[0]))?.level
+///
+/// The shapes are those that `packages/scene_physics` gives to physics, at the same scales.
+namespace cook
+
+/// The meshes that count, by the names of their assets, each once. `nav_input` wants the cooked bytes of these.
+pub fn nav_meshes(entries: [scene.ResolvedEntry], table: scene.NavTable) -> Vec<str> {
+    let (out, seen): (Vec<str>, Set<str>) = ([], Set.new<str>())
+    for e in entries {
+        if !table.counts(e) { continue }
+        let name = match solid_shape(e) { .Hull { asset } | .Mesh { asset } => asset.clone(), _ => "" }
+        if !name.is_empty() && seen.insert(name.clone()) { out.push(name) }
+    }
+    out.sort()
+    out
+}
+
+/// The body of a scene as `packages/nav` has it.
+pub fn nav_body(b: scene.NavBodyDecl) -> nav.NavBody {
+    let w = b.whole()
+    nav.NavBody { name: w.name.clone(), height: w.height, max_climb: w.max_climb, max_slope_deg: w.max_slope_deg, radius: w.radius }
+}
+
+/// `meshes` are cooked bytes by name. One that is not there is the box that a game shows in its place.
+pub fn nav_input(entries: [scene.ResolvedEntry], table: scene.NavTable, meshes: Map<str, Vec<u8>>) -> nav_bake.BakeInput fails { core.Diagnostic } {
+    let out = nav_bake.BakeInput {}
+    let models: Vec<NavModel> = []
+    for e in entries {
+        if table.counts(e) { out.solids.push(solid_of(e, table, meshes, mut models)?) }
+        if e.nav is .Some(f) && f.is_zone() { out.zones.push(zone_of(e, f, table)) }
+    }
+    out
+}
+
+/// Its collider when that stands still and is solid, and else the mesh that one sees, which `[nav]` only takes when told to.
+priv fn solid_shape(e: scene.ResolvedEntry) -> scene.Shape {
+    if e.collider is .Some(c) && c.motion == .Static && !c.sensor { return c.shape.clone() }
+    scene.Shape.Mesh { asset: if e.mesh is .Some(m) { m.asset.clone() } else { "" } }
+}
+
+/// A model at one scale, so that a hundred walls read it once.
+priv struct NavModel { asset: str, solid: bool, scale: core.V3, rot: core.Quat, points: Vec<core.V3>, corners: Vec<u32> }
+
+priv fn solid_of(e: scene.ResolvedEntry, table: scene.NavTable, meshes: Map<str, Vec<u8>>, mut models: Vec<NavModel>) -> nav_bake.Solid fails { core.Diagnostic } {
+    let by = e.world.scale
+    let own = scene.ColliderFacet { shape: solid_shape(e) }
+    if e.collider is .Some(c) && c.motion == .Static && !c.sensor { own = c.clone() }
+    let s = nav_bake.Solid { key: e.path.clone() }
+    if e.nav is .Some(f) {
+        if f.role == .Block { s.role = .Block }
+        if !f.area.is_empty() && !f.is_zone() { s.area_id = table.area_id(f.area) }
+    }
+    let turn = own.rot
+    if own.shape.half(scene.scale_along(by, own.rot)) is .Some(half) {
+        let made = if own.shape is .Box { nav_bake.Solid.block("", core.V3 {}, half.scale(2.0f32), 0.0f32) } else { round_solid(half.x, if own.shape is .Capsule { half.y } else { 0.0f32 }) }
+        s.points = made.points
+        s.corners = made.corners
+        turn = scene.mirrored_turn(own.rot, by)
+    } else {
+        let (asset, solid) = match own.shape { .Hull { asset } => (asset.clone(), true), .Mesh { asset } => (asset.clone(), false), _ => ("", false) }
+        // The turn is in the points only where the scale would skew them, as in physics.
+        let rot = if scene.is_even(by) { core.Quat {} } else { own.rot }
+        let at = models.find_index({ m => m.asset == asset && m.solid == solid && m.scale == by && m.rot == rot }) ?? models.len()
+        if at == models.len() {
+            models.push(try { nav_model(asset, solid, by, rot, meshes)? } catch { d => fail core.Diagnostic {
+                code: "nav.bad_model", path: "solids", field: e.path.clone(), message: "no ground can be made of ${asset}: ${d.message}", expected: d.expected.clone(), actual: d.actual.clone(), fix: if solid { "use a simpler model, or box" } else { "look at the model, or use box" },
+            } })
+        }
+        s.form = if solid { .Convex } else { .Mesh }
+        s.points = models[at].points.clone()
+        s.corners = models[at].corners.clone()
+    }
+    let at = own.at.mul(by)
+    for p in mut s.points { p = on_thing(e, at.add(turn.rotate(p))) }
+    s
+}
+priv fn on_thing(e: scene.ResolvedEntry, p: core.V3) -> core.V3 { e.world.pos.add(e.world.rot.rotate(p)) }
+
+priv fn nav_model(asset: str, solid: bool, by: core.V3, rot: core.Quat, meshes: Map<str, Vec<u8>>) -> NavModel fails { core.Diagnostic } {
+    let m = if meshes.get_view(asset) is .Some(b) { geo.MeshBuilder.from_gsm2(b.view_of())? } else { geo.MeshBuilder.from_gsm2(assets.stand_in(.Mesh).view_of())? }
+    let points = [scene.scaled_point(v.pos, by, rot) for v in m.vertices_view()]
+    if solid { let h = geo.convex_hull(points.view_of())?; return NavModel { asset: asset.clone(), solid, scale: by, rot, points: h.points.clone(), corners: h.corners.clone() } }
+    let mirrored = scene.turns_inside_out(by)
+    let corners: Vec<u32> = Vec.with_capacity<u32>(m.triangles_view().len() * 3)
+    for t in m.triangles_view() { corners.push(t.a); corners.push(if mirrored { t.c } else { t.b }); corners.push(if mirrored { t.b } else { t.c }) }
+    NavModel { asset: asset.clone(), solid, scale: by, rot, points, corners }
+}
+
+/// So far may a flat side be from the round shape that it stands for, in metres.
+priv const ROUND_OFF: f64 = 0.02f64
+/// A sphere, or a capsule along y whose straight part goes `half` up and down. It is as high as the true one. Its sides touch the round
+/// one from outside, so that nobody walks into it, and their corners stand out a little.
+priv fn round_solid(radius: f32, half: f32) -> nav_bake.Solid {
+    let n = 8u64
+    // The cosine of `std` is written in Blood, and the same on every machine.
+    while n < 64 && radius.to_f64() * (1.0f64 - std.f64.cos(std.f64.PI / n.to_f64())) > ROUND_OFF { n *= 2 }
+    let step = std.f64.PI * 2.0f64 / n.to_f64()
+    let around = radius.to_f64() / std.f64.cos(step * 0.5f64)
+    // From the top to the bottom, less the two poles. A sphere has one ring in the middle and a capsule two.
+    let rings: Vec<(f32, f64)> = []
+    for i in 1..n / 2 {
+        let (up, out) = ((radius.to_f64() * std.f64.cos(step * i.to_f64())).to_f32(), around * std.f64.sin(step * i.to_f64()))
+        if i == n / 4 { rings.push((half, around)); if half > 0.0f32 { rings.push((0.0f32 - half, around)) } } else { rings.push((if i < n / 4 { up + half } else { up - half }, out)) }
+    }
+    let s = nav_bake.Solid { points: [core.V3 { y: half + radius }] }
+    for (y, r) in rings { for k in 0..n { s.points.push(core.V3.new((r * std.f64.cos(step * k.to_f64())).to_f32(), y, (r * std.f64.sin(step * k.to_f64())).to_f32())) } }
+    let (bottom, wide) = (s.points.len().to_u32(), n.to_u32())
+    s.points.push(core.V3 { y: 0.0f32 - half - radius })
+    for k in 0u32..wide {
+        let next = (k + 1u32) % wide
+        for c in [0u32, 1u32 + k, 1u32 + next, bottom, bottom - wide + next, bottom - wide + k] { s.corners.push(c) }
+        for r in 0u32..rings.len().to_u32() - 1u32 {
+            let (a, b) = (1u32 + r * wide, 1u32 + (r + 1u32) * wide)
+            for c in [a + k, b + k, b + next, a + k, b + next, a + next] { s.corners.push(c) }
+        }
+    }
+    s
+}
+
+priv fn zone_of(e: scene.ResolvedEntry, f: scene.NavFacet, table: scene.NavTable) -> nav.NavZone {
+    let half = f.size.mul(core.V3.new(std.f32.abs(e.world.scale.x), std.f32.abs(e.world.scale.y), std.f32.abs(e.world.scale.z))).scale(0.5f32)
+    let outline: Vec<core.V2> = []
+    for (x, z) in [(0.0f32 - half.x, 0.0f32 - half.z), (half.x, 0.0f32 - half.z), (half.x, half.z), (0.0f32 - half.x, half.z)] { let p = on_thing(e, core.V3.new(x, 0.0f32, z)); outline.push(core.V2.new(p.x, p.z)) }
+    nav.NavZone { key: e.path.clone(), outline, low: e.world.pos.y - half.y, high: e.world.pos.y + half.y, area_id: table.area_id(f.area) }
+}

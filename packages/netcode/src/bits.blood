@@ -1,0 +1,195 @@
+/// Bits in and out of a packet, the lowest bit first (ADR 0079, section 4). A number that starts at a whole byte is
+/// little-endian.
+///
+///     let w = netcode.BitWriter.sized(1180u64)        // once
+///     w.clear()                                       // for each packet, without the heap
+///     w.put(tick, 16u32)                              // the low 16 bits of it
+///     w.put_varint(name.len().to_u32())
+///     if w.fine() { send(w.bytes()) }
+///
+///     let r = netcode.BitReader.new()                 // the packet stays apart from it
+///     let kind = r.get_upto(data, 4u32, 9u32)         // above 9 the packet is bad
+///     let count = r.get_varint_upto(data, 64u32)      // so a loop or an index may trust it
+///     if r.done(data) { use_it() }                    // before this, nothing of the packet counts
+///
+/// Neither ever traps on what a packet holds. After the first mistake a reader gives 0 and stays bad for good.
+namespace netcode
+
+/// Fills a buffer that is made once. What does not fit is left out whole, and all that comes after it: `fine` says so.
+pub struct BitWriter {
+    /// Eight bytes longer than what it holds, as each write stores eight.
+    priv store: std.bytes.Bytes
+    priv limit: u64
+    priv at: u64 = 0u64
+    priv full: bool = false
+}
+
+pub fn BitWriter.sized(bytes: u64) -> BitWriter {
+    let store = std.bytes.Bytes.new()
+    store.resize(bytes + 8u64, 0u8)
+    BitWriter { store, limit: bytes * 8u64 }
+}
+
+/// Empty again, with the same buffer.
+pub fn BitWriter.clear(mut w: BitWriter) {
+    w.at = 0u64
+    w.full = false
+}
+
+/// How many bits are in it.
+pub fn BitWriter.bits(w: BitWriter) -> u64 { w.at }
+/// How many more bits fit. 0 once something did not.
+pub fn BitWriter.room(w: BitWriter) -> u64 { if w.full { 0u64 } else { w.limit - w.at } }
+/// Whether all that was put is in it.
+pub fn BitWriter.fine(w: BitWriter) -> bool { !w.full }
+/// The packet so far. The last byte is filled up with zeros.
+pub fn BitWriter.bytes(w: BitWriter) -> [u8] { w.store.view_of()[0u64..(w.at + 7u64) / 8u64] }
+
+/// The low `bits` of `value`. The rest of it is ignored, so a tick can be put as its low 16.
+@inline
+pub fn BitWriter.put(mut w: BitWriter, value: u32, bits: u32) requires bits <= 32u32 { w.put_wide(value.to_u64(), bits.to_u64()) }
+pub fn BitWriter.put_flag(mut w: BitWriter, value: bool) { w.put_wide(if value { 1u64 } else { 0u64 }, 1u64) }
+/// All 64 bits: a hash.
+pub fn BitWriter.put_u64(mut w: BitWriter, value: u64) {
+    if w.room() < 64u64 { w.full = true }
+    w.put_wide(value & 0xFFFFFFFFu64, 32u64)
+    w.put_wide(value >> 32u64, 32u64)
+}
+
+/// A number without a bound of its own: 7 bits and one that says more follow, 5 times at most.
+pub fn BitWriter.put_varint(mut w: BitWriter, value: u32) {
+    let (out, bits, rest) = (0u64, 0u64, value.to_u64())
+    while rest > 127u64 {
+        out = out | ((rest & 127u64) | 128u64) << bits
+        rest = rest >> 7u64
+        bits += 8u64
+    }
+    w.put_wide(out | rest << bits, bits + 8u64)
+}
+
+/// The bytes alone. How many there are is the caller's to put.
+pub fn BitWriter.put_bytes(mut w: BitWriter, data: [u8]) {
+    if w.room() / 8u64 < data.len() { w.full = true; return }
+    for b in data { w.put_wide(b.to_u64(), 8u64) }
+}
+
+/// Its length as a varint, and its bytes. `get_text` reads it.
+pub fn BitWriter.put_text(mut w: BitWriter, text: str) {
+    let data: [u8] = text
+    if data.len() > w.limit { w.full = true; return }
+    w.put_varint(data.len().to_u32())
+    w.put_bytes(data)
+}
+
+/// Up to 56 bits: with the 7 that may be before them in the first byte, they fit in one store.
+@inline
+priv fn BitWriter.put_wide(mut w: BitWriter, value: u64, bits: u64) {
+    if w.full || bits > w.limit - w.at { w.full = true; return }
+    let (byte, shift) = (w.at >> 3u64, w.at & 7u64)
+    // Only the bits already put count: behind them is whatever an earlier packet left.
+    let before = w.store.view_of()[byte].to_u64() & ((1u64 << shift) - 1u64)
+    w.store.put_u64_le(byte, before | (value & ((1u64 << bits) - 1u64)) << shift)
+    w.at += bits
+}
+
+/// Where the reading is, and whether all was well up to there. The packet is given with each call, so this is plain data
+/// and borrows nothing.
+@derive(Copy, Eq, std.Json)
+pub struct BitReader {
+    priv at: u64 = 0u64
+    priv bad: bool = false
+}
+
+pub fn BitReader.new() -> BitReader { BitReader {} }
+/// Whether everything read so far was there and allowed.
+pub fn BitReader.fine(r: BitReader) -> bool { !r.bad }
+/// Whether the whole packet is read and was fine. Only then may any of it be used.
+pub fn BitReader.done(r: BitReader, data: [u8]) -> bool { !r.bad && r.left(data) < 8u64 }
+/// How many bits are still to read. 0 for a bad packet.
+pub fn BitReader.left(r: BitReader, data: [u8]) -> u64 {
+    let all = data.len() * 8u64
+    if r.bad || r.at > all { 0u64 } else { all - r.at }
+}
+/// For a caller that finds a number it cannot accept: from here on the packet is bad.
+pub fn BitReader.refuse(mut r: BitReader) { r.bad = true }
+
+@inline
+pub fn BitReader.get(mut r: BitReader, data: [u8], bits: u32) -> u32 requires bits <= 32u32 { r.get_wide(data, bits.to_u64()).to_u32() }
+pub fn BitReader.get_flag(mut r: BitReader, data: [u8]) -> bool { r.get_wide(data, 1u64) == 1u64 }
+pub fn BitReader.get_u64(mut r: BitReader, data: [u8]) -> u64 {
+    let low = r.get_wide(data, 32u64)
+    let high = r.get_wide(data, 32u64)
+    if r.bad { 0u64 } else { low | high << 32u64 }
+}
+
+/// A number that has to be at most `most`: an index, or a count to loop over. A larger one makes the packet bad.
+@inline
+pub fn BitReader.get_upto(mut r: BitReader, data: [u8], bits: u32, most: u32) -> u32 requires bits <= 32u32 {
+    let n = r.get_wide(data, bits.to_u64()).to_u32()
+    if n <= most { return n }
+    r.bad = true
+    0u32
+}
+
+/// A form longer than the number needs is refused, and so is one of more than 32 bits.
+pub fn BitReader.get_varint(mut r: BitReader, data: [u8]) -> u32 {
+    let (out, shift) = (0u64, 0u64)
+    while shift < 35u64 {
+        let group = r.get_wide(data, 8u64)
+        out = out | (group & 127u64) << shift
+        if group < 128u64 {
+            if r.bad || (group == 0u64 && shift > 0u64) || out > 0xFFFFFFFFu64 { break }
+            return out.to_u32()
+        }
+        shift += 7u64
+    }
+    r.bad = true
+    0u32
+}
+
+/// `get_varint` for a length or a count: a larger one makes the packet bad.
+pub fn BitReader.get_varint_upto(mut r: BitReader, data: [u8], most: u32) -> u32 {
+    let n = r.get_varint(data)
+    if n <= most { return n }
+    r.bad = true
+    0u32
+}
+
+/// Fills all of `into`, or makes the packet bad and leaves it alone.
+pub fn BitReader.get_bytes(mut r: BitReader, data: [u8], mut into: [u8]) {
+    if r.left(data) / 8u64 < into.len() { r.bad = true; return }
+    for b in mut into { b = r.get_wide(data, 8u64).to_u8() }
+}
+
+/// What `put_text` wrote. Text of more than `most` bytes, or that is no UTF-8, makes the packet bad and gives "". Clean it
+/// with `platform.clean_text` before a person or a log sees it. This one uses the heap.
+pub fn BitReader.get_text(mut r: BitReader, data: [u8], most: u32) -> str {
+    let length = r.get_varint_upto(data, most).to_u64()
+    // Checked before anything is made of that size.
+    if r.left(data) / 8u64 < length { r.bad = true }
+    if r.bad { return "" }
+    let text = std.bytes.Bytes.with_capacity(length)
+    for _ in 0u64..length { text.push_byte(r.get_wide(data, 8u64).to_u8()) }
+    try { text.to_str()? } catch { std.Malformed { .. } => { r.bad = true; "" } }
+}
+
+/// Up to 56 bits.
+@inline
+priv fn BitReader.get_wide(mut r: BitReader, data: [u8], bits: u64) -> u64 {
+    if bits > r.left(data) { r.bad = true }
+    if r.bad { return 0u64 }
+    let (byte, shift) = (r.at >> 3u64, r.at & 7u64)
+    r.at += bits
+    let word = if byte + 8u64 <= data.len() { std.bytes.load_u64_le(data, byte) } else { last_bytes(data, byte) }
+    word >> shift & ((1u64 << bits) - 1u64)
+}
+
+/// The end of a packet, where fewer than eight bytes are left.
+priv fn last_bytes(data: [u8], from: u64) -> u64 {
+    let (word, shift) = (0u64, 0u64)
+    for i in from..data.len() {
+        word = word | data[i].to_u64() << shift
+        shift += 8u64
+    }
+    word
+}

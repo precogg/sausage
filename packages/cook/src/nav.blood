@@ -1,0 +1,153 @@
+/// The ground of scenes that have a `[nav]`, for `packages/nav` to walk on (ADR 0096, part 4). `yard.scene.toml` gets the asset
+/// `yard.scene.toml#nav/person` for its body `person`: the bytes of a `nav.NavLevel`.
+///
+/// This is the last step of a cook, as it needs the scenes and the meshes that are in them. A scene and its ground come together or
+/// not at all: when one body cannot be baked, both stay as they were.
+///
+/// A bake takes long, so two keys stand before it. The `quick` one is of the cooked files, and saves reading them. The other is of
+/// the solids and zones themselves, so that a new color or friction bakes nothing.
+namespace cook
+
+/// Raise it when `packages/nav_bake` makes another mesh of the same level. Then all ground is baked again.
+priv const BAKE_VERSION: u64 = 1u64
+
+/// What `sausage cook` tells of the ground for one body.
+@derive(Eq, std.Json)
+pub struct NavView { pub body: str = "", pub polygons: u64 = 0u64, pub tiles: u64 = 0u64, pub zones: u64 = 0u64 }
+
+priv fn is_nav_of(e: Entry, name: str) -> bool { e.kind == .Nav && assets.file_of(e.name) == name }
+priv fn as_failed(e: Entry) -> Entry { Entry { inputs: [], ..e.clone() } }
+
+/// Bakes for all scenes among `new.files`, of which those without `inputs` could not be cooked.
+priv fn bake_scenes(s: Setup, old: Record, mut new: Record, mut r: Report) needs { std.sys.Fs } {
+    let scenes = [e.name.clone() for e in new.files if e.kind == .Scene && (e.inputs.is_empty() || (e.scene ?? SceneView {}).nav.is_some())]
+    if scenes.is_empty() { return }
+    let baked = [e.clone() for e in old.files if e.kind == .Nav]
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..new.files.len() { at.insert(new.files[i].name.clone(), i) }
+    for name in scenes {
+        let i = at.lookup(name) ?? continue
+        let e = new.files[i].clone()
+        let before = [b.clone() for b in baked if is_nav_of(b, name)]
+        // The scene as it was has the ground that it had. In a folder that nobody may look into, this is there already.
+        if e.inputs.is_empty() { for b in before { if !at.contains(b.name) { r.assets.push(line_of(b, .Failed)); new.files.push(as_failed(b)) } }; continue }
+        let table = (e.scene ?? SceneView {}).nav ?? continue
+        let wrong = try {
+            for (b, changed) in bake_scene(s, new.files.view_of(), at, e, table, before)? { r.assets.push(line_of(b, if changed { .Cooked } else { .Unchanged })); new.files.push(b.clone()) }
+            Option<core.Diagnostic>.None
+        } catch {
+            std.sys.IoError { path, kind } => .Some(core.Diagnostic { code: "cook.io_error", path, message: "a file could not be used: ${kind}", fix: "check that it can be read, and that the disk has room" }),
+            d => .Some(d),
+        }
+        if wrong is .Some(d) { r.diagnostics.push(d.clone()); put_back(old, mut new, mut r, e, i, before) }
+    }
+    // Those that never were cooked well.
+    new.files.retain({ e => !e.name.is_empty() })
+}
+
+/// The scene and its ground as the last cook had them, with the meshes that this one was laid out with.
+priv fn put_back(old: Record, mut new: Record, mut r: Report, e: Entry, i: u64, before: Vec<Entry>) {
+    r.assets.retain({ l => l.name != e.name })
+    let .Some(k) = old.files.find_index({ o => o.name == e.name }) else {
+        new.files[i] = Entry {}
+        r.assets.push(Line { name: e.name.clone(), kind: e.kind, outcome: .Failed })
+        return
+    }
+    let was = old.files[k].clone()
+    new.files[i] = as_failed(was)
+    r.assets.push(line_of(was, .Failed))
+    for b in before { r.assets.push(line_of(b, .Failed)); new.files.push(as_failed(b)) }
+    for o in old.files {
+        if !assets.is_scene_mesh(o.name) || !(was.scene ?? SceneView {}).layouts.contains(assets.file_of(o.name)) || new.files.any({ f => f.name == o.name }) { continue }
+        r.assets.push(line_of(o, .Unchanged))
+        new.files.push(as_failed(o))
+    }
+}
+
+priv fn mixed(h: u64, x: u64) -> u64 { std.hash.mix64(h.wrapping_mul(31u64).wrapping_add(x)) }
+priv fn mixed_text(h: u64, x: str) -> u64 { mixed(h, std.hash.wyhash(std.bytes.of_str(x).view_of(), h)) }
+priv fn mixed_point(h: u64, p: core.V3) -> u64 { mixed(mixed(h, p.x.to_bits().to_u64() | p.y.to_bits().to_u64() << 32u64), p.z.to_bits().to_u64()) }
+/// Differs whenever a bake could give something else.
+priv fn key_of_level(input: nav_bake.BakeInput) -> u64 {
+    let h = mixed(BAKE_VERSION, input.solids.len())
+    for x in input.solids {
+        h = mixed_text(h, x.key)
+        h = mixed(h, x.points.len() << 32u64 | x.corners.len())
+        h = mixed(h, x.area_id.to_u64() << 2u64 | (if x.role == .Block { 2u64 } else { 0u64 }) | (if x.form == .Mesh { 1u64 } else { 0u64 }))
+        for p in x.points { h = mixed_point(h, p) }
+        for c in x.corners { h = mixed(h, c.to_u64()) }
+    }
+    mixed_text(h, std.json.encode(input.zones))
+}
+
+/// The ground for each body of the scene `e`, and whether it is news.
+priv fn bake_scene(s: Setup, files: [Entry], at: Map<str, u64>, e: Entry, table: scene.NavTable, before: Vec<Entry>) -> Vec<(Entry, bool)> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let looks = mixed_text(mixed(mixed(BAKE_VERSION, e.content.hash), e.content.bytes), std.json.encode(scene.NavTable { bodies: [], ..table.clone() }))
+    for u in (e.scene ?? SceneView {}).uses { if assets.kind_of(u.asset) == .Some(.Mesh) { looks = mixed(mixed_text(looks, u.asset), if at.lookup(u.asset) is .Some(i) { files[i].content.hash } else { 0u64 }) } }
+    let path = "${s.source}/${e.name}"
+    let raw = std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())
+    let read: Option<(nav_bake.BakeInput, u64)> = .None
+    let out: Vec<(Entry, bool)> = []
+    for b in table.bodies {
+        let body = nav_body(b)
+        let own = std.json.encode(body)
+        let quick = mixed_text(looks, own)
+        let name = "${e.name}${assets.NAV_PART}${b.name}"
+        let was = if before.find_index({ x => x.name == name && file_there("${s.out}/${x.content.file()}") }) is .Some(k) { before[k].clone() } else { Entry {} }
+        // Something may stand above a thing that was not there before, so its lines are looked up again.
+        for w in mut was.warnings { w = scene.at_line(without_line(w), raw) }
+        if !was.name.is_empty() && was.quick == .Some(quick) { out.push((Entry { inputs: e.inputs.clone(), ..was }, false)); continue }
+        if read is .None {
+            let input = level_input(s, files, at, e, table, path, raw)?
+            let key = key_of_level(input)
+            read = .Some((input, key))
+        }
+        let .Some((input, level)) = read.clone() else { continue }
+        let key = mixed_text(level, own)
+        if !was.name.is_empty() && was.key == key { out.push((Entry { inputs: e.inputs.clone(), quick: .Some(quick), ..was }, false)); continue }
+        let made = try { nav_bake.bake(input, body)? } catch { d => fail told_of_bake(d, b.name, input, path, raw) }
+        let bytes = made.level.encode()
+        let content = assets.content_of(bytes.view_of())
+        if !file_there("${s.out}/${content.file()}") { put("${s.out}/${content.file()}", bytes.view_of())? }
+        out.push((Entry {
+            name, kind: .Nav, content, key, quick: .Some(quick), inputs: e.inputs.clone(),
+            warnings: [core.Diagnostic { severity: "warning", ..told_of_bake(w, b.name, input, path, raw) } for w in made.warnings],
+            nav: .Some(NavView { body: b.name.clone(), polygons: made.level.mesh.poly_count().to_u64(), tiles: made.report.tiles_with_ground, zones: made.level.sheet.zones.len() }),
+        }, content != was.content))
+    }
+    out
+}
+
+/// What counts in the cooked scene.
+priv fn level_input(s: Setup, files: [Entry], at: Map<str, u64>, e: Entry, table: scene.NavTable, path: str, raw: str) -> nav_bake.BakeInput needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let made = scene.ResolvedScene.read_cooked(std.sys.Fs.read("${s.out}/${e.content.file()}")?.view_of())?
+    let meshes: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    for name in nav_meshes(made.entries.view_of(), table) { if at.lookup(name) is .Some(i) { meshes.insert(name.clone(), std.sys.Fs.read("${s.out}/${files[i].content.file()}")?) } }
+    let input = try { nav_input(made.entries.view_of(), table, meshes)? } catch { d => fail told_of_bake(d, "", nav_bake.BakeInput {}, path, raw) }
+    if input.solids.is_empty() {
+        let seen = made.entries.any({ x => x.mesh.is_some() })
+        fail scene.at_line(core.Diagnostic {
+            code: "nav.no_ground", path: path.clone(), field: "nav", message: "nothing in this scene can be walked on${if seen { ": its things have meshes and no colliders that stand still" } else { "" }}", expected: "a static collider for the floor", actual: "none",
+            fix: if seen { "give the floor a collider, or write nav = \"ground\" on it to walk on its mesh" } else { "place a floor with a collider, or take [nav] out" },
+        }, raw)
+    }
+    input
+}
+
+/// What the baker says, with the file and the field as whoever makes the scene knows them. The baker knows solids and zones by
+/// the paths of their things.
+priv fn told_of_bake(d: core.Diagnostic, body: str, input: nav_bake.BakeInput, path: str, raw: str) -> core.Diagnostic {
+    let thing = d.field.clone()
+    if d.path.starts_with("solids[") || d.path.starts_with("zones[") {
+        let i = std.num.parse_u64(d.path.split("[")[1].replace("]", "")) ?? 0u64
+        thing = if d.path.starts_with("solids[") { if i < input.solids.len() { input.solids[i].key.clone() } else { "" } } else if i < input.zones.len() { input.zones[i].key.clone() } else { "" }
+    }
+    let field = if d.path == "body" { "nav.bodies.${body}.${d.field}" } else { field_of_thing(raw, thing) }
+    scene.at_line(core.Diagnostic { path: path.clone(), field, ..d.clone() }, raw)
+}
+/// `room.lid` is in the subscene `room` of the file, or a part of what is placed as `room`. "nav" for what is no thing of it.
+priv fn field_of_thing(raw: str, thing: str) -> str {
+    let first = thing.split(".")[0].clone()
+    let made = try { scene.Scene.from_toml(raw, "")? } catch { core.Diagnostic { .. } => return "nav" }
+    if made.placements.any({ p => p.key == first }) { "placements.${first}" } else if made.subscenes.any({ p => p.key == first }) { "subscenes.${first}" } else { "nav" }
+}

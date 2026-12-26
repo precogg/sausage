@@ -1,0 +1,232 @@
+/// How a game's assets are divided into packs, as `[content]` in sausage.toml says it (ADR 0089, section 2). Code and text make
+/// the same value, and `Content.normalized` gives it its one form:
+///
+///     let c = cook.Content { packs: [
+///         cook.PackDecl { id: "arena_frost", install: .Optional, include: ["arenas/frost"] },
+///     ] }.normalized()?          // and there is a boot and a base
+///
+/// content_toml.blood reads and writes the text, and pack_plan.blood says what goes where.
+namespace cook
+
+priv const INSTALLS: [assets.Install; 5] = [.Boot, .Required, .Optional, .Exclude, .Patch]
+priv const INSTALL_NAMES: [str; 5] = ["boot", "required", "optional", "exclude", "patch"]
+
+/// Whether packs lie beside the program or in it.
+@derive(Copy, Eq, std.Json)
+pub enum ShipLayout { Packs, SingleFile }
+@derive(Copy, Eq, std.Json)
+pub enum PackCompression { None, Lz4 }
+
+/// The pack that takes the rest where nobody says which one does.
+pub const BASE_PACK: str = "base"
+/// The pack that `[assets] leave_out` stands for. Files call it by those words only.
+pub const LEAVE_OUT: str = "leave_out"
+/// From how many bytes of assets on the folders of a pack begin at every 1 MiB, where nobody says anything else.
+pub const LARGE_PACK: u64 = 32_000_000u64
+/// From here on the build tells that a pack will soon be one of those.
+pub const NEARLY_LARGE: u64 = 26_000_000u64
+/// Where they begin in a smaller one.
+pub const SMALL_ALIGN: u64 = 4096u64
+
+/// One pack: `[content.packs.ID]`.
+@derive(Eq, std.Json)
+pub struct PackDecl {
+    pub id: str = ""
+    pub install: assets.Install = .Required
+    /// It takes what no other pack does. Just one has this.
+    pub fallback: bool = false
+    /// The pack that a patch is for.
+    pub patches: str = ""
+    /// Packs that are there whenever this one is. Boot and the required ones always are.
+    pub depends: Vec<str> = []
+    /// Patterns of names below assets/, as of `[assets] leave_out`. A model goes whole.
+    pub include: Vec<str> = []
+    /// `[steam.packs]`: the app id of the DLC that has it. 0: it is not sold there. One DLC may have several packs.
+    pub store_id: u64 = 0u64
+}
+/// A patch comes with its pack.
+pub fn Content.store_id_of(c: Content, p: PackDecl) -> u64 { if p.install == .Patch { (c.pack(p.patches) ?? PackDecl {}).store_id } else { p.store_id } }
+
+@derive(Eq, std.Json)
+pub struct Content {
+    pub layout: ShipLayout = .Packs
+    pub compression: PackCompression = .None
+    /// Where the folders of a pack begin: at every so many bytes. 0: one after the other. None: as `Content.align_for` has it.
+    pub bucket_align: Option<u64> = .None
+    /// How many folders deep that goes.
+    pub bucket_depth: u32 = 1u32
+    /// Patterns of what two players may have differently.
+    pub cosmetic_only: Vec<str> = []
+    /// Patterns of assets that code may name though they may not be there, without asking `has` with the name in quotes.
+    pub optional_refs: Vec<str> = []
+    pub mods: assets.ModPolicy = assets.ModPolicy {}
+    /// Boot, the fallback, then the others that are required, are optional or stay out, each by name and followed by its patches.
+    pub packs: Vec<PackDecl> = [PackDecl { id: "boot", install: .Boot }, PackDecl { id: "base", fallback: true }]
+}
+
+/// Whether the game divides its assets at all, but for what it leaves out.
+pub fn Content.is_split(c: Content) -> bool { c.packs.any({ p => p.install != .Exclude && !(p == PackDecl { id: assets.BOOT_PACK, install: .Boot }) && !(p == PackDecl { id: BASE_PACK, fallback: true }) }) }
+pub fn Content.pack(c: Content, id: str) -> Option<PackDecl> { if c.packs.find_index({ p => p.id == id }) is .Some(i) { .Some(c.packs[i].clone()) } else { .None } }
+/// Where the folders of a pack with so many bytes of assets begin. A storefront's patches are made of chunks of 1 MiB, so that in a
+/// large pack a change in one folder leaves the others as they are. In a small one the gaps would be more than what they save, and
+/// in a program of one file there is no such patch.
+pub fn Content.align_for(c: Content, bytes: u64) -> u64 {
+    if c.bucket_align is .Some(said) { said } else if c.layout == .SingleFile { 0u64 } else if bytes < LARGE_PACK { SMALL_ALIGN } else { assets.BUCKET_ALIGN }
+}
+/// The patterns of what stays out, for `assets.plan_ship`.
+pub fn Content.excluded(c: Content) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in c.packs { if p.install == .Exclude { for x in p.include { if !out.contains(x) { out.push(x.clone()) } } } }
+    out
+}
+
+/// Where sausage.toml has the patterns of this pack.
+pub fn PackDecl.include_field(p: PackDecl) -> str { if p.id == LEAVE_OUT { "assets.leave_out" } else { "content.packs.${p.id}.include" } }
+pub fn PackDecl.include_words(p: PackDecl) -> str { if p.id == LEAVE_OUT { "[assets] leave_out" } else { "include of [content.packs.${p.id}]" } }
+
+priv fn bad_pack(code: str, field: str, message: str, expected: str, actual: str, near: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "pack.${code}", field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), did_you_mean: near.clone(), fix: fix.clone() }
+}
+
+/// Patterns in their one spelling, each once.
+priv fn patterns(given: [str], field: str) -> Vec<str> fails { core.Diagnostic } {
+    let out: Vec<str> = []
+    for g in given {
+        let n = try { assets.normal_pattern(g)? } catch { d => fail core.Diagnostic { field: field.clone(), ..d } }
+        if !out.contains(n) { out.push(n) }
+    }
+    out
+}
+/// The same for a pack. `hero.glb#anim` would take a model apart, and then a pack could have one half of it.
+priv fn pack_patterns(given: [str], field: str) -> Vec<str> fails { core.Diagnostic } {
+    for g in given {
+        if assets.model_part(g) is .None { continue }
+        let whole = assets.file_of(g)
+        fail bad_pack("part_of_a_model", field, "a model goes into a pack whole, with all that is in it", "the model's file", g, whole, "write \"${whole}\"")
+    }
+    patterns(given, field)?
+}
+
+/// Refuses a name that no pack can have, in the words of sausage.toml.
+priv fn check_id(id: str) fails { core.Diagnostic } {
+    try { assets.check_game_pack(id)? } catch { d => fail core.Diagnostic { field: "content.packs.${id}", fix: if d.did_you_mean.is_empty() { d.fix.clone() } else { "write [content.packs.${d.did_you_mean}]" }, ..d } }
+}
+
+/// The one form of what a game said, or what is wrong with it: `field` is as in sausage.toml. What nobody said is there
+/// afterwards: a boot, and a base for the rest.
+pub fn Content.normalized(c: Content) -> Content fails { core.Diagnostic } {
+    if c.bucket_align is .Some(n) && n != 0 && (n < 4096 || n > 1_073_741_824u64 || n & (n - 1) != 0) {
+        fail bad_pack("bad_value", "content.bucket_align", "folders cannot begin at such places", "0, or a power of two from 4096 (4 KiB) to 1073741824 (1 GiB)", "${n}", "", "write bucket_align = 1048576, or leave it out")
+    }
+    if c.bucket_depth < 1u32 || c.bucket_depth > 8u32 { fail bad_pack("bad_value", "content.bucket_depth", "this is no number of folders", "1 to 8", "${c.bucket_depth}", "", "write bucket_depth = 1, or leave it out") }
+    let packs: Vec<PackDecl> = []
+    for given in c.packs {
+        let p = given.clone()
+        check_id(p.id)?
+        if packs.any({ x => x.id == p.id }) { fail bad_pack("twice", "content.packs.${p.id}", "two packs have one name", "a name for each", p.id, "", "join them, or rename one") }
+        p.include = pack_patterns(p.include.view_of(), p.include_field())?
+        packs.push(p)
+    }
+    if !packs.any({ p => p.id == assets.BOOT_PACK }) { packs.push(PackDecl { id: assets.BOOT_PACK, install: .Boot }) }
+    choose_fallback(mut packs)?
+    for i in 0..packs.len() { packs[i] = checked_pack(packs[i].clone(), packs.view_of())? }
+    for p in packs { check_circle(p, packs.view_of())? }
+    let order = [(pack_order(p, packs.view_of()), p.clone()) for p in packs]
+    order.sort_by({ a, b => a.0.cmp(b.0) })
+    packs = [p.clone() for (_, p) in order]
+    Content {
+        layout: c.layout, compression: c.compression, bucket_align: c.bucket_align, bucket_depth: c.bucket_depth, packs,
+        cosmetic_only: patterns(c.cosmetic_only.view_of(), "content.cosmetic_only")?, optional_refs: patterns(c.optional_refs.view_of(), "content.optional_refs")?,
+        mods: assets.ModPolicy {
+            enabled: c.mods.enabled, allow_add: patterns(c.mods.allow_add.view_of(), "content.mods.allow_add")?,
+            allow_override: patterns(c.mods.allow_override.view_of(), "content.mods.allow_override")?, protect: patterns(c.mods.protect.view_of(), "content.mods.protect")?,
+        },
+    }
+}
+
+/// One text to sort by: the kind of pack, then its name, and a patch after the pack it is for.
+priv fn pack_order(p: PackDecl, all: [PackDecl]) -> str {
+    if p.install == .Patch { if all.find_index({ x => x.id == p.patches && x.install != .Patch }) is .Some(i) { return "${pack_order(all[i], all)} ${p.id}" } }
+    let rank = match p.install { .Boot => 0u64, .Required => if p.fallback { 1u64 } else { 2u64 }, .Optional => 3u64, .Exclude => 4u64, .Patch => 5u64 }
+    "${rank} ${p.id}"
+}
+
+/// Sees to it that one pack takes the rest.
+priv fn choose_fallback(mut packs: Vec<PackDecl>) fails { core.Diagnostic } {
+    let said = [p.id.clone() for p in packs if p.fallback]
+    if said.len() > 1 { fail bad_pack("two_fallbacks", "content.packs.${said[1]}.fallback", "two packs would take what no other has", "one fallback", std.text.join(said, ", "), "", "keep fallback = true in one of ${std.text.join(said, " and ")}, and give the other an include") }
+    if !said.is_empty() { return }
+    let .Some(i) = packs.find_index({ p => p.id == BASE_PACK }) else { packs.push(PackDecl { id: BASE_PACK, fallback: true }); return }
+    if packs[i].install == .Required && packs[i].include.is_empty() { packs[i].fallback = true; return }
+    fail bad_pack("no_fallback", "content.packs.${BASE_PACK}", "no pack takes the assets that no pattern names", "one pack with fallback = true", "none", "", if packs[i].install == .Required { "write fallback = true in place of include, or give another required pack fallback = true" } else { "give a required pack fallback = true" })
+}
+
+/// One pack by itself, and what it says of the others.
+priv fn checked_pack(move p: PackDecl, all: [PackDecl]) -> PackDecl fails { core.Diagnostic } {
+    let at = "content.packs.${p.id}"
+    let how = p.install.label()
+    if (p.install == .Boot) != (p.id == assets.BOOT_PACK) {
+        if p.id == assets.BOOT_PACK { fail bad_pack("boot_name", "${at}.install", "the pack called boot is the one that the program opens first", "install = \"boot\"", how, "boot", "write install = \"boot\", or give the pack another name") }
+        fail bad_pack("boot_name", at, "the program looks for its first pack by the name boot", "[content.packs.boot]", p.id, assets.BOOT_PACK, "write [content.packs.boot]")
+    }
+    if p.id == LEAVE_OUT && p.install != .Exclude { fail bad_pack("bad_id", at, "leave_out is what [assets] leave_out keeps out of the program", "another name", p.id, "", "give the pack another name") }
+    if p.fallback {
+        if !(p.install is .Boot | .Required) { fail bad_pack("bad_fallback", "${at}.install", "what no pattern names has to be there always, and this pack may not be", "required", how, "required", "write install = \"required\", or give another pack fallback = true") }
+        // It takes everything anyway.
+        if p.include == ["**"].to_vec() { p.include = [] }
+        if !p.include.is_empty() { fail bad_pack("bad_fallback", "${at}.include", "the fallback takes all that no other pack does, so it has no patterns of its own", "no include", std.text.join(p.include, ", "), "", "leave include out, or fallback") }
+    } else if p.include.is_empty() && p.install != .Boot {
+        fail bad_pack("empty_include", p.include_field(), "nothing would go into this pack", "patterns such as \"arenas/frost/**\"", "none", "", "write include = [\"${p.id}/**\"]${if p.install == .Required { ", or fallback = true for all that no other pack takes" } else { "" }}")
+    }
+    let known = [x.id.clone() for x in all]
+    if p.install == .Patch {
+        let could = [x.id.clone() for x in all if x.install is .Required | .Optional]
+        if p.patches.is_empty() { fail bad_pack("bad_patch", "${at}.patches", "a patch says which pack it is for", "one of ${std.text.join(could, ", ")}", "nothing", "", "write patches = \"${BASE_PACK}\"") }
+        if !known.contains(p.patches) { fail unknown_pack("${at}.patches", p.patches, could) }
+        if !could.contains(p.patches) { fail bad_pack("bad_patch", "${at}.patches", if p.patches == assets.BOOT_PACK { "boot is new with every build, so nothing patches it" } else { "only a required or an optional pack can have a patch" }, "one of ${std.text.join(could, ", ")}", p.patches, "", "name another pack, or write install = \"required\"") }
+        p.depends.retain({ d => d != p.patches })
+        if !p.depends.is_empty() { fail bad_pack("bad_patch", "${at}.depends", "a patch is there when its pack is, and has what that depends on", "no depends", std.text.join(p.depends, ", "), "", "take it out, and add it to depends of [content.packs.${p.patches}] if it is needed") }
+    } else if !p.patches.is_empty() {
+        fail bad_pack("bad_patch", "${at}.patches", "only a patch is for another pack", "install = \"patch\"", how, "patch", "write install = \"patch\", or leave patches out")
+    }
+    if p.store_id != 0u64 && p.install != .Optional { fail bad_pack("bad_store_id", "steam.packs.${p.id}", if p.install == .Patch { "a patch comes with its pack, and is not sold" } else { "a game cannot be without this pack, so it is no DLC" }, "an optional pack", how, "optional", "write install = \"optional\" in [content.packs.${p.id}], or take it out of [steam.packs]") }
+    if p.install == .Exclude && !p.depends.is_empty() { fail bad_pack("bad_depends", "${at}.depends", "a pack that stays out needs no other", "no depends", std.text.join(p.depends, ", "), "", "leave it out") }
+    let depends: Vec<str> = []
+    for d in p.depends {
+        let .Some(i) = all.find_index({ x => x.id == d }) else { fail unknown_pack("${at}.depends", d, [x.id.clone() for x in all if x.id != p.id && !(x.install is .Exclude | .Patch)]) }
+        let x = all[i]
+        if x.id == p.id { fail bad_pack("depends_circle", "${at}.depends", "a pack cannot depend on itself", "another pack", d, "", "take \"${d}\" out") }
+        if x.install == .Exclude { fail bad_pack("bad_depends", "${at}.depends", "\"${d}\" never ships", "a pack that does", d, "", "take \"${d}\" out, or let it ship") }
+        if x.install == .Patch { fail bad_pack("bad_depends", "${at}.depends", "\"${d}\" is a patch, which comes with its pack", x.patches, d, x.patches, "write \"${x.patches}\"") }
+        if x.install == .Optional && p.install != .Optional { fail bad_pack("bad_depends", "${at}.depends", "\"${p.id}\" is always there, and \"${d}\" may not be", "a required pack", d, "", "write install = \"required\" in [content.packs.${d}], or install = \"optional\" here") }
+        if !depends.contains(d) { depends.push(d.clone()) }
+    }
+    depends.sort()
+    p.depends = depends
+    p
+}
+
+priv fn unknown_pack(field: str, id: str, others: Vec<str>) -> core.Diagnostic {
+    let near = core.suggest_closest(id, others) ?? ""
+    // `base >= 1.0.0` is how a mod says it.
+    let fix = if !near.is_empty() { "write \"${near}\"" } else if id.contains(" ") || id.contains("=") { "write the name alone: the packs of one game are built together" } else { "add [content.packs.${id}], or take it out" }
+    bad_pack("unknown_pack", field, "there is no pack \"${id}\"", if others.is_empty() { "a pack of [content.packs]" } else { "one of ${std.text.join(others, ", ")}" }, id, near, fix)
+}
+
+/// All that is there when `id` is, by what packs say they depend on, itself first. Every one of them is in `all`.
+priv fn depends_of(id: str, all: [PackDecl]) -> Vec<str> {
+    let out = [id.clone()].to_vec()
+    let i = 0u64
+    while i < out.len() {
+        if all.find_index({ p => p.id == out[i] }) is .Some(at) { for d in all[at].depends { if !out.contains(d) { out.push(d.clone()) } } }
+        i += 1
+    }
+    out
+}
+
+priv fn check_circle(p: PackDecl, all: [PackDecl]) fails { core.Diagnostic } {
+    for d in p.depends {
+        if !depends_of(d, all).contains(p.id) { continue }
+        fail bad_pack("depends_circle", "content.packs.${p.id}.depends", "\"${p.id}\" and \"${d}\" depend on each other", "a pack that is there without the other", d, "", "make them one pack, or move what both need into a third")
+    }
+}

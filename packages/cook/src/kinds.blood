@@ -1,0 +1,180 @@
+/// How each kind of file is cooked. A new kind needs its variant in packages/assets/src/kinds.blood and one arm in
+/// `make`; finding changes, caching, packing and swapping in `sausage dev` come with it.
+namespace cook
+
+/// Raise it when a kind's cooked form changes, or the shader compiler does, and everything is cooked again. 10: shaders may
+/// have codes for Direct3D 12 and Metal, and an index of 9 may hold them without saying so (ADR 0069). 11: the index says which
+/// assets each one names (ADR 0089). 12: and which its things name, with the field. 13: pictures and sounds that no player can
+/// use were let through, and data kept its byte order mark.
+priv const COOK_VERSION: u64 = 14u64
+
+/// A file that goes into an asset: itself, or a part it includes. `path` is from the project's folder or absolute.
+/// `absent` is one that would change the asset if it were there. `stamp` is that of a file that was read earlier in this run.
+pub struct Source { pub path: str = "", pub bytes: Vec<u8> = [], pub absent: bool = false, pub stamp: Option<u64> = .None }
+
+/// One asset made from a file. `name` is what follows the file's own, and `refs` the assets that it names.
+pub struct Part { pub name: str = "", pub kind: assets.Kind = .Texture, pub bytes: Vec<u8> = [], pub refs: Vec<Ref> = [] }
+
+/// All that is made from one file, and what to tell about it.
+pub struct Cooked { pub parts: Vec<Part> = [], pub warnings: Vec<core.Diagnostic> = [], pub model: Option<ModelView> = .None, pub font: Option<FontView> = .None, pub scene: Option<SceneView> = .None }
+
+priv fn is_model(kind: assets.Kind, name: str) -> bool { kind == .Mesh && (name.ends_with(".glb") || name.ends_with(".gltf")) }
+
+/// What the cooked bytes follow from: its own file first, then what that includes.
+priv fn sources_of(s: Setup, mut h: Shelf, kind: assets.Kind, name: str) -> Vec<Source> needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic, std.sys.IoError } {
+    if is_scene_kind(kind) { return with_library(s, mut h, name)? }
+    // The scene in a model comes from the same files.
+    let file = assets.file_of(name)
+    let path = "${s.source}/${file}"
+    let own = Source { path: path.clone(), bytes: std.sys.Fs.read(path)? }
+    if is_model(kind, file) { return with_buffers(s, file, own)? }
+    match kind {
+        .Texture | .Mesh | .Sound | .Rig | .Data | .Anim | .Sockets | .Blueprint | .Scene | .Scope | .Nav => [own].to_vec(),
+        .Surface => with_parts(own, s.shaders, s.source)?,
+        .Font => if name.ends_with(".icons.toml") { with_icons(own)? } else { with_font(own)? },
+    }
+}
+
+/// What an editor on Windows puts before a text, and what is no part of it.
+priv const BYTE_ORDER_MARK: str = "\u{feff}"
+
+/// The text of a file, without a byte order mark. None when it is not UTF-8.
+priv fn utf8_of(bytes: [u8]) -> Option<str> {
+    let from = if bytes.len() >= 3 && bytes[0..3] == std.bytes.of_str(BYTE_ORDER_MARK).view_of() { 3u64 } else { 0u64 }
+    try { Option.Some(std.text.from_utf8(bytes[from..].to_vec())?) } catch { std.Malformed { .. } => Option.None<str> }
+}
+
+/// Cooks one file, or says what is wrong with it. `sources` are its own bytes and those of its parts.
+priv fn make_all(s: Setup, h: Shelf, kind: assets.Kind, name: str, sources: [Source]) -> Cooked needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    if kind == .Surface { return Cooked { parts: [Part { kind, bytes: make_shader(s, sources)? }] } }
+    if assets.is_model_scene(name) { return make_layout(sources, name)? }
+    if is_model(kind, name) { return make_model(sources)? }
+    if is_scene_kind(kind) { return cook_scene(s, h, kind, name)? }
+    if kind == .Font && !name.ends_with(".icons.toml") {
+        let (file, view) = cook_font(sources)?
+        return Cooked { parts: [Part { kind, bytes: file.encode() }], font: .Some(view) }
+    }
+    if kind == .Scope {
+        let (bytes, warnings) = make_scope(sources[0])?
+        return Cooked { parts: [Part { kind, bytes: bytes.clone(), refs: refs_of(kind, name, bytes)? }], warnings }
+    }
+    let bytes = make(kind, sources)?
+    let refs = refs_of(kind, name, bytes)?
+    Cooked { parts: [Part { kind, bytes, refs }] }
+}
+
+/// The same for a file that is one asset.
+priv fn make(kind: assets.Kind, sources: [Source]) -> Vec<u8> fails { core.Diagnostic } {
+    let own = sources[0]
+    match kind {
+        .Texture => {
+            try {
+                if own.path.ends_with(".jpg") || own.path.ends_with(".jpeg") { return png_of_jpeg(own.bytes)? }
+                assets.check_png(own.bytes)?
+            } catch { d => fail core.Diagnostic { path: own.path.clone(), ..d } }
+            own.bytes.clone()
+        },
+        .Mesh => {
+            try { render.check_mesh(own.bytes)? } catch { d => fail core.Diagnostic { path: own.path.clone(), ..d } }
+            own.bytes.clone()
+        },
+        .Sound => {
+            try { check_sound(own.bytes)? } catch { d => fail core.Diagnostic { path: own.path.clone(), ..d } }
+            own.bytes.clone()
+        },
+        .Rig => {
+            let text = utf8_of(own.bytes) ?? fail core.Diagnostic { code: "rig.bad_toml", path: own.path.clone(), message: "this is not text", expected: "UTF-8", fix: "save it as UTF-8 text" }
+            try { read_rig(text)?.cooked() } catch { d => fail core.Diagnostic { path: own.path.clone(), ..d } }
+        },
+        .Data => {
+            if assets.is_own_data(own.path) { check_own_data(own.path, own.bytes)?; return own.bytes.clone() }
+            let text = utf8_of(own.bytes) ?? fail core.Diagnostic { code: "data.not_text", path: own.path.clone(), message: "this is not text", expected: "UTF-8", fix: "save it as UTF-8 text" }
+            check_data(own.path, text)?
+            std.bytes.of_str(text).view_of().to_vec()
+        },
+        .Font => if own.path.ends_with(".icons.toml") { make_icons(sources)?.encode() } else { make_font(sources)?.encode() },
+        // These come out of a model or a scene, where `cook_alone` leaves out files that are called so, or `make_all` has made them.
+        .Anim | .Sockets | .Blueprint | .Scene | .Nav => own.bytes.clone(),
+        .Surface => surface_code(sources, Formats {})?.encode([]),
+        .Scope => make_scope(own)?.0,
+    }
+}
+
+/// A scope's manifest in its one form, with what to know about it. A key that nobody knows is a warning, as when the game
+/// reads it, and any other mistake stops the cooking: the game would load without that asset.
+priv fn make_scope(own: Source) -> (Vec<u8>, Vec<core.Diagnostic>) fails { core.Diagnostic } {
+    let text = utf8_of(own.bytes) ?? fail core.Diagnostic { code: "scope.bad_toml", path: own.path.clone(), message: "this is not text", expected: "UTF-8", fix: "save it as UTF-8 text" }
+    let m = assets.ScopeManifest.parse(own.path, text)?
+    for d in m.problems { if d.severity != "warning" { fail core.Diagnostic { path: own.path.clone(), ..d.clone() } } }
+    (std.bytes.of_str(m.to_toml()), m.problems.clone())
+}
+
+/// A shader in assets/, in the formats `s` asks for.
+priv fn make_shader(s: Setup, sources: [Source]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    let code = surface_code(sources, s.formats)?
+    if s.formats.dxil { check_d3d12_links(code, [x.clone() for x in sources if !x.absent].view_of(), true, s.shaders, sources[0].path)? }
+    let dxil = if s.formats.dxil { dxil_of(code, sources[0].path, s.dxc)? } else { [] }
+    with_formats(code, s.formats, dxil.view_of(), sources[0].path)?
+}
+
+priv fn surface_code(sources: [Source], formats: Formats) -> ShaderCode fails { core.Diagnostic } {
+    // Parts that are not there only make an edit of the shader when they appear.
+    let there = [x.clone() for x in sources if !x.absent]
+    let what = use_of(there.view_of())?
+    let code = translate(there.view_of(), what == .Surface, formats)?
+    let head = code.encode([])
+    let cooked = head.view_of()
+    try { match what { .SurfaceVert => render.check_surface_vertex(cooked)?, .TextFx => render.check_text_fx(cooked)?, .UiFx => render.check_ui_fx(cooked)?, .Surface => render.check_surface(cooked)? } } catch { d => fail core.Diagnostic { path: sources[0].path.clone(), ..d } }
+    code
+}
+
+/// The ticks of a second, which lengths such as `"9f"` are counted in.
+priv const TICK_HZ: u32 = 60u32
+
+/// A file in the game's own format. Only what its ending promises can be looked at: that text is text, and that JSON and
+/// TOML can be read at all.
+priv fn check_own_data(path: str, bytes: [u8]) fails { core.Diagnostic } {
+    let ending = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if !(ending is "json" | "toml" | "txt" | "csv" | "tsv") { return }
+    let text = std.text.from_utf8(bytes.to_vec()) ?? fail core.Diagnostic { code: "data.not_text", path: path.clone(), message: "this is not text", expected: "UTF-8", fix: "save it as UTF-8 text, or give it an ending of your own such as .data.bin" }
+    // The game gets these very bytes, and what it reads them with may not know the mark.
+    if ending is "json" | "toml" && text.starts_with(BYTE_ORDER_MARK) {
+        fail core.Diagnostic { code: "data.byte_order_mark", path: path.clone(), field: "line 1, column 1", message: "the file begins with a byte order mark, which JSON and TOML do not have", expected: "UTF-8 without it", actual: "EF BB BF", fix: "save it as UTF-8 without a byte order mark (BOM)" }
+    }
+    if ending == "json" {
+        try { let _ = std.json.Doc.parse(text)? } catch { std.json.Bad { at, expected, .. } => {
+            let (line, column) = place_in(text, at)
+            fail core.Diagnostic { code: "data.bad_json", path: path.clone(), field: "line ${line}, column ${column}", message: "this cannot be read as JSON", expected, fix: "correct that line" }
+        } }
+    }
+    if ending == "toml" { try { let _ = toml.parse(text)? } catch { e => fail core.Diagnostic { code: "data.bad_toml", path: path.clone(), field: "line ${e.line}, column ${e.col}", message: e.msg.clone(), fix: "correct that line" } } }
+}
+
+/// The line and column of a byte, from 1.
+priv fn place_in(text: str, at: u64) -> (u64, u64) {
+    let (line, column) = (1u64, 1u64)
+    let all = std.bytes.of_str(text)
+    for i in 0..std.num.min(at, all.len()) { if all[i] == 10u8 { line += 1; column = 1 } else { column += 1 } }
+    (line, column)
+}
+
+/// Reads the text as the game will, with the package that owns the format. The files it names are not looked for:
+/// `fx.Player.problems` does that in the game.
+priv fn check_data(path: str, source: str) fails { core.Diagnostic } {
+    if path.ends_with(".vfx.toml") { let _ = vfx.Def.parse(source, path, TICK_HZ)? }
+    // This one fails with the first of `read_effect`'s problems too.
+    else if path.ends_with(".fx.toml") { let _ = fx.EffectDef.parse(source, path, TICK_HZ)? }
+    else if path.ends_with(".sfx.toml") { let _ = sfx.read_cue(path, source, TICK_HZ)? }
+    else if path.ends_with(".synth.toml") { let _ = sfx.read_synth(path, source, TICK_HZ)? }
+    else if path.ends_with(".buses.toml") { let _ = sfx.read_bus_rack(path, source)? }
+    else if path.ends_with(".mix.toml") { let _ = sfx.read_snapshot(path, source, TICK_HZ)? }
+    else if path.ends_with(".look.toml") { let _ = look.LookDef.from_toml(source, path)? }
+    else if path.ends_with(".theme.toml") { let _ = ui.ThemeTokens.from_toml(source, path, TICK_HZ)? }
+    else if path.ends_with(".face.json") {
+        let face = try { std.json.decode<text.Face>(source)? } catch { std.json.Bad { .. } => fail core.Diagnostic {
+            code: "face.not_read", path: path.clone(), message: "this is not the measures of a font", expected: "what `sausage font` writes", fix: "make it again: sausage font FONT.ttf NAME",
+        } }
+        let _ = text.FontMetrics.new([face])?
+    }
+    else { let _ = camera.VirtualCamera.from_toml(source, path, TICK_HZ)? }
+}

@@ -1,0 +1,490 @@
+/// Rows of values, and how they become bits and values again (ADR 0079, sections 3 to 5).
+///
+/// A row has three forms:
+///
+/// - `Row`: what the game puts and gets, in the order of the fields.
+/// - **steps**: `RowPlan.size` whole numbers (`u32`), made by `pack` and undone by `unpack`. From here on all is exact, so
+///   the sender's and the receiver's are equal to the bit. Buffers of them are the caller's: a `Vec<u32>` made once.
+/// - bits in a packet: `write` and `read` for a whole row, `write_delta` and `read_delta` against an older one.
+///
+/// One row out and back:
+///
+///     let plan = netcode.Plan.open(move schema)?          // once, on both sides
+///     let figure = plan.kinds[0]
+///     let (row, sent, got) = (figure.row(), figure.steps(), figure.steps())
+///
+///     row.clear()
+///     row.put_v3(hips)                                    // .Place
+///     row.put_quat(turn)                                  // .Turn
+///     row.put_v3(hand)                                    // .Near, in the world too
+///     row.put_quat(hand_turn)
+///     match figure.pack(row, mut sent) {
+///         .Fine { clamped } => count(clamped),            // values out of range
+///         .NotFinite { .. } | .WrongShape { .. } => {},   // `sent` is as it was; figure.problem(…) says what is wrong
+///     }
+///     figure.write(sent, mut w)                           // a BitWriter
+///
+///     figure.read(mut r, data, mut got)                   // a BitReader; counts only once r.done(data)
+///     figure.unpack(got, mut row)
+///     let (hips, turn, hand) = (row.v3(), row.quat(), row.v3())
+///
+/// After `Plan.open`, `row()` and `steps()` nothing here uses the heap, except `problem`, `show` and the views.
+///
+/// **For what is built on this:** snapshots and inputs keep steps, compare them with `==`, and send `write` or `write_delta`,
+/// whichever `bits` and `delta_bits` say is shorter. Drawing blends with `local`, which leaves a `Near` as the way from its
+/// `Place`, and `place`. A hello compares `Plan.hash`, then `kinds[i].hash`. `TickInput` can keep `Value`s: they are plain
+/// data with `std.Json` and `core.HotState`.
+namespace netcode
+
+/// One value of a row.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum Value {
+    Flag(bool)
+    Uint(u32)
+    Int(i32)
+    /// `Scalar` and `Angle`.
+    Real(f32)
+    /// `Place` and `Near`.
+    Vector(core.V3)
+    Turn(core.Quat)
+}
+
+priv fn Value.word(v: Value) -> str {
+    match v { .Flag(_) => "a flag", .Uint(_) => "a uint", .Int(_) => "an int", .Real(_) => "an f32", .Vector(_) => "a v3", .Turn(_) => "a quat" }
+}
+
+/// The first value that was asked for as something it is not.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Misread {
+    index: u32 = 0u32
+    wanted: Value = .Flag(false)
+}
+
+/// The values of one row, put and got in the order of its fields. It keeps its storage: make one and use it for all rows.
+@derive(Eq, std.Json, core.HotState)
+pub struct Row {
+    priv values: Vec<Value> = []
+    priv at: u32 = 0u32
+    priv misread: Option<Misread> = .None
+}
+
+pub fn Row.new() -> Row { Row {} }
+pub fn Row.clear(mut r: Row) {
+    r.values.clear()
+    r.at = 0u32
+    r.misread = .None
+}
+pub fn Row.len(r: Row) -> u32 { r.values.len().to_u32() }
+
+pub fn Row.put(mut r: Row, v: Value) { r.values.push(v) }
+pub fn Row.put_flag(mut r: Row, v: bool) { r.values.push(.Flag(v)) }
+pub fn Row.put_uint(mut r: Row, v: u32) { r.values.push(.Uint(v)) }
+pub fn Row.put_int(mut r: Row, v: i32) { r.values.push(.Int(v)) }
+/// For `Scalar`, and for `Angle` in radians.
+pub fn Row.put_f32(mut r: Row, v: f32) { r.values.push(.Real(v)) }
+/// For `Place` and `Near`, both in the world.
+pub fn Row.put_v3(mut r: Row, v: core.V3) { r.values.push(.Vector(v)) }
+pub fn Row.put_quat(mut r: Row, v: core.Quat) { r.values.push(.Turn(v)) }
+
+/// Starts to read from the first value again.
+pub fn Row.rewind(mut r: Row) { r.at = 0u32 }
+/// The value at that place, without moving on.
+pub fn Row.value(r: Row, index: u32) -> Option<Value> { if index.to_u64() < r.values.len() { .Some(r.values[index.to_u64()]) } else { .None } }
+
+/// The next value. Asked for as another type than it is, or after the last one, it is false, 0, or no turn, and `fine` is
+/// false from then on.
+pub fn Row.flag(mut r: Row) -> bool { if r.next(.Flag(false)) is .Flag(v) { v } else { false } }
+pub fn Row.uint(mut r: Row) -> u32 { if r.next(.Uint(0u32)) is .Uint(v) { v } else { 0u32 } }
+pub fn Row.int(mut r: Row) -> i32 { if r.next(.Int(0i32)) is .Int(v) { v } else { 0i32 } }
+pub fn Row.f32(mut r: Row) -> f32 { if r.next(.Real(0.0f32)) is .Real(v) { v } else { 0.0f32 } }
+pub fn Row.v3(mut r: Row) -> core.V3 { if r.next(.Vector(core.V3 {})) is .Vector(v) { v } else { core.V3 {} } }
+pub fn Row.quat(mut r: Row) -> core.Quat { if r.next(.Turn(core.Quat {})) is .Turn(v) { v } else { core.Quat {} } }
+
+priv fn Row.next(mut r: Row, wanted: Value) -> Value {
+    let index = r.at
+    r.at = index + 1u32
+    let got = if index.to_u64() < r.values.len() { r.values[index.to_u64()] } else { wanted }
+    let same = match got {
+        .Flag(_) => wanted is .Flag(_),
+        .Uint(_) => wanted is .Uint(_),
+        .Int(_) => wanted is .Int(_),
+        .Real(_) => wanted is .Real(_),
+        .Vector(_) => wanted is .Vector(_),
+        .Turn(_) => wanted is .Turn(_),
+    }
+    if (!same || index.to_u64() >= r.values.len()) && r.misread.is_none() { r.misread = .Some(Misread { index, wanted }) }
+    got
+}
+
+/// Whether every value was got as what it is, since the last `clear`.
+pub fn Row.fine(r: Row) -> bool { r.misread.is_none() }
+/// What was got wrongly, for the log.
+pub fn Row.problem(r: Row) -> Option<core.Diagnostic> {
+    let .Some(m) = r.misread else { return .None }
+    let there = if m.index.to_u64() < r.values.len() { r.values[m.index.to_u64()].word() } else { "nothing: the row has ${r.values.len()} values" }
+    .Some(core.Diagnostic {
+        code: "netcode.wrong_read", path: "row[${m.index}]", message: "a value of a row was got as something it is not",
+        expected: there, actual: m.wanted.word(), fix: "get the values in the order of the kind's fields, each with its own call",
+    })
+}
+
+/// What became of a row that was given to `pack`.
+@derive(Copy, Eq, std.Json)
+pub enum Packed {
+    /// `clamped` of its fields were out of their range by more than their error, and are now at its end.
+    Fine { clamped: u32 }
+    /// A value of that field is NaN or infinite, or a quat of length 0. Nothing was packed.
+    NotFinite { field: u32 }
+    /// The row has another type of value there than the schema, or ends there, or goes on after it. Nothing was packed.
+    WrongShape { field: u32 }
+}
+
+/// A field, and all that `pack`, `write` and `read` would else work out each time.
+priv struct FieldPlan {
+    field: Field = .Flag
+    /// Where its steps are in the row's.
+    at: u32 = 0u32
+    /// For each part: a Place, a Near and a Turn have three.
+    bits: u32 = 1u32
+    last: u32 = 1u32
+    /// Parts of the same size, after `turns` of one that says which component is left out.
+    parts: u32 = 1u32
+    turns: bool = false
+    /// The numbers come round, so from the last to the first is one step.
+    wraps: bool = false
+    whole: u32 = 1u32
+    /// Bits of a part's small and medium difference. 0 for a field of up to 3 bits, which always goes whole.
+    small: u32 = 0u32
+    medium: u32 = 0u32
+    grid: Grid = Grid {}
+}
+
+/// How the rows of one kind, or the commands, are packed.
+pub struct RowPlan {
+    pub name: str
+    /// How many steps (`u32`) a row has.
+    pub size: u32
+    /// A whole row in a packet.
+    pub bits: u32
+    /// The longest that `write_delta` can get.
+    pub most_delta_bits: u32
+    /// Covers the name, slots, `on_change` and fields; for the commands, their fields.
+    pub hash: u32
+    pub fields: Vec<Field>
+    priv plans: Vec<FieldPlan>
+    priv place: Option<FieldPlan>
+}
+
+/// A schema that was checked, and how each of its rows is packed.
+pub struct Plan {
+    pub schema: Schema
+    /// In the order of `schema.kinds`.
+    pub kinds: Vec<RowPlan>
+    pub command: RowPlan
+    pub hash: u64
+}
+
+/// The only way to a plan, so that no plan has a schema that `Schema.check` refuses.
+pub fn Plan.open(move schema: Schema) -> Plan fails { core.Diagnostic } {
+    schema.check()?
+    let kinds: Vec<RowPlan> = []
+    for k in schema.kinds { kinds.push(plan_row(k.name, k.fields, hash_kind(k))) }
+    let command = plan_row("command", schema.command, hash_command(schema))
+    let hash = schema.hash()
+    Plan { schema: move schema, kinds, command, hash }
+}
+
+pub fn Plan.view(p: Plan) -> SchemaView { p.schema.view() }
+
+priv fn plan_field(f: Field, at: u32) -> FieldPlan {
+    let p = match f {
+        .Flag => FieldPlan { bits: 1u32 },
+        .Uint { bits } | .Int { bits } | .Angle { bits } => FieldPlan { bits, wraps: true },
+        .Scalar { min, max, step } => {
+            let grid = grid_between(min, max, step)
+            FieldPlan { grid, bits: bits_for(grid.last), last: grid.last }
+        },
+        .Place { reach, step } | .Near { reach, step } => {
+            let grid = grid_around(reach, step)
+            FieldPlan { grid, bits: bits_for(grid.last), last: grid.last, parts: 3u32 }
+        },
+        .Turn { bits } => {
+            let grid = grid_of_turn(bits)
+            FieldPlan { grid, bits, last: grid.last, parts: 3u32, turns: true }
+        },
+    }
+    if p.wraps { p.last = ((1u64 << p.bits.to_u64()) - 1u64).to_u32() }
+    p.field = f
+    p.at = at
+    p.whole = p.bits * p.parts + if p.turns { 2u32 } else { 0u32 }
+    if p.whole > 3u32 {
+        // Two and three fifths, rounded up.
+        p.small = (p.bits * 2u32 + 4u32) / 5u32
+        p.medium = (p.bits * 3u32 + 4u32) / 5u32
+    }
+    p
+}
+
+priv fn plan_row(name: str, fields: [Field], hash: u32) -> RowPlan {
+    let r = RowPlan { name: name.clone(), size: 0u32, bits: 0u32, most_delta_bits: 0u32, hash, fields: fields.to_vec(), plans: [], place: .None }
+    for f in fields {
+        let p = plan_field(f, r.size)
+        r.size += p.parts + if p.turns { 1u32 } else { 0u32 }
+        r.bits += p.whole
+        r.most_delta_bits += p.whole + if p.small > 0u32 { 2u32 } else { 0u32 }
+        if f is .Place { r.place = .Some(p.clone()) }
+        r.plans.push(p)
+    }
+    r
+}
+
+/// An empty row with room for all its values, so that no `put` uses the heap.
+pub fn RowPlan.row(p: RowPlan) -> Row { Row { values: Vec.with_capacity<Value>(p.fields.len()) } }
+/// Room for one row in steps. All 0, which `unpack` can read but no game has put.
+pub fn RowPlan.steps(p: RowPlan) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0u32..p.size { out.push(0u32) }
+    out
+}
+
+/// Turns values into steps. All of `out`, `size` long, or nothing of it: a row with a mistake leaves what was there.
+/// An int that is not negative may stand for a uint, and a uint for an int.
+pub fn RowPlan.pack(p: RowPlan, row: Row, mut out: [u32]) -> Packed {
+    let count = p.plans.len()
+    // All of it is looked at before any of it is changed.
+    for i in 0u64..count {
+        if i >= row.values.len() { return .WrongShape { field: i.to_u32() } }
+        let (right, finite) = fits(p.plans[i].field, row.values[i])
+        if !right { return .WrongShape { field: i.to_u32() } }
+        if !finite { return .NotFinite { field: i.to_u32() } }
+    }
+    if row.values.len() > count { return .WrongShape { field: count.to_u32() } }
+    let clamped = 0u32
+    let middle = core.V3 {}
+    if p.place is .Some(f) {
+        // A Near may come before it, and needs the place as the other side will read it.
+        for i in 0u64..count {
+            if p.plans[i].at == f.at && row.values[i] is .Vector(v) { let _ = pack_vector(f, v, core.V3 {}, mut out) }
+        }
+        middle = vector_at(f, out)
+    }
+    for i in 0u64..count {
+        let f = p.plans[i]
+        let at = f.at.to_u64()
+        let ok = match row.values[i] {
+            .Flag(v) => { out[at] = if v { 1u32 } else { 0u32 }; true },
+            .Uint(v) => pack_whole(f, v.to_i64(), mut out),
+            .Int(v) => pack_whole(f, v.to_i64(), mut out),
+            .Real(v) => if f.wraps { out[at] = angle_steps(f.bits, v); true } else {
+                out[at] = nearest_step(f.grid, v.to_f64())
+                !misses(f.grid, v.to_f64())
+            },
+            .Vector(v) => pack_vector(f, v, if f.field is .Near { middle } else { core.V3 {} }, mut out),
+            .Turn(q) => {
+                if turn_steps(f.grid, q) is .Some((which, a, b, c)) {
+                    out[at] = which
+                    out[at + 1u64] = a
+                    out[at + 2u64] = b
+                    out[at + 3u64] = c
+                }
+                true
+            },
+        }
+        if !ok { clamped += 1u32 }
+    }
+    .Fine { clamped }
+}
+
+/// Whether the value is of the field's type, and whether it is a number at all.
+@inline
+priv fn fits(f: Field, v: Value) -> (bool, bool) {
+    match v {
+        .Flag(_) => (f is .Flag, true),
+        .Uint(_) => (f is .Uint | .Int, true),
+        .Int(_) => (f is .Uint | .Int, true),
+        .Real(x) => (f is .Scalar | .Angle, std.f32.is_finite(x)),
+        .Vector(x) => (f is .Place | .Near, x.is_finite()),
+        .Turn(q) => (f is .Turn, is_turn(q)),
+    }
+}
+@inline
+priv fn is_turn(q: core.Quat) -> bool {
+    let (x, y, z, w) = (q.x.to_f64(), q.y.to_f64(), q.z.to_f64(), q.w.to_f64())
+    let square = x * x + y * y + z * z + w * w
+    std.f64.is_finite(square) && square >= 1.0e-12f64
+}
+
+/// Whether it was in range.
+priv fn pack_whole(f: FieldPlan, v: i64, mut out: [u32]) -> bool {
+    // An int is kept as the number of steps above its least.
+    let n = if f.field is .Int { v + (1i64 << (f.bits.to_i64() - 1i64)) } else { v }
+    let last = f.last.to_i64()
+    let kept = if n < 0i64 { 0i64 } else if n > last { last } else { n }
+    out[f.at.to_u64()] = kept.to_u32()
+    kept == n
+}
+
+@inline
+priv fn pack_vector(f: FieldPlan, v: core.V3, from: core.V3, mut out: [u32]) -> bool {
+    let at = f.at.to_u64()
+    let (x, y, z) = (v.x.to_f64() - from.x.to_f64(), v.y.to_f64() - from.y.to_f64(), v.z.to_f64() - from.z.to_f64())
+    out[at] = nearest_step(f.grid, x)
+    out[at + 1u64] = nearest_step(f.grid, y)
+    out[at + 2u64] = nearest_step(f.grid, z)
+    !(misses(f.grid, x) || misses(f.grid, y) || misses(f.grid, z))
+}
+
+@inline
+priv fn vector_at(f: FieldPlan, steps: [u32]) -> core.V3 {
+    let at = f.at.to_u64()
+    core.V3.new(number_at(f.grid, steps[at]).to_f32(), number_at(f.grid, steps[at + 1u64]).to_f32(), number_at(f.grid, steps[at + 2u64]).to_f32())
+}
+
+/// What `pack` found wrong, with the kind, slot and field, for the log. `.None` when all was well.
+pub fn RowPlan.problem(p: RowPlan, slot: u32, row: Row, packed: Packed) -> Option<core.Diagnostic> {
+    let (field, bad_shape) = match packed {
+        .Fine => return .None,
+        .NotFinite { field } => (field, false),
+        .WrongShape { field } => (field, true),
+    }
+    let given = row.value(field)
+    let actual = if given is .Some(v) { if bad_shape { v.word() } else { std.json.encode(v) } } else { "the end of the row" }
+    let expected = if field.to_u64() >= p.fields.len() { "the end of the row, after ${p.fields.len()} values" }
+        else { "${if bad_shape { "" } else { "a finite value for " }}${p.fields[field.to_u64()].text()}" }
+    .Some(core.Diagnostic {
+        code: if bad_shape { "netcode.wrong_value" } else { "netcode.not_finite" },
+        path: "${p.name}[${slot}]", field: "fields[${field}]",
+        message: if bad_shape { "a row does not have the fields of its kind, and was left as it was" } else { "a row has a value that is no number, and was left as it was" },
+        expected, actual,
+        fix: if bad_shape { "put the values in the order of the kind's fields, one for each" } else { "look for a division by 0 where the value comes from" },
+    })
+}
+
+/// Turns steps into values. `row` is cleared first and can be read from its first value.
+pub fn RowPlan.unpack(p: RowPlan, steps: [u32], mut row: Row) {
+    row.clear()
+    let middle = p.place(steps)
+    for f in p.plans {
+        let v = value_at(f, steps)
+        row.put(if f.field is .Near && v is .Vector(off) { Value.Vector(middle.add(off)) } else { v })
+    }
+}
+
+/// Where the row is. 0 for a kind without a `Place`.
+pub fn RowPlan.place(p: RowPlan, steps: [u32]) -> core.V3 { if p.place is .Some(f) { vector_at(f, steps) } else { core.V3 {} } }
+/// One value, with a `Near` as the way from the row's place: what a blend of two rows needs. `field` is below the number
+/// of fields.
+pub fn RowPlan.local(p: RowPlan, steps: [u32], field: u32) -> Value { value_at(p.plans[field.to_u64()], steps) }
+
+@inline
+priv fn value_at(f: FieldPlan, steps: [u32]) -> Value {
+    let at = f.at.to_u64()
+    match f.field {
+        .Flag => .Flag(steps[at] == 1u32),
+        .Uint => .Uint(steps[at]),
+        .Int { bits } => .Int((steps[at].to_i64() - (1i64 << (bits.to_i64() - 1i64))).to_i32()),
+        .Angle { bits } => .Real(angle_at(bits, steps[at])),
+        .Scalar => .Real(number_at(f.grid, steps[at]).to_f32()),
+        .Place | .Near => .Vector(vector_at(f, steps)),
+        .Turn => .Turn(turn_at(f.grid, steps[at], steps[at + 1u64], steps[at + 2u64], steps[at + 3u64])),
+    }
+}
+
+// -------- steps and bits --------
+
+/// The whole row, `bits` long.
+pub fn RowPlan.write(p: RowPlan, steps: [u32], mut w: BitWriter) { for f in p.plans { write_whole(f, steps, mut w) } }
+
+/// Reads a whole row into scratch space. A number out of its range makes the packet bad. `out` always holds numbers in
+/// range, and none that counts unless `r` is fine.
+pub fn RowPlan.read(p: RowPlan, mut r: BitReader, data: [u8], mut out: [u32]) { for f in p.plans { read_whole(f, mut r, data, mut out) } }
+
+/// How long `write_delta` gets.
+pub fn RowPlan.delta_bits(p: RowPlan, base: [u32], steps: [u32]) -> u32 {
+    let bits = 0u32
+    for f in p.plans {
+        bits += match size_of_change(f, base, steps) { 0u32 => 2u32, 1u32 => 2u32 + f.parts * f.small, 2u32 => 2u32 + f.parts * f.medium, 3u32 => 2u32 + f.whole, _ => f.whole }
+    }
+    bits
+}
+
+/// What changed since `base`, another row of the same plan.
+pub fn RowPlan.write_delta(p: RowPlan, base: [u32], steps: [u32], mut w: BitWriter) {
+    for f in p.plans {
+        let size = size_of_change(f, base, steps)
+        if size < 4u32 { w.put(size, 2u32) }
+        if size >= 3u32 { write_whole(f, steps, mut w) }
+        if size == 1u32 || size == 2u32 {
+            let bits = if size == 1u32 { f.small } else { f.medium }
+            let at = first_part(f)
+            // Two's complement: `put` takes the low bits.
+            for i in at..at + f.parts.to_u64() { w.put(steps[i].wrapping_sub(base[i]), bits) }
+        }
+    }
+}
+
+/// `base` has to be the row that `write_delta` had. As `read`, `out` always holds numbers in range.
+pub fn RowPlan.read_delta(p: RowPlan, mut r: BitReader, data: [u8], base: [u32], mut out: [u32]) {
+    for f in p.plans {
+        let size = if f.small == 0u32 { 4u32 } else { r.get(data, 2u32) }
+        if size >= 3u32 { read_whole(f, mut r, data, mut out); continue }
+        let at = first_part(f)
+        if f.turns { out[at - 1u64] = base[at - 1u64] }
+        let bits = if size == 1u32 { f.small } else { f.medium }
+        for i in at..at + f.parts.to_u64() {
+            if size == 0u32 { out[i] = base[i]; continue }
+            let half = 1i64 << (bits.to_i64() - 1i64)
+            let raw = r.get(data, bits).to_i64()
+            let n = base[i].to_i64() + if raw >= half { raw - half * 2i64 } else { raw }
+            let n = if f.wraps { n & f.last.to_i64() } else { n }
+            if n < 0i64 || n > f.last.to_i64() { r.refuse() }
+            out[i] = if r.fine() { n.to_u32() } else { base[i] }
+        }
+    }
+}
+
+@inline
+priv fn first_part(f: FieldPlan) -> u64 { f.at.to_u64() + if f.turns { 1u64 } else { 0u64 } }
+
+/// 0 for no change, 1 for a small one, 2 for a medium one, 3 for the field whole, and 4 for one that is always whole and
+/// has nothing in front that says so.
+priv fn size_of_change(f: FieldPlan, base: [u32], steps: [u32]) -> u32 {
+    if f.small == 0u32 { return 4u32 }
+    let at = first_part(f)
+    // The three others then stand for other components.
+    if f.turns && base[at - 1u64] != steps[at - 1u64] { return 3u32 }
+    let (any, far) = (0i64, 0i64)
+    for i in at..at + f.parts.to_u64() {
+        let d = steps[i].to_i64() - base[i].to_i64()
+        if f.wraps {
+            let half = f.last.to_i64() / 2i64 + 1i64
+            if d >= half { d -= half * 2i64 } else if d < -half { d += half * 2i64 }
+        }
+        any = any | d
+        // -4 to 3 fit in three bits, so what is below 0 counts as one less.
+        far = far | if d < 0i64 { -1i64 - d } else { d }
+    }
+    if any == 0i64 { 0u32 }
+    else if far < 1i64 << (f.small.to_i64() - 1i64) { 1u32 }
+    else if far < 1i64 << (f.medium.to_i64() - 1i64) { 2u32 }
+    else { 3u32 }
+}
+
+@inline
+priv fn write_whole(f: FieldPlan, steps: [u32], mut w: BitWriter) {
+    let at = f.at.to_u64()
+    if f.parts == 1u32 { w.put(steps[at], f.bits); return }
+    if f.turns { w.put(steps[at], 2u32) }
+    let at = first_part(f)
+    w.put(steps[at], f.bits)
+    w.put(steps[at + 1u64], f.bits)
+    w.put(steps[at + 2u64], f.bits)
+}
+
+@inline
+priv fn read_whole(f: FieldPlan, mut r: BitReader, data: [u8], mut out: [u32]) {
+    let at = f.at.to_u64()
+    if f.turns { out[at] = r.get(data, 2u32) }
+    let at = first_part(f)
+    for i in at..at + f.parts.to_u64() { out[i] = r.get_upto(data, f.bits, f.last) }
+}

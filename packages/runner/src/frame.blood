@@ -1,0 +1,342 @@
+/// One frame of `sausage dev`, in the order that docs/decisions/0057-dev-request-and-reply.md writes down. `play` reads
+/// stdin, polls the window and keeps time; `Play.frame` does all the rest, so that a test can drive it.
+namespace runner
+
+/// What goes on from one frame to the next.
+pub struct Frames {
+    /// Commands that came, and wait for a frame of their own: those after a request.
+    pub backlog: Vec<Command> = []
+    /// The input of the next tick. What is typed gathers in it until a tick takes it.
+    pub input: platform.InputFrame = platform.InputFrame {}
+    /// The pads of the next tick, with what was pressed on them since the last.
+    pub pads: platform.PadPolls = platform.PadPolls.new()
+    /// Why the run ends. Empty while it goes on.
+    pub why: str = ""
+    /// Whether the cursor is held.
+    pub held: bool = false
+    /// Whether the game stood still in the frame before.
+    pub paused: bool = false
+}
+
+/// What one frame is given from outside.
+pub struct FrameIn {
+    /// The window's input since the frame before.
+    pub polled: platform.InputFrame = platform.InputFrame {}
+    /// The gamepads as the window has them now, seated or not. Without them the frame polls the window for them, and only
+    /// while the game seats its pads itself: also when a build that does took over in this frame.
+    pub pads: Option<[platform.RawPadState; 8]> = .None
+    /// The ticks that the clock wants.
+    pub ticks: u64 = 0u64
+    /// Seconds since the frame before, for the editor's camera.
+    pub dt: f32 = 0.016666667f32
+    /// Whether a second has gone by since the state file was written. Then it is written again, and without a DVR a
+    /// checkpoint is taken.
+    pub second: bool = false
+    /// Whether stdin has ended.
+    pub ended: bool = false
+}
+
+/// One frame:
+///
+/// 1. The commands up to and including the first request. The rest wait for the next frames.
+/// 2. Each in its order. Those that change what goes on (record, play, stop, an ask, a function key) are gathered.
+/// 3. The window's function keys join them, and they are carried out: the editor (F4), the controls, the card, the tape.
+/// 4. The request, if there is one: hold, body, steps, resume. Then no tick runs in this frame.
+/// 5. Else the ticks the clock wants, each as `Play.tick` has it: the input, the tick, the DVR, the tick's recorded edits,
+///    the look, the checkpoint, the picture.
+/// 6. The overlay and the game's draw, or that of its editor while it is open (editing.blood); after a trap, its crash take.
+///    No tick runs while the editor is open, and commands that need one are refused.
+/// 7. Present, the state file, the replies with their pictures, the pictures through the game's editor, and what was refused.
+///
+/// The number of ticks that ran.
+pub fn Play.frame(mut p: Play, mut f: Frames, x: FrameIn, assets: str, window: sdl3.Session, view: render.Session, world: jolt.World, mixer: audio.Mixer) -> u64 needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, core.Diagnostic } {
+    let ctx = p.ctx
+    run_modules(ctx)
+    let wanted: Option<TapeMode> = .None
+    let pressed = 0u32
+    let asked: Option<Command> = .None
+    for c in next_commands(mut f.backlog) {
+        if p.waits(c) { p.hold_back(c)?; continue }
+        match c.cmd {
+            "reload" => {
+                p.deliver()?
+                let report = p.load(c.path)
+                // What the old build had and the new one did not take goes now, before the state is saved.
+                settle(ctx)
+                p.save(window, view, world, mixer)?
+                emit("reloaded", ",\"report\":${std.json.encode(report)}")?
+                // The same seconds again from their start, for the new code to show what it changed.
+                if report.ok && p.tape.mode == .Looping { wanted = .Some(.Looping) }
+            },
+            "error" => { p.stale_code = true; p.mark() },
+            "assets" => {
+                p.deliver()?
+                let swap = swap_assets(ctx, view, mixer, assets)
+                swap.id = c.id
+                p.stale_assets = !swap.ok || !c.message.is_empty()
+                if swap.given { p.has_files(c.id, swap.on_reload) }
+                let (forgotten, was): (Option<core.Diagnostic>, TapeMode) = (.None, p.tape.mode)
+                let trap = try { forgotten = p.follow_packs()?; if swap.on_reload { p.start_again()? }; Option<core.Diagnostic>.None } catch { d => .Some(d) }
+                settle(ctx)
+                p.mark()
+                p.edit_stopped_it(trap)
+                p.save(window, view, world, mixer)?
+                emit("assets", ",\"swap\":${std.json.encode(swap)}")?
+                if forgotten is .Some(d) { emit_diagnostic("diagnostic", d)?; if was != .Off { emit("loop", ",\"tape\":${std.json.encode(p.tape.view())}")? } }
+                if trap is .Some(d) { emit_diagnostic("trap", d)? }
+                // The same seconds again, to see the new picture in them.
+                if !p.stale_assets && p.tape.mode == .Looping { wanted = .Some(.Looping) }
+            },
+            "export" => {
+                let from = if c.last is .Some(n) { Option.Some(p.dvr.newest() - std.num.min(p.dvr.newest(), n)) } else { c.from }
+                save_take(mut p, from, c.to, if c.message.is_empty() { c.path } else { c.message })?
+            },
+            "dvr" => {
+                try {
+                    match c.message {
+                        "pause" => { stand_still(mut p)?; p.strip.shown = true },
+                        "seek" => { stand_still(mut p)?; p.strip.shown = true; scrub_to(mut p, c.from ?? p.scrub.at)? },
+                        "resume" => { go_on(mut p)?; p.strip.shown = p.strip.pinned },
+                        "branch" => { branch(mut p)?; p.strip.shown = p.strip.pinned },
+                        "" => (),
+                        _ => fail core.unknown_field("dvr", c.message, ["pause", "seek", "resume", "branch"]),
+                    }
+                } catch { d => emit_diagnostic("diagnostic", d)? }
+                p.save(window, view, world, mixer)?
+                emit("dvr", ",\"dvr\":${std.json.encode(p.dvr_view())}")?
+            },
+            "timeline" => { p.strip.pinned = c.message != "hide"; p.strip.shown = !p.editing.on && (p.strip.pinned || p.scrub.on) },
+            "perf" => {
+                try { switch_perf(mut p, c)? } catch { d => emit_refusal("perf", d)? }
+                p.save(window, view, world, mixer)?
+                let perf = std.hot.with_box<Kept, str>(ctx) { k => std.json.encode(k.told.view(p.game.tick_count(), p.hud.mode)) }
+                emit("perf", ",\"perf\":${perf}")?
+            },
+            "record" => { wanted = .Some(.Recording) },
+            "play" => {
+                try {
+                    if !c.path.is_empty() { p.fetch(c.path)? }
+                    wanted = .Some(.Looping)
+                } catch { d => emit_diagnostic("diagnostic", d)? }
+            },
+            "stop" => { wanted = .Some(.Off) },
+            "ask" => {
+                // The player gets the game back, wherever a loop left it.
+                if p.tape.mode != .Off { wanted = .Some(.Off) }
+                p.ask.message = c.message.clone()
+                p.ask.take = c.path.clone()
+                window.flash()
+            },
+            "unask" => {
+                p.sending = false
+                p.ask.message = ""
+                emit("asked", ",\"answer\":\"cancelled\"")?
+            },
+            "look" => {
+                try {
+                    picture(ctx, c.path, 16384u32)?
+                    emit("looked", ",\"pictures\":${std.json.encode(c.path)}")?
+                } catch {
+                    std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+                    d => emit_diagnostic("diagnostic", d)?,
+                }
+            },
+            "audio" => {
+                let error: Option<core.Diagnostic> = try { audition(mixer, c.audio_args.view_of())?; .None } catch { d => .Some(d) }
+                if error is .Some(d) { emit_refusal("audio", d)? } else { emit("audio", "")? }
+            },
+            // The last of this frame's commands: it waits for what the others change.
+            "request" => { asked = .Some(c.clone()) },
+            "key" => { pressed |= match c.message { "F4" => F4, "F5" => F5, "F6" => F6, "F7" => F7, "F8" => F8, "F9" => F9, "F10" => F10, _ => 0u32 } },
+            // A picture through the game's own editor, once this frame is drawn.
+            "edit" => p.looks.push(c.clone()),
+            // Opens or closes the game's editor in the window, or changes that, as F4 does.
+            "editor" => p.switch_editing(match c.message { "open" => true, "close" => false, _ => !p.editing.on })?,
+            // The newest state of the scene that it shows, which is in a file.
+            "doc" => { p.editing.doc = c.path.clone(); p.editing.doc_rev = c.message.clone(); p.editing.doc_due = true },
+            // What `sausage edit` made of a change (`EditWork`).
+            "edited" => p.has_edited(c.message),
+            // The mouse and the keys of a test, for the editor alone.
+            "input" => {
+                let refused: Option<core.Diagnostic> = try { p.take_hand(c)?; .None } catch { d => .Some(d) }
+                if refused is .Some(d) { emit_refusal("input", d)? }
+            },
+            // A pad without hardware: the window finds it at its next poll, as it would a real one.
+            "pad" => {
+                let refused: Option<core.Diagnostic> = try { p.injected.act(window, c)?; .None } catch { d => .Some(d) }
+                // With the id of the request it answers, as one `sausage pad` may wait beside another.
+                let of = ",\"request\":${std.json.encode(c.request)}"
+                if refused is .Some(d) { emit("diagnostic", ",\"of\":\"pad\",\"diagnostic\":${std.json.encode(d)}${of}")? } else { emit("pad", ",\"injected\":${std.json.encode(p.injected.view())}${of}")? }
+            },
+            // The state now, or after a tick that is kept.
+            "state" => {
+                let of = ",\"request\":${std.json.encode(c.request)}"
+                let read: Result<str, core.Diagnostic> = try { .Ok(p.read_states(c)?) } catch {
+                    std.sys.IoError { path, kind } => .Err(core.Diagnostic { code: "state.io_error", path, message: "the state could not be written for whoever asked: ${kind}", fix: "check that the disk has room and that you may write to that folder" }),
+                    d => .Err(d),
+                }
+                match read {
+                    .Ok(fields) => emit("state", "${fields}${of}")?,
+                    .Err(d) => emit("diagnostic", ",\"of\":\"state\",\"diagnostic\":${std.json.encode(d)}${of}")?,
+                }
+            },
+            // What was told in the ticks that are kept: decisions, events, marks, windows.
+            "records" => {
+                let of = ",\"request\":${std.json.encode(c.request)}"
+                let read: Result<str, core.Diagnostic> = try { .Ok(p.read_told(c)?) } catch {
+                    std.sys.IoError { path, kind } => .Err(core.Diagnostic { code: "dvr.io_error", path, message: "the timeline could not be written for whoever asked: ${kind}", fix: "check that the disk has room and that you may write to that folder" }),
+                    d => .Err(d),
+                }
+                match read {
+                    .Ok(fields) => emit("records", "${fields}${of}")?,
+                    .Err(d) => emit("diagnostic", ",\"of\":\"records\",\"diagnostic\":${std.json.encode(d)}${of}")?,
+                }
+            },
+            // Another machine to be on, for the game: its next call of `platform.Host.facts` tells of it.
+            "host" => {
+                let of = ",\"request\":${std.json.encode(c.request)}"
+                let refused: Option<core.Diagnostic> = try { window.pretend_host(if c.message == "off" { .None } else { .Some(platform.HostPreset.parse(c.message)?) }); .None } catch { d => .Some(d) }
+                if refused is .Some(d) { emit("diagnostic", ",\"of\":\"host\",\"diagnostic\":${std.json.encode(d)}${of}")? } else {
+                    p.save(window, view, world, mixer)?
+                    emit("host", ",\"host\":${std.json.encode(window.host_facts())}${of}")?
+                }
+            },
+            "quit" => { f.why = if x.ended { "input ended" } else { "quit" } },
+            _ => emit_diagnostic("diagnostic", core.Diagnostic {
+                code: "runner.bad_command", message: "a line on stdin is not a command", expected: "a JSON object with cmd: reload, assets, error, record, play, stop, ask, unask, look, key, export, dvr, timeline, perf, audio, request, edit, editor, doc, edited, input, pad, host, state, records or quit",
+                actual: if c.cmd.is_empty() { c.message.clone() } else { c.cmd.clone() }, fix: "see docs/decisions/0008-build-run-dev.md",
+            })?,
+        }
+    }
+    // And what rewinds and requests left, before the frame is drawn.
+    settle(ctx)
+
+    let polled = x.polled
+    if polled.quit != 0u32 { f.why = "window" }
+    pressed |= window.take_function_keys()
+    let was_editing = p.editing.on
+    if pressed & F4 != 0u32 { p.switch_editing(!was_editing)? } else if p.editing.asked && !p.game.is_halted() && (std.hot.with_box<Kept, bool>(ctx) { k => k.presented }) {
+        // It begins with the picture that the game has drawn.
+        p.switch_editing(true)?
+    }
+    pressed = p.hold_keys(pressed)
+    let key = p.ask.key(pressed, mut polled)
+    // The function keys are the runner's. A tick has to see the others, but only one.
+    let mouse = p.take_mouse(mut polled, window.unclicked_seat())
+    p.panel.take_keys(mut polled)
+    // What was pressed for the game is not for the editor, nor the other way about.
+    let for_editor = if was_editing { polled.without_keys(platform.KEY_F1, platform.KEY_F12) } else { polled.after_tick() }
+    let edits = p.editing.on || was_editing
+    let held = p.scrub.on || edits
+    p.editing.fade(x.dt)
+    f.input = if held { polled.after_tick() } else { f.input.followed_by(polled.without_keys(platform.KEY_F1, platform.KEY_F12)) }
+    // The same for the pads: what was pressed while the game stood still is not for it, nor in the frame after it, whose
+    // pads are the first since the pause. A game that does not seat its pads has none.
+    if held || f.paused { f.pads.after_tick() }
+    f.paused = held
+    // A tap of `sausage pad` is down for one poll. The game's poll is here, and is made again once the tap is up, so that
+    // the next tick has it and no other. The window's poll came before this frame, and has it up in the next.
+    if (std.hot.with_box<Kept, bool>(ctx) { k => k.seating.own }) {
+        let pads = x.pads ?? pads_now(window)
+        f.pads.add(pads)
+        p.injected.saw_taps()
+        if p.injected.let_go() { pads = pads_now(window); f.pads.add(pads) }
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.seating.live = pads }
+    } else {
+        let _ = p.injected.let_go()
+        p.injected.saw_taps()
+    }
+    if !p.ask.is_open() && pressed & F5 != 0u32 {
+        wanted = .Some(match p.tape.mode { .Off => .Recording, .Recording => .Looping, .Looping => .Off })
+    }
+    std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.presented = false }
+    let ran = 0u64
+    let was_halted = p.game.is_halted()
+    p.pending = .None
+    // A request that was taken gets one answer, whatever happens in its frame.
+    let unanswered = asked.clone()
+    try {
+        // The keys of the timeline are the editor's while it is open.
+        p.controls(pressed, mouse, if edits { platform.InputFrame {} } else { polled })?
+        if key is .Some(k) { if p.answer(k)? is .Some(mode) { wanted = .Some(mode) } }
+        if wanted is .Some(mode) { p.set_tape(mode)? }
+        // A request is all of its frame: no tick runs between it and its reply.
+        if asked is .Some(c) { unanswered = .None; p.replying.push(p.request(c)?) } else {
+            for _ in 0u64..x.ticks {
+                if p.scrub.on || edits { break }
+                ran += 1u64
+                // Without a device, the game's ticks are the mixer's clock.
+                if p.headless {
+                    let mixing = std.perf.now_ns()
+                    mixer.skip(audio.RATE / 60u32)
+                    note_span(ctx, p.game.tick_count(), platform.CHAN_AUDIO, observe.SPAN_MIX, microseconds(mixing), true)
+                }
+                let (now_typed, now_pads) = (f.input, f.pads.pads)
+                f.input = f.input.after_tick()
+                f.pads.after_tick()
+                if !p.game.is_halted() { p.tick(now_typed, now_pads)? }
+            }
+        }
+        let drawing = std.perf.now_ns()
+        p.look_at_state()
+        p.show(f.input, window.window_state().content_scale)
+        let tick = p.game.tick_count()
+        note_span(ctx, tick, platform.CHAN_RENDER, observe.SPAN_OVERLAY, microseconds(drawing), true)
+        if x.second && !p.dvr.is_on() { p.game.checkpoint()? }
+        if p.editing.on {
+            aim(ctx, tick)
+            let from = std.perf.now_ns()
+            p.edit_frame(for_editor, x.dt, window.window_state().content_scale, x.second)?
+            note_span(ctx, tick, platform.CHAN_RENDER, observe.SPAN_GAME_DRAW, microseconds(from), true)
+        } else if !p.game.is_halted() {
+            aim(ctx, tick)
+            let from = std.perf.now_ns()
+            p.game.draw(f.input.view_w.to_f32(), f.input.view_h.to_f32())?
+            note_span(ctx, tick, platform.CHAN_RENDER, observe.SPAN_GAME_DRAW, microseconds(from), true)
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        d => {
+            if unanswered is .Some(c) { p.replying.push(not_carried_out(c, d)) }
+            let crash = ""
+            if d.code == "hot.trap" && p.game.is_halted() && !was_halted && !p.scrub.on {
+                let lost: Option<core.Diagnostic> = .None
+                crash = try { write_crash(mut p, d, p.pending)? } catch { std.sys.IoError { path, kind } => {
+                    lost = .Some(core.Diagnostic { code: "crash.io_error", severity: "warning", path, message: "the seconds before the trap could not be saved: ${kind}", fix: "check that the disk has room and that you may write to that folder" })
+                    ""
+                } }
+                if lost is .Some(w) { emit_diagnostic("diagnostic", w)? }
+            }
+            p.show(f.input, window.window_state().content_scale)
+            p.mark()
+            p.save(window, view, world, mixer)?
+            let more = if crash.is_empty() { "" } else { ",\"crash\":${std.json.encode(crash)}" }
+            if p.game.is_halted() && p.tape.mode == .Looping {
+                more = "${more}${p.write_trace()?}${p.where_pictures()}"
+                // The last thing that was seen of it.
+                if p.tape.view().passes == 0u64 && !p.pictures.is_empty() { picture(ctx, "${p.pictures}/${p.tape.view().at}.rgba", PICTURE_SIZE) ?? () }
+            }
+            // A refused command is no trap, also when the game had stopped before.
+            emit(if p.game.is_halted() && !d.code.starts_with("loop.") { "trap" } else { "diagnostic" }, ",\"diagnostic\":${std.json.encode(d)}${more}")?
+            p.deliver()?
+        },
+    }
+    if p.view_is_due() || x.second { p.save(window, view, world, mixer)? }
+    let presented = std.hot.with_box<Kept, bool>(ctx) { k => k.presented }
+    if !presented {
+        let from = std.perf.now_ns()
+        let _ = present(ctx)
+        note_span(ctx, p.game.tick_count(), platform.CHAN_FRAME, observe.SPAN_PRESENT, microseconds(from), true)
+    }
+    if !p.replying.is_empty() {
+        // The state file has what the reply tells of before the reply does.
+        p.save(window, view, world, mixer)?
+        p.send_replies()?
+    }
+    p.take_looks()?
+    // While the mouse turns the editor's camera, the window keeps it.
+    let hold = !p.turns_with_mouse() && (p.editing.on || p.ask.is_open() || p.game.is_halted() || p.scrub.on || p.hud.mode == .Expanded || p.panel.shown)
+    if hold != f.held { window.hold_cursor(hold); f.held = hold }
+    p.report_refusals(view, world, mixer)?
+    ran
+}

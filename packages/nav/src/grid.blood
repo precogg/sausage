@@ -1,0 +1,599 @@
+/// A map of square cells, whose changes count at once. See ADR 0082.
+namespace nav
+
+/// Somebody this many cells wide or more never fits anywhere: the grid is too fine for them. No more than a chunk, so that a
+/// change of a cell reaches only bodies in its own chunk and the ones before it.
+pub const MOST_CLEARANCE: u32 = 32u32
+/// `chunk_version` is kept for squares of so many cells each way.
+pub const CHUNK: u32 = 32u32
+/// Cells of a grid, at most.
+pub const MOST_CELLS: u64 = 67_108_864u64
+/// What a query on a grid counts in: a cell of usual ground, straight across, costs this.
+pub const COST_PER_CELL: u64 = 35840u64
+
+// 99 to 70 is the root of 2, to 1 part in 14,000.
+priv const STRAIGHT: u64 = 70u64
+priv const DIAGONAL: u64 = 99u64
+
+/// The eight ways to a neighbour, by turns of 45 degrees from +x. The even ones are straight.
+priv const WAY_X: [i64; 8] = [1i64, 1i64, 0i64, -1i64, -1i64, -1i64, 0i64, 1i64]
+priv const WAY_Y: [i64; 8] = [0i64, 1i64, 1i64, 1i64, 0i64, -1i64, -1i64, -1i64]
+
+/// Where the cells are.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct GridFrame {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub cell: f32 = 1.0f32
+    /// The corner of cell 0, 0 with the lowest numbers.
+    pub origin: core.V2 = core.V2 {}
+}
+
+/// What is in a cell.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct NavCell {
+    /// 0 to 31.
+    pub area_id: u8 = 0u8
+    /// `FLAG_BLOCKED`, and 31 bits for the caller.
+    pub flags: u32 = 0u32
+    /// How high the ground is.
+    pub elevation: f32 = 0.0f32
+}
+
+/// Cells in rows, 0, 0 first, x before y. All are walkable, of area 0 and at height 0 to begin with.
+///
+/// A body is a square of whole cells that its circle fits in. A place for it is named by the square's lowest cell and stands for
+/// the square's middle, so that a body two cells wide uses a gap of two cells. It can be where none of its cells is blocked,
+/// closed to it, or further up or down from its middle cell than it can climb. The middle cell says what the place costs.
+@derive(std.Json, core.HotState)
+pub struct NavGrid {
+    priv frame: GridFrame = GridFrame {}
+    priv diagonals: bool = true
+    priv area: Vec<u8> = []
+    priv flags: Vec<u32> = []
+    priv elevation: Vec<f32> = []
+    /// The side of the largest square without a blocked cell that has this as its lowest one, up to `MOST_CLEARANCE`.
+    priv clearance: Vec<u8> = []
+    /// How many cells are of each area, and how many are not at height 0.
+    priv used: Vec<u32> = []
+    priv raised: u32 = 0u32
+    priv version: NavVersion = NavVersion {}
+    priv chunks: Vec<NavVersion> = []
+}
+
+/// `origin` is the corner with the lowest x and y.
+pub fn NavGrid.new(width: u32, height: u32, cell_size: f32, origin: core.V2) -> NavGrid fails { core.Diagnostic } {
+    let cells = width.to_u64() * height.to_u64()
+    if cells == 0 || cells > MOST_CELLS {
+        fail core.Diagnostic {
+            code: "nav.bad_size", field: "width, height", message: "a grid cannot have ${width} by ${height} cells",
+            expected: "1 to ${MOST_CELLS} cells", actual: "${cells}", fix: "use larger cells, or a grid for each part of the world",
+        }
+    }
+    if !(std.f32.is_finite(cell_size) && cell_size > 0.0f32) {
+        fail core.Diagnostic {
+            code: "nav.bad_cell_size", field: "cell_size", message: "a grid cannot have cells of ${cell_size}", expected: "a size above 0",
+            actual: "${cell_size}", fix: "use about the width of the narrowest body",
+        }
+    }
+    // So far out that the middles of two cells would be nearly the same number.
+    let (cell, most) = (cell_size.to_f64(), cell_size.to_f64() * 4_194_304.0f64)
+    for (at, n) in [(origin.x.to_f64(), width), (origin.y.to_f64(), height)] {
+        if !(std.f64.abs(at) <= most && std.f64.abs(at + n.to_f64() * cell) <= most) {
+            fail core.Diagnostic {
+                code: "nav.bad_origin", field: "origin", message: "cells of ${cell_size} cannot be told apart so far from 0",
+                expected: "all of the grid within ${most} of 0", actual: "${origin.x}, ${origin.y}", fix: "move the origin of the world nearer",
+            }
+        }
+    }
+    let g = NavGrid {
+        frame: GridFrame { width, height, cell: cell_size, origin }, area: Vec.filled<u8>(cells, 0u8), flags: Vec.filled<u32>(cells, 0u32),
+        elevation: Vec.filled<f32>(cells, 0.0f32), clearance: Vec.filled<u8>(cells, 0u8), used: Vec.filled<u32>(AREAS.to_u64(), 0u32),
+        chunks: Vec.filled<NavVersion>(chunks_in(width) * chunks_in(height), NavVersion {}),
+    }
+    g.used[0] = cells.to_u32()
+    clear_rows(mut g, 0u64, width.to_u64() - 1, 0u64, height.to_u64() - 1, 0u64)
+    g
+}
+priv fn chunks_in(n: u32) -> u64 { (n.to_u64() + CHUNK.to_u64() - 1) / CHUNK.to_u64() }
+
+pub fn NavGrid.width(g: NavGrid) -> u32 { g.frame.width }
+pub fn NavGrid.height(g: NavGrid) -> u32 { g.frame.height }
+pub fn NavGrid.cell_size(g: NavGrid) -> f32 { g.frame.cell }
+pub fn NavGrid.origin(g: NavGrid) -> core.V2 { g.frame.origin }
+pub fn NavGrid.version(g: NavGrid) -> NavVersion { g.version }
+/// The version that last changed a cell of this chunk, counted in chunks. A body whose place is in the chunk before, in x, y or
+/// both, may cover that cell too.
+pub fn NavGrid.chunk_version(g: NavGrid, x: u32, y: u32) -> Option<NavVersion> {
+    if x.to_u64() >= chunks_in(g.frame.width) || y.to_u64() >= chunks_in(g.frame.height) { return .None }
+    .Some(g.chunks[y.to_u64() * chunks_in(g.frame.width) + x.to_u64()])
+}
+/// Whether steps may go to all eight neighbours, which is so at first, or only to four. A diagonal step never cuts a corner:
+/// both cells beside it must be free too.
+pub fn NavGrid.set_diagonals(mut g: NavGrid, on: bool) {
+    if g.diagonals == on { return }
+    g.diagonals = on
+    g.version = g.version.next()
+    let now = g.version
+    for v in mut g.chunks { v = now }
+}
+
+/// The cell that a position is in.
+pub fn NavGrid.cell_at(g: NavGrid, pos: core.V2) -> Option<(u32, u32)> {
+    let .Some((x, y)) = around(g.frame, pos, 1u32, 0u32) else { return .None }
+    .Some((x, y))
+}
+/// The middle of a cell, also of one that is not on the grid.
+pub fn NavGrid.center_of(g: NavGrid, x: u32, y: u32) -> core.V2 { middle(g.frame, x, y, 1u32) }
+pub fn NavGrid.cell(g: NavGrid, x: u32, y: u32) -> Option<NavCell> {
+    if x >= g.frame.width || y >= g.frame.height { return .None }
+    let i = index(g.frame, x, y)
+    .Some(NavCell { area_id: g.area[i], flags: g.flags[i], elevation: g.elevation[i] })
+}
+/// The side of the largest square of cells that are not blocked, with this as its lowest cell, up to `MOST_CLEARANCE`. 0 when it
+/// is blocked or not on the grid.
+pub fn NavGrid.clearance(g: NavGrid, x: u32, y: u32) -> u32 {
+    if x < g.frame.width && y < g.frame.height { g.clearance[index(g.frame, x, y)].to_u32() } else { 0u32 }
+}
+
+// -------- changes --------
+
+/// Each of these counts at once, for the next query. What is not on the grid or no area is refused, and then nothing changes.
+/// A change to what is there already is none, and leaves the version as it is.
+pub fn NavGrid.set_cell(mut g: NavGrid, x: u32, y: u32, area_id: u8, flags: u32, elevation: f32) fails { core.Diagnostic } {
+    g.set_rect(x, y, 1u32, 1u32, area_id, flags, elevation)?
+}
+/// The same for `width` by `height` cells from `x`, `y` on. Much faster than one after the other.
+pub fn NavGrid.set_rect(mut g: NavGrid, x: u32, y: u32, width: u32, height: u32, area_id: u8, flags: u32, elevation: f32) fails { core.Diagnostic } {
+    if !std.f32.is_finite(elevation) {
+        fail core.Diagnostic {
+            code: "nav.bad_elevation", path: "cells[${x},${y}]", field: "elevation", message: "ground cannot be ${elevation} high", expected: "a finite height",
+            actual: "${elevation}", fix: "to close a cell, set FLAG_BLOCKED",
+        }
+    }
+    let (x0, y0, x1, y1) = checked_rect(g, x, y, width, height, area_id)?
+    change(mut g, x0, y0, x1, y1, .Some(area_id), .Some(flags), .Some(elevation))
+}
+/// Another area, such as mud after rain.
+pub fn NavGrid.set_area(mut g: NavGrid, x: u32, y: u32, area_id: u8) fails { core.Diagnostic } {
+    let (x0, y0, x1, y1) = checked_rect(g, x, y, 1u32, 1u32, area_id)?
+    change(mut g, x0, y0, x1, y1, .Some(area_id), .None, .None)
+}
+/// Other flags, such as a door that shuts.
+pub fn NavGrid.set_flags(mut g: NavGrid, x: u32, y: u32, flags: u32) fails { core.Diagnostic } {
+    let (x0, y0, x1, y1) = checked_rect(g, x, y, 1u32, 1u32, 0u8)?
+    change(mut g, x0, y0, x1, y1, .None, .Some(flags), .None)
+}
+
+/// The first cell and the one behind the last.
+priv fn checked_rect(g: NavGrid, x: u32, y: u32, width: u32, height: u32, area_id: u8) -> (u64, u64, u64, u64) fails { core.Diagnostic } {
+    if area_id.to_u32() >= AREAS {
+        fail core.Diagnostic {
+            code: "nav.bad_area", path: "cells[${x},${y}]", field: "area_id", message: "there is no area ${area_id}", expected: "0 to 31", actual: "${area_id}",
+            fix: "areas are the bits of a mask; keep finer kinds of ground in the cell's flags",
+        }
+    }
+    let (x1, y1) = (x.to_u64() + width.to_u64(), y.to_u64() + height.to_u64())
+    if x1 > g.frame.width.to_u64() || y1 > g.frame.height.to_u64() {
+        fail core.Diagnostic {
+            code: "nav.not_on_grid", path: "cells[${x},${y}]", message: "${width} by ${height} cells from ${x}, ${y} are not all on the grid",
+            expected: "within ${g.frame.width} by ${g.frame.height}", actual: "up to ${x1}, ${y1}", fix: "ask NavGrid.cell_at for the cell of a position",
+        }
+    }
+    (x.to_u64(), y.to_u64(), x1, y1)
+}
+priv fn change(mut g: NavGrid, x0: u64, y0: u64, x1: u64, y1: u64, area: Option<u8>, flags: Option<u32>, elevation: Option<f32>) {
+    let (w, any, walls) = (g.frame.width.to_u64(), false, false)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w + x
+            if area is .Some(a) {
+                if g.area[i] != a {
+                    g.used[g.area[i].to_u64()] -= 1u32
+                    g.used[a.to_u64()] += 1u32
+                    g.area[i] = a
+                    any = true
+                }
+            }
+            if flags is .Some(f) {
+                if g.flags[i] != f {
+                    if (g.flags[i] ^ f) & FLAG_BLOCKED != 0u32 { walls = true }
+                    g.flags[i] = f
+                    any = true
+                }
+            }
+            if elevation is .Some(e) {
+                if g.elevation[i] != e {
+                    if g.elevation[i] != 0.0f32 { g.raised -= 1u32 }
+                    if e != 0.0f32 { g.raised += 1u32 }
+                    g.elevation[i] = e
+                    any = true
+                }
+            }
+        }
+    }
+    if !any { return }
+    g.version = g.version.next()
+    let (chunk, across) = (CHUNK.to_u64(), chunks_in(g.frame.width))
+    for cy in y0 / chunk..(y1 - 1) / chunk + 1 { for cx in x0 / chunk..(x1 - 1) / chunk + 1 { g.chunks[cy * across + cx] = g.version } }
+    if walls {
+        // A square that reaches the changed cells begins less than its largest side before them.
+        let far = MOST_CLEARANCE.to_u64() - 1
+        clear_rows(mut g, x0 - std.num.min(x0, far), x1 - 1, y0 - std.num.min(y0, far), y1 - 1, y0)
+    }
+}
+/// Works out the clearance of these cells, both ends included, from the last to the first. Rows before `changed_from` are looked
+/// at only as long as the row after them came out different.
+priv fn clear_rows(mut g: NavGrid, x0: u64, x1: u64, y0: u64, y1: u64, changed_from: u64) {
+    let (w, h, most) = (g.frame.width.to_u64(), g.frame.height.to_u64(), MOST_CLEARANCE.to_u8())
+    let y = y1 + 1
+    while y > y0 {
+        y -= 1
+        let (below, other) = (y + 1 < h, false)
+        let i = y * w + x1
+        // To the right, and in the next row to the right.
+        let right = if x1 + 1 < w { g.clearance[i + 1] } else { 0u8 }
+        let corner = if below && x1 + 1 < w { g.clearance[i + w + 1] } else { 0u8 }
+        for _ in x0..x1 + 1 {
+            let next = if below { g.clearance[i + w] } else { 0u8 }
+            let side = if g.flags[i] & FLAG_BLOCKED != 0u32 { 0u8 } else { std.num.min(std.num.min(std.num.min(right, next), corner) + 1u8, most) }
+            if g.clearance[i] != side { g.clearance[i] = side; other = true }
+            right = side
+            corner = next
+            if i > 0 { i -= 1 }
+        }
+        if !other && y <= changed_from { return }
+    }
+}
+
+// -------- bodies and places --------
+
+/// A profile, made ready for one grid.
+@derive(Copy)
+priv struct Body {
+    /// Cells across, at least 1.
+    size: u32
+    /// From the place's cell to its middle one, in x and in y.
+    half: u32
+    /// Bits of the areas it may enter.
+    allowed: u32
+    climb: f32
+    /// In cells.
+    radius: f64
+    /// The multiplier of each area in 256ths, and the least of those that it can meet.
+    costs: [u32; 32]
+    least: u64
+    /// Whether clearance alone does not say where it can be.
+    look: bool
+}
+/// `.None` when the profile is not valid.
+priv fn body_of(g: NavGrid, p: AgentProfile) -> Option<Body> { body_for(g.frame.cell, g.used, g.raised > 0u32, p) }
+/// For any map of cells: `used` is how many cells it has of each area, and `uneven` whether some are higher than others.
+priv fn body_for(cell: f32, used: [u32], uneven: bool, p: AgentProfile) -> Option<Body> {
+    if !p.is_valid() { return .None }
+    let radius = p.radius.to_f64() / cell.to_f64()
+    // A hair less, as a body of just two cells is not to need three because of how its radius was rounded.
+    let size = std.num.clamp(std.f64.ceil(radius * 2.0f64 - 0.0001f64), 1.0f64, MOST_CLEARANCE.to_f64() + 1.0f64).to_u32()
+    let (allowed, costs, least, look) = (p.area_mask.bits(), [256u32; 32], 0xffff_ffffu32, uneven)
+    for a in 0..used.len() {
+        costs[a] = std.f32.floor(p.area_costs.by_area[a] * 256.0f32 + 0.5f32).to_u32()
+        if used[a] == 0u32 { continue }
+        if (allowed >> a.to_u32()) & 1u32 == 1u32 { least = std.num.min(least, costs[a]) } else { look = true }
+    }
+    // Nowhere to go at all, so any number will do.
+    if least == 0xffff_ffffu32 { least = 1u32 }
+    .Some(Body { size, half: size / 2u32, allowed, climb: p.max_climb, radius, costs, least: least.to_u64(), look })
+}
+
+@inline
+priv fn index(f: GridFrame, x: u32, y: u32) -> u64 { y.to_u64() * f.width.to_u64() + x.to_u64() }
+/// The cell in the middle of a place. For an even size, the first one after the middle.
+@inline
+priv fn middle_cell(g: NavGrid, i: u64, b: Body) -> u64 { i + b.half.to_u64() * (g.frame.width.to_u64() + 1) }
+
+/// Whether the body can be at the place of cell `i`.
+@inline
+priv fn fits(g: NavGrid, i: u64, b: Body) -> bool {
+    if g.clearance[i].to_u32() < b.size { return false }
+    !b.look || fits_ground(g, i, b)
+}
+priv fn fits_ground(g: NavGrid, i: u64, b: Body) -> bool {
+    let (w, height) = (g.frame.width.to_u64(), g.elevation[middle_cell(g, i, b)])
+    for dy in 0..b.size.to_u64() {
+        for dx in 0..b.size.to_u64() {
+            let c = i + dy * w + dx
+            if (b.allowed >> g.area[c].to_u32()) & 1u32 == 0u32 || std.f32.abs(g.elevation[c] - height) > b.climb { return false }
+        }
+    }
+    true
+}
+@inline
+priv fn has_step(steps: u32, d: u64) -> bool { (steps >> d.to_u32()) & 1u32 == 1u32 }
+/// Out of a bit for each neighbour where the body can be, those that it can step to: no corner is cut.
+@inline
+priv fn steps_among(open: u32, diagonals: bool) -> u32 {
+    let straight = open & 0x55u32
+    if !diagonals { return straight }
+    let beside = ((straight << 1u32) | (straight >> 7u32)) & ((straight >> 1u32) | (straight << 7u32))
+    straight | (open & beside & 0xAAu32)
+}
+/// Without those that are too high or too low, from the place of `x`, `y`. For a diagonal, neither cell beside it may be a ledge.
+priv fn climbable(g: NavGrid, x: u32, y: u32, b: Body, steps: u32) -> u32 {
+    let (mine, heights, out) = (g.elevation[middle_cell(g, index(g.frame, x, y), b)], [0.0f32; 8], 0u32)
+    for d in 0..8 {
+        if !has_step(steps, d) { continue }
+        heights[d] = g.elevation[middle_cell(g, neighbour(g.frame, x, y, d), b)]
+        if std.f32.abs(heights[d] - mine) <= b.climb { out = out | (1u32 << d.to_u32()) }
+    }
+    for d in [1u64, 3u64, 5u64, 7u64] {
+        let (one, two) = (d - 1, (d + 1) % 8)
+        let both = (1u32 << one.to_u32()) | (1u32 << two.to_u32())
+        if out & both != both || std.f32.abs(heights[d] - heights[one]) > b.climb || std.f32.abs(heights[d] - heights[two]) > b.climb {
+            out = out & (0xffu32 ^ (1u32 << d.to_u32()))
+        }
+    }
+    out
+}
+/// Only for one that is on the grid.
+@inline
+priv fn neighbour(f: GridFrame, x: u32, y: u32, d: u64) -> u64 { ((y.to_i64() + WAY_Y[d]) * f.width.to_i64() + x.to_i64() + WAY_X[d]).to_u64() }
+/// A bit for each way that the body can step from here.
+priv fn steps_from(g: NavGrid, x: u32, y: u32, b: Body) -> u32 {
+    let (i, w) = (index(g.frame, x, y), g.frame.width.to_u64())
+    let (left, right, down, up) = (x > 0u32, x + 1u32 < g.frame.width, y > 0u32, y + 1u32 < g.frame.height)
+    let open = 0u32
+    if right && fits(g, i + 1, b) { open = 1u32 }
+    if up && fits(g, i + w, b) { open = open | 4u32 }
+    if left && fits(g, i - 1, b) { open = open | 16u32 }
+    if down && fits(g, i - w, b) { open = open | 64u32 }
+    if g.diagonals {
+        // Only where both beside it are free, so it is on the grid.
+        if open & 5u32 == 5u32 && fits(g, i + w + 1, b) { open = open | 2u32 }
+        if open & 20u32 == 20u32 && fits(g, i + w - 1, b) { open = open | 8u32 }
+        if open & 80u32 == 80u32 && fits(g, i - w - 1, b) { open = open | 32u32 }
+        if open & 65u32 == 65u32 && fits(g, i - w + 1, b) { open = open | 128u32 }
+    }
+    if g.raised > 0u32 { climbable(g, x, y, b, open) } else { open }
+}
+/// What a step costs, the same both ways: half of it is on each side.
+@inline
+priv fn step_cost(a: u32, b: u32, d: u64) -> u64 { (a.to_u64() + b.to_u64()) * (if d % 2 == 0 { STRAIGHT } else { DIAGONAL }) }
+/// The cost over so many cells with nothing in the way, on ground with this multiplier.
+@inline
+priv fn free_cost(dx: u64, dy: u64, diagonals: bool, multiplier: u64) -> u64 {
+    let (long, short) = (std.num.max(dx, dy), std.num.min(dx, dy))
+    (if diagonals { STRAIGHT * long + (DIAGONAL - STRAIGHT) * short } else { STRAIGHT * (long + short) }) * 2 * multiplier
+}
+@inline
+priv fn apart(a: u32, b: u32) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+/// The middle of a place.
+priv fn middle(f: GridFrame, x: u32, y: u32, size: u32) -> core.V2 {
+    let (cell, half) = (f.cell.to_f64(), size.to_f64() * 0.5f64)
+    core.V2 { x: (f.origin.x.to_f64() + (x.to_f64() + half) * cell).to_f32(), y: (f.origin.y.to_f64() + (y.to_f64() + half) * cell).to_f32() }
+}
+/// A position in cells, from the middle of place 0, 0.
+@inline
+priv fn in_cells(f: GridFrame, pos: core.V2, size: u32) -> (f64, f64) {
+    let (cell, half) = (f.cell.to_f64(), size.to_f64() * 0.5f64)
+    ((pos.x.to_f64() - f.origin.x.to_f64()) / cell - half, (pos.y.to_f64() - f.origin.y.to_f64()) / cell - half)
+}
+/// Of the four places whose middles are around a position, the nearest for `nth` 0 and the furthest for 3. `.None` when that is not
+/// on the grid, or a cell away or more. So the first of them where a body fits is the nearest of all.
+priv fn around(f: GridFrame, pos: core.V2, size: u32, nth: u32) -> Option<(u32, u32)> {
+    if !pos.is_finite() { return .None }
+    let (px, py) = in_cells(f, pos, size)
+    let (x, y) = (std.f64.floor(px + 0.5f64), std.f64.floor(py + 0.5f64))
+    if nth > 0u32 {
+        let (rx, ry) = (px - x, py - y)
+        let (far_x, far_y) = (1.0f64 - std.f64.abs(rx), 1.0f64 - std.f64.abs(ry))
+        let x_first = std.f64.abs(rx) >= std.f64.abs(ry)
+        let (dx, dy) = (if nth == 3u32 || (nth == 1u32) == x_first { far_x } else { rx }, if nth == 3u32 || (nth == 1u32) != x_first { far_y } else { ry })
+        if dx * dx + dy * dy >= 1.0f64 { return .None }
+        if nth == 3u32 || (nth == 1u32) == x_first { x += if rx > 0.0f64 { 1.0f64 } else { -1.0f64 } }
+        if nth == 3u32 || (nth == 1u32) != x_first { y += if ry > 0.0f64 { 1.0f64 } else { -1.0f64 } }
+    }
+    if !(x >= 0.0f64 && y >= 0.0f64 && x < f.width.to_f64() && y < f.height.to_f64()) { return .None }
+    .Some((x.to_u32(), y.to_u32()))
+}
+/// The place a body at this position is in: the nearest of those around it where it fits. Somebody who was pushed a little into a
+/// wall is beside it. The second is false when that is not simply the nearest one.
+priv fn place_of(g: NavGrid, pos: core.V2, b: Body) -> Option<(u32, u32, bool)> {
+    for nth in 0u32..4u32 {
+        if around(g.frame, pos, b.size, nth) is .Some((x, y)) { if fits(g, index(g.frame, x, y), b) { return .Some((x, y, nth == 0u32)) } }
+    }
+    .None
+}
+/// The position nearest to `pos` where the body's circle, being in this place, is still within squares where it fits.
+priv fn settled_at(g: NavGrid, pos: core.V2, x: u32, y: u32, b: Body) -> core.V2 {
+    let (px, py) = in_cells(g.frame, pos, b.size)
+    let (slack, i) = (std.num.max(b.size.to_f64() * 0.5f64 - b.radius, 0.0f64), index(g.frame, x, y))
+    let (dx, dy) = (std.num.clamp(px - x.to_f64(), -1.0f64, 1.0f64), std.num.clamp(py - y.to_f64(), -1.0f64, 1.0f64))
+    let (wx, wy) = (if dx < 0.0f64 { 4u64 } else { 0u64 }, if dy < 0.0f64 { 6u64 } else { 2u64 })
+    let steps = steps_from(g, x, y, b)
+    if std.f64.abs(dx) > slack && !has_step(steps, wx) { dx = std.num.clamp(dx, -slack, slack) }
+    if std.f64.abs(dy) > slack && !has_step(steps, wy) { dy = std.num.clamp(dy, -slack, slack) }
+    if std.f64.abs(dx) > slack && std.f64.abs(dy) > slack {
+        let corner = if wx == 0 { if wy == 2 { 1u64 } else { 7u64 } } else if wy == 2 { 3u64 } else { 5u64 }
+        if !has_step(steps, corner) { dx = std.num.clamp(dx, -slack, slack); dy = std.num.clamp(dy, -slack, slack) }
+    }
+    if dx == px - x.to_f64() && dy == py - y.to_f64() { return pos }
+    let (at, cell) = (middle(g.frame, x, y, b.size), g.frame.cell.to_f64())
+    core.V2 { x: (at.x.to_f64() + dx * cell).to_f32(), y: (at.y.to_f64() + dy * cell).to_f32() }
+}
+
+// -------- questions --------
+
+/// The nearest position at most `reach` away where the body fits: `pos` itself, or the middle of a place. For a goal that may be
+/// inside of something. It looks at every cell within reach. `.None` for a bad position, reach or profile too.
+pub fn NavGrid.find_nearest(g: NavGrid, pos: core.V2, reach: f32, profile: AgentProfile) -> Option<core.V2> {
+    let .Some(b) = body_of(g, profile) else { return .None }
+    if !pos.is_finite() || !(reach >= 0.0f32) { return .None }
+    if around(g.frame, pos, b.size, 0u32) is .Some((x, y)) { if fits(g, index(g.frame, x, y), b) { return .Some(settled_at(g, pos, x, y, b)) } }
+    let ((px, py), far) = (in_cells(g.frame, pos, b.size), reach.to_f64() / g.frame.cell.to_f64())
+    let ((x0, x1), (y0, y1)) = (cells_within(px, far, g.frame.width), cells_within(py, far, g.frame.height))
+    let (best, found) = (far * far, NO_NODE)
+    for y in y0..y1 {
+        let dy = y.to_f64() - py
+        if dy * dy > best { continue }
+        for x in x0..x1 {
+            let dx = x.to_f64() - px
+            let d = dx * dx + dy * dy
+            if d > best || d == best && found != NO_NODE { continue }
+            let i = index(g.frame, x, y)
+            if fits(g, i, b) { best = d; found = i.to_u32() }
+        }
+    }
+    if found == NO_NODE { .None } else { .Some(middle(g.frame, found % g.frame.width, found / g.frame.width, b.size)) }
+}
+/// The first and the one behind the last.
+priv fn cells_within(at: f64, far: f64, n: u32) -> (u32, u32) {
+    (std.num.clamp(std.f64.ceil(at - far), 0.0f64, n.to_f64()).to_u32(), std.num.clamp(std.f64.floor(at + far) + 1.0f64, 0.0f64, n.to_f64()).to_u32())
+}
+
+/// The cheapest way for this body, by A*. Puts where to walk into `out`, and returns how many positions that is: `start`, each
+/// turn, and the end. The straight line from one to the next stays in places where the body fits.
+///
+/// The end is `goal`, or as near to it as the body can stand in that cell. When the goal cannot be reached, or the search ended
+/// at `scratch.max_nodes`, it is `.Partial`, and the end is the nearest place that the search saw. When there is none that is
+/// nearer than the start, it is `.Unreachable`, or `.Partial` if the search was cut short, with the start alone. When `out` is too
+/// small it gets the first part of the way, and that is `.Partial` too; `scratch.stats().length` is how many cells the whole one has.
+///
+/// A start or goal counts as the nearest place where the body fits, if that is less than a cell away. For a goal deeper in a wall
+/// ask `find_nearest` first.
+pub fn NavGrid.find_path(g: NavGrid, start: core.V2, goal: core.V2, profile: AgentProfile, mut scratch: QueryScratch, mut out: [core.V2]) -> (QueryStatus, u32) {
+    if !scratch.begin(g.area.len().to_u32()) { return (.OutOfScratch, 0u32) }
+    let .Some(b) = body_of(g, profile) else { return (.InvalidProfile, 0u32) }
+    let .Some((sx, sy, _)) = place_of(g, start, b) else { return (.InvalidStart, 0u32) }
+    let .Some((gx, gy, _)) = place_of(g, goal, b) else { return (.InvalidGoal, 0u32) }
+    let (w, from, to) = (g.frame.width, index(g.frame, sx, sy).to_u32(), index(g.frame, gx, gy).to_u32())
+    let _ = scratch.offer(from, 0u64, free_cost(apart(sx, gx), apart(sy, gy), g.diagonals, b.least), NO_NODE, 0u32)
+    let found = false
+    while scratch.take() is .Some(node) {
+        if node == to { found = true; break }
+        let (x, y) = (node % w, node / w)
+        let (steps, cost, mine) = (steps_from(g, x, y, b), scratch.cost(node), b.costs[g.area[middle_cell(g, node.to_u64(), b)].to_u64()])
+        for d in 0..8 {
+            if !has_step(steps, d) { continue }
+            let n = neighbour(g.frame, x, y, d)
+            let theirs = b.costs[g.area[middle_cell(g, n, b)].to_u64()]
+            let left = free_cost(apart(n.to_u32() % w, gx), apart(n.to_u32() / w, gy), g.diagonals, b.least)
+            let _ = scratch.offer(n.to_u32(), cost + step_cost(mine, theirs, d), left, node, d.to_u32())
+        }
+    }
+    let end = if found { to } else { scratch.nearest() }
+    let _ = scratch.trace(end)
+    let last = if found { settled_at(g, goal, gx, gy, b) } else { middle(g.frame, end % w, end / w, b.size) }
+    let count = waypoints(g.frame, scratch, found, start, end, last, b.size, mut out)
+    if count > out.len() { return (.Partial, out.len().to_u32()) }
+    let status: QueryStatus = if found { .Found } else if end == from && !scratch.stats().limited { .Unreachable } else { .Partial }
+    (status, count.to_u32())
+}
+/// The start, the places where the way to `end` turns, and `last`. Returns how many there are, also those that `out` has no room for.
+priv fn waypoints(f: GridFrame, s: QueryScratch, found: bool, start: core.V2, end: u32, last: core.V2, size: u32, mut out: [core.V2]) -> u64 {
+    let (n, at) = (1u64, end)
+    if s.parent(end) != NO_NODE || found && last != start { n += 1 }
+    while s.parent(at) != NO_NODE {
+        let before = s.parent(at)
+        if s.parent(before) != NO_NODE && s.via(before) != s.via(at) { n += 1 }
+        at = before
+    }
+    if out.len() > 0 { out[0] = start }
+    if n == 1 { return n }
+    let i = n - 1
+    if i < out.len() { out[i] = last }
+    at = end
+    while s.parent(at) != NO_NODE {
+        let before = s.parent(at)
+        if s.parent(before) != NO_NODE && s.via(before) != s.via(at) {
+            i -= 1
+            if i < out.len() { out[i] = middle(f, before % f.width, before / f.width, size) }
+        }
+        at = before
+    }
+    n
+}
+
+// -------- to look at --------
+
+@derive(Copy, std.Json)
+pub struct AreaCount {
+    pub area_id: u8 = 0u8
+    pub cells: u32 = 0u32
+}
+@derive(std.Json)
+pub struct GridView {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub cell_size: f32 = 0.0f32
+    pub origin: core.V2 = core.V2 {}
+    pub diagonals: bool = true
+    pub version: u32 = 0u32
+    pub blocked: u64 = 0u64
+    /// Cells that are not at height 0.
+    pub raised: u32 = 0u32
+    pub areas: Vec<AreaCount> = []
+    /// The widest body that fits anywhere, in cells.
+    pub widest: u32 = 0u32
+}
+pub fn NavGrid.view(g: NavGrid) -> GridView {
+    let v = GridView {
+        width: g.frame.width, height: g.frame.height, cell_size: g.frame.cell, origin: g.frame.origin, diagonals: g.diagonals, version: g.version.n,
+        raised: g.raised, areas: [AreaCount { area_id: a.to_u8(), cells: g.used[a] } for a in 0..g.used.len() if g.used[a] > 0u32],
+    }
+    for i in 0..g.area.len() {
+        if g.flags[i] & FLAG_BLOCKED != 0u32 { v.blocked += 1 }
+        v.widest = std.num.max(v.widest, g.clearance[i].to_u32())
+    }
+    v
+}
+/// As JSON.
+pub fn NavGrid.inspect(g: NavGrid) -> str { std.json.encode(g.view()) }
+/// One line.
+pub fn NavGrid.inspect_text(g: NavGrid) -> str {
+    let v = g.view()
+    "${v.width} by ${v.height} cells of ${v.cell_size}, ${v.blocked} blocked, ${v.areas.len()} areas, bodies up to ${v.widest} cells wide, version ${v.version}"
+}
+/// A sign for each of these cells, the row with the highest y first: `#` is blocked, `.` is area 0, then `1` to `9` and `a` to `v`.
+pub fn NavGrid.map_text(g: NavGrid, x: u32, y: u32, width: u32, height: u32) -> str {
+    let (out, (x1, y1)) = ("", ends(g.frame, x, y, width, height))
+    let cy = y1
+    while cy > y {
+        cy -= 1u32
+        for cx in x..x1 {
+            let i = index(g.frame, cx, cy)
+            let a = g.area[i].to_u64()
+            out.push(if g.flags[i] & FLAG_BLOCKED != 0u32 { "#" } else { ".123456789abcdefghijklmnopqrstuv"[a..a + 1] })
+        }
+        if cy > y { out.push("\n") }
+    }
+    out
+}
+/// Behind the last column and row of these that are on the grid.
+priv fn ends(f: GridFrame, x: u32, y: u32, width: u32, height: u32) -> (u32, u32) {
+    (std.num.min(x.to_u64() + width.to_u64(), f.width.to_u64()).to_u32(), std.num.min(y.to_u64() + height.to_u64(), f.height.to_u64()).to_u32())
+}
+
+priv fn shut(g: NavGrid, x: u32, y: u32) -> bool { g.flags[index(g.frame, x, y)] & FLAG_BLOCKED != 0u32 }
+priv fn corner_of(f: GridFrame, height: f32, x: u32, y: u32) -> core.V3 { core.V3.new(f.origin.x + x.to_f32() * f.cell, height, f.origin.y + y.to_f32() * f.cell) }
+/// Lines around everything that is blocked, `y` high, added to `out`.
+pub fn NavGrid.debug_lines(g: NavGrid, y: f32, color: core.Color, mut out: Vec<geo.LineSegment>) {
+    let (w, h, f) = (g.frame.width, g.frame.height, g.frame)
+    // Along x and then along z: a line goes on as long as one side of it is blocked and the other is not.
+    for z in 1u32..h {
+        let from = NO_NODE
+        for x in 0u32..w + 1u32 {
+            let edge = x < w && shut(g, x, z - 1u32) != shut(g, x, z)
+            if edge && from == NO_NODE { from = x }
+            if !edge && from != NO_NODE { out.push(geo.LineSegment { a: corner_of(f, y, from, z), b: corner_of(f, y, x, z), color }); from = NO_NODE }
+        }
+    }
+    for x in 1u32..w {
+        let from = NO_NODE
+        for z in 0u32..h + 1u32 {
+            let edge = z < h && shut(g, x - 1u32, z) != shut(g, x, z)
+            if edge && from == NO_NODE { from = z }
+            if !edge && from != NO_NODE { out.push(geo.LineSegment { a: corner_of(f, y, x, from), b: corner_of(f, y, x, z), color }); from = NO_NODE }
+        }
+    }
+}

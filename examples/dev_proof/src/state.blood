@@ -1,0 +1,232 @@
+/// The state inspector (ADR 0085): F10 in the runner shows what the game remembers, `sausage dvr state` and `sausage dvr diff`
+/// tell it of any tick that is kept, all of it on a state with hundreds of actors, and a loop does not notice. And the decision
+/// trace (ADR 0087): what an actor chose, when and why, of the running game and of a take.
+namespace dev_proof
+
+priv const CROWD_FIELD: str = "    pub hero_mesh: u32 = 0u32\n"
+/// Six hundred, of which each goes at a speed of its own: `actors[i].pos.x` is `tick * (i + 1) / 4`.
+priv const CROWD: str = "    s.tick += 1u64\n    if s.actors.is_empty() { s.actors = Vec.filled<Hero>(600u64, Hero {}) }\n    for i in 0u64..600u64 { s.actors[i].pos.x = s.tick.to_f32() * (i + 1u64).to_f32() * 0.25f32 }\n"
+
+/// Actor 7 chooses the other side every fifty ticks.
+priv const CHOICE: str = "    s.step(sim.Wish { x: seat.move_x, z: seat.move_y, jump: seat.buttons & platform.BTN_SOUTH != 0u32 })\n"
+priv const TOLD: str = "    if s.tick % 50u64 == 0u64 { observe.decide(observe.Decision { actor: 7u32, choice: if s.tick % 100u64 == 0u64 { \"left\" } else { \"right\" }, reason: \"its time was up\", target: .Some(3u32) }) }\n"
+
+@derive(std.Json)
+priv struct Chosen { tick: u64 = 0u64, decision: observe.Decision = observe.Decision {} }
+priv fn told_chosen(text: str) -> Vec<Chosen> fails { core.Diagnostic } { try { std.json.decode<Vec<Chosen>>(text)? } catch { std.json.Bad { .. } => fail stop("not a list of records: ${text}") } }
+/// What actor 7 chose last, up to `tick`.
+priv fn is_choice_of(c: [Chosen], tick: u64) -> bool {
+    let at = tick / 50u64 * 50u64
+    c.len() == 1u64 && c[0].tick == at && c[0].decision == observe.Decision { actor: 7u32, choice: if at % 100u64 == 0u64 { "left" } else { "right" }, reason: "its time was up", target: .Some(3u32) }
+}
+
+@derive(std.Json)
+priv struct PanelSeen { shown: bool = false, tick: u64 = 0u64, bytes: u64 = 0u64, rows: u64 = 0u64, compared: Option<u64> = .None, changes: u64 = 0u64, looks: u64 = 0u64, look_us: u64 = 0u64, longest_us: u64 = 0u64, wait_ms: u64 = 0u64 }
+@derive(std.Json)
+priv struct Watched { tick: u64 = 0u64, state_panel: PanelSeen = PanelSeen {} }
+@derive(std.Json)
+priv struct Read { ok: bool = false, tick: u64 = 0u64, path: str = "", value: f64 = 0.0 }
+@derive(std.Json)
+priv struct Differs { ok: bool = false, from: u64 = 0u64, to: u64 = 0u64, count: u64 = 0u64, fields: Vec<observe.FieldDiff> = [] }
+
+/// `sausage --json dvr ...`, and its exit code.
+priv fn dvr(args: [str], site: str = "game") -> (str, i64) needs { std.sys.Process, std.sys.Fs } fails { core.Diagnostic } {
+    let words = ["--json", "dvr"].to_vec()
+    for a in args { words.push(a.clone()) }
+    let out = try { std.sys.Process.run_status(in_game(words, site))? } catch { std.sys.IoError { path, .. } => fail stop("could not run ${path}") }
+    ("${out.stdout.trim()}", match out.status { .Code { code } => code.to_i64(), _ => -1i64 })
+}
+priv fn told_state(text: str) -> Read fails { core.Diagnostic } { try { std.json.decode<Read>(text)? } catch { std.json.Bad { .. } => fail stop("not a state: ${text}") } }
+priv fn told_diff(text: str) -> Differs fails { core.Diagnostic } { try { std.json.decode<Differs>(text)? } catch { std.json.Bad { .. } => fail stop("not a comparison: ${text}") } }
+priv fn watched() -> Watched needs { std.sys.Fs } fails { core.Diagnostic } {
+    let text = read(STATE)?
+    try { std.json.decode<Watched>(text)? } catch { std.json.Bad { .. } => fail stop("the state file is not JSON: ${text}") }
+}
+priv fn told_why(text: str) -> core.Diagnostic fails { core.Diagnostic } { try { std.json.decode<core.Diagnostic>(text)? } catch { std.json.Bad { .. } => fail stop("not a refusal: ${text}") } }
+/// A refusal that says all that one has to say.
+priv fn whole_answer(d: core.Diagnostic) -> bool { !d.path.is_empty() && !d.expected.is_empty() && !d.actual.is_empty() && !d.did_you_mean.is_empty() && !d.fix.is_empty() }
+/// The panel once it is as `ready` wants it, or as it is after ten seconds: how soon it looks depends on how busy the machine is.
+priv fn panel_when(ready: Watched -> bool) -> Watched needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    let until = std.sys.Clock.now() + 10u64 * SECOND
+    let w = watched()?
+    while !ready(w) && std.sys.Clock.now() < until { sleep_ms(50i64); w = watched()? }
+    w
+}
+/// The state file as it was last written: when, and after which tick.
+@derive(Copy)
+priv struct Written { ns: i64 = 0i64, tick: u64 = 0u64 }
+priv fn written() -> Written needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    for _ in 0..200 {
+        // Another write between the two looks would give one's time and the other's tick.
+        let at = modified()?
+        let tick = watched()?.tick
+        if modified()? == at { return Written { ns: at, tick } }
+        sleep_ms(1i64)
+    }
+    fail stop("the state file is written all the time")
+}
+priv fn modified() -> i64 needs { std.sys.Fs } fails { core.Diagnostic } { try { std.sys.Fs.stat(STATE)?.modified.ns } catch { std.sys.IoError { .. } => fail stop("there is no state file") } }
+/// The next time it is written, `least` ns after `w` or later.
+priv fn written_after(w: Written, least: i64) -> Written needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    let until = std.sys.Clock.now() + 20u64 * SECOND
+    while std.sys.Clock.now() < until {
+        let next = written()?
+        if next.ns - w.ns >= least && next.tick > w.tick { return next }
+        sleep_ms(10i64)
+    }
+    fail stop("the state file is no longer written after tick ${w.tick}")
+}
+
+/// Some seconds of play, from the end of one tick to the end of another.
+@derive(Copy)
+priv struct Stretch { from: u64 = 0u64, to: u64 = 0u64, hz: f64 = 0.0 }
+/// How fast the game plays. The file is written about once a second, so ticks are counted from one write to another by the
+/// time of the writes, and not by the clock of this program, which sees one write or two in the same time. What another
+/// program holds up makes one second slow, and what the game does itself makes all of them slow: so the best of at most
+/// five counts, and the first that has `enough` ends it.
+priv fn pace(enough: f64) -> Stretch needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    // What was asked of the game before this may have held it up until the next write.
+    let w = written_after(written()?, 1i64)?
+    let s = Stretch { from: w.tick }
+    for _ in 0..5 {
+        let next = written_after(w, 900_000_000i64)?
+        s.hz = std.num.max(s.hz, (next.tick - w.tick).to_f64() * 1.0e9 / (next.ns - w.ns).to_f64())
+        s.to = next.tick
+        w = next
+        if s.hz >= enough { break }
+    }
+    s
+}
+
+/// What the ticks of a stretch took, by the program's own clock.
+@derive(Copy)
+priv struct Cost {
+    /// The part of the time that went into the panels: looking, making rows and drawing them.
+    panels: f64 = 0.0
+    /// The rest of a frame in the middle of all, in ms: the game, its picture, and giving that to the GPU.
+    rest_ms: f32 = 0.0f32
+}
+priv fn cost(s: Stretch, name: str) -> Cost needs { std.sys.Process, std.sys.Fs } fails { core.Diagnostic } {
+    let _ = tool(["dvr", "export", "--from", "${s.from}", "--to", "${s.to}", "--name", name.clone()])?
+    let path = "${WORK}/game/.sausage/dev/takes/${name}/perf.jsonl"
+    let lines = observe.from_lines<observe.PerfLine>(read(path)?, path)?
+    if lines.len() < 30u64 { fail stop("only ${lines.len()} ticks were measured from ${s.from} to ${s.to}") }
+    let (sum, rest) = (0.0f64, Vec.new<i64>())
+    for l in lines {
+        sum += l.ms("render.ui_overlay").to_f64()
+        rest.push(((l.ms("frame.frame_total") - l.ms("render.ui_overlay")) * 1000.0f32).to_i64())
+    }
+    rest.sort()
+    Cost { panels: sum / (lines.len().to_f64() * 1000.0 / 60.0), rest_ms: rest[rest.len() / 2u64].to_f32() / 1000.0f32 }
+}
+priv fn percent(x: f64) -> str { "${std.f64.round(x * 10_000.0) / 100.0} %" }
+
+pub fn Proof.play_state(mut p: Proof, headless: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let before = read(SIM)?
+    save(SIM, edit(edit(before, CROWD_FIELD, "    pub actors: Vec<Hero> = []\n${CROWD_FIELD}")?, "    s.tick += 1u64\n", CROWD)?)?
+    let game = read(GAME)?
+    save(GAME, edit(edit(game, CHOICE, "${CHOICE}${TOLD}")?, "input: platform.InputFrame) needs { platform.Audio }", "input: platform.InputFrame) needs { platform.Audio, platform.Telemetry }")?)?
+    let d = start(headless)?
+    let failure = try { p.inspect_game(mut d)?; "" } catch { e => e.format_human() }
+    if !failure.is_empty() { d.child.abort(); fail stop(failure) }
+    let _ = code_of(move d)
+    save(SIM, before)?
+    save(GAME, game)?
+}
+
+priv fn Proof.inspect_game(mut p: Proof, mut d: Dev) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let pid = d.wait("started")?.pid
+    let at = see_after(150u64)?.tick - 25u64
+    let closed = pace(59.0)?
+    let quiet = watched()?.state_panel
+    p.check("a panel that is closed never looks, and keeps nothing of the state", !quiet.shown && quiet.looks == 0u64 && quiet.bytes == 0u64, std.json.encode(quiet))
+
+    let shut_cost = cost(closed, "closed")?
+
+    // A tick that no checkpoint has is run again beside the game.
+    let (one, code) = dvr(["state", "actors.17.pos.x", "--at", "${at}"])?
+    let v = told_state(one)?
+    p.check("one path of a kept tick is read while the game plays", code == 0i64 && v.ok && v.tick == at && v.path == "actors[17].pos.x" && v.value == at.to_f64() * 4.5, one)
+    let (now, _) = dvr(["state", "tick"])?
+    p.check("and one of now", told_state(now)?.ok && told_state(now)?.tick > at && told_state(now)?.value == told_state(now)?.tick.to_f64(), now)
+    let words = tool(["dvr", "state", "--depth", "1"])?
+    p.check("the whole state for people says what it left out", words.contains("actors: [600]") && words.contains("more rows: give a PATH, or --most N"), "${words.len()} bytes, ${words.split("\n").len()} lines")
+
+    let (split, split_code) = dvr(["diff", "${at}", "${at + 1u64}", "--find", "actors[3]"])?
+    let s = told_diff(split)?
+    p.check("two kept ticks are compared, in the notation of `sausage tape diff`", split_code == 0i64 && s.ok && s.from == at && s.to == at + 1u64 && s.count == 1u64 && s.fields[0].path == "actors[3].pos.x"
+        && (std.num.parse_f64(s.fields[0].a ?? "") ?? 0.0) + 1.0 == (std.num.parse_f64(s.fields[0].b ?? "") ?? 0.0), split)
+
+    let (typo, typo_code) = dvr(["state", "actros[3].pos"])?
+    p.check("a path that is not there is refused with one that is", typo_code == 1i64 && told_why(typo)?.code == "state.no_field" && told_why(typo)?.did_you_mean.starts_with("actors") && whole_answer(told_why(typo)?), typo)
+    let (far, far_code) = dvr(["state", "actors[900]"])?
+    p.check("so is an element past the end", far_code == 1i64 && told_why(far)?.code == "state.no_element" && whole_answer(told_why(far)?), far)
+    let (late, late_code) = dvr(["diff", "${at}", "99999999"])?
+    p.check("and a tick that is not kept", late_code == 1i64 && told_why(late)?.code == "dvr.out_of_range" && whole_answer(told_why(late)?), late)
+
+    // Why actor 7 did what it did.
+    let (chose, chose_code) = dvr(["timeline", "--actor", "7", "--at", "${at}"])?
+    p.check("what an actor chose, and why, is told of a tick that is past", chose_code == 0i64 && is_choice_of(told_chosen(chose)?, at), chose)
+    let (span, _) = dvr(["timeline", "--tag", "decision", "--from", "${at - 99u64}", "--to", "${at}"])?
+    p.check("and all that it chose in a hundred ticks", told_chosen(span)?.len() == 2u64, span)
+    let _ = tool(["dvr", "export", "--from", "${at}", "--name", "why"])?
+    let held = told_chosen(tool(["--json", "tape", "timeline", "why", "--actor", "7", "--at", "${at + 1u64}"])?)?
+    p.check("a take has what was chosen before it began", is_choice_of(held, at + 1u64), tool(["tape", "timeline", "why", "--at", "${at + 1u64}"])?)
+
+    // The panel.
+    request("proof-key", "key", "F10")?
+    let _ = panel_when({ w => w.state_panel.shown && w.state_panel.looks > 1u64 })?
+    let open = pace(closed.hz * 0.95)?
+    let live = watched()?
+    p.check("F10 opens the state of 600 actors, and looks a twentieth of the time at most", live.state_panel.shown && live.state_panel.bytes > 40_000u64 && live.state_panel.rows > 0u64 && live.state_panel.looks > 1u64
+        && live.state_panel.compared is .None && live.state_panel.wait_ms >= 100u64 && live.state_panel.wait_ms * 1000u64 + 1000u64 >= live.state_panel.look_us * 20u64, std.json.encode(live.state_panel))
+    p.check("the game keeps its pace under it", open.hz >= closed.hz * 0.95, "${std.f64.round(closed.hz * 10.0) / 10.0} ticks a second closed, ${std.f64.round(open.hz * 10.0) / 10.0} open")
+    // The game catches up on what a frame takes too long, so its pace does not show what the panel costs. Its own `look_us`
+    // is without the drawing.
+    let open_cost = cost(open, "open")?
+    let told = "${percent(open_cost.panels)} of the time in ticks ${open.from} to ${open.to}, ${percent(shut_cost.panels)} closed; the rest of a frame ${open_cost.rest_ms} ms, ${shut_cost.rest_ms} closed"
+    p.check("all that the panel does takes a twentieth of the time at most, drawing too", open_cost.panels <= 0.05, told)
+    // In a window the rest has the wait for the screen in it.
+    if p.headless { p.check("and what it draws holds up the rest of a frame by less than a twentieth", open_cost.rest_ms - shut_cost.rest_ms <= 50.0f32 / 60.0f32, told) }
+    // The game stands still: what the last tick did.
+    request("proof-key", "key", "F8")?
+    let still = panel_when({ w => w.state_panel.compared == .Some(w.state_panel.tick - 1u64) })?
+    let (same, _) = dvr(["diff"])?
+    p.check("while the game stands still the panel has what differs from the tick before, as `sausage dvr diff` has", still.state_panel.compared == .Some(still.state_panel.tick - 1u64) && still.state_panel.changes >= 601u64
+        && told_diff(same)?.count == still.state_panel.changes && told_diff(same)?.to == still.state_panel.tick, std.json.encode(still.state_panel))
+    // An agent's picture is of the game alone, whatever a person has open over it.
+    let _ = tool(["look", ".sausage/dev/open.png"])?
+    request("proof-key", "key", "F10")?
+    let _ = tool(["look", ".sausage/dev/shut.png"])?
+    request("proof-key", "key", "F10")?
+    let (a, b) = (std.sys.Fs.read("${WORK}/game/.sausage/dev/open.png") ?? [], std.sys.Fs.read("${WORK}/game/.sausage/dev/shut.png") ?? [])
+    p.check("`sausage look` has the same picture with the panel open and closed", a.len() > 1000u64 && a == b, "${a.len()} and ${b.len()} bytes")
+    request("proof-key", "key", "F8")?
+    let _ = see_after(still.state_panel.tick + 5u64)?
+
+    // A recording that repeats under the panel, while states of its past are read.
+    request("proof-key", "key", "F5")?
+    sleep_ms(1_000i64)
+    request("proof-key", "key", "F5")?
+    let passes: Vec<Option<bool>> = []
+    let (reads, refused) = (0u64, "")
+    for _ in 0..3 {
+        passes.push(d.wait("looped")?.same)
+        sleep_ms(300i64)
+        if dvr(["state", "tick"])?.1 == 0i64 { reads += 1u64 }
+        // The tick before now has to run again for it.
+        let (text, code) = dvr(["diff"])?
+        if code == 0i64 { reads += 1u64 } else { refused = text }
+    }
+    p.check("a loop ends where the recording did, with the panel open and its past being read", passes == [.Some(true), .Some(true), .Some(true)] && reads == 6u64, "${passes.len()} passes, ${reads} of 6 reads ${refused}")
+    let _ = tool(["loop", "stop"])?
+
+    request("proof-key", "key", "F10")?
+    let shut = panel_when({ w => !w.state_panel.shown })?.state_panel
+    sleep_ms(400i64)
+    p.check("closed again it stops looking", !shut.shown && shut.bytes == 0u64 && watched()?.state_panel.looks == shut.looks, std.json.encode(shut))
+
+    if WINDOWS { std.sys.Process.kill(pid, 9i32) ?? (); return }
+    std.sys.Process.kill(pid, 15i32) ?? ()
+    let _ = d.wait("closed")?
+}

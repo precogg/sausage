@@ -1,0 +1,707 @@
+/// The steady half of `sausage dev`: opens the window once and plays every build of a game in it. The protocol, one JSON
+/// object per line on stdin and stdout, is in docs/decisions/0008-build-run-dev.md.
+namespace runner
+
+priv const TRAPPED: core.Color = core.Color { r: 0.85f32, g: 0.12f32, b: 0.12f32 }
+priv const STALE: core.Color = core.Color { r: 0.95f32, g: 0.65f32, b: 0.1f32 }
+priv const SECOND: u64 = 1_000_000_000u64
+
+@derive(std.Json)
+pub struct Command {
+    pub cmd: str = "", pub path: str = "", pub message: str = "", pub id: u64 = 0u64
+    /// Ticks, for `export` and `dvr`.
+    pub from: Option<u64> = .None
+    pub to: Option<u64> = .None
+    pub last: Option<u64> = .None
+    /// For `perf`: what to switch, and `channels` to record just those.
+    pub audio_args: Vec<str> = []
+    pub enable: Vec<str> = []
+    pub disable: Vec<str> = []
+    pub channels: str = ""
+    pub hud: str = ""
+    /// For `edit`: the id the reply has, the words for the game's editor as JSON in `message`, and the file for the picture in `path`.
+    /// For `request`: the id the reply has, "hold" or "resume", and ticks to run while it stands still. `message` is the body
+    /// and `path` the file for a picture.
+    pub request: str = ""
+    pub hold: str = ""
+    pub step: u64 = 0u64
+    /// For `pad`: what make it is, and what it holds. `message` is what it does and `id` its number.
+    pub family: str = ""
+    pub buttons: Vec<str> = []
+}
+
+priv struct Commands { lines: observe.LineReader = observe.LineReader.new(1_048_576u64), ended: bool = false, dropped: u64 = 0u64 }
+
+/// The commands that have arrived. The end of input counts as `quit`. A line longer than a megabyte is dropped and told.
+priv fn Commands.take(mut c: Commands) -> Vec<Command> needs { Raw, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<Command> = []
+    let piece = std.bytes.Bytes.new()
+    while !c.ended && Raw.stdin_ready() != 0u32 {
+        piece.clear()
+        c.ended = std.sys.Stdio.read_in(mut piece)? == 0u64
+        for line in c.lines.feed(piece.view_of()) {
+            if !line.trim().is_empty() { out.push(try { std.json.decode<Command>(line)? } catch { std.json.Bad { .. } => Command { message: line.clone() } }) }
+        }
+    }
+    if c.lines.dropped > c.dropped {
+        c.dropped = c.lines.dropped
+        emit_diagnostic("diagnostic", core.Diagnostic { code: "runner.line_too_long", message: "a line on stdin was longer than ${c.lines.most} bytes, and was dropped", expected: "one command on each line", fix: "send less at once" })?
+    }
+    if c.ended { out.push(Command { cmd: "quit" }) }
+    out
+}
+
+/// What to do now: all up to the first request, which is the last of this frame. The rest waits.
+pub fn next_commands(mut backlog: Vec<Command>) -> Vec<Command> {
+    let n = 0u64
+    while n < backlog.len() { n += 1u64; if backlog[n - 1u64].cmd == "request" { break } }
+    let now = backlog[0..n].to_vec()
+    backlog = backlog[n..backlog.len()].to_vec()
+    now
+}
+
+priv fn emit(event: str, fields: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"event\":\"${event}\"${fields}}\n")?
+}
+
+priv fn emit_diagnostic(event: str, d: core.Diagnostic) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit(event, ",\"diagnostic\":${std.json.encode(d)}")?
+}
+
+/// Tells which command did not work, for whoever waits for it.
+priv fn emit_refusal(cmd: str, d: core.Diagnostic) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit("diagnostic", ",\"of\":\"${cmd}\",\"diagnostic\":${std.json.encode(d)}")?
+}
+
+/// Everything about a run except the native sessions.
+pub struct Play {
+    pub game: host.Session
+    pub ctx: u64
+    pub state_file: str
+    /// The name of the project, which its takes keep.
+    pub title: str = ""
+    /// The last failure of the engine that was reported. One that repeats every frame is reported once.
+    pub reported: str = ""
+    /// Whether the newest code, and the newest assets, are not what is played.
+    pub stale_code: bool = false
+    pub stale_assets: bool = false
+    pub tape: Tape = Tape {}
+    pub ask: Ask = Ask {}
+    /// Whether the player sent the recording, but its first pass is not over: the pictures are still being taken.
+    pub sending: bool = false
+    /// The folder this pass puts its pictures in, and the one with those of the recording.
+    pub pictures: str = ""
+    pub recorded: str = ""
+    /// What is known of the ticks of the recording, taken when it ends.
+    pub sidecars: Option<Sidecars> = .None
+    pub headless: bool = false
+    pub dvr: Dvr = Dvr {}
+    pub ticks_since_audio_gc: u64 = 0u64
+    pub scrub: Scrub = Scrub {}
+    pub strip: Strip = Strip {}
+    pub hud: PerfHud = PerfHud.new()
+    pub panel: StatePanel = StatePanel {}
+    pub ink: Ink = Ink {}
+    pub text: ui.TextSize = .Normal
+    /// The input of a tick that has not ended.
+    pub pending: Option<platform.InputFrame> = .None
+    /// Replies that wait for the next frame, and what the game refused of what it did again.
+    pub replying: Vec<Replying> = []
+    pub refused: Vec<core.Diagnostic> = []
+    /// Pictures of `sausage edit look` that wait for the frame to be drawn.
+    pub looks: Vec<Command> = []
+    /// Pads that `sausage pad` plugged in.
+    pub injected: Injection = Injection {}
+    /// The instance of the game that the runner saw begin (`Play.enter`).
+    pub instance: u64 = 0u64
+    /// The `assets` command whose files there are, and the last one whose files the game has taken (`Play.has_files`).
+    pub files: u64 = 0u64
+    pub taken: u64 = 0u64
+    /// The packs that the kept ticks were played with (`follow_packs`).
+    pub packs: PackSet = PackSet {}
+    /// The game's editor in the window (editing.blood).
+    pub editing: Editing = Editing {}
+}
+
+/// Shows what is wrong, if anything. A stopped game matters more than a refused edit.
+pub fn Play.mark(p: Play) {
+    let banner: Option<core.Color> = if p.game.is_halted() { .Some(TRAPPED) } else if p.stale_code || p.stale_assets { .Some(STALE) } else { .None }
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.banner = banner }
+}
+
+/// Moves the game into another build, or starts it with its first.
+pub fn Play.load(mut p: Play, path: str) -> host.ReloadReport needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } {
+    let from = if p.game.is_halted() { p.game.last_checkpoint().tick } else { p.game.tick_count() }
+    // The new build runs a tick of its own. After a trap, what came since the checkpoint has not happened.
+    if !p.scrub.on {
+        std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.told.cut(from) }
+        begin_tick(p.ctx, from + 1u64)
+    }
+    let window = std.hot.with_box<Kept, u64>(p.ctx) { k => k.handles.window }
+    let since = p.taking_over(from)
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => { k.loading_build = true; k.keeper.begin_trial(p.dvr, from + 1u64) } }
+    tell_modules(p.ctx)
+    let report = p.game.reload(path)
+    explain_refusal(p.ctx, mut report)
+    let _ = p.took_over(since, report.ok)
+    let bound = std.hot.with_box_mut<Kept, bool>(p.ctx) { mut k => { k.loading_build = false; k.keeper.end_trial(report.ok); k.keys_bound } }
+    settle_modules(p.ctx, report.ok)
+    // A refused build leaves the keys of the one that goes on (`took_over`), and the seats likewise. One that binds none
+    // has the default ones, and not those of the build before it.
+    if report.ok && !bound { let _ = sdl3.Raw.bind_keys(window, platform.DEFAULT_KEYS) }
+    if report.ok { p.warn_of_keys(mut report.diagnostics) }
+    p.stale_code = !report.ok
+    p.reported = ""
+    if report.ok {
+        if p.scrub.on {
+            // The past stays, and the same tick of it is shown, now by the new code.
+            p.tape.on_new_assets()
+            p.tape.passes = 0u64
+            try { go_back(mut p, p.scrub.at)? } catch { d => report.diagnostics.push(d) }
+            hush(p)
+        } else {
+            let (input, pads) = std.hot.with_box<Kept, (platform.InputFrame, Pads)>(p.ctx) { k => (k.input, k.seating.given) }
+            p.tape.on_reload(report.tick, input, pads)
+            if p.tape.mode == .Recording { tell_tape(p.ctx, mut p.tape) }
+            let _ = p.dvr.follow(report.tick)
+            p.push_tick(input, pads, seated_now(p.ctx))
+            let _ = p.recording_ends()
+        }
+    }
+    p.mark()
+    report
+}
+
+/// What the window's session has bound now (ADR 0058).
+pub fn live_keys(window: u64) -> Vec<platform.KeyBinding> needs { sdl3.Raw } {
+    let out = [platform.KeyBinding {}; 128]
+    let n = sdl3.Raw.key_bindings(window, mut out).to_u64()
+    out[0..std.num.min(n, platform.MAX_KEY_BINDINGS)].to_vec()
+}
+
+/// Goes back to the start of the tape, which may run `on_reload`: also when the ticks that the game went back from loaded
+/// too much (ADR 0071), and when the start of this build is of another instance than the one there is.
+pub fn Play.rewind(mut p: Play) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw } fails { core.Diagnostic } {
+    let full = std.hot.with_box<Kept, bool>(p.ctx) { k => k.over_limit() }
+    if full { p.tape.renew() }
+    let at = p.tape.restart()
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => { k.heard = []; k.tape = p.tape.view() } }
+    if p.enter(.Back(at))? { p.tape.began(p.newest_key()) }
+    let tick = p.game.tick_count()
+    let _ = p.dvr.follow(tick)
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.told.cut(tick) }
+    // Those made right at the start of the recording, which the DVR has from the pass before: they are made again, not
+    // added. A checkpoint of the tick after them takes the place of what the DVR kept of it. Those before the recording
+    // began are in its checkpoint, and stay.
+    p.dvr.forget_redone_at(tick, p.tape.redone)
+    p.tape.redone = p.replay_requests()
+    p.game.checkpoint()?
+    p.dvr.keep(p.game.last_checkpoint(), loads_of(p.ctx))
+}
+
+/// The files of the command `id` are there. The game has taken them once `on_reload` ran to its end with them (`took_over`), or
+/// at once when they need no `on_reload` and it owes none for those before. For whoever has to know what a picture is of (ADR 0093).
+pub fn Play.has_files(mut p: Play, id: u64, on_reload: bool) {
+    let owes = p.taken != p.files
+    p.files = id
+    if !owes && !on_reload { p.taken = id }
+}
+
+/// Runs `on_reload` again in the same build, for assets that could not change in place. A loop does it when it starts over. A game
+/// that a trap stopped goes on with them, from its last checkpoint: so a scene that stopped it does no more harm once it is
+/// put right, or taken back.
+pub fn Play.start_again(mut p: Play) needs { Raw, sdl3.Raw, host.Raw, host.Outside, audio.Raw } fails { core.Diagnostic } {
+    p.tape.on_new_assets()
+    p.dvr.build += 1u64
+    if p.scrub.on {
+        go_back(mut p, p.scrub.at)?
+        hush(p)
+        return
+    }
+    if p.tape.mode == .Looping { return }
+    if p.game.is_halted() {
+        // A recording has the ticks up to the trap, and ends or is repeated by who made it. Its game goes on with the next build.
+        if p.tape.mode == .Recording { return }
+        // What stopped it may have been in the files that changed: it goes on from its last checkpoint.
+        let _ = p.enter(.Back(p.newest_key()))?
+        let tick = p.game.tick_count()
+        let _ = p.dvr.follow(tick)
+        stand_at(p, tick)
+        std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.told.cut(tick) }
+        p.reported = ""
+        return
+    }
+    let _ = p.enter(.Again)?
+}
+
+/// The checkpoint that the game made last. Ask before the game loads anything more.
+pub fn Play.newest_key(p: Play) -> Keyframe { Keyframe { build: p.dvr.build, at: p.game.last_checkpoint(), loads: loads_of(p.ctx) } }
+
+/// Where the game goes in `Play.enter`.
+pub enum Into {
+    /// Back to a checkpoint, which knows the generation it was made in.
+    Back(Keyframe),
+    /// `on_reload` again where the game is, in a new instance with a new show, as for new code.
+    Again,
+}
+
+/// The one way into another instance of the build there is, and back in time (ADR 0071). Whether it took over.
+///
+/// Back to a checkpoint of another generation, of a game that a trap stopped, after ticks that loaded too much, and `Again`:
+/// the game goes into a new instance as for new code. The state crosses, `on_reload` runs on it with a new show, and what it
+/// did stays, also to the state: so the ids the state has are those that `on_reload` just got. The build takes over all that
+/// the instance before had, and a generation begins. Else the game goes back in the instance it has, and nothing is handed
+/// out again there.
+pub fn Play.enter(mut p: Play, into: Into) -> bool needs { Raw, host.Raw, host.Outside, sdl3.Raw } fails { core.Diagnostic } {
+    p.same_instance()?
+    let tick = match into { .Back(key) => key.at.tick, .Again => p.game.tick_count() }
+    let full = std.hot.with_box<Kept, bool>(p.ctx) { k => k.over_limit() }
+    let same = match into { .Back(key) => key.build == p.dvr.build, .Again => false }
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.keeper.stand(if into is .Again { .Takeover } else { .Kept }, p.dvr, tick) }
+    tell_modules(p.ctx)
+    if same && !p.game.is_halted() && !full {
+        std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => if into is .Back(key) { k.go_back(tick, key.loads) } }
+        if into is .Back(key) { p.game.rewind(key.at, false)? }
+        p.same_instance()?
+        return false
+    }
+    let since = p.taking_over(tick)
+    let failed = try {
+        match into { .Back(key) => p.game.rewind(key.at, true)?, .Again => p.game.start_again()? }
+        Option<core.Diagnostic>.None
+    } catch { d => .Some(d) }
+    let over = p.took_over(since, failed is .None)
+    if into is .Again { settle_modules(p.ctx, over) }
+    if failed is .Some(d) { fail d }
+    over
+}
+
+/// Whether the game is in the instance that the runner saw begin. One that is not began some way other than `enter` and
+/// `load`, and nothing that the runner keeps for the game knows of it: that is a fault of the runner, which says so.
+pub fn Play.same_instance(p: Play) fails { core.Diagnostic } {
+    if p.game.instance() == p.instance { return }
+    fail core.Diagnostic {
+        code: "dev.untracked_instance", field: "instance", message: "the game is in instance ${p.game.instance()}, which began without a takeover",
+        expected: "instance ${p.instance}, or one that `Play.enter` or `Play.load` began", actual: "instance ${p.game.instance()}",
+        fix: "this is a fault of `sausage dev`: restart it, and report what led here",
+    }
+}
+
+/// Before `on_reload` runs in a new instance at `tick`: a build takes over, with the keys it binds. What tells afterwards
+/// whether it ran. Only `enter` and `load` call it.
+priv fn Play.taking_over(p: Play, tick: u64) -> u64 needs { sdl3.Raw } {
+    let keys = live_keys(window_of(p))
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => { k.take_over(tick); k.keys_bound = false; k.keys_before = move keys } }
+    seats_taking_over(p.ctx, !p.scrub.on)
+    p.game.starts()
+}
+
+/// After it ran, or did not. It took over only when `on_reload` ran to its end in the new instance. Checkpoints from before
+/// are of another generation then, which `on_reload` runs for (ADR 0071). Whether it took over. One that did not leaves
+/// the keys as they were, also when it bound others before it trapped. Either way the runner has seen the instance there
+/// is now begin.
+priv fn Play.took_over(mut p: Play, since: u64, ok: bool) -> bool needs { sdl3.Raw } {
+    let over = ok && p.game.starts() > since
+    let keys = std.hot.with_box_mut<Kept, Vec<platform.KeyBinding>>(p.ctx) { mut k => { k.started(over); std.mem.take(mut k.keys_before) } }
+    if over { p.dvr.build += 1u64; p.taken = p.files }
+    if !over { let _ = sdl3.Raw.bind_keys(window_of(p), keys.view_of()) }
+    seats_took_over(p.ctx, over)
+    p.instance = p.game.instance()
+    over
+}
+
+/// Empties the folder for the pictures of a first pass.
+priv fn Play.new_pictures(mut p: Play, of_recording: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.state_file.is_empty() { return }
+    p.pictures = "${std.path.parent(p.state_file) ?? "."}/pictures/${if of_recording { "recorded" } else { "now" }}"
+    if of_recording { p.recorded = p.pictures.clone() }
+    std.sys.Fs.remove_tree(p.pictures)?
+    std.sys.Fs.make_dir_all(p.pictures)?
+}
+
+/// Takes a picture when it is time for one. The game draws once more for it, so that it shows this very tick.
+priv fn Play.photograph(mut p: Play) needs { host.Raw, platform.Render, platform.Gpu, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let v = p.tape.view()
+    if v.mode != .Looping || v.passes > 0u64 || p.pictures.is_empty() || !is_mark(v.at, v.ticks) { return }
+    let (w, h) = std.hot.with_box_mut<Kept, (u32, u32)>(p.ctx) { mut k => k.still = true; (k.input.view_w, k.input.view_h) }
+    defer std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.still = false }
+    p.game.draw(w.to_f32(), h.to_f32())?
+    picture(p.ctx, "${p.pictures}/${v.at}.rgba", PICTURE_SIZE)?
+}
+
+/// Says in an event where the pictures of the pass and of the recording are.
+pub fn Play.where_pictures(p: Play) -> str { if p.pictures.is_empty() { "" } else { ",\"pictures\":${std.json.encode(p.pictures)},\"before\":${std.json.encode(p.recorded)}" } }
+
+pub fn Play.set_tape(mut p: Play, mode: TapeMode) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    p.deliver()?
+    if mode == .Looping { p.check_packs()? }
+    // A game that stands still in its past goes on from there when it is to be recorded, and else from where it was.
+    if mode == .Recording { branch(mut p)? } else { go_on(mut p)? }
+    match mode {
+        .Off => { p.tape.mode = .Off },
+        .Recording => { p.tape.record(mut p.game, p.dvr.build, loads_of(p.ctx))?; p.tape.packs = pack_set_of(p.ctx) },
+        .Looping => {
+            let of_recording = p.tape.mode == .Recording
+            p.tape.play(mut p.game)?
+            // Going back forgets what happened, and it is part of the take.
+            if of_recording { p.sidecars = .Some(gather(p.ctx, p.tape.start.tick + 1u64, p.tape.start.tick + p.tape.view().ticks)) }
+            p.new_pictures(of_recording)?
+            p.rewind()?
+            p.mark()
+        },
+    }
+    emit("loop", ",\"tape\":${std.json.encode(p.tape.view())}")?
+}
+
+/// One tick, with the player's input or the tape's. `pads` are those polled for it, for a game that seats its pads itself.
+pub fn Play.tick(mut p: Play, live: platform.InputFrame, pads: [platform.RawPadState; 8] = [platform.RawPadState {}; 8])needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    if p.tape.at_end() {
+        let same = p.tape.finish_pass(mut p.game)?
+        // The state is worth its size only when it is news.
+        let first = p.tape.view().passes == 1u64
+        let end = if same == .Some(true) && !first { "" } else { ",\"end\":${p.game.inspect()?}" }
+        if first {
+            end.push(p.write_trace()?)
+            end.push(p.where_pictures())
+        }
+        emit("looped", ",\"tape\":${std.json.encode(p.tape.view())},\"same\":${std.json.encode(same)}${end}")?
+        p.deliver()?
+        p.rewind()?
+    }
+    let own = std.hot.with_box<Kept, bool>(p.ctx) { k => k.seating.own }
+    let (input, given) = p.tape.next_with(live, pads_for(own, pads))
+    let tick = p.game.tick_count() + 1u64
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => { k.input = input; k.seating.given = given; k.tape = p.tape.view(); k.keeper.begin_with(p.tape, tick) } }
+    tell_modules(p.ctx)
+    p.same_instance()?
+    begin_tick(p.ctx, tick)
+    begin_seating(p.ctx)
+    p.pending = .Some(input)
+    let from = std.perf.now_ns()
+    let trapped = try { p.game.tick()?; Option<core.Diagnostic>.None } catch { d => .Some(d) }
+    // Also of a tick that a trap ended, which a loop repeats up to the trap.
+    if p.tape.mode == .Recording { tell_tape(p.ctx, mut p.tape) }
+    if trapped is .Some(d) { fail d }
+    commit_seating(p.ctx)
+    note_span(p.ctx, tick, platform.CHAN_SIM, observe.SPAN_GAME_TICK, microseconds(from), false)
+    p.pending = .None
+    p.push_tick(input, given, seated_now(p.ctx))
+    if p.recording_ends() { emit("loop", ",\"tape\":${std.json.encode(p.tape.view())}")? }
+    // The edits recorded after this tick, once the DVR has it, and before anything looks at it: they are part of it.
+    let _ = p.replay_requests()
+    p.tape.hear(std.hot.with_box_mut<Kept, Vec<platform.HeardCue>>(p.ctx) { mut k => std.mem.take(mut k.heard) })
+    p.tape.look(p.game)?
+    if p.dvr.wants_key() {
+        let begun = std.perf.now_ns()
+        p.game.checkpoint()?
+        p.dvr.keep(p.game.last_checkpoint(), loads_of(p.ctx))
+        note_span(p.ctx, tick, platform.CHAN_SIM, observe.SPAN_CHECKPOINT, microseconds(begun), false)
+    }
+    p.ticks_since_audio_gc += 1u64
+    if p.ticks_since_audio_gc == DVR_KEYFRAME { p.retain_audio(); p.ticks_since_audio_gc = 0u64 }
+    p.photograph()?
+    if p.tape.is_full() { p.set_tape(.Looping)? }
+}
+
+/// Leaves the states of the first pass next to the state file, and returns the event's field that says where.
+pub fn Play.write_trace(p: Play) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.state_file.is_empty() { return "" }
+    let path = "${std.path.parent(p.state_file) ?? "."}/trace.jsonl"
+    std.sys.write_text(path, p.tape.replayed_trace())?
+    ",\"trace\":${std.json.encode(path)}"
+}
+
+/// Takes a tape from disk, to play next.
+pub fn Play.fetch(mut p: Play, take: str) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let file = read_take_file(take)?
+    let ticks: Vec<u8> = []
+    if file.ticks is .Some(h) {
+        let path = "${take}/${observe.TICKS_FILE}"
+        let there = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        // One of another length is not read: `from_file` says what is wrong with it.
+        if h.file == observe.TICKS_FILE && there == h.bytes { ticks = std.sys.Fs.read(path) ?? [] } else { ticks = Vec.filled<u8>(std.num.min(there, 1u64), 0u8) }
+    }
+    p.tape = try { Tape.from_file(file, .Some(ticks.view_of()))? } catch { d => fail core.Diagnostic { path: "${take}/${d.path}", ..d.clone() } }
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.keeper.listen_again() }
+    p.recorded = "${take}/pictures"
+}
+
+/// The player pressed a key of the card. Returns the mode the tape must change to.
+pub fn Play.answer(mut p: Play, key: AskKey) -> Option<TapeMode> needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    // Only a new recording can begin in the past.
+    if key != .Next || p.tape.mode != .Off { go_on(mut p)? }
+    match (key, p.tape.mode) {
+        (.Next, .Off) => .Some(.Recording),
+        (.Next, .Recording) => .Some(.Looping),
+        (.Next, .Looping) => {
+            p.sending = true
+            p.ask.message = ""
+            if p.tape.view().passes > 0u64 || p.game.is_halted() { p.deliver()? }
+            .None
+        },
+        (.Again, .Off) => .None,
+        (.Again, _) => {
+            p.rewind()?
+            p.mark()
+            .Some(.Off)
+        },
+        (.Refuse, mode) => {
+            p.ask.message = ""
+            emit("asked", ",\"answer\":\"refused\"")?
+            if mode == .Recording { .Some(.Off) } else { .None }
+        },
+    }
+}
+
+/// Gives the agent what the player sent, once the pictures are there or something else ends the first pass. It goes on
+/// repeating.
+pub fn Play.deliver(mut p: Play) needs { host.Outside, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    if !p.sending { return }
+    p.sending = false
+    let ask = p.ask.take.clone()
+    let file = p.tape.to_whole_file(p.title)?
+    std.sys.Fs.make_dir_all(ask)?
+    p.tape.write_recorded(ask, file)?
+    if p.sidecars is .Some(s) { s.write(ask)? }
+    let folder = "${ask}/pictures"
+    if !p.recorded.is_empty() {
+        std.sys.Fs.rename(p.recorded, folder)?
+        if p.pictures == p.recorded { p.pictures = folder.clone() }
+        p.recorded = folder
+    }
+    let (start, end) = p.tape.ends()
+    emit("asked", ",\"answer\":\"sent\",\"take\":${std.json.encode(ask)},\"ticks\":${p.tape.view().ticks},\"did\":${std.json.encode(describe(file.input))},\"start\":${start},\"end\":${end}")?
+}
+
+/// The window as the game sees it, and what waits for the game to ask.
+@derive(std.Json)
+priv struct WindowView {
+    /// What runs the GPU, and why the drivers tried before it are not there (empty when the first one opened).
+    driver: platform.GpuDriver = .None
+    passed_over: str = ""
+    state: platform.WindowState = platform.WindowState {}
+    waiting: sdl3.WindowStats = sdl3.WindowStats {}
+    /// The keys and mouse buttons of the first seat, as the game bound them.
+    keys: Vec<str> = []
+}
+priv fn window_view(window: sdl3.Session) -> WindowView needs { sdl3.Raw } {
+    WindowView { driver: window.driver(), passed_over: window.passed_over(), state: window.window_state(), waiting: window.window_stats(), keys: [b.describe() for b in window.key_bindings()] }
+}
+
+pub fn Play.dvr_view(p: Play) -> DvrView {
+    let v = p.dvr.view()
+    if p.scrub.on { v.paused = true; v.at = p.scrub.at; v.in_tick = p.scrub.first; v.out_tick = p.scrub.last }
+    v
+}
+
+/// Writes the state file, for people and tools to look at while the game runs. It is written before the event that
+/// tells of a change, so whoever reads the event finds it there.
+pub fn Play.save(p: Play, window: sdl3.Session, view: render.Session, world: jolt.World, mixer: audio.Mixer) needs { Raw, host.Raw, sdl3.Raw, jolt.Raw, audio.Raw, std.sys.Fs } fails { std.sys.IoError, core.Diagnostic } {
+    if p.state_file.is_empty() { return }
+    let state = p.game.inspect()?
+    if state.is_empty() { state = "null" }
+    let at = p.game.tick_count()
+    let (perf, haptics, pads) = std.hot.with_box<Kept, (str, str, str)>(p.ctx) { k => (std.json.encode(k.told.view(at, p.hud.mode)), std.json.encode((if p.scrub.on || p.game.is_halted() { [platform.RumbleState {}; 4] } else { k.rumble }).to_vec()), std.json.encode(pads_view(k, p.injected))) }
+    let text = "{\"tick\":${p.game.tick_count()},\"halted\":${p.game.is_halted()},\"render\":${std.json.encode(view.stats())},\"lamp_shadows\":${std.json.encode(view.lamp_shadows())},\"gpu\":${std.json.encode(window.stats())},\"window\":${std.json.encode(window_view(window))},\"host\":${std.json.encode(window.host_facts())},\"physics\":${std.json.encode(world.stats())},\"audio\":${std.json.encode(mixer.view())},\"stale\":{\"code\":${p.stale_code},\"assets\":${p.stale_assets}},\"assets\":${std.json.encode(std.hot.with_box<Kept, FilesView>(p.ctx) { k => k.files.view() })},\"memory\":${std.json.encode(std.hot.with_box<Kept, MemoryView>(p.ctx) { k => k.memory() })},\"tape\":${std.json.encode(p.tape.view())},\"dvr\":${std.json.encode(p.dvr_view())},\"keeper\":${std.json.encode(p.keeper_view())},\"state_panel\":${std.json.encode(p.panel.view())},\"perf\":${perf},\"haptics\":${haptics},\"pads\":${pads},\"modules\":${modules_view(p.ctx)},\"editor\":${p.editing_view()},\"state\":${state}}\n"
+    // Not `write` or `write_atomic`: those also wait for the disk, 20 ms of it, which would show as a stutter.
+    let next = "${p.state_file}.next"
+    write_now(next, text)?
+    std.sys.Fs.rename(next, p.state_file)?
+}
+
+/// Writes a file without waiting for the disk.
+priv fn write_now(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    let written = try { std.sys.Fs.write_all(file, std.bytes.of_str(text))?; Option<std.sys.IoError>.None } catch { e => .Some(e) }
+    std.sys.Fs.close(file)?
+    if written is .Some(e) { fail e }
+}
+
+/// What the renderer, the physics world and the mixer refused since the last call, and what held up a frame, which the game itself is not told.
+pub fn Play.report_refusals(mut p: Play, view: render.Session, world: jolt.World, mixer: audio.Mixer) needs { Raw, jolt.Raw, audio.Raw, std.sys.Stdio } fails { std.sys.IoError } {
+    let all = [view.last_error(), world.diagnose(), mixer.last_error(), view.lamp_shadow_warning()].to_vec()
+    let unread: Vec<core.Diagnostic> = std.hot.with_box_mut(p.ctx) { mut k: Kept => k.files.take_problems() }
+    for d in unread { all.push(.Some(d.clone())) }
+    // A change that answered true and was refused after all leaves the game otherwise than it thinks: the bar says so too,
+    // until the next save that works (ADR 0071).
+    let late: Vec<core.Diagnostic> = std.hot.with_box_mut(p.ctx) { mut k: Kept => k.take_refused() }
+    if !late.is_empty() { p.stale_assets = true; p.mark() }
+    for d in late { all.push(.Some(d.clone())) }
+    for d in view.take_late_pipelines() { all.push(.Some(d.clone())) }
+    for d in std.mem.take(mut p.refused) { all.push(.Some(d.clone())) }
+    let kept: Vec<core.Diagnostic> = std.hot.with_box_mut(p.ctx) { mut k: Kept => k.keeper.take_problems() }
+    for d in kept { all.push(.Some(d.clone())) }
+    for d in module_problems(p.ctx) { all.push(.Some(d.clone())) }
+    for found in all {
+        if found is .Some(d) {
+            let key = "${d.code} ${d.field} ${d.message}\n"
+            if !p.reported.contains(key) {
+                p.reported.push(key)
+                emit_diagnostic("diagnostic", d)?
+            }
+        }
+    }
+}
+
+/// What to draw over the next frame.
+pub fn Play.show(mut p: Play, input: platform.InputFrame, density: f32) {
+    let tape = p.tape.view()
+    let (w, h) = (input.view_w.to_f32(), input.view_h.to_f32())
+    let dvr = p.dvr_view()
+    let k: Kept = std.hot.box_take(p.ctx)
+    k.input = input
+    k.tape = tape
+    p.ink.fit(w, density, p.text)
+    for l in mut k.layers { l.clear() }
+    if p.strip.shown { p.strip.draw(k.told, dvr, p.scrub.said, w, h, p.ink, mut k.layers[0]) }
+    if p.hud.mode != .Off { p.hud.draw(k.told, dvr.at, w, h, p.ink, p.text, mut k.layers[1]) }
+    if p.panel.shown { p.panel.draw(w, if p.strip.shown { p.strip.top(h) } else { h }, p.ink, mut k.layers[2]) }
+    if p.ask.is_open() { p.ask.card(tape, w, h, p.ink, mut k.layers[3]) }
+    if !p.editing.notice.is_empty() { p.editing.card(w, h, p.ink, mut k.layers[3]) }
+    std.hot.box_put(p.ctx, move k)
+}
+
+/// The font of the panels, and as JSON for the game's editor. Without it they are written in pixel letters.
+priv fn load_font(path: str) -> (ui.Mono, str) needs { platform.Render, std.sys.Fs } fails { core.Diagnostic } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail core.Diagnostic {
+        code: "runner.no_font", severity: "warning", path: path.clone(), message: "the font of the panels could not be read: ${kind}", fix: "get packages/runner/font of the engine again",
+    } }
+    let f = text.read_font(bytes)?
+    f.face.tex = platform.Render.load_png(f.png, false, false).raw
+    let face = std.json.encode(f.face)
+    (ui.Mono.new(f.face)?, face)
+}
+
+priv fn play(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, world: jolt.World, mixer: audio.Mixer) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, std.Unsafe, platform.Render, platform.Gpu, platform.Input, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
+    let work = EditWork.new(o.sausage, o.engine, std.path.parent(o.state_file) ?? ".")
+    try { play_on(o, ctx, window, view, world, mixer, mut work)? } catch {
+        std.sys.IoError { path, kind } => { work.finish(); fail std.sys.IoError { path, kind } },
+        d => { work.finish(); fail d },
+    }
+    work.finish()
+}
+priv fn play_on(o: Options, ctx: u64, window: sdl3.Session, view: render.Session, world: jolt.World, mixer: audio.Mixer, mut work: EditWork) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, std.Unsafe, platform.Render, platform.Gpu, platform.Input, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
+    let pipelines = PipelineCount.new(view.pipelines())
+    let p = Play { game: host.Session.empty(table(ctx), o.blood), ctx, state_file: o.state_file.clone(), title: o.title.clone(), headless: o.headless, dvr: Dvr.new(o.dvr_seconds * 60u64, o.keyframe) }
+    p.packs = pack_set_of(ctx)
+    p.strip.pinned = o.timeline
+    p.strip.shown = o.timeline
+    p.text = o.text
+    p.editing.asked = o.edit
+    if !o.font.is_empty() { try { let (font, face) = load_font(o.font)?; p.ink.font = .Some(move font); p.editing.face = face } catch { d => emit_diagnostic("diagnostic", d)? } }
+    let channels = read_channels_of(o)?
+    let k: Kept = std.hot.box_take(ctx)
+    k.told = Told.new(Raw.telemetry(), channels, o.dvr_seconds * 60u64 + o.keyframe)
+    std.hot.box_put(ctx, move k)
+    let first = p.load(o.lib)
+    p.save(window, view, world, mixer)?
+    emit("started", ",\"pid\":${std.sys.Process.pid()},\"width\":${o.width},\"height\":${o.height},\"headless\":${o.headless}")?
+    for d in first.diagnostics { emit_diagnostic(if first.ok { "diagnostic" } else { "trap" }, d)? }
+
+    let commands = Commands {}
+    let f = Frames {}
+    let steps = core.FixedStep.hz(60u32)
+    let pause = if o.headless { SECOND / 60u64 } else { SECOND / 250u64 }
+    let last = std.sys.Clock.now()
+    let saved = last
+    let before = last
+    while f.why.is_empty() {
+        let now = std.sys.Clock.now()
+        for c in commands.take()? { f.backlog.push(c.clone()) }
+        if work.turn(mut p) is .Some(c) { f.backlog.push(c) }
+        let frame_from = std.perf.now_ns()
+        let polled = window.poll_after(f.input)
+        let polling = microseconds(frame_from)
+        let second = now - saved >= SECOND
+        let ran = p.frame(mut f, FrameIn { polled, ticks: steps.advance((now - last).to_f32() / 1.0e9f32).to_u64(), dt: std.num.min((now - last).to_f32() / 1.0e9f32, 0.1f32), second, ended: commands.ended }, o.assets, window, view, world, mixer)?
+        last = now
+        if second { saved = now }
+        if !p.game.is_halted() {
+            let tick = p.game.tick_count()
+            note_span(ctx, tick, platform.CHAN_FRAME, observe.SPAN_POLL, polling, true)
+            note_span(ctx, tick, platform.CHAN_FRAME, observe.SPAN_FRAME, microseconds(frame_from), true)
+            count_frame(ctx, tick, now - before, ran, window, view, pipelines.of_tick(tick, view.pipelines()), world, mixer)
+        }
+        before = now
+
+        // The screen paces a window. Headless or minimised, nothing does.
+        let took = std.sys.Clock.now() - now
+        if took < pause { std.sys.Clock.sleep(std.time.Duration { ns: (pause - took).to_i64() }) }
+    }
+    p.injected.unplug_all()
+    p.save(window, view, world, mixer)?
+    let ticks = p.game.tick_count()
+    p.game.close()
+    emit("closed", ",\"why\":\"${f.why}\",\"tick\":${ticks}")?
+}
+
+/// The gauges of the engine's channels. `made` are the pipelines of this tick.
+priv fn count_frame(ctx: u64, tick: u64, dt_ns: u64, ran: u64, window: sdl3.Session, view: render.Session, made: gpu.PipelineTotals, world: jolt.World, mixer: audio.Mixer) needs { sdl3.Raw, jolt.Raw, audio.Raw } {
+    if is_recording(ctx, platform.CHAN_FRAME) {
+        let dt_ms = (dt_ns / 1000u64).to_f32() / 1000.0f32
+        note_counters(ctx, tick, platform.CHAN_FRAME, [(0u16, if dt_ms > 0.0f32 { 1000.0f32 / dt_ms } else { 0.0f32 }), (2u16, dt_ms), (3u16, ran.to_f32())])
+    }
+    if is_recording(ctx, platform.CHAN_PHYSICS) {
+        let s = world.stats()
+        note_counters(ctx, tick, platform.CHAN_PHYSICS, [(0u16, s.active_bodies.to_f32()), (1u16, s.contacts.to_f32()), (2u16, s.joints.to_f32()), (3u16, (s.rejected_bodies + s.rejected_cmds).to_f32())])
+    }
+    if is_recording(ctx, platform.CHAN_RENDER) {
+        let s = view.stats()
+        note_counters(ctx, tick, platform.CHAN_RENDER, [(0u16, window.stats().draws.to_f32()), (1u16, s.meshes.to_f32()), (2u16, s.boxes.to_f32()), (3u16, s.ui_quads.to_f32()), (5u16, s.mesh_runs.to_f32()), (6u16, s.mesh_neighbours.to_f32()), (7u16, s.kept_meshes.to_f32()), (8u16, made.made.to_f32()), (9u16, made.ms), (10u16, made.late.to_f32()), (11u16, made.held_ms), (12u16, s.lamp_shadows.to_f32()), (13u16, s.lamp_maps_drawn.to_f32())])
+    }
+    if is_recording(ctx, platform.CHAN_AUDIO) {
+        let s = mixer.stats()
+        note_counters(ctx, tick, platform.CHAN_AUDIO, [(0u16, s.voices.to_f32()), (2u16, s.refused.to_f32())])
+    }
+}
+
+priv fn run(o: Options, modules: Vec<Module>) needs { Raw, host.Raw, sdl3.Raw, jolt.Raw, audio.Raw, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, core.Diagnostic } {
+    let opts = o
+    if !opts.video.is_empty() && !opts.size_set {
+        if tape_size(opts.tape) is .Some((w, h)) { opts.width = w; opts.height = h }
+    }
+    // What a replay draws nobody sees, and the machine it runs on may have no GPU.
+    let window = if opts.replay { sdl3.Session.open_without_gpu(opts.title, opts.width, opts.height)? } else { sdl3.Session.open(opts.title, opts.width, opts.height, opts.headless, render.shader_formats())? }
+    defer window.close()
+    let probe = if opts.replay { std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {}) } else { 0u64 }
+    defer if probe != 0u64 { std.hot.box_drop<gpu.ProbeState>(probe) }
+    provide { Device(window.handle, probe), sdl3.Input(window.handle) } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        // A tape plays the same on every machine, however long its driver takes.
+        view.set_at_once(true)
+        let world = jolt.World.open()
+        defer world.close()
+        let mixer = audio.Mixer.open(if opts.headless { .Offline } else { .Speakers })
+        defer mixer.close()
+        let ctx = std.hot.box_new(Kept { handles: Handles { window: window.handle, view: view.handle, world: world.handle, mixer: mixer.handle, probe }, modules: Modules { all: modules.clone() } })
+        defer std.hot.box_drop<Kept>(ctx)
+        defer wipe_notes(ctx)
+        if !opts.assets.is_empty() { open_assets(ctx, opts.assets, opts.mods, opts.mod_sdk, opts.away)? }
+        provide { render.Live(view.handle), Going(world.handle, mixer.handle, ctx) } {
+            if !opts.video.is_empty() {
+                let _ = record_video(opts, ctx, window, mixer)?
+            } else if opts.replay {
+                run_replay(opts, ctx, mixer)?
+            } else {
+                play(opts, ctx, window, view, world, mixer)?
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, Raw, host.Raw, sdl3.Raw, jolt.Raw, audio.Raw, std.Unsafe } { run_with([]) } }
+
+/// The runner with optional modules, for the program that `sausage dev` generates. Blood lets only a `main` provide what is
+/// native, so that one does it as `main` here does.
+pub fn run_with(modules: Vec<Module>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, Raw, host.Raw, sdl3.Raw, jolt.Raw, audio.Raw, std.Unsafe } {
+    try {
+        let options = parse_options(std.os.args().view_of())?
+        run(options, modules)?
+        0u8
+    } catch {
+        // Whoever reads stdout is gone, or the state file cannot be written.
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("runner: could not use ${path}"); 1u8 },
+        d => { emit_diagnostic("failed", d) ?? (); 2u8 },
+    }
+}

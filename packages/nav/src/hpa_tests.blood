@@ -1,0 +1,519 @@
+namespace nav
+
+/// A way costs no more than this many hundredths of the cheapest, and half of them no more than that. ADR 0082 has what was measured.
+priv const WORST: u64 = 135u64
+priv const MEDIAN: u64 = 103u64
+
+/// Large enough for several chunks. Walls at random, or rooms with a door or two in each wall, with areas and sometimes heights.
+priv fn random_map(mut r: core.Rng) -> NavGrid fails { core.Diagnostic } {
+    let (w, h, kind, walls) = (pick(mut r, 80u32) + 20u32, pick(mut r, 80u32) + 20u32, pick(mut r, 3u32), r.range_f32(0.0f32, 0.38f32))
+    let g = NavGrid.new(w, h, 0.5f32, v(-3.0f32, 2.0f32))?
+    if kind < 2u32 {
+        for _ in 0u32..(walls * (w * h).to_f32()).to_u32() { g.set_flags(pick(mut r, w), pick(mut r, h), 3u32)? }
+    }
+    if kind > 0u32 {
+        let room = pick(mut r, 12u32) + 6u32
+        for y in 0u32..h { for x in 0u32..w { if x % room == 0u32 || y % room == 0u32 { g.set_flags(x, y, 1u32)? } } }
+        for y in 0u32..h / room + 1u32 {
+            for x in 0u32..w / room + 1u32 {
+                let (a, b) = (pick(mut r, room - 3u32) + 1u32, pick(mut r, room - 3u32) + 1u32)
+                for i in 0u32..3u32 {
+                    if r.chance(0.8f32) && x * room < w && y * room + a + i < h { g.set_flags(x * room, y * room + a + i, 0u32)? }
+                    if r.chance(0.8f32) && y * room < h && x * room + b + i < w { g.set_flags(x * room + b + i, y * room, 0u32)? }
+                }
+            }
+        }
+    }
+    for _ in 0..pick(mut r, 12u32) {
+        let (x, y, area) = (pick(mut r, w), pick(mut r, h), pick(mut r, 4u32).to_u8())
+        for cy in y..std.num.min(y + 9u32, h) { for cx in x..std.num.min(x + 9u32, w) { g.set_area(cx, cy, area)? } }
+    }
+    if r.chance(0.3f32) { for _ in 0u32..w * h / 10u32 { let (x, y) = (pick(mut r, w), pick(mut r, h)); if g.cell(x, y) is .Some(c) { g.set_cell(x, y, c.area_id, c.flags, pick(mut r, 4u32).to_f32() * 0.25f32)? } } }
+    if r.chance(0.2f32) { g.set_diagonals(false) }
+    g
+}
+priv fn flat_land(p: core.V2) -> core.V3 { core.V3.new(p.x, 7.0f32, p.y) }
+
+/// That a way on a flat grid goes by steps that may be made, what it costs, and that `points` are its ends and turns.
+priv fn flat_way_cost(t: Truth, g: NavGrid, way: [u32], from: u64, points: [core.V3], size: i64) -> Option<u64> {
+    if way.len() == 0 || way[0].to_u64() != from { return .None }
+    let (sum, next, last) = (0u64, 0u64, (0i64, 0i64))
+    for i in 0..way.len() {
+        let ((x, y), turn) = ((way[i].to_i64() % t.w, way[i].to_i64() / t.w), i == 0 || i + 1 == way.len())
+        if i + 1 < way.len() {
+            let go = (way[i + 1].to_i64() % t.w - x, way[i + 1].to_i64() / t.w - y)
+            let .Some(c) = step(t, x, y, go.0, go.1) else { return .None }
+            sum += c
+            if go != last { turn = true }
+            last = go
+        }
+        if turn {
+            if next >= points.len() { return .None }
+            if v(points[next].x, points[next].z).distance(place_middle(g, way[i].to_u64(), size)) > 0.001f32 { return .None }
+            // The first is the start itself, at any height.
+            if i > 0 && points[next].y != t.height[way[i].to_u64()] { return .None }
+            next += 1
+        }
+    }
+    if next == points.len() { .Some(sum) } else { .None }
+}
+/// All that a graph knows of the map, without how it came to it.
+priv fn is_same(a: HpaGraph, b: HpaGraph) -> bool {
+    if a.chunks.len() != b.chunks.len() || a.first != b.first || std.json.encode(a.nodes) != std.json.encode(b.nodes) { return false }
+    for c in 0..a.chunks.len() { if a.chunks[c].portals != b.chunks[c].portals || a.chunks[c].costs != b.chunks[c].costs || a.chunks[c].open != b.chunks[c].open || a.chunks[c].waiting || b.chunks[c].waiting { return false } }
+    true
+}
+/// How many chunks have to be worked on after these versions became those: the ones that were touched, for a wide body also those before them, and
+/// the ones with other gaps to one of these.
+priv fn must_refresh<G: CellMap>(g: G, before: [NavVersion], old: HpaGraph, new: HpaGraph, size: i64) -> u64 {
+    let (n, across, down) = (0u64, chunks_in(old.frame.width), chunks_in(old.frame.height))
+    for y in 0..down {
+        for x in 0..across {
+            let (c, touched) = (y * across + x, false)
+            for (dx, dy) in [(0u64, 0u64), (1u64, 0u64), (0u64, 1u64), (1u64, 1u64)] {
+                if (dx + dy == 0 || size > 1i64) && x + dx < across && y + dy < down { if CellMap.chunk_now(g, (x + dx).to_u32(), (y + dy).to_u32()) != before[(y + dy) * across + x + dx] { touched = true } }
+            }
+            let same = old.chunks[c].portals.len() == new.chunks[c].portals.len()
+            if same { for k in 0..old.chunks[c].portals.len() { let (p, q) = (old.chunks[c].portals[k], new.chunks[c].portals[k]); if p.cell != q.cell || p.other != q.other || p.cost != q.cost || p.side != q.side { same = false } } }
+            if touched || !same { n += 1 }
+        }
+    }
+    n
+}
+
+test "over portals there is a way exactly when there is one over the cells, and it costs little more" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (s, out, high) = (QueryScratch.with_capacity(10000u32, 0u32), Vec.filled<core.V2>(2000, core.V2 {}), Vec.filled<core.V3>(2000, core.V3 {}))
+    let ratios: Vec<u64> = []
+    let (none, h) = (0u64, HpaGraph {})
+    for _ in 0..25 {
+        let g = random_map(mut r)?
+        let (p, size) = random_body(mut r)
+        let t = truth(g, size, p, g.diagonals)
+        h = HpaGraph.new(p)?
+        assert h.refresh(g, 99u32) == .Found && h.is_up_to_date(g)
+        let z = HpaScratch.new(h, 10000u32)
+        for _ in 0..8 {
+            let (from, to) = (pick(mut r, t.fit.len().to_u32()).to_u64(), pick(mut r, t.fit.len().to_u32()).to_u64())
+            let (start, goal) = (place_middle(g, from, size), place_middle(g, to, size))
+            let (plain, _) = g.find_path(start, goal, p, mut s, mut out)
+            let (status, n) = h.find_path(g, flat_land(start), flat_land(goal), mut z, mut high)
+            let reach = h.can_reach(g, flat_land(start), flat_land(goal), mut HpaScratch.new(h, 0u32))
+            if plain == .InvalidStart || plain == .InvalidGoal { assert status == plain && reach == plain; continue }
+            let .Some(cost) = flat_way_cost(t, g, z.corridor(), from, high[0..n.to_u64()], size) else { assert false; continue }
+            assert cost == z.stats().cost && z.corridor().len() == z.stats().length.to_u64()
+            assert (status == .Found) == (plain == .Found) && reach == (if plain == .Found { QueryStatus.Found } else { QueryStatus.Unreachable })
+            if status != .Found { none += 1; continue }
+            assert z.corridor()[z.corridor().len() - 1].to_u64() == to
+            if from == to { assert cost == 0; continue }
+            let best = s.cost(to.to_u32())
+            assert cost >= best && cost * 100 <= best * WORST
+            ratios.push(cost * 100 / best)
+        }
+    }
+    ratios.sort()
+    assert ratios.len() > 20 && ratios[ratios.len() / 2] <= MEDIAN && none > 0
+}
+
+test "the same over floors, ramps and stairs" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (s, out, high) = (QueryScratch.with_capacity(40000u32, 40000u32), Vec.filled<core.V3>(2000, core.V3 {}), Vec.filled<core.V3>(2000, core.V3 {}))
+    let ratios: Vec<u64> = []
+    let (none, climbed, h) = (0u64, 0u64, HpaGraph {})
+    for _ in 0..8 {
+        let g = random_storeys(mut r, pick(mut r, 50u32) + 20u32, pick(mut r, 50u32) + 20u32, pick(mut r, 2u32) + 2u32, 12u32, 10u32)?
+        let (p, size) = random_walker(mut r)
+        let t = Storeys { g: g.clone(), p, size }
+        h = HpaGraph.new(p)?
+        assert h.refresh(g, 99u32) == .Found
+        let z = HpaScratch.new(h, 40000u32)
+        let .Some(w) = CellMap.walker_of(g, p) else { assert false; continue }
+        for _ in 0..10 {
+            // Mostly places where the body fits.
+            let (from, to) = (some_place(mut r, g, w), some_place(mut r, g, w))
+            let (start, goal) = (spot_middle(g, from, size), spot_middle(g, to, size))
+            let (plain, _) = g.find_path(start, goal, p, mut s, mut out)
+            let (status, n) = h.find_path(g, start, goal, mut z, mut high)
+            let reach = h.can_reach(g, start, goal, mut HpaScratch.new(h, 0u32))
+            if plain == .InvalidStart || plain == .InvalidGoal { assert status == plain && reach == plain; continue }
+            let end = z.corridor()[z.corridor().len() - 1].to_u64()
+            let .Some(cost) = storey_way_cost(t, z.corridor(), s.corridor()[0].to_u64(), end, high[0..n.to_u64()]) else { assert false; continue }
+            assert cost == z.stats().cost && (status == .Found) == (plain == .Found) && (reach == .Found) == (plain == .Found)
+            if status != .Found { none += 1; assert reach == .Unreachable; continue }
+            assert end == s.corridor()[s.corridor().len() - 1].to_u64()
+            let best = s.cost(end.to_u32())
+            if best == 0 { continue }
+            assert cost >= best && cost * 100 <= best * WORST
+            ratios.push(cost * 100 / best)
+            if std.f32.abs(start.y - goal.y) > 2.0f32 { climbed += 1 }
+        }
+    }
+    ratios.sort()
+    assert ratios.len() > 3 && ratios[ratios.len() / 2] <= MEDIAN && none + climbed > 0
+}
+priv fn some_place(mut r: core.Rng, g: LayeredNavGrid, w: CellWalker) -> u64 {
+    let i = 0u64
+    for _ in 0..50 {
+        i = pick(mut r, g.width() * g.height() * g.layers()).to_u64()
+        let (x, y, layer) = unnumber(g, i)
+        if CellMap.stands(g, x.to_u32(), y.to_u32(), layer.to_u32(), w) { break }
+    }
+    i
+}
+
+test "after changes a graph is as one built anew, and no chunk was worked on that did not have to be" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (few, some) = (0u64, 0u64)
+    for _ in 0..6 {
+        let g = random_map(mut r)?
+        let (p, size) = random_body(mut r)
+        let h = HpaGraph.new(p)?
+        assert h.refresh(g, 99u32) == .Found && h.refreshed() == h.view().chunks.to_u64()
+        for _ in 0..8 {
+            let (old, before) = (h.clone(), g.chunks.clone())
+            for _ in 0u32..pick(mut r, 3u32) + 1u32 {
+                let (x, y) = (pick(mut r, g.width()), pick(mut r, g.height()))
+                // Along the borders too, where a change counts for two.
+                if r.chance(0.4f32) { x = std.num.min(x / 32u32 * 32u32 + 31u32 + pick(mut r, 2u32), g.width() - 1u32) }
+                g.set_rect(x, y, std.num.min(pick(mut r, 3u32) + 1u32, g.width() - x), 1u32, pick(mut r, 4u32).to_u8(), pick(mut r, 2u32), 0.0f32)?
+            }
+            assert h.refresh(g, 99u32) == .Found && h.is_up_to_date(g)
+            let fresh = HpaGraph.new(p)?
+            assert fresh.refresh(g, 99u32) == .Found && is_same(h, fresh)
+            let must = must_refresh(g, before, old, fresh, size)
+            assert h.refreshed() - old.refreshed() == must
+            if must < h.view().chunks.to_u64() { few += 1 }
+            some += 1
+        }
+        // Nothing changed, so there is nothing to do.
+        let n = h.refreshed()
+        assert h.refresh(g, 99u32) == .Found && h.refreshed() == n
+    }
+    assert few * 2 > some
+}
+test "and on floors, where ground comes and goes" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    for _ in 0..2 {
+        let g = random_storeys(mut r, 70u32, 40u32, 2u32, 10u32, 10u32)?
+        let (p, size) = random_walker(mut r)
+        let h = HpaGraph.new(p)?
+        assert h.refresh(g, 99u32) == .Found
+        for _ in 0..3 {
+            let (old, before, x, y, layer) = (h.clone(), g.chunks.clone(), pick(mut r, 66u32), pick(mut r, 36u32), pick(mut r, 2u32) * 2u32)
+            if r.chance(0.5f32) { g.remove_rect(x, y, layer, 4u32, 4u32)? } else if (try g.set_rect(x, y, layer, 4u32, 3u32, 1u8, 0u32, layer.to_f32() * 1.25f32)).is_err() { continue }
+            assert h.refresh(g, 99u32) == .Found
+            let fresh = HpaGraph.new(p)?
+            assert fresh.refresh(g, 99u32) == .Found && is_same(h, fresh) && h.refreshed() - old.refreshed() == must_refresh(g, before, old, fresh, size)
+        }
+    }
+}
+
+test "while a graph is brought up to date over many ticks, its ways go through nothing that is there now" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (high, late, cut) = (Vec.filled<core.V3>(2000, core.V3 {}), 0u64, 0u64)
+    for _ in 0..5 {
+        let g = random_map(mut r)?
+        let (p, size) = random_body(mut r)
+        let h = HpaGraph.new(p)?
+        let z = HpaScratch.new(h, 10000u32)
+        for tick in 0..40 {
+            if tick % 2 == 0 {
+                let (x, y) = (pick(mut r, g.width()), pick(mut r, g.height()))
+                g.set_rect(x, y, std.num.min(12u32, g.width() - x), std.num.min(2u32, g.height() - y), 0u8, if r.chance(0.6f32) { 1u32 } else { 0u32 }, 0.0f32)?
+            }
+            let done = h.refreshed()
+            let up = h.refresh(g, 1u32)
+            assert h.refreshed() - done <= 1 && (up == .Found) == h.is_up_to_date(g) && (h.waiting() == 0u32) == (up == .Found)
+            z.reserve(h)
+            let t = truth(g, size, p, g.diagonals)
+            for _ in 0..4 {
+                let (from, to) = (pick(mut r, t.fit.len().to_u32()).to_u64(), pick(mut r, t.fit.len().to_u32()).to_u64())
+                let (status, n) = h.find_path(g, flat_land(place_middle(g, from, size)), flat_land(place_middle(g, to, size)), mut z, mut high)
+                if !t.fit[from] { assert status == .InvalidStart; continue }
+                if !t.fit[to] { assert status == .InvalidGoal; continue }
+                assert flat_way_cost(t, g, z.corridor(), from, high[0..n.to_u64()], size) == .Some(z.stats().cost)
+                let there = z.corridor()[z.corridor().len() - 1].to_u64() == to
+                assert (status == .Found) == there && z.stats().up_to_date == h.is_up_to_date(g)
+                if !h.is_up_to_date(g) { late += 1; assert status != .Unreachable; if !there { cut += 1 } }
+            }
+        }
+        // Left alone, it takes no more than each chunk and each of its neighbours once.
+        let ticks = 0u32
+        while h.refresh(g, 1u32) != .Found { ticks += 1u32; assert ticks <= h.view().chunks * 5u32 }
+        let fresh = HpaGraph.new(p)?
+        assert fresh.refresh(g, 99u32) == .Found && is_same(h, fresh)
+    }
+    assert late > 20 && cut > 0
+}
+
+/// Which part of the map each open cell is in, by flooding.
+priv fn flooded(g: NavGrid, mut parts: Vec<u32>, mut todo: Vec<u32>) {
+    let (w, h, n) = (g.width(), g.height(), g.width() * g.height())
+    parts.clear()
+    for _ in 0u32..n { parts.push(NO_NODE) }
+    for i in 0u32..n {
+        if parts[i.to_u64()] != NO_NODE || shut(g, i % w, i / w) { continue }
+        parts[i.to_u64()] = i
+        todo.push(i)
+        while todo.len() > 0 {
+            let at = todo[todo.len() - 1]
+            let last = todo.len() - 1
+            todo.truncate(last)
+            for (ok, next) in [(at % w > 0u32, at.wrapping_sub(1u32)), (at % w + 1u32 < w, at + 1u32), (at >= w, at.wrapping_sub(w)), (at / w + 1u32 < h, at + w)] {
+                if ok { if parts[next.to_u64()] == NO_NODE && !shut(g, next % w, next / w) { parts[next.to_u64()] = i; todo.push(next) } }
+            }
+        }
+    }
+}
+test "on 256 by 256 cells what can be reached is what a flood reaches, through 50 changes of walls" {
+    let r = core.Rng.from_seed(82u64)
+    let g = NavGrid.new(256u32, 256u32, 1.0f32, core.V2 {})?
+    // Rooms of 16 with a door here and there, so that a wall more or less cuts off much or joins it.
+    for i in 0u32..16u32 { g.set_rect(i * 16u32, 0u32, 1u32, 256u32, 0u8, 1u32, 0.0f32)?; g.set_rect(0u32, i * 16u32, 256u32, 1u32, 0u8, 1u32, 0.0f32)? }
+    for _ in 0..300 { let (a, b) = (pick(mut r, 16u32) * 16u32, pick(mut r, 256u32)); if r.chance(0.5f32) { g.set_flags(a, b, 0u32)? } else { g.set_flags(b, a, 0u32)? } }
+    let h = HpaGraph.new(AgentProfile {})?
+    assert h.refresh(g, 99u32) == .Found
+    let z = HpaScratch.new(h, 0u32)
+    let (parts, todo): (Vec<u32>, Vec<u32>) = ([], [])
+    let (yes, no) = (0u64, 0u64)
+    for _ in 0..50 {
+        let (a, b, along) = (pick(mut r, 16u32) * 16u32, pick(mut r, 250u32), r.chance(0.5f32))
+        let flags = if r.chance(0.5f32) { 1u32 } else { 0u32 }
+        if along { g.set_rect(a, b, 1u32, 5u32, 0u8, flags, 0.0f32)? } else { g.set_rect(b, a, 5u32, 1u32, 0u8, flags, 0.0f32)? }
+        let done = h.refreshed()
+        assert h.refresh(g, 99u32) == .Found && h.refreshed() - done <= 4
+        z.reserve(h)
+        flooded(g, mut parts, mut todo)
+        for _ in 0..20 {
+            let (i, j) = (pick(mut r, 65536u32), pick(mut r, 65536u32))
+            if parts[i.to_u64()] == NO_NODE || parts[j.to_u64()] == NO_NODE { continue }
+            let same = parts[i.to_u64()] == parts[j.to_u64()]
+            assert h.can_reach(g, flat_land(g.center_of(i % 256u32, i / 256u32)), flat_land(g.center_of(j % 256u32, j / 256u32)), mut z) == (if same { QueryStatus.Found } else { QueryStatus.Unreachable })
+            if same { yes += 1 } else { no += 1 }
+        }
+    }
+    assert yes > 50 && no > 50
+}
+
+/// Three chunks in a row, with a wall between each two that has one door.
+priv fn three_rooms() -> NavGrid fails { core.Diagnostic } {
+    let g = NavGrid.new(96u32, 32u32, 1.0f32, core.V2 {})?
+    for x in [32u32, 64u32] { g.set_rect(x, 0u32, 1u32, 32u32, 0u8, 1u32, 0.0f32)?; g.set_flags(x, 16u32, 0u32)? }
+    g
+}
+test "a graph that is out of date says so, and leads no further than it is open" {
+    let (g, h, out) = (three_rooms()?, HpaGraph.new(AgentProfile {})?, Vec.filled<core.V3>(99, core.V3 {}))
+    let (a, b, near) = (p3(2.5f32, 0.0f32, 2.5f32), p3(93.5f32, 0.0f32, 2.5f32), p3(20.5f32, 0.0f32, 2.5f32))
+    let z = HpaScratch.new(h, 500u32)
+    // Before the first refresh it has no memory for this map either.
+    assert h.find_path(g, a, b, mut z, mut out) == (.OutOfScratch, 0u32) && h.can_reach(g, a, b, mut z) == .OutOfScratch && !h.is_up_to_date(g)
+    assert h.refresh(g, 0u32) == .Partial && h.waiting() == 3u32
+    z.reserve(h)
+    // What is near is found all the same.
+    assert h.find_path(g, a, near, mut z, mut out) == (.Found, 2u32) && h.can_reach(g, a, near, mut z) == .Found
+    assert h.find_path(g, a, b, mut z, mut out).0 == .Partial && h.can_reach(g, a, b, mut z) == .Partial
+    assert h.refresh(g, 2u32) == .Partial && h.refresh(g, 2u32) == .Found && h.map_text() == ".11"
+    z.reserve(h)
+    let (status, _) = h.find_path(g, a, b, mut z, mut out)
+    assert status == .Found && out[0] == a && h.can_reach(g, a, b, mut z) == .Found && h.can_reach(g, b, a, mut z) == .Found
+    // The second door shuts. The way goes to the wall that it was in, and after the refresh there is none.
+    g.set_flags(64u32, 16u32, 1u32)?
+    let (status, n) = h.find_path(g, a, b, mut z, mut out)
+    assert status == .Partial && out[n.to_u64() - 1].x == 63.5f32 && !z.stats().up_to_date
+    assert h.refresh(g, 9u32) == .Found
+    let (status, n) = h.find_path(g, a, b, mut z, mut out)
+    assert status == .Partial && z.stats().up_to_date && out[n.to_u64() - 1].x == 63.5f32 && h.can_reach(g, a, b, mut z) == .Unreachable
+    assert h.find_path(g, out[n.to_u64() - 1], b, mut z, mut out) == (.Unreachable, 1u32)
+    // Another one opens, which it does not know of yet.
+    g.set_flags(64u32, 3u32, 0u32)?
+    assert h.find_path(g, a, b, mut z, mut out).0 == .Partial && h.can_reach(g, a, b, mut z) == .Partial
+    assert h.refresh(g, 9u32) == .Found && h.find_path(g, a, b, mut z, mut out).0 == .Found
+    // Of another map it knows nothing.
+    let other = NavGrid.new(95u32, 32u32, 1.0f32, core.V2 {})?
+    assert !h.is_up_to_date(other) && h.find_path(other, a, b, mut z, mut out).0 == .Partial && h.find_path(other, a, near, mut z, mut out).0 == .Found
+    assert h.refresh(other, 9u32) == .Found && h.find_path(other, a, b, mut z, mut out) == (.Found, h.find_path(other, a, b, mut z, mut out).1)
+}
+
+test "a short answer is the first part of the long one and takes less work, and a search can be cut short" {
+    let (g, h) = (NavGrid.new(256u32, 256u32, 1.0f32, core.V2 {})?, HpaGraph.new(AgentProfile {})?)
+    let r = core.Rng.from_seed(4u64)
+    for _ in 0..9000 { g.set_flags(pick(mut r, 256u32), pick(mut r, 256u32), 1u32)? }
+    for (x, y) in [(1u32, 1u32), (250u32, 250u32)] { g.set_flags(x, y, 0u32)? }
+    assert h.refresh(g, 99u32) == .Found
+    let (z, long, short, a, b) = (HpaScratch.new(h, 0u32), Vec.filled<core.V3>(900, core.V3 {}), Vec.filled<core.V3>(5, core.V3 {}), flat_land(g.center_of(1u32, 1u32)), flat_land(g.center_of(250u32, 250u32)))
+    let (status, n) = h.find_path(g, a, b, mut z, mut long)
+    let all = z.stats()
+    assert status == .Found && n > 20u32 && z.corridor().len() == 0
+    assert h.find_path(g, a, b, mut z, mut short) == (.Partial, 5u32) && z.stats().cells_taken < all.cells_taken && z.stats().portals_taken == all.portals_taken
+    for i in 0..5 { assert short[i] == long[i] }
+    let none: Vec<core.V3> = []
+    assert h.find_path(g, a, b, mut z, mut none) == (.Partial, 0u32)
+    z.max_nodes = 9u32
+    let (status, _) = h.find_path(g, a, b, mut z, mut long)
+    assert status == .Partial && z.stats().limited && z.stats().portals_taken == 9u32
+}
+
+test "any bits at all give an answer over portals too" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (g, l) = (random_map(mut r)?, random_storeys(mut r, 40u32, 40u32, 2u32, 4u32, 10u32)?)
+    let (h, k) = (HpaGraph.new(AgentProfile { max_climb: 0.25f32 })?, HpaGraph.new(AgentProfile { max_climb: 0.25f32 })?)
+    assert h.refresh(g, 99u32) == .Found && k.refresh(l, 99u32) == .Found
+    let (z, out, good) = (HpaScratch.new(k, 9u32), Vec.filled<core.V3>(4, core.V3 {}), p3(5.0f32, 0.0f32, 5.0f32))
+    z.reserve(h)
+    for _ in 0..200 {
+        let (a, b) = (p3(odd(mut r), odd(mut r), odd(mut r)), p3(odd(mut r), odd(mut r), odd(mut r)))
+        for (from, to) in [(a, b), (a, good), (good, b)] {
+            for floors in [false, true] {
+                let (status, n) = if floors { k.find_path(l, from, to, mut z, mut out) } else { h.find_path(g, from, to, mut z, mut out) }
+                for i in 0..n.to_u64() { assert out[i].is_finite() }
+                if !from.is_finite() { assert status == .InvalidStart && n == 0u32 }
+                let _ = if floors { k.can_reach(l, from, to, mut z) } else { h.can_reach(g, from, to, mut z) }
+            }
+        }
+    }
+    for bad in [AgentProfile { radius: std.f32.NAN }, AgentProfile { height: -1.0f32 }, AgentProfile { max_climb: std.f32.INFINITY }] {
+        assert (try HpaGraph.new(bad)).is_err()
+        let broken = HpaGraph { profile: bad }
+        assert broken.refresh(g, 9u32) == .InvalidProfile && broken.find_path(g, good, good, mut z, mut out) == (.InvalidProfile, 0u32) && broken.can_reach(g, good, good, mut z) == .InvalidProfile
+    }
+    // Wider than a chunk fits nowhere, and has a graph of nothing.
+    let giant = HpaGraph.new(AgentProfile { radius: 1.0e30f32 })?
+    assert giant.refresh(g, 99u32) == .Found && giant.view().portals == 0u32 && giant.refresh(l, 99u32) == .Found && giant.view().portals == 0u32
+    // A map without a cell.
+    assert h.refresh(NavGrid {}, 9u32) == .Found && h.find_path(NavGrid {}, good, good, mut z, mut out) == (.InvalidStart, 0u32) && h.map_text() == ""
+}
+
+test "a graph and its memory can be looked at, drawn and kept in a state" {
+    let (g, h) = (three_rooms()?, HpaGraph.new(AgentProfile {})?)
+    let _ = h.refresh(g, 9u32)
+    let seen: HpaView = std.json.decode(h.inspect())?
+    assert seen.chunks == 3u32 && seen.portals == 4u32 && seen.groups == 1u32 && seen.most_portals == 2u32 && seen.body == 1u32
+    assert h.inspect_text() == "4 portals in 3 chunks, 1 groups, for a body 1 cells wide, 0 chunks waiting, 3 refreshed"
+    let lines: Vec<geo.LineSegment> = []
+    h.debug_lines(g, 0.5f32, core.Color.white(), core.Color.black(), mut lines)
+    // Over both doors, and through the room between them.
+    assert lines.len() == 3 && lines[0].a == p3(31.5f32, 0.5f32, 16.5f32) && lines[0].b == p3(32.5f32, 0.5f32, 16.5f32) && lines[1].color == core.Color.white() && lines[2].color == core.Color.black()
+    let packed: HpaGraph = core.unpack_state(core.pack_state(h))?
+    let text: HpaGraph = std.json.decode(std.json.encode(h))?
+    let (z, out) = (HpaScratch.new(h, 200u32), Vec.filled<core.V3>(99, core.V3 {}))
+    let answer = h.find_path(g, p3(2.5f32, 0.0f32, 2.5f32), p3(93.5f32, 0.0f32, 2.5f32), mut z, mut out)
+    let (way, stats) = (z.corridor().to_vec(), z.stats())
+    assert z.inspect_text() == "${stats.portals_taken} portals and ${stats.cells_taken} cells taken, ${stats.length} cells in the way" && way.len() == stats.length.to_u64()
+    for other in [packed.clone(), text] {
+        assert is_same(other, h) && other.is_up_to_date(g)
+        let y: HpaScratch = core.unpack_state(core.pack_state(z))?
+        assert other.find_path(g, p3(2.5f32, 0.0f32, 2.5f32), p3(93.5f32, 0.0f32, 2.5f32), mut y, mut out) == answer && y.corridor().to_vec() == way && y.stats() == stats
+    }
+    h.clear()
+    z.clear()
+    assert core.pack_state(h).len() < 500 && core.pack_state(z).len() < 500 && h.refresh(g, 9u32) == .Found && is_same(h, packed)
+    assert h.find_path(g, p3(2.5f32, 0.0f32, 2.5f32), p3(93.5f32, 0.0f32, 2.5f32), mut z, mut out) == answer
+}
+
+@budget(max_heap_allocs: 0)
+priv fn many_refreshes<G: CellMap>(mut h: HpaGraph, g: G, goals: [core.V3], mut z: HpaScratch, mut out: [core.V3], at: u64) -> u64 {
+    // Two chunks at a time, with a way before and after.
+    let (_, n) = h.find_path(g, goals[at], goals[at + 1], mut z, mut out)
+    while h.refresh(g, 2u32) == .Partial { }
+    let (_, m) = h.find_path(g, goals[at + 1], goals[at], mut z, mut out)
+    let reach = h.can_reach(g, goals[at], goals[at + 1], mut z)
+    (n + m).to_u64() + (if reach == .Found { 1 } else { 0 })
+}
+test "refreshes and ways over portals take no memory" {
+    let r = core.Rng.from_seed(6u64)
+    let g = NavGrid.new(120u32, 120u32, 0.5f32, core.V2 {})?
+    for _ in 0..2500 { g.set_flags(pick(mut r, 120u32), pick(mut r, 120u32), 1u32)? }
+    let l = random_storeys(mut r, 64u32, 40u32, 2u32, 10u32, 10u32)?
+    let goals = [p3(r.range_f32(0.0f32, 29.0f32), 2.5f32 * pick(mut r, 2u32).to_f32(), r.range_f32(2.0f32, 20.0f32)) for _ in 0..31]
+    let (h, k, out, n) = (HpaGraph.new(AgentProfile {})?, HpaGraph.new(AgentProfile { radius: 0.2f32 })?, Vec.filled<core.V3>(400, core.V3 {}), 0u64)
+    assert h.refresh(g, 99u32) == .Found && k.refresh(l, 99u32) == .Found
+    let (z, y) = (HpaScratch.new(h, 400u32), HpaScratch.new(k, 400u32))
+    for i in 0..30 {
+        g.set_rect(pick(mut r, 116u32), pick(mut r, 116u32), 4u32, 3u32, 0u8, pick(mut r, 2u32), 0.0f32)?
+        n += many_refreshes(mut h, g, goals, mut z, mut out, i)
+        l.remove_rect(pick(mut r, 60u32), pick(mut r, 36u32), 2u32, 2u32, 2u32)?
+        n += many_refreshes(mut k, l, goals, mut y, mut out, i)
+    }
+    assert n > 200
+}
+
+test "what a chunk knows of the costs between its portals is what they cost on a map of that chunk alone" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (s, out, pairs, apart_ones) = (QueryScratch.with_capacity(1024u32, 0u32), Vec.filled<core.V2>(1024, core.V2 {}), 0u64, 0u64)
+    for kind in 0u32..6u32 {
+        let g = NavGrid.new(70u32, 40u32, 1.0f32, core.V2 {})?
+        // Nothing at all, a patch of another area, a ledge without a wall, and walls.
+        if kind == 1u32 { g.set_rect(pick(mut r, 40u32), pick(mut r, 20u32), 12u32, 12u32, 1u8, 0u32, 0.0f32)? }
+        if kind == 2u32 { g.set_rect(0u32, pick(mut r, 20u32) + 4u32, 70u32, 3u32, 0u8, 0u32, 1.0f32)? }
+        if kind == 3u32 { g.set_diagonals(false) }
+        if kind > 3u32 { for _ in 0u32..kind * 180u32 { g.set_cell(pick(mut r, 70u32), pick(mut r, 40u32), pick(mut r, 3u32).to_u8(), pick(mut r, 2u32), 0.0f32)? } }
+        let p = AgentProfile { area_costs: AreaCosts {}.with(1u8, 3.0f32).with(2u8, 0.5f32) }
+        let h = HpaGraph.new(p)?
+        assert h.refresh(g, 99u32) == .Found
+        for c in 0u32..6u32 {
+            let part = chunk_part(h.frame, 1u32, c)
+            let alone = NavGrid.new(part.width, part.height, 1.0f32, core.V2 {})?
+            alone.set_diagonals(g.diagonals)
+            for y in 0u32..part.height { for x in 0u32..part.width { if g.cell(part.x0 + x, part.y0 + y) is .Some(e) { alone.set_cell(x, y, e.area_id, e.flags, e.elevation)? } } }
+            let k = h.chunks[c.to_u64()].portals.clone()
+            for i in 1..std.num.max(k.len(), 1) {
+                for j in 0..i {
+                    let (a, b) = (alone.center_of(k[i].cell % part.width, k[i].cell / part.width), alone.center_of(k[j].cell % part.width, k[j].cell / part.width))
+                    let there = alone.find_path(a, b, p, mut s, mut out).0 == .Found
+                    assert h.chunks[c.to_u64()].costs[i * (i - 1) / 2 + j] == (if there { s.cost(k[j].cell) } else { NO_WAY }) && (k[i].part == k[j].part) == there
+                    pairs += 1
+                    if !there { apart_ones += 1 }
+                }
+            }
+        }
+    }
+    assert pairs > 500 && apart_ones > 0
+}
+
+test "a gap where only one side can be walked along is not one gap" {
+    // From the last column of the first chunk one can step to each cell of the next, but these are too high and too low for each other.
+    let g = NavGrid.new(64u32, 32u32, 1.0f32, core.V2 {})?
+    g.set_rect(0u32, 0u32, 32u32, 32u32, 0u8, 0u32, 0.3f32)?
+    for y in 0u32..32u32 { g.set_rect(32u32, y, 32u32, 1u32, 0u8, 0u32, (y % 2u32).to_f32() * 0.6f32)? }
+    let (h, out) = (HpaGraph.new(AgentProfile {})?, Vec.filled<core.V3>(99, core.V3 {}))
+    assert h.refresh(g, 9u32) == .Found && h.view().portals == 64u32 && h.view().groups == 1u32
+    let z = HpaScratch.new(h, 200u32)
+    for y in 0u32..32u32 { assert h.find_path(g, p3(0.5f32, 0.0f32, 0.5f32), flat_land(g.center_of(63u32, y)), mut z, mut out).0 == .Found }
+}
+
+test "on an old graph a door that shut on the way ends it, and one that can be gone around in a chunk does not" {
+    let g = NavGrid.new(128u32, 32u32, 1.0f32, core.V2 {})?
+    for x in [32u32, 64u32, 96u32] { g.set_rect(x, 0u32, 1u32, 32u32, 0u8, 1u32, 0.0f32)?; g.set_flags(x, 16u32, 0u32)? }
+    let (h, out) = (HpaGraph.new(AgentProfile {})?, Vec.filled<core.V3>(99, core.V3 {}))
+    assert h.refresh(g, 9u32) == .Found
+    let (z, a, b) = (HpaScratch.new(h, 500u32), p3(2.5f32, 0.0f32, 16.5f32), p3(120.5f32, 0.0f32, 16.5f32))
+    // The first chunk had nothing in it. Now a wall is right before the start, with room at both ends.
+    g.set_rect(10u32, 4u32, 1u32, 24u32, 0u8, 1u32, 0.0f32)?
+    let (status, _) = h.find_path(g, a, b, mut z, mut out)
+    assert status == .Found && !z.stats().up_to_date && z.stats().cost > 119 * COST_PER_CELL
+    // Shut on the far side of the border: it ends right before it.
+    g.set_flags(64u32, 16u32, 1u32)?
+    let (status, n) = h.find_path(g, a, b, mut z, mut out)
+    assert status == .Partial && out[n.to_u64() - 1] == p3(63.5f32, 0.0f32, 16.5f32)
+    // Two doors out of a chunk with nothing in it, until a new wall cuts off the nearer one. What there is around the start is looked at now.
+    let rooms = NavGrid.new(64u32, 32u32, 1.0f32, core.V2 {})?
+    rooms.set_rect(32u32, 0u32, 1u32, 32u32, 0u8, 1u32, 0.0f32)?
+    for y in [4u32, 28u32] { rooms.set_flags(32u32, y, 0u32)? }
+    let k = HpaGraph.new(AgentProfile {})?
+    assert k.refresh(rooms, 9u32) == .Found
+    rooms.set_rect(0u32, 10u32, 32u32, 1u32, 0u8, 1u32, 0.0f32)?
+    let (status, _) = k.find_path(rooms, p3(2.5f32, 0.0f32, 12.5f32), p3(62.5f32, 0.0f32, 4.5f32), mut z, mut out)
+    assert status == .Found && !z.stats().up_to_date
+}
+
+test "changes in one place in every tick do not keep the others waiting" {
+    let (g, h) = (NavGrid.new(200u32, 32u32, 1.0f32, core.V2 {})?, HpaGraph.new(AgentProfile {})?)
+    assert h.refresh(g, 9u32) == .Found
+    g.set_flags(180u32, 9u32, 1u32)?
+    for tick in 0u32..20u32 {
+        g.set_flags(9u32, 9u32, (tick + 1u32) % 2u32)?
+        g.set_flags(40u32, 9u32, (tick + 1u32) % 2u32)?
+        let _ = h.refresh(g, 1u32)
+    }
+    assert !h.chunks[5].waiting && h.chunks[5].open == 0u32
+}

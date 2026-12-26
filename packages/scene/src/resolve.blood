@@ -1,0 +1,1384 @@
+/// From blueprints and scenes to one flat list of things (ADR 0081, section 3). From the weakest to the strongest:
+///
+/// 1. the base, which `extends` names, with everything that it has in turn;
+/// 2. the traits. Two of them that disagree about a field are a mistake, unless the blueprint says it itself;
+/// 3. the blueprint's own fields;
+/// 4. the variant that was chosen: that of the base first, then the blueprint's own of the same name;
+/// 5. what the placement or part says, and then the overrides of each scene around it, from the inside out.
+///
+/// `$name` is a parameter of the blueprint that the file with the `$name` belongs to. Later fields replace earlier ones one by
+/// one, so what nobody touched still follows its file.
+namespace scene
+
+pub struct ResolveOptions {
+    /// Without one, no `[data]` can be right.
+    pub schema: Schema = Schema {}
+    pub keep_provenance: bool = false
+    /// More steps of `extends` than this give a warning.
+    pub max_extends_depth: u32 = 4u32
+}
+pub struct ResolveOutput {
+    pub scene: ResolvedScene
+    pub warnings: Vec<core.Diagnostic> = []
+    /// `[nav]` of the scene itself, not of those in it.
+    pub nav: Option<NavTable> = .None
+}
+pub struct BlueprintOutput {
+    pub blueprint: ResolvedBlueprint
+    pub warnings: Vec<core.Diagnostic> = []
+}
+
+/// Parts in parts, and scenes in scenes.
+priv const MAX_LEVELS: u64 = 64
+pub const MAX_ENTRIES: u64 = 100000
+
+/// A place in a file, which `Origin` tells to others. `at` is the table there as diagnostics have it, or with `bound` the value
+/// itself, which a parameter got there.
+priv struct Site {
+    path: str
+    at: str
+    bound: bool = false
+    /// The table as a header has it, where that is not `at`: an override of `"alcove.lamp"`, or the one around a bound value.
+    table: str = ""
+    /// What it says there, where that is not the field that has the value: `params.wood`, or `tags_add`.
+    field: str = ""
+}
+
+/// One value on its way. `field` is such as `mesh.tint` or `sockets.top.at`, or a table alone, which says that it is there.
+priv struct Leaf { field: str, value: Value, chain: Vec<u32> }
+
+/// Something that is placed, or changed: a part or a placement, with the file it is in and whose parameters it means.
+priv struct Layer { origin: u32, env: u32, decl: PlacementDecl }
+/// One that was taken away has no layers, so that the others stay where they are, and `by` says who did it.
+priv struct Slot { key: str, layers: Vec<Layer>, by: u32 = 0u32 }
+/// In the order they came, and where each is by its key: a level may have a hundred thousand.
+priv struct Slots { all: Vec<Slot> = [], at: Map<str, u64> = Map.new<str, u64>() }
+priv fn Slots.find(s: Slots, key: str) -> Option<u64> { if s.at.lookup(key) is .Some(i) && !s.all[i].layers.is_empty() { .Some(i) } else { .None } }
+priv fn Slots.put(mut s: Slots, key: str, layer: Layer) {
+    let i = s.at.lookup(key) ?? s.all.len()
+    if i == s.all.len() { s.at.insert(key.clone(), i); s.all.push(Slot { key: key.clone(), layers: [] }) }
+    s.all[i].layers.push(layer.clone())
+}
+priv fn Slots.take_out(mut s: Slots, i: u64, by: u32) { s.all[i].layers.clear(); s.all[i].by = by }
+priv fn Slots.keys(s: Slots) -> Vec<str> { [k.key.clone() for k in s.all if !k.layers.is_empty()] }
+
+/// A blueprint with its base and traits in it. Its `$name`s are still in it, and so are its variants.
+priv struct Flat {
+    leaves: Vec<Leaf> = []
+    slots: Slots = Slots {}
+    params: Vec<ParamDecl> = []
+    variants: Vec<Change> = []
+    /// Who has which parameter. Only with provenance.
+    declared: Vec<(str, u32)> = []
+    /// What was refused and is left out: `mesh.tint`, `bp`. Whatever is missing because of it is no mistake of its own.
+    cuts: Vec<str> = []
+}
+priv struct Change { name: str, origin: u32, patch: Patch }
+
+priv struct Bound { name: str, value: Value, origin: Option<u32> }
+/// The parameters of one thing, and what was left out of it.
+priv struct Env { all: Vec<Bound> = [], cuts: Vec<str> = [] }
+/// For what a blueprint says about itself, before it is known which one of its things it is.
+priv const OWN: u32 = 0xffffffffu32
+
+/// Of a thing in `Resolver.entries` that may lack something: `lost` when nobody knows where or what it is.
+priv struct Mark { lost: bool, cuts: Vec<str> }
+
+priv struct Resolver {
+    opts: ResolveOptions
+    origins: Vec<Site>
+    /// The first is that of a scene, which has none.
+    envs: Vec<Env>
+    flats: Map<str, Flat>
+    warnings: Vec<core.Diagnostic> = []
+    /// What the warnings are about, as each is told once.
+    warned: Set<str>
+    entries: Vec<ResolvedEntry> = []
+    /// Where in `entries` each key is.
+    keys: Map<u64, u64>
+    /// How many scenes were read that are in another one. Two that each have two of the next are as many as there is time for,
+    /// long before they are too deep.
+    inside_count: u64 = 0u64
+    removed: Vec<RemovedEntry> = []
+    inside: Vec<Inside> = []
+    /// How often each scene is in this one. Only with provenance.
+    mounted: Map<str, u32>
+    /// `[nav]` of the scene that is resolved.
+    nav: Option<NavTable> = .None
+
+    /// For `resolve_partly`, which goes on after a mistake. The rest is only for that.
+    lenient: bool = false
+    problems: Vec<core.Diagnostic> = []
+    /// What was told, to find it soon: a file may be in a scene thousands of times, with all that is wrong in it.
+    told: Map<str, u64>
+    /// How many names were looked through for one that was meant.
+    guessed: u64 = 0u64
+    /// What was left out of each file when it was read.
+    cut_out: Map<str, Vec<str>>
+    /// Paths under which there may be things that nobody can tell. An empty one is for all.
+    unsure: Map<str, u64>
+    /// One for each of `entries`.
+    marks: Vec<Mark> = []
+    /// There are more things than fit, which is told once.
+    full: bool = false
+}
+
+priv fn resolver(opts: ResolveOptions) -> Resolver {
+    Resolver { opts: ResolveOptions { schema: opts.schema.clone(), keep_provenance: opts.keep_provenance, max_extends_depth: opts.max_extends_depth }, origins: [], envs: [Env {}], flats: Map.new<str, Flat>(), keys: Map.new<u64, u64>(), warned: Set.new<str>(), mounted: Map.new<str, u32>(), told: Map.new<str, u64>(), cut_out: Map.new<str, Vec<str>>(), unsure: Map.new<str, u64>() }
+}
+priv fn Resolver.origin(mut r: Resolver, path: str, at: str) -> u32 { r.site(Site { path: path.clone(), at: at.clone() }) }
+priv fn Resolver.site(mut r: Resolver, move s: Site) -> u32 { r.origins.push(move s); (r.origins.len() - 1).to_u32() }
+priv fn Resolver.inside(mut r: Resolver, origin: u32, key: str) -> u32 { let o = r.origins[origin.to_u64()]; let s = Site { path: o.path.clone(), at: join(o.at, key), table: if o.table.is_empty() { "" } else { join(o.table, key) } }; r.site(move s) }
+/// The same table, where `field` is what it says.
+priv fn Resolver.says(mut r: Resolver, origin: u32, field: str, bound: bool) -> u32 {
+    let o = r.origins[origin.to_u64()]
+    let s = Site { path: o.path.clone(), at: if bound { join(o.at, field) } else { o.at.clone() }, table: if o.table.is_empty() { o.at.clone() } else { o.table.clone() }, field: field.clone(), bound }
+    r.site(move s)
+}
+priv fn Resolver.told_as(r: Resolver, origin: u32, field: str) -> Origin {
+    let o = r.origins[origin.to_u64()]
+    Origin { file: o.path.clone(), table: if o.table.is_empty() { o.at.clone() } else { o.table.clone() }, field: if o.field.is_empty() { field.clone() } else { o.field.clone() } }
+}
+/// `yard.scene.toml#crate_01`.
+priv fn Resolver.label(r: Resolver, origin: u32) -> str {
+    let o = r.origins[origin.to_u64()]
+    if o.at.is_empty() { return o.path.clone() }
+    "${o.path}#${if o.at.starts_with("placements.") { o.at["placements.".len()..].clone() } else { o.at.clone() }}"
+}
+/// The same mistake with the file it is in, and the field as that file has it.
+priv fn Resolver.within(r: Resolver, origin: u32, d: core.Diagnostic) -> core.Diagnostic {
+    let o = r.origins[origin.to_u64()]
+    core.Diagnostic { path: o.path.clone(), field: if d.field.is_empty() { o.at.clone() } else { join(o.at, d.field) }, ..d.clone() }
+}
+priv fn Resolver.warn(mut r: Resolver, d: core.Diagnostic) {
+    if !r.warned.insert(std.text.join([d.code.clone(), d.path.clone(), d.field.clone(), d.actual.clone()], "\n")) { return }
+    r.warnings.push(core.Diagnostic { severity: "warning", ..d.clone() })
+}
+/// What cannot be: the end of it all, unless this is to go on without. Then the caller leaves it out.
+priv fn Resolver.refuse(mut r: Resolver, d: core.Diagnostic) fails { core.Diagnostic } {
+    if !r.lenient { fail d.clone() }
+    if r.is_told(d.code, d.path, d.field) { return }
+    r.told.insert(told_key(d.code, d.path, d.field), 0u64)
+    if d.code == "scene.unknown_param" { r.told.insert(told_key("$$", d.path, d.actual), 0u64) }
+    r.problems.push(d.clone())
+}
+/// The same as `same_problem`, for a map.
+priv fn told_key(code: str, path: str, field: str) -> str { "${code} ${path} ${field}" }
+priv fn Resolver.is_told(r: Resolver, code: str, path: str, field: str) -> bool { r.lenient && r.told.contains(told_key(code, path, field)) }
+/// Whether to look for the name that was meant among `names` others. That takes long among thousands, so later mistakes have none.
+priv fn Resolver.may_guess(mut r: Resolver, names: u64) -> bool { let fine = r.guessed <= MOST_GUESSED; if r.lenient { r.guessed += names }; fine }
+priv const MOST_GUESSED: u64 = 20_000u64
+/// There is no such file.
+priv fn Resolver.no_file(mut r: Resolver, code: str, files: Library, path: str, field: str, name: str) fails { core.Diagnostic } {
+    if files.faults.contains(name) || r.is_told(code, path, field) { return }
+    let known: Vec<str> = if r.may_guess(files.scenes.len() + files.blueprints.len() + files.names.len()) { known_files(files, code == "scene.unknown_scene") } else { [] }
+    r.refuse(unknown_file(code, known, path, field, name))?
+}
+/// The same for a mistake that may have been told already.
+priv fn Resolver.wants_names(mut r: Resolver, code: str, at: u32, field: str, names: u64) -> bool { let o = r.origins[at.to_u64()]; !r.is_told(code, o.path, if field.is_empty() { o.at.clone() } else { join(o.at, field) }) && r.may_guess(names) }
+/// `known` are the things there are.
+priv fn Resolver.no_parent(mut r: Resolver, at: u32, path: str, known: Vec<str>) fails { core.Diagnostic } {
+    r.refuse(r.within(at, core.Diagnostic { expected: if known.is_empty() { "the path of a thing in this scene" } else { core.some_of(known) }, ..no_such("scene.unknown_parent", "parent", "there is no '${path}' to be on", path, known) }))?
+}
+/// A `$name` that has no value. One that nobody has was told with its file as a whole, and one of a parameter that was left out
+/// is no mistake of its own.
+priv fn Resolver.unbound(mut r: Resolver, origin: u32, field: str, env: u32, d: core.Diagnostic) fails { core.Diagnostic } {
+    if r.lenient && d.code == "scene.unknown_param" {
+        let file = r.origins[origin.to_u64()].path
+        if lost_with(r.envs[env.to_u64()].cuts, "params.${d.actual}") || r.is_told("$$", file, d.actual) { return }
+    }
+    r.refuse(r.within(origin, core.Diagnostic { field: field.clone(), ..d.clone() }))?
+}
+/// What was wrong in a file that was read without it.
+priv fn Resolver.tell_faults(mut r: Resolver, files: Library, name: str) fails { core.Diagnostic } {
+    let .Some(x) = files.faults.get_view(name) else { return }
+    if r.is_told("in", name, "") { return }
+    for d in x.problems { r.refuse(d)? }
+    r.told.insert(told_key("in", name, ""), 0u64)
+}
+/// The fields of a table that were left out when its file was read.
+priv fn Resolver.cuts_at(r: Resolver, origin: u32) -> Vec<str> {
+    let o = r.origins[origin.to_u64()]
+    let .Some(all) = r.cut_out.get_view(o.path) else { return [] }
+    if o.at.is_empty() { return all.to_owned() }
+    [c[o.at.len() + 1..].clone() for c in all.view_of() if c != o.at && is_under(c, o.at)]
+}
+/// Whether the table of this name was left out of a file, or one around it.
+priv fn Resolver.is_cut(r: Resolver, path: str, table: str) -> bool { if r.cut_out.get_view(path) is .Some(all) { all.any({ c => is_under(table, c) }) } else { false } }
+
+/// Whether `field`, such as `sockets.top` or `variants.open`, may be missing only because of what was left out.
+priv fn lost_with(cuts: [str], field: str) -> bool {
+    let word = field.split(".")[0]
+    let of_all = word is "params" | "variants"
+    cuts.any({ c => is_under(field, c) || c is "bp" | "extends" || (c == "variant" && !of_all) || (c.starts_with("traits") && !of_all && word != "parts") || (word == "sockets" && c is "mesh" | "mesh.asset") })
+}
+/// The same for a value without which its facet cannot be.
+priv fn is_excused(cuts: [str], field: str) -> bool {
+    if field.starts_with("data.") { return lost_with(cuts, "data.kind") }
+    let shape = shape_of(field)
+    lost_with(cuts, field) || cuts.any({ c => is_under(c, field) || (if shape is .Some(a) && shape_of(c) is .Some(b) { a.0 == b.0 } else { false }) })
+}
+
+// -------- the values of a patch --------
+
+/// Takes a patch apart.
+priv struct Taker { at: str = "", leaves: Vec<(str, Value)> = [], edits: Vec<(str, ListEdit)> = [] }
+priv fn Taker.put(mut t: Taker, key: str, value: Value) { t.leaves.push((join(t.at, key), value.clone())) }
+priv impl Visit for Taker {
+    fn enter(mut t: Taker, key: str, _short: str, here: bool) -> bool fails { core.Diagnostic } { if here { t.put(key, .Flag(true)); t.at = key.clone() }; here }
+    fn leave(mut t: Taker) fails { core.Diagnostic } { t.at = "" }
+    fn flag(mut t: Taker, key: str, mut x: Val<bool>) fails { core.Diagnostic } { match x { .Unset => {}, .Is { v: on } => t.put(key, .Flag(on)), .Param { name } => t.put(key, .Param(name.clone())) } }
+    fn num(mut t: Taker, key: str, _rule: Rule, mut x: Val<f32>) fails { core.Diagnostic } { match x { .Unset => {}, .Is { v: n } => t.put(key, Value.num(n)), .Param { name } => t.put(key, .Param(name.clone())) } }
+    fn text(mut t: Taker, key: str, mut x: Val<str>) fails { core.Diagnostic } { match x { .Unset => {}, .Is { v: s } => t.put(key, .Text(s.clone())), .Param { name } => t.put(key, .Param(name.clone())) } }
+    fn asset(mut t: Taker, key: str, _kinds: [assets.Kind], mut x: Val<str>) fails { core.Diagnostic } { t.text(key, mut x)? }
+    fn color(mut t: Taker, key: str, mut x: Val<core.Color>) fails { core.Diagnostic } {
+        match x { .Unset => {}, .Is { v: c } => t.put(key, .Nums([c.r.to_f64(), c.g.to_f64(), c.b.to_f64(), c.a.to_f64()])), .Param { name } => t.put(key, .Param(name.clone())) }
+    }
+    fn v3(mut t: Taker, key: str, _short: Short, _rule: Rule, mut x: Val<core.V3>) fails { core.Diagnostic } { match x { .Unset => {}, .Is { v: p } => t.put(key, Value.v3(p)), .Param { name } => t.put(key, .Param(name.clone())) } }
+    fn choice(mut t: Taker, key: str, names: [str], mut x: Val<u64>) fails { core.Diagnostic } { match x { .Unset => {}, .Is { v: i } => t.put(key, .Text(names[i].clone())), .Param { name } => t.put(key, .Param(name.clone())) } }
+    fn pictures(mut t: Taker, key: str, mut x: Val<Vec<str>>) fails { core.Diagnostic } { if x is .Is { v: all } { t.put(key, .Texts(all.clone())) } }
+    fn edit(mut t: Taker, key: str, mut x: ListEdit) fails { core.Diagnostic } { if !x.is_empty() { t.edits.push((join(t.at, key), x.clone())) } }
+    fn which(mut _t: Taker, _names: [str], mut _x: Option<u64>) fails { core.Diagnostic } {}
+    fn capsule(mut t: Taker, mut radius: Val<f32>, mut length: Val<f32>) fails { core.Diagnostic } { t.num("capsule.radius", .Above0, mut radius)?; t.num("capsule.length", .Above0, mut length)? }
+}
+/// Everything of a patch that is a value: not what it takes away, nor its parts.
+priv fn take_apart(p: Patch) -> Taker fails { core.Diagnostic } {
+    let t = Taker {}
+    let d = Patch { sockets: [], parts: [], disable: [], data: [], ..p.clone() }
+    t.edit("tags", mut d.tags)?
+    walk_facets(mut t, mut d)?
+    for s in p.sockets {
+        if s.remove { continue }
+        t.at = ""
+        t.put("sockets.${s.name}", .Flag(true))
+        t.at = "sockets.${s.name}"
+        let own = s.clone()
+        walk_socket(mut t, mut own)?
+    }
+    t.at = "data"
+    for e in p.data { t.put(e.key, e.value) }
+    t
+}
+
+/// The facet and the kind of shape that a field is about, for `collider.capsule.radius`.
+priv fn shape_of(field: str) -> Option<(str, str)> {
+    for facet in ["collider", "area"] {
+        if !field.starts_with("${facet}.") { continue }
+        let words = field.split(".")
+        let kind = words[1].clone()
+        if SHAPES.any({ s => s == kind }) { return .Some((facet.clone(), kind)) }
+    }
+    .None
+}
+priv fn is_under(field: str, table: str) -> bool { field == table || (field.len() > table.len() && field.starts_with(table) && field.byte(table.len()) == '.') }
+
+priv fn Flat.find(f: Flat, field: str) -> Option<u64> { f.leaves.find_index({ l => l.field == field }) }
+priv fn Flat.put(mut f: Flat, field: str, value: Value, from: [u32]) {
+    // A thing has one shape.
+    if shape_of(field) is .Some(mine) { f.leaves.retain({ l => if shape_of(l.field) is .Some(other) { other.0 != mine.0 || other.1 == mine.1 } else { true } }) }
+    let .Some(i) = f.find(field) else { f.leaves.push(Leaf { field: field.clone(), value: value.clone(), chain: from.to_vec() }); return }
+    f.leaves[i].value = value.clone()
+    for o in from { if !f.leaves[i].chain.contains(o) { f.leaves[i].chain.push(o) } }
+}
+/// The value that a mistake about `field` is about.
+priv fn Flat.about(f: Flat, field: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..f.leaves.len() {
+        let l = f.leaves[i]
+        let fits = is_under(field, l.field) || (field.starts_with(l.field) && field.byte(l.field.len()) == '[')
+        if fits { if best is .Some(b) && f.leaves[b].field.len() >= l.field.len() { continue }; best = .Some(i) }
+    }
+    best
+}
+/// Leaves out what `d` is about: a value, or a whole facet that lacks one. False when there is nothing of it.
+priv fn Flat.drop(mut f: Flat, d: core.Diagnostic) -> bool {
+    let .Some(i) = f.about(d.field) else { return false }
+    let table = if d.code == "scene.missing_value" { d.field.split(".")[0].clone() } else { f.leaves[i].field.clone() }
+    let before = f.leaves.len()
+    f.leaves.retain({ l => !is_under(l.field, table) })
+    note(mut f.cuts, table)
+    f.leaves.len() < before
+}
+priv fn Flat.sockets(f: Flat) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in f.leaves { if l.field.starts_with("sockets.") && l.value is .Flag { out.push(l.field["sockets.".len()..].clone()) } }
+    out.sort()
+    out
+}
+
+/// Text of a list that is no `$name`, whatever it begins with.
+priv fn literal(s: str) -> str { if s.starts_with("$$") { "$$${s}" } else { s.clone() } }
+
+/// `v` without any `$name`, and where the value was bound. A blueprint's own stay as they are.
+priv fn Resolver.bind(r: Resolver, env: u32, v: Value) -> (Value, Option<u32>) fails { core.Diagnostic } {
+    if env == OWN { return (v.clone(), .None) }
+    match v {
+        .Param { name } => {
+            let e = r.envs[env.to_u64()]
+            let .Some(i) = e.all.find_index({ b => b.name == name }) else { let names = [b.name.clone() for b in e.all]; fail no_such("scene.unknown_param", "", "there is no parameter '${name}'", name, names) }
+            (e.all[i].value.clone(), e.all[i].origin)
+        },
+        .Texts { v: all } => {
+            let out: Vec<str> = []
+            let from: Option<u32> = .None
+            for s in all {
+                if raw_text(s) is .Param {
+                    let (one, at) = r.bind(env, .Param(s[1..].clone()))?
+                    out.push(literal(need_text(one, "")?))
+                    if at is .Some(_) { from = at }
+                } else { out.push(s.clone()) }
+            }
+            (.Texts(move out), from)
+        },
+        _ => (v.clone(), .None),
+    }
+}
+
+/// Puts a list and its changes on top of what is there.
+priv fn Resolver.edit(mut r: Resolver, mut f: Flat, field: str, x: ListEdit, origin: u32, env: u32) fails { core.Diagnostic } {
+    let now: Vec<str> = if f.find(field) is .Some(i) && f.leaves[i].value is .Texts { v: all } { all.clone() } else { [] }
+    let from: Vec<u32> = if r.opts.keep_provenance { [] } else { [origin] }
+    for (k, list) in [(0u64, if x.set is .Some(all) { all.clone() } else { [] }), (1u64, x.add.clone()), (2u64, x.remove.clone())] {
+        let (bound, at) = try { r.bind(env, .Texts(list.clone()))? } catch { d => { r.unbound(origin, field, env, d)?; note(mut f.cuts, field); continue } }
+        if r.opts.keep_provenance && (!list.is_empty() || (k == 0 && x.set.is_some())) { from.push(r.says(origin, "${field}${["", "_add", "_remove"][k]}", false)) }
+        if at is .Some(o) { from.push(o) }
+        let names = need_texts(bound, field)?
+        if k == 0 { if x.set.is_some() { now = [] } }
+        for n in names {
+            if k < 2 { if !now.contains(n) { now.push(n.clone()) }; continue }
+            if now.contains(n) { now.retain({ o => o != n }); continue }
+            let had = no_such("scene.noop_remove", "${field}_remove", "'${n}' is not there to be taken away", n, now)
+            r.warn(r.within(origin, had))
+        }
+    }
+    f.put(field, .Texts(now), from)
+}
+
+priv fn Resolver.dangling(r: Resolver, origin: u32, what: str, key: str, known: [str]) -> core.Diagnostic {
+    let d = no_such("scene.dangling_override", "", "there is no ${what} '${key}' here to change", key, known)
+    // Nobody looked which ones there are.
+    if known.is_empty() && r.guessed > MOST_GUESSED { d.expected = "the key of a ${what} that is there" }
+    r.within(origin, if d.did_you_mean.is_empty() { core.Diagnostic { fix: if what == "part" { "write bp = \"...\" to make it a new part, or take it out" } else { "take it out, or name one that is there" }, ..d } } else { core.Diagnostic { fix: "rename it to '${d.did_you_mean}'", ..d } })
+}
+
+/// Puts a patch on top.
+priv fn Resolver.apply(mut r: Resolver, mut f: Flat, p: Patch, origin: u32, env: u32) fails { core.Diagnostic } {
+    if r.lenient { for c in r.cuts_at(origin) { note(mut f.cuts, c) } }
+    for facet in p.disable {
+        let before = f.leaves.len()
+        f.leaves.retain({ l => !is_under(l.field, facet) })
+        if f.leaves.len() == before { r.warn(r.within(origin, core.Diagnostic { code: "scene.noop_remove", ..bad(facet, "there is no ${facet} to take away", "a facet of what is below", "nothing", "take the disable out") })) }
+    }
+    let t = take_apart(p)?
+    for (field, value) in t.leaves {
+        let (v, at) = try { r.bind(env, value)? } catch { d => { r.unbound(origin, field, env, d)?; note(mut f.cuts, field); continue } }
+        if at is .Some(o) { f.put(field, v, [origin, o]) } else { f.put(field, v, [origin]) }
+    }
+    for (field, x) in t.edits { r.edit(mut f, field, x, origin, env)? }
+    for s in p.sockets {
+        if !s.remove { continue }
+        let table = "sockets.${s.name}"
+        if f.find(table) is .None {
+            if !lost_with(f.cuts, table) { let at = r.inside(origin, table); r.refuse(r.dangling(at, "socket", s.name, f.sockets()))? }
+            continue
+        }
+        f.leaves.retain({ l => !is_under(l.field, table) })
+    }
+    for x in p.parts {
+        let at = r.inside(origin, "parts.${x.key}")
+        r.stack(mut f, x, at, env)?
+    }
+}
+/// Puts one part, or a change to one, on top of those that are there.
+priv fn Resolver.stack(mut r: Resolver, mut f: Flat, x: PlacementDecl, at: u32, env: u32) fails { core.Diagnostic } {
+    let .Some(i) = f.slots.find(x.key) else {
+        if x.bp.is_empty() || x.remove {
+            // A new part whose blueprint was left out is no change to an old one.
+            if lost_with(f.cuts, "parts.${x.key}") || (r.lenient && r.cuts_at(at).contains("bp")) { return }
+            let known = if r.wants_names("scene.dangling_override", at, "", f.slots.all.len()) { f.slots.keys() } else { [] }
+            r.refuse(r.dangling(at, "part", x.key, known))?
+            return
+        }
+        f.slots.put(x.key, Layer { origin: at, env, decl: x.clone() })
+        return
+    }
+    if x.remove { f.slots.take_out(i, at); return }
+    f.slots.all[i].layers.push(Layer { origin: at, env, decl: x.clone() })
+}
+
+// -------- blueprints --------
+
+priv fn same_value(a: Value, b: Value) -> bool {
+    match a {
+        .Int { v: n } => match b { .Int { v: m } => n == m, .Num { v: x } => n.to_f64() == x, _ => false },
+        .Num { v: x } => match b { .Int { v: m } => m.to_f64() == x, .Num { v: y } => x == y, _ => false },
+        _ => a == b,
+    }
+}
+
+/// What it has and a trait may not.
+priv fn not_of_a_trait(b: Blueprint) -> Vec<core.Diagnostic> {
+    let here = [("extends", !b.extends.is_empty()), ("traits", !b.traits.is_empty()), ("params", !b.params.is_empty()), ("variants", !b.variants.is_empty()), ("parts", !b.patch.parts.is_empty()), ("disable", !b.patch.disable.is_empty()), ("sockets", b.patch.sockets.any({ s => s.remove }))]
+    [core.Diagnostic { code: "scene.bad_trait", ..bad(x.0, "a trait cannot have ${x.0}", "facets, sockets, tags and data", x.0, "take it out, or use the file with extends") } for x in here if x.1]
+}
+
+priv fn conflict(field: str, a: str, x: str, b: str, y: str, file: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "scene.trait_conflict", path: file.clone(), field: field.clone(), message: "the traits ${a} and ${b} disagree about ${field}", expected: "one value from both, or ${field} in ${file} itself",
+        actual: "${a}: ${x}, ${b}: ${y}", fix: "say in ${file} what ${field} is",
+    }
+}
+
+/// The traits of one blueprint, made into one patch that does not depend on their order.
+priv fn Resolver.traits(mut r: Resolver, files: Library, mut f: Flat, name: str, b: Blueprint) fails { core.Diagnostic } {
+    let own = take_apart(b.patch)?
+    let taken: Vec<(str, u32, Taker)> = []
+    for i in 0..b.traits.len() {
+        let t = b.traits[i]
+        // `prepare` told it.
+        let .Some(file) = files.blueprints.get_view(t) else { note(mut f.cuts, "traits[${i}]"); continue }
+        let at = r.origin(t, "")
+        if r.lenient { for c in r.cuts_at(at) { note(mut f.cuts, c) } }
+        taken.push((t.clone(), at, take_apart(file.normalized().patch)?))
+    }
+    // Fields that they disagree about, and that the blueprint has itself.
+    let settled_here: Vec<str> = []
+    for i in 0..taken.len() {
+        for j in i + 1..taken.len() {
+            let (a, b2) = (taken[i].0.clone(), taken[j].0.clone())
+            for (field, x) in taken[i].2.leaves {
+                for (other, y) in taken[j].2.leaves {
+                    if field == other {
+                        if same_value(x, y) { continue }
+                        let shape = shape_of(field)
+                        let mine = own.leaves.any({ o => o.0 == field || (if shape is .Some(s) && shape_of(o.0) is .Some(k) { k.0 == s.0 && k.1 != s.1 } else { false }) })
+                        if !mine { r.refuse(conflict(field, a, shown(x), b2, shown(y), name))?; note(mut f.cuts, field) }
+                        settled_here.push(field.clone())
+                    } else if shape_of(field) is .Some(s) && shape_of(other) is .Some(k) && s.0 == k.0 && s.1 != k.1 {
+                        if !own.leaves.any({ o => if shape_of(o.0) is .Some(m) { m.0 == s.0 } else { false } }) { r.refuse(conflict("${s.0}.shape", a, s.1, b2, k.1, name))?; note(mut f.cuts, "${s.0}.${s.1}") }
+                        for kind in SHAPES { settled_here.push("${s.0}.${kind}") }
+                    }
+                }
+            }
+            for (field, x) in taken[i].2.edits {
+                for (other, y) in taken[j].2.edits {
+                    if field != other { continue }
+                    let mine = own.edits.find_index({ o => o.0 == field })
+                    let (kept, ops): (bool, Vec<str>) = if mine is .Some(m) { let e = own.edits[m].1; let all = e.add.clone(); for n in e.remove { all.push(n.clone()) }; (e.set.is_some(), all) } else { (false, []) }
+                    if kept { continue }
+                    if x.set is .Some(p) && y.set is .Some(q) && p != q { r.refuse(conflict(field, a, shown(.Texts(p.clone())), b2, shown(.Texts(q.clone())), name))? }
+                    for (add, remove, who_adds, who_removes) in [(x.add.clone(), y.remove.clone(), a.clone(), b2.clone()), (y.add.clone(), x.remove.clone(), b2.clone(), a.clone())] {
+                        for n in add { if remove.contains(n) && !ops.contains(n) { r.refuse(conflict(field, who_adds, "adds ${n}", who_removes, "removes ${n}", name))? } }
+                    }
+                }
+            }
+        }
+    }
+    for (_who, at, t) in taken { for (field, v) in t.leaves { if !settled_here.any({ s => is_under(field, s) }) { f.put(field, v, [at]) } } }
+    // Whole lists first, so that no change to one is lost.
+    for (_who, at, t) in taken { for (field, x) in t.edits { if x.set.is_some() { r.edit(mut f, field, ListEdit { set: x.set.clone() }, at, OWN)? } } }
+    for (_who, at, t) in taken { for (field, x) in t.edits { if !x.add.is_empty() { r.edit(mut f, field, ListEdit { add: x.add.clone() }, at, OWN)? } } }
+    for (_who, at, t) in taken { for (field, x) in t.edits { if !x.remove.is_empty() { r.edit(mut f, field, ListEdit { remove: x.remove.clone() }, at, OWN)? } } }
+}
+
+/// `known` are the files there are.
+priv fn unknown_file(code: str, known: [str], path: str, field: str, name: str) -> core.Diagnostic {
+    let scenes = code == "scene.unknown_scene"
+    let near = core.suggest_closest(name, known) ?? ""
+    core.Diagnostic {
+        code: code.clone(), path: path.clone(), field: field.clone(), message: "there is no ${if scenes { "scene" } else { "blueprint" }} '${name}'", expected: "the name of a file in assets/", actual: name.clone(),
+        did_you_mean: near.clone(), fix: if near.is_empty() { "make the file, or name another" } else { "write \"${near}\"" },
+    }
+}
+
+/// Makes the flat form of a blueprint, once. `at` is what asks for it. False when there is none, which was told then.
+priv fn Resolver.prepare(mut r: Resolver, files: Library, name: str, at: u32, key: str) -> bool fails { core.Diagnostic } {
+    if r.flats.contains(name) { return true }
+    r.tell_faults(files, name)?
+    if !files.blueprints.contains(name) {
+        let o = r.origins[at.to_u64()]
+        let (path, field) = (o.path.clone(), join(o.at, key))
+        r.no_file("scene.unknown_blueprint", files, path, field, name)?
+        return false
+    }
+    let f = Flat {}
+    // From itself to the first one.
+    let spine: Vec<(str, Blueprint)> = []
+    let next = name.clone()
+    while !next.is_empty() {
+        let who = if spine.is_empty() { "" } else { spine[spine.len() - 1].0.clone() }
+        if spine.any({ s => s.0 == next }) {
+            let loop_of = [s.0.clone() for s in spine]
+            loop_of.push(next.clone())
+            r.refuse(core.Diagnostic { code: "scene.extends_cycle", path: who, ..bad("extends", "these blueprints are each other's base", "a base that does not lead back here", std.text.join(loop_of, " -> "), "take one extends out") })?
+            f.cuts.push("extends")
+            break
+        }
+        r.tell_faults(files, next)?
+        let .Some(b) = files.blueprints.get_view(next) else {
+            r.no_file("scene.unknown_blueprint", files, who, "extends", next)?
+            f.cuts.push("extends")
+            break
+        }
+        let n = b.normalized()
+        spine.push((next.clone(), n.clone()))
+        next = n.extends.clone()
+    }
+    let steps = spine.len() - 1
+    if steps > r.opts.max_extends_depth.to_u64() {
+        let names = [s.0.clone() for s in spine]
+        r.warn(core.Diagnostic { code: "scene.deep_extends", path: name.clone(), ..bad("extends", "this has a base over ${steps} steps", "at most ${r.opts.max_extends_depth}", std.text.join(names, " -> "), "put what they share into a trait, or join some of them") })
+    }
+    // The parameters of all of them, before anything that means one.
+    for k in 0..spine.len() {
+        let (file, b) = spine[spine.len() - 1 - k]
+        let from = r.origin(file, "")
+        if r.lenient { for c in r.cuts_at(from) { note(mut f.cuts, c) } }
+        for p in b.params {
+            if r.opts.keep_provenance { f.declared.push(("params.${p.name}", from)) }
+            let .Some(i) = f.params.find_index({ q => q.name == p.name }) else { f.params.push(p.clone()); continue }
+            if f.params[i].kind != p.kind { r.refuse(core.Diagnostic { path: file.clone(), ..bad("params.${p.name}.kind", "a base has this parameter with another kind", kind_name(f.params[i].kind), kind_name(p.kind), "use that kind, or another name") })? }
+            f.params[i] = p.clone()
+        }
+    }
+    f.params.sort_by({ x, y => x.name.cmp(y.name) })
+    for k in 0..spine.len() {
+        let (file, b) = spine[spine.len() - 1 - k]
+        for d in r.look_over(f, b) { r.refuse(core.Diagnostic { path: file.clone(), ..d.clone() })? }
+        for i in 0..b.traits.len() {
+            let t = b.traits[i]
+            r.tell_faults(files, t)?
+            let .Some(found) = files.blueprints.get_view(t) else {
+                r.no_file("scene.unknown_blueprint", files, file, "traits[${i}]", t)?
+                continue
+            }
+            let whole = found.normalized()
+            for d in not_of_a_trait(whole) { r.refuse(core.Diagnostic { path: t.clone(), ..d.clone() })? }
+            for d in r.look_over(f, whole) {
+                if d.code == "scene.unknown_param" && d.did_you_mean.is_empty() { r.refuse(core.Diagnostic { path: t.clone(), message: "${d.message} of ${file}, which has this trait", fix: "declare it under [params] in ${file}", ..d.clone() })?; continue }
+                r.refuse(core.Diagnostic { path: t.clone(), ..d.clone() })?
+            }
+        }
+        r.traits(files, mut f, file, b)?
+        let own = r.origin(file, "")
+        r.apply(mut f, b.patch, own, OWN)?
+        for v in b.variants { let from = r.origin(file, "variants.${v.name}"); f.variants.push(Change { name: v.name.clone(), origin: from, patch: v.patch.clone() }) }
+    }
+    // Every variant is looked at once, also those that nobody uses yet.
+    let tried: Vec<str> = [""]
+    let i = 0u64
+    let start = r.origin(name, "")
+    let defaults = [Bound { name: p.name.clone(), value: p.default.clone(), origin: .None } for p in f.params]
+    r.envs.push(Env { all: defaults, cuts: f.cuts.clone() })
+    let env = (r.envs.len() - 1).to_u32()
+    for v in f.variants { if !tried.contains(v.name) { tried.push(v.name.clone()) } }
+    while i < tried.len() {
+        let one = f.clone()
+        r.choose(mut one, tried[i], start, "")?
+        r.settle_own(mut one, env)?
+        let _ = r.finish(files, mut one, start, false)?
+        i += 1
+    }
+    r.flats.insert(name.clone(), move f)
+    true
+}
+/// What is wrong with a blueprint by itself, now that its parameters are known.
+priv fn Resolver.look_over(r: Resolver, f: Flat, b: Blueprint) -> Vec<core.Diagnostic> {
+    let c = Checker { at: [""], decls: .Some(f.params.clone()), goes_on: r.lenient }
+    let out: Vec<core.Diagnostic> = []
+    try { check_blueprint_with(mut c, b)? } catch { d => out.push(d) }
+    for d in c.told { out.push(d.clone()) }
+    out.retain({ d => !(d.code == "scene.unknown_param" && lost_with(f.cuts, "params.${d.actual}")) })
+    out
+}
+
+/// Puts the variant on top. `at` and `key` say who chose it.
+priv fn Resolver.choose(mut r: Resolver, mut f: Flat, variant: str, at: u32, key: str) fails { core.Diagnostic } {
+    if variant.is_empty() { return }
+    let names: Vec<str> = []
+    for v in f.variants { note(mut names, v.name) }
+    if !names.contains(variant) {
+        if !lost_with(f.cuts, "variants.${variant}") { r.refuse(r.within(at, no_such("scene.unknown_variant", key, "there is no variant '${variant}'", variant, names)))? }
+        note(mut f.cuts, "variant")
+        return
+    }
+    let all = f.variants.clone()
+    for v in all { if v.name == variant { r.apply(mut f, v.patch, v.origin, OWN)? } }
+}
+/// Every `$name` of the blueprint itself gets the value it has in this thing.
+priv fn Resolver.settle_own(mut r: Resolver, mut f: Flat, env: u32) fails { core.Diagnostic } {
+    let unbound: Vec<str> = []
+    for l in mut f.leaves {
+        let (v, from) = try { r.bind(env, l.value)? } catch { d => { r.unbound(l.chain[l.chain.len() - 1], l.field, env, d)?; unbound.push(l.field.clone()); continue } }
+        l.value = v
+        if from is .Some(o) && !l.chain.contains(o) { l.chain.push(o) }
+    }
+    if !unbound.is_empty() { f.leaves.retain({ l => !unbound.contains(l.field) }); for x in unbound { note(mut f.cuts, x) } }
+    for s in mut f.slots.all { for x in mut s.layers { if x.env == OWN { x.env = env } } }
+}
+
+// -------- one thing --------
+
+/// Puts the values back into a patch, now each of its own type.
+priv struct Giver { at: str = "", leaves: Vec<Leaf> }
+priv fn Giver.get(g: Giver, key: str) -> Option<Value> { let field = join(g.at, key); if g.leaves.find_index({ l => l.field == field }) is .Some(i) { .Some(g.leaves[i].value.clone()) } else { .None } }
+priv impl Visit for Giver {
+    fn enter(mut g: Giver, key: str, _short: str, _here: bool) -> bool fails { core.Diagnostic } { if g.get(key) is .Some(_) { g.at = key.clone(); true } else { false } }
+    fn leave(mut g: Giver) fails { core.Diagnostic } { g.at = "" }
+    fn flag(mut g: Giver, key: str, mut x: Val<bool>) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = .Is(need_flag(v, join(g.at, key))?) } }
+    fn num(mut g: Giver, key: str, rule: Rule, mut x: Val<f32>) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = .Is(need_num_for(v, join(g.at, key), rule)?) } }
+    fn text(mut g: Giver, key: str, mut x: Val<str>) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = .Is(need_text(v, join(g.at, key))?) } }
+    fn asset(mut g: Giver, key: str, _kinds: [assets.Kind], mut x: Val<str>) fails { core.Diagnostic } { g.text(key, mut x)? }
+    fn color(mut g: Giver, key: str, mut x: Val<core.Color>) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = .Is(need_color(v, join(g.at, key))?) } }
+    fn v3(mut g: Giver, key: str, short: Short, _rule: Rule, mut x: Val<core.V3>) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = .Is(need_v3(v, join(g.at, key), short)?) } }
+    fn choice(mut g: Giver, key: str, names: [str], mut x: Val<u64>) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = .Is(need_choice(v, join(g.at, key), names)?) } }
+    fn pictures(mut g: Giver, key: str, mut x: Val<Vec<str>>) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = .Is(need_texts(v, join(g.at, key))?) } }
+    fn edit(mut g: Giver, key: str, mut x: ListEdit) fails { core.Diagnostic } { if g.get(key) is .Some(v) { x = ListEdit { set: .Some(need_texts(v, join(g.at, key))?) } } }
+    fn which(mut g: Giver, names: [str], mut x: Option<u64>) fails { core.Diagnostic } { for i in 0..names.len() { let table = join(g.at, names[i]); if g.leaves.any({ l => is_under(l.field, table) }) { x = .Some(i) } } }
+    fn capsule(mut g: Giver, mut radius: Val<f32>, mut length: Val<f32>) fails { core.Diagnostic } { g.num("capsule.radius", .Above0, mut radius)?; g.num("capsule.length", .Above0, mut length)? }
+}
+
+/// Which file said it last, and which others before.
+priv fn Resolver.blame(r: Resolver, f: Flat, other: u32, d: core.Diagnostic) -> core.Diagnostic {
+    let .Some(i) = f.about(d.field) else { return r.within(other, d) }
+    let chain = f.leaves[i].chain
+    // A value that was bound is wrong where it was bound.
+    let last = chain[chain.len() - 1]
+    let names: Vec<str> = []
+    for o in chain { let one = r.label(o); if names.is_empty() || names[names.len() - 1] != one { names.push(one) } }
+    let whole = core.Diagnostic { message: if names.len() > 1 { "${d.message} (${std.text.join(names, " -> ")})" } else { d.message.clone() }, ..d.clone() }
+    if r.origins[last.to_u64()].bound { return r.within(last, core.Diagnostic { field: "", ..whole }) }
+    r.within(last, whole)
+}
+
+priv fn missing(field: str, message: str, expected: str, fix: str) -> core.Diagnostic { core.Diagnostic { code: "scene.missing_value", ..bad(field, message, expected, "nothing", fix) } }
+
+/// What `turn` in a file means: degrees about x, then y, then z, none of which moves with the thing.
+pub fn turned(degrees: core.V3) -> core.Quat { let k = std.f32.PI / 180.0f32; core.Quat.from_euler(core.V3.new(degrees.x * k, degrees.y * k, degrees.z * k), .Zyx) }
+/// The degrees for `turn` in a file. Many numbers mean the same turn: these are the ones nearest to `near`, which is what the file
+/// said before, so that nothing jumps when somebody turns a thing a little.
+pub fn degrees_of(turn: core.Quat, near: core.V3) -> core.V3 {
+    let k = std.f32.PI / 180.0f32
+    let r = turn.to_euler_near(.Zyx, core.V3.new(near.x * k, near.y * k, near.z * k))
+    core.V3.new(r.x / k, r.y / k, r.z / k)
+}
+priv fn text_or(v: Val<str>, other: str) -> str { if v is .Is { v: s } { s.clone() } else { other.clone() } }
+priv fn or<T: std.Copy>(v: Val<T>, other: T) -> T { if v is .Is { v: x } { x } else { other } }
+/// Without the second dollar.
+priv fn names_in(raw: [str]) -> Vec<str> { [text_or(raw_text(s), "") for s in raw] }
+priv fn sorted_names(e: ListEdit) -> Vec<str> { let out: Vec<str> = if e.set is .Some(all) { names_in(all) } else { [] }; out.sort(); out }
+
+priv fn whole_shape(x: Option<ShapePatch>, facet: str) -> Shape fails { core.Diagnostic } {
+    let .Some(s) = x else { fail missing("${facet}.box", "the ${facet} has no shape", if facet == "area" { "box, sphere or capsule" } else { "box, sphere, capsule, hull or mesh" }, "write box = [1.0, 1.0, 1.0], or another shape") }
+    match s {
+        .Box { size: b } => .Box { size: or(b, core.V3.one()) }, .Sphere { radius } => .Sphere { radius: or(radius, 1.0f32) },
+        .Capsule { radius, length } => {
+            for (key, v) in [("radius", radius.clone()), ("length", length.clone())] { if !v.is_set() { fail missing("${facet}.capsule.${key}", "a capsule has a radius and a length", "a number", "write capsule = { radius = 0.5, length = 2.0 }") } }
+            .Capsule { radius: or(radius, 1.0f32), length: or(length, 2.0f32) }
+        },
+        .Hull { asset } => .Hull { asset: text_or(asset, "") }, .Mesh { asset } => .Mesh { asset: text_or(asset, "") },
+    }
+}
+priv fn need_word(v: Val<str>, field: str, example: str) -> str fails { core.Diagnostic } {
+    let s = text_or(v, "")
+    if s.trim().is_empty() { fail missing(field, "${field} is missing", "a name", "write ${field.split(".")[1]} = \"${example}\"") }
+    s
+}
+
+/// The facets of a patch that has everything. Defaults are those of the structs.
+priv fn fill_facets(p: Patch, mut e: ResolvedEntry) fails { core.Diagnostic } {
+    if p.mesh is .Some(m) {
+        let d = MeshFacet {}
+        let pictures: Vec<str> = if m.textures is .Is { v: all } { names_in(all) } else { [] }
+        e.mesh = .Some(MeshFacet { asset: need_word(m.asset, "mesh.asset", "kit.glb#Crate")?, surface: text_or(m.surface, ""), textures: pictures, tint: or(m.tint, d.tint), cast_shadow: or(m.cast_shadow, d.cast_shadow), static_batch: or(m.static_batch, d.static_batch) })
+    }
+    if p.rig is .Some(g) { e.rig = .Some(RigFacet { asset: need_word(g.asset, "rig.asset", "guard.rig.toml")?, anim: text_or(g.anim, "") }) }
+    if p.collider is .Some(c) {
+        let d = ColliderFacet {}
+        e.collider = .Some(ColliderFacet {
+            shape: whole_shape(c.shape, "collider")?, at: or(c.at, core.V3 {}), rot: turned(or(c.turn, core.V3 {})), layer: text_or(c.layer, ""), sensor: or(c.sensor, false), motion: or(c.motion, .Static),
+            mass: or(c.mass, d.mass), friction: or(c.friction, d.friction), restitution: or(c.restitution, d.restitution), swept: or(c.swept, d.swept),
+        })
+    }
+    if p.area is .Some(a) { e.area = .Some(AreaFacet { shape: whole_shape(a.shape, "area")?, is_tags: sorted_names(a.is_tags), detects: sorted_names(a.detects), clock: text_or(a.clock, "world") }) }
+    if p.light is .Some(l) {
+        let d = LightFacet {}
+        e.light = .Some(LightFacet {
+            color: or(l.color, d.color), intensity: or(l.intensity, d.intensity), range: or(l.range, d.range), falloff: or(l.falloff, d.falloff),
+            shadow: or(l.shadow, d.shadow), shadow_priority: or(l.shadow_priority, d.shadow_priority), shadow_near: or(l.shadow_near, d.shadow_near),
+        })
+    }
+    if p.audio is .Some(a) { e.audio = .Some(AudioFacet { cue: need_word(a.cue, "audio.cue", "sfx/hum.sfx.toml")?, autoplay: or(a.autoplay, false), range: or(a.range, 0.0f32) }) }
+    if p.marker is .Some(m) { e.marker = .Some(MarkerFacet { kind: need_word(m.kind, "marker.kind", "spawn_point")?, radius: or(m.radius, 0.0f32), facing: or(m.facing, 0.0f32) }) }
+    if p.nav is .Some(n) { e.nav = .Some(NavFacet { role: or(n.role, .Auto), area: text_or(n.area, ""), size: or(n.size, core.V3 {}) }) }
+}
+
+/// Takes out what somebody says of a collider and what no physics would look at, and tells of each. A kinematic one keeps its
+/// mass and `swept`: they count once the game lets it go. `swept = false` is true of all that does not move.
+priv fn drop_unused(p: ColliderPatch, mut c: ColliderFacet) -> Vec<core.Diagnostic> {
+    let d = ColliderFacet {}
+    let out: Vec<core.Diagnostic> = []
+    if c.motion == .Static {
+        let moves = "motion = \"dynamic\", \"upright\" or \"kinematic\""
+        if p.mass.is_set() { out.push(unused("mass", "what never moves has no mass", moves, "${c.mass}")); c.mass = d.mass }
+        if c.swept { out.push(unused("swept", "what never moves cannot pass through anything", moves, "true")); c.swept = false }
+    }
+    if c.sensor {
+        let solid = "a collider without sensor = true"
+        if p.friction.is_set() { out.push(unused("friction", "nothing touches a sensor", solid, "${c.friction}")); c.friction = d.friction }
+        if p.restitution.is_set() { out.push(unused("restitution", "nothing bounces off a sensor", solid, "${c.restitution}")); c.restitution = d.restitution }
+        if c.swept { out.push(unused("swept", "nothing stops a sensor", solid, "true")); c.swept = false }
+    }
+    out
+}
+priv fn unused(key: str, why: str, expected: str, actual: str) -> core.Diagnostic { core.Diagnostic { code: "scene.unused_field", ..bad("collider.${key}", "this does not count: ${why}", expected, actual, "take it out, or change the collider") } }
+
+/// The kind of the data and its JSON.
+priv fn Resolver.data(r: Resolver, f: Flat, complete: bool) -> (str, str) fails { core.Diagnostic } {
+    let given = [i for i in 0..f.leaves.len() if f.leaves[i].field.starts_with("data.")]
+    if given.is_empty() { return ("", "{}") }
+    let kinds = [k.name.clone() for k in r.opts.schema.kinds]
+    let .Some(k) = f.find("data.kind") else {
+        if !complete { return ("", "{}") }
+        fail core.Diagnostic { ..missing(f.leaves[given[0]].field, "this data does not say its kind", if kinds.is_empty() { "a kind of the game's scene.Schema" } else { std.text.join(kinds, ", ") }, "write kind = \"...\" under [data]") }
+    }
+    let name = need_text(f.leaves[k].value, "data.kind")?
+    let .Some(at) = kinds.find_index({ n => n == name }) else {
+        let d = no_such("scene.unknown_kind", "data.kind", "there is no kind of data '${name}'", name, kinds)
+        fail if d.did_you_mean.is_empty() { core.Diagnostic { fix: "${if kinds.is_empty() { "name the function that describes it in sausage.toml, as schema = \"sim.schema\" under [targets]" } else { "add it to the game's scene.Schema" }}; notes go under [meta]: `sausage guide scenes`", ..d } } else { d }
+    }
+    let kind = r.opts.schema.kinds[at]
+    let fields = [x.name.clone() for x in kind.fields]
+    for i in given {
+        let key = f.leaves[i].field["data.".len()..].clone()
+        if key != "kind" && !fields.contains(key) { fail core.Diagnostic { field: f.leaves[i].field.clone(), message: "'${name}' has no field '${key}'", expected: std.text.join(fields, ", "), ..core.unknown_field("", key, fields) } }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for x in kind.fields {
+        let field = "data.${x.name}"
+        let v = if f.find(field) is .Some(i) { f.leaves[i].value.clone() } else { fallback(x.kind) }
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str("${std.json.encode(x.name)}:${field_json(x.kind, v, field)?}")
+    }
+    out.push_str("}")
+    (name, std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn Resolver.look_at_nav(mut r: Resolver, t: NavTable, f: Flat, own: Flat, at: u32, mut e: ResolvedEntry) fails { core.Diagnostic } {
+    let .Some(n) = e.nav else { return }
+    try { check_in_nav(t, n, e)? } catch { d => {
+        r.refuse(if d.code == "nav.tilted_zone" && own.find("turn").is_some() { r.blame(own, at, core.Diagnostic { field: "turn", ..d }) } else { r.blame(f, at, d) })?
+        e.nav = .None
+    } }
+}
+/// A layer that is to be left out and that nothing is on may be a slip.
+priv fn Resolver.look_at_layers(mut r: Resolver, name: str, t: NavTable, all: [ResolvedEntry]) {
+    let there: Vec<str> = []
+    for e in all { if e.collider is .Some(c) { note(mut there, c.layer) } }
+    for l in t.ignore_layers {
+        if there.contains(l) { continue }
+        let near = core.suggest_closest(l, there) ?? ""
+        if near.is_empty() || t.ignore_layers.contains(near) { continue }
+        r.warn(core.Diagnostic { path: name.clone(), did_you_mean: near.clone(), ..nav_bad("unknown_layer", "nav.ignore_layers", "no collider of this scene is on the layer '${l}'", core.some_of(there), l, "write \"${near}\", or take it out") })
+    }
+}
+/// Everything about a thing but where it is. Without `complete`, what is missing may still come from somebody else. What is
+/// refused is taken out of `f`.
+priv fn Resolver.finish(mut r: Resolver, files: Library, mut f: Flat, at: u32, complete: bool) -> ResolvedEntry fails { core.Diagnostic } {
+    let e = ResolvedEntry {}
+    loop {
+        try { e = r.facets_of(f, at, complete)?; break } catch { d => {
+            if !(d.code == "scene.missing_value" && is_excused(f.cuts, d.field)) { r.refuse(r.blame(f, at, d))? }
+            if !f.drop(d) { break }
+        } }
+    }
+    if e.mesh is .Some(m) {
+        let theirs: Vec<assets.Socket> = files.sockets.get(sockets_of(m.asset)) ?? []
+        for s in theirs {
+            if e.sockets.any({ o => o.name == s.name }) {
+                r.warn(r.blame(f, at, core.Diagnostic { code: "scene.duplicate_socket", ..bad("sockets.${s.name}", "${assets.file_of(m.asset)} has a socket of this name too, which does not count", "a name of its own", s.name, "rename one of them, or take this one out") }))
+            } else { e.sockets.push(s.clone()) }
+        }
+    }
+    e.sockets.sort_by({ x, y => x.name.cmp(y.name) })
+    e
+}
+/// The facets, tags, data and own sockets.
+priv fn Resolver.facets_of(mut r: Resolver, f: Flat, at: u32, complete: bool) -> ResolvedEntry fails { core.Diagnostic } {
+    let e = ResolvedEntry {}
+    let p = Patch {}
+    let g = Giver { leaves: f.leaves.clone() }
+    g.edit("tags", mut p.tags)?
+    walk_facets(mut g, mut p)?
+    // Values that came by a parameter have not been looked at yet.
+    let c = Checker { at: [""] }
+    let again = p.clone()
+    walk_facets(mut c, mut again)?
+    e.tags = sorted_names(p.tags)
+    for t in e.tags { if t.trim().is_empty() { fail bad("tags", "a tag has a name", "a name", t, "write one, or take it out") } }
+    if complete {
+        fill_facets(p, mut e)?
+        if p.collider is .Some(said) && e.collider is .Some(made) {
+            let c = made.clone()
+            for d in drop_unused(said, mut c) { r.warn(r.blame(f, at, d)) }
+            e.collider = .Some(c)
+        }
+    }
+    let (kind, json) = r.data(f, complete)?
+    e.data_kind = kind
+    e.data_json = json
+    for name in f.sockets() {
+        let s = SocketDecl {}
+        g.at = "sockets.${name}"
+        walk_socket(mut g, mut s)?
+        c.at = [g.at.clone()]
+        walk_socket(mut c, mut s)?
+        e.sockets.push(assets.Socket { name: name.clone(), local_pos: or(s.at, core.V3 {}), local_rot: turned(or(s.turn, core.V3 {})) })
+    }
+    e
+}
+
+/// Who said what about a thing, and what it has of it in the end: `own` has where it is, and `f` the rest. `said` are its
+/// parameters, whose values are in `env`.
+priv fn Resolver.origins_of(r: Resolver, f: Flat, own: Flat, layers: [Layer], said: [(str, u32)], env: u32) -> Vec<Provenance> {
+    let out: Vec<Provenance> = []
+    let sockets = ["sockets.${s}" for s in f.sockets()]
+    for from in [own.leaves.view_of(), f.leaves.view_of()] {
+        for l in from { out.push(Provenance { field: l.field.clone(), value_toml: if FACETS.any({ x => x == l.field }) || sockets.contains(l.field) { "" } else { leaf_text(l.value) }, chain: [r.told_as(o, l.field) for o in l.chain] }) }
+    }
+    for field in ["bp", "parent"] {
+        let by = [(x.origin, if field == "bp" { x.decl.bp.clone() } else { x.decl.parent.clone() }) for x in layers if !(if field == "bp" { x.decl.bp } else { x.decl.parent }).is_empty()]
+        if !by.is_empty() { out.push(Provenance { field: field.clone(), value_toml: quoted(by[by.len() - 1].1), chain: [r.told_as(x.0, field) for x in by] }) }
+    }
+    for q in f.params {
+        let field = "params.${q.name}"
+        let all: Vec<Origin> = []
+        for from in [f.declared.view_of(), said] { for x in from { if x.0 == field { all.push(r.told_as(x.1, field)) } } }
+        let has = r.envs[env.to_u64()].all
+        let now = if has.find_index({ b => b.name == q.name }) is .Some(i) { has[i].value.clone() } else { q.default.clone() }
+        out.push(Provenance { field, value_toml: default_text(ParamDecl { name: "", kind: q.kind, default: now }), chain: move all })
+    }
+    out.sort_by({ x, y => x.field.cmp(y.field) })
+    out
+}
+
+/// Where a new thing goes: on another one, or into the scene. `as_part`: a blueprint has it there.
+/// `lost`: nobody knows what it is on. `unsure`: something else may have changed it, too.
+priv struct Spot { parent: Option<u64> = .None, as_part: bool = false, base: core.Transform = core.Transform {}, stack: Vec<str> = [], targets: Vec<SourceTarget> = [], lost: bool = false, unsure: bool = false }
+
+/// The tables that can change a part, from those that can change what it is a part of. A scene that lies further in than the one
+/// that `first` is in knows nothing of the part.
+priv fn Resolver.targets_of_part(r: Resolver, of: [SourceTarget], key: str, first: u32) -> Vec<SourceTarget> {
+    let made_by = r.told_as(first, "")
+    let out: Vec<SourceTarget> = []
+    for t in of {
+        let table = "${t.table}${if t.nested_overrides { ".overrides" } else { "" }}.parts.${key}"
+        let from_here = made_by.file == t.file && made_by.table == table
+        let kind: TargetKind = match t.kind { .Placement | .PartOverride => .PartOverride, .SubsceneOverride | .MountedPartOverride => .MountedPartOverride }
+        out.push(SourceTarget { file: t.file.clone(), table, nested_overrides: true, kind })
+        if from_here { break }
+    }
+    out
+}
+/// More than fits. It is told once.
+priv fn Resolver.too_many(mut r: Resolver, move d: core.Diagnostic) fails { core.Diagnostic } {
+    if !r.full { r.refuse(core.Diagnostic { code: "scene.too_many", expected: "at most ${MAX_ENTRIES} things", actual: "more", message: "this is more than one scene can hold", fix: "split the scene", ..d })? }
+    r.full = true
+}
+
+/// Adds one thing and its parts.
+priv fn Resolver.place(mut r: Resolver, files: Library, path: str, layers: [Layer], spot: Spot) fails { core.Diagnostic } {
+    let first = layers[0].origin
+    if r.entries.len() >= MAX_ENTRIES { return r.too_many(r.within(first, core.Diagnostic {}))? }
+    // Its own fields, from all who say something about it.
+    let own = Flat {}
+    let (bp, asker) = ("", first)
+    for x in layers {
+        if !x.decl.bp.is_empty() { bp = x.decl.bp.clone(); asker = x.origin }
+        let t = Taker {}
+        let d = x.decl.clone()
+        walk_placement(mut t, mut d)?
+        for (field, value) in t.leaves {
+            let (v, from) = try { r.bind(x.env, value)? } catch { d => { r.unbound(x.origin, field, x.env, d)?; note(mut own.cuts, field); continue } }
+            if from is .Some(o) { own.put(field, v, [x.origin, o]) } else { own.put(field, v, [x.origin]) }
+        }
+        if r.lenient { for c in r.cuts_at(x.origin) { note(mut own.cuts, c) } }
+    }
+    let p = PlacementDecl { patch: Patch {} }
+    loop {
+        let g = Giver { leaves: own.leaves.clone() }
+        let q = PlacementDecl { patch: Patch {} }
+        try { walk_placement(mut g, mut q)?; let c = Checker { at: [""] }; let again = q.clone(); walk_placement(mut c, mut again)?; p = q; break } catch { d => { r.refuse(r.blame(own, first, d))?; if !own.drop(d) { break } } }
+    }
+
+    let f = Flat {}
+    if !bp.is_empty() {
+        if spot.stack.contains(bp) {
+            let names = spot.stack.clone()
+            names.push(bp.clone())
+            r.refuse(r.within(asker, core.Diagnostic { code: "scene.parts_cycle", ..bad("bp", "this blueprint is a part of itself", "parts that do not lead back here", std.text.join(names, " -> "), "take one of these parts out") }))?
+            note(mut own.cuts, "bp")
+        } else if spot.stack.len() >= MAX_LEVELS {
+            r.refuse(r.within(asker, core.Diagnostic { code: "scene.too_many", ..bad("bp", "these parts are too deep in each other", "at most ${MAX_LEVELS} levels", "more", "join some of them") }))?
+            note(mut own.cuts, "bp")
+        } else if r.prepare(files, bp, asker, "bp")? { f = r.flats.get(bp) ?? Flat {} } else { note(mut own.cuts, "bp") }
+    }
+    for c in own.cuts { note(mut f.cuts, c) }
+    if spot.unsure { note(mut f.cuts, "variant") }
+    // Its parameters.
+    let env = Env { all: [Bound { name: q.name.clone(), value: q.default.clone(), origin: .None } for q in f.params], cuts: f.cuts.clone() }
+    let said: Vec<(str, u32)> = []
+    for x in layers {
+        for e in x.decl.params {
+            let field = "params.${e.key}"
+            let .Some(i) = f.params.find_index({ q => q.name == e.key }) else {
+                if lost_with(f.cuts, field) { continue }
+                let names = [q.name.clone() for q in f.params]
+                let d = no_such("scene.unknown_param", field, "${if bp.is_empty() { "this" } else { bp.clone() }} has no parameter '${e.key}'", e.key, names)
+                r.refuse(r.within(x.origin, if d.did_you_mean.is_empty() { d } else { core.Diagnostic { fix: "rename it to '${d.did_you_mean}'", ..d } }))?
+                continue
+            }
+            let bound = try { r.bind(x.env, e.value)?.0 } catch { d => { r.unbound(x.origin, field, x.env, d)?; note(mut f.cuts, field); continue } }
+            let value = try { of_kind(f.params[i].kind, bound, field)? } catch { d => { r.refuse(r.within(x.origin, core.Diagnostic { field: field.clone(), ..d }))?; note(mut f.cuts, field); continue } }
+            let from = r.says(x.origin, field, true)
+            env.all[i] = Bound { name: e.key.clone(), value, origin: .Some(from) }
+            if r.opts.keep_provenance { said.push((field, from)) }
+        }
+    }
+    r.envs.push(move env)
+    let number = (r.envs.len() - 1).to_u32()
+    let chosen = if own.find("variant") is .Some(i) { let c = own.leaves[i].chain; c[c.len() - 1] } else { first }
+    r.choose(mut f, text_or(p.variant, ""), chosen, "variant")?
+    r.settle_own(mut f, number)?
+    for x in layers {
+        // A part has its changes in a table of their own.
+        let at = if spot.as_part { r.inside(x.origin, "overrides") } else { x.origin }
+        r.apply(mut f, x.decl.patch, at, x.env)?
+    }
+    let e = r.finish(files, mut f, first, true)?
+
+    // And where it is.
+    e.path = path.clone()
+    e.key = InstanceKey.of(path)
+    if r.keys.lookup(e.key.raw) is .Some(i) {
+        r.refuse(r.within(first, core.Diagnostic { code: "scene.same_key", ..bad("", "'${path}' and '${r.entries[i].path}' have the same instance key, so nobody could tell them apart", "a path whose key no other thing has", hex64(e.key.raw), "rename one of the two") }))?
+        return
+    }
+    r.keys.insert(e.key.raw, r.entries.len())
+    // Without one of these nobody knows what it is, or where.
+    let lost = spot.lost || own.cuts.any({ c => c is "bp" | "parent" | "variant" | "attach" | "snap" | "at" | "turn" | "scale" }) || f.cuts.contains("variant")
+    e.snap = or(p.snap, .Socket)
+    e.attach_socket = text_or(p.attach, "")
+    e.local = core.Transform { pos: or(p.at, core.V3 {}), rot: turned(or(p.turn, core.V3 {})), scale: or(p.scale, core.V3.one()) }
+    let base = spot.base
+    let socket: Option<core.Transform> = .None
+    if spot.parent is .Some(i) {
+        base = r.entries[i].world
+        e.parent = .Some(r.entries[i].key)
+        if r.lenient && r.marks[i].lost { lost = true }
+    } else if !e.attach_socket.is_empty() {
+        if !lost { r.refuse(r.blame(own, first, bad("attach", "this is on nothing, so there is no socket", "a parent", "none", "write parent = \"...\", the path of the thing it is on")))? }
+        lost = true
+    }
+    if !e.attach_socket.is_empty() && spot.parent is .Some(i) {
+        let on = r.entries[i].sockets
+        if on.find_index({ k => k.name == e.attach_socket }) is .Some(s) {
+            e.attach_joint = on[s].joint
+            socket = .Some(place_of_socket(on[s]))
+            if e.snap == .Socket {
+                if e.local.pos != core.V3.zero() || or(p.turn, core.V3 {}) != core.V3.zero() {
+                    r.warn(r.blame(own, first, core.Diagnostic { code: "scene.socket_offset", ..bad(if e.local.pos != core.V3.zero() { "at" } else { "turn" }, "this does not count, as it is exactly at the socket", "neither at nor turn, or snap = \"relative\"", "snap = \"socket\"", "write snap = \"relative\", or take it out") }))
+                }
+                e.local.pos = core.V3 {}
+                e.local.rot = core.Quat {}
+            }
+        } else {
+            let names = [k.name.clone() for k in on]
+            let d = no_such("scene.unknown_socket", "attach", "${r.entries[i].path} has no socket '${e.attach_socket}'", e.attach_socket, names)
+            if !(r.lenient && lost_with(r.marks[i].cuts, "sockets.${e.attach_socket}")) { r.refuse(r.blame(own, first, d))? }
+            lost = true
+        }
+    }
+    e.world = base.compose(from_parent(socket, e.local))
+    if spot.parent is .None { e.local = e.world }
+    if !finite(e.world) {
+        r.refuse(r.blame(own, first, bad("at", "this is too far away, or too large", "a place that numbers can say", "none", "use smaller numbers")))?
+        e.world = base
+        lost = true
+    }
+    if e.mesh is .Some(m) && m.static_batch && (e.world.scale.x < 0.0f32 || e.world.scale.y < 0.0f32 || e.world.scale.z < 0.0f32) {
+        r.warn(r.blame(own, first, core.Diagnostic { code: "scene.negative_static_scale", ..bad("scale", "a mesh of a static batch is mirrored, which turns its triangles inside out", "a scale above 0, or no static_batch", shown(Value.v3(e.world.scale)), "make a mirrored mesh, or write static_batch = false") }))
+    }
+    if r.nav is .Some(t) && !lost { r.look_at_nav(t.clone(), f, own, first, mut e)? }
+    if r.opts.keep_provenance {
+        e.provenance = r.origins_of(f, own, layers, said, number)
+        let from = base.compose(socket ?? core.Transform {})
+        e.targets = [SourceTarget { file: t.file.clone(), table: t.table.clone(), base: from, ..t } for t in spot.targets]
+        for s in f.slots.all { if s.layers.is_empty() { r.take_away("${path}.${s.key}", s.by) } }
+    }
+    if r.lenient { r.marks.push(Mark { lost, cuts: f.cuts.clone() }) }
+    let index = r.entries.len()
+    r.entries.push(move e)
+
+    let stack = spot.stack.clone()
+    stack.push(if bp.is_empty() { path.clone() } else { bp })
+    f.slots.all.sort_by({ x, y => x.key.cmp(y.key) })
+    for s in f.slots.all {
+        if s.layers.is_empty() { continue }
+        let targets = r.targets_of_part(spot.targets, s.key, s.layers[0].origin)
+        r.place(files, "${path}.${s.key}", s.layers, Spot { parent: .Some(index), as_part: true, stack: stack.clone(), targets, unsure: r.lenient && lost_with(f.cuts, "parts.${s.key}") })?
+    }
+}
+priv fn Resolver.take_away(mut r: Resolver, path: str, by: u32) { let o = r.told_as(by, ""); r.removed.push(RemovedEntry { path: path.clone(), by_file: o.file, table: o.table }) }
+priv fn finite(t: core.Transform) -> bool { t.pos.is_finite() && t.scale.is_finite() && std.f32.is_finite(t.rot.dot(t.rot)) }
+
+// -------- scenes --------
+
+/// A placement with everything that is said about it, before it is known what it is on.
+priv struct Unit { path: str, scene: str, layers: Vec<Layer>, base: core.Transform, targets: Vec<SourceTarget> }
+/// An override on its way in. `key` is what is left of its path.
+priv struct Over { key: str, layer: Layer }
+/// A scene that is in another one. `outer` are the scenes around it, from the outermost: the file, and the key it has there.
+priv struct Mount { prefix: str = "", base: core.Transform = core.Transform {}, asker: Option<u32> = .None, outer: Vec<(str, str)> = [] }
+
+/// The tables that can change a thing of a scene, whether they are there or not.
+priv fn targets_of(outer: [(str, str)], name: str, key: str) -> Vec<SourceTarget> {
+    let out: Vec<SourceTarget> = []
+    for i in 0..outer.len() {
+        let rest = [o.1.clone() for o in outer[i + 1..]]
+        rest.push(key.clone())
+        if assets.is_model_scene(outer[i].0) { continue }
+        let keys: Vec<str> = ["subscenes", outer[i].1.clone(), "overrides", std.text.join(rest, ".")]
+        out.push(SourceTarget { file: outer[i].0.clone(), table: dotted(keys), kind: .SubsceneOverride })
+    }
+    if !assets.is_model_scene(name) { out.push(SourceTarget { file: name.clone(), table: "placements.${key}" }) }
+    out
+}
+
+/// The things of one scene, and of those in it. `overs` is what the scenes around it say about them.
+priv fn Resolver.collect(mut r: Resolver, files: Library, name: str, at: Mount, overs: [Over], mut out: Vec<Unit>) fails { core.Diagnostic } {
+    let prefix = at.prefix
+    r.tell_faults(files, name)?
+    let .Some(found) = files.scenes.get_view(name) else {
+        let (path, field) = if at.asker is .Some(a) { let o = r.origins[a.to_u64()]; (o.path.clone(), "${o.at}.scene") } else { ("", "") }
+        r.no_file("scene.unknown_scene", files, path, field, name)?
+        r.unsure.insert(prefix.clone(), 0u64)
+        return
+    }
+    if at.asker is .Some(a) {
+        let all = [o.0.clone() for o in at.outer]
+        if all.contains(name) {
+            all.push(name.clone())
+            r.refuse(r.within(a, core.Diagnostic { code: "scene.subscene_cycle", ..bad("scene", "this scene is inside of itself", "scenes that do not lead back here", std.text.join(all, " -> "), "take one of these sub-scenes out") }))?
+            r.unsure.insert(prefix.clone(), 0u64)
+            return
+        }
+        if all.len() >= MAX_LEVELS {
+            r.refuse(r.within(a, core.Diagnostic { code: "scene.too_many", ..bad("scene", "these scenes are too deep in each other", "at most ${MAX_LEVELS} levels", "more", "join some of them") }))?
+            r.unsure.insert(prefix.clone(), 0u64)
+            return
+        }
+        r.inside_count += 1u64
+        if r.inside_count > MAX_ENTRIES {
+            if !r.full { r.refuse(r.within(a, core.Diagnostic { code: "scene.too_many", ..bad("scene", "these are more scenes in each other than one can hold", "at most ${MAX_ENTRIES} of them", "more", "put one of them in fewer places") }))? }
+            r.full = true
+            return
+        }
+    }
+    let s = found.normalized()
+    try { check_scene(s)? } catch { d => { r.refuse(core.Diagnostic { path: name.clone(), ..d })?; r.unsure.insert(prefix.clone(), 0u64); return } }
+    if r.opts.keep_provenance { r.mounted.insert(name.clone(), (r.mounted.lookup(name) ?? 0u32) + 1u32) }
+    // What stood here and was left out may have been what others mean.
+    for c in r.cut_out.get(name) ?? [] {
+        let words = c.split(".")
+        if !(words[0] is "placements" | "subscenes") { continue }
+        if words.len() == 1 { r.unsure.insert(prefix.clone(), 0u64) } else if words.len() == 2 || (words.len() == 3 && words[0] == "subscenes" && words[2] is "scene" | "at" | "turn" | "scale") { r.unsure.insert(join(prefix, words[1]), 0u64) }
+    }
+    let slots = Slots {}
+    for p in s.placements { let at = r.origin(name, "placements.${p.key}"); slots.put(p.key, Layer { origin: at, env: 0u32, decl: p.clone() }) }
+    let subs = s.subscenes.clone()
+    // Where each scene inside is, without those that were taken away, and what changes the things of each.
+    let sub_at: Map<str, u64> = Map.new<str, u64>()
+    let inner: Vec<Vec<Over>> = []
+    // Who else says where each of them is, by the field.
+    let moved: Vec<Vec<(str, u32)>> = []
+    for x in subs {
+        moved.push([])
+        sub_at.insert(x.key.clone(), inner.len())
+        let own: Vec<Over> = []
+        for p in x.overrides {
+            let keys: Vec<str> = ["subscenes", x.key.clone(), "overrides", p.key.clone()]
+            let table = if p.key.contains(".") { dotted(keys) } else { "" }
+            let at = r.site(Site { path: name.clone(), at: "subscenes.${x.key}.overrides.${p.key}", table })
+            own.push(Over { key: p.key.clone(), layer: Layer { origin: at, env: 0u32, decl: p.clone() } })
+        }
+        inner.push(move own)
+    }
+    for o in overs {
+        let head = o.key.split(".")[0].clone()
+        let from = o.layer.origin
+        let .Some(i) = sub_at.lookup(head) else {
+            if o.key.contains(".") && slots.find(head).is_some() {
+                r.refuse(r.within(from, core.Diagnostic { code: "scene.dangling_override", ..bad("", "'${head}' is one thing and not a scene, so there is no '${o.key}'", "a key of a scene inside", o.key, "write '${head}', and change its parts under parts there") }))?
+                continue
+            }
+            let .Some(k) = slots.find(o.key) else {
+                if r.is_cut(name, "placements.${head}") || r.is_cut(name, "subscenes.${head}") { continue }
+                let known: Vec<str> = []
+                if r.wants_names("scene.dangling_override", from, "", slots.all.len() + subs.len()) {
+                    known = slots.keys()
+                    for x in subs { if sub_at.contains(x.key) { known.push(x.key.clone()) } }
+                }
+                r.refuse(r.dangling(from, "placement", if o.key.contains(".") { head } else { o.key.clone() }, known))?
+                continue
+            }
+            if o.layer.decl.remove {
+                if r.opts.keep_provenance { r.take_away(join(prefix, o.key), from) }
+                slots.take_out(k, from)
+                continue
+            }
+            slots.all[k].layers.push(Layer { origin: from, env: 0u32, decl: PlacementDecl { key: o.key.clone(), ..o.layer.decl.clone() } })
+            continue
+        }
+        if o.key.len() > head.len() { inner[i].push(Over { key: o.key[head.len() + 1..].clone(), layer: o.layer.clone() }); continue }
+        // The scene inside as a whole.
+        let d = o.layer.decl
+        if d.remove {
+            if r.opts.keep_provenance { r.take_away(join(prefix, head), from) }
+            let _ = sub_at.remove(head)
+            continue
+        }
+        if d != (PlacementDecl { key: d.key.clone(), at: d.at.clone(), turn: d.turn.clone(), scale: d.scale.clone(), patch: Patch {} }) { r.refuse(r.within(from, bad("", "this is a scene, and has only a place", "at, turn, scale or remove", head, "name one of its things: \"${head}.key\"")))? }
+        if d.at.is_set() { subs[i].at = d.at.clone(); moved[i].push(("at", from)) }
+        if d.turn.is_set() { subs[i].turn = d.turn.clone(); moved[i].push(("turn", from)) }
+        if d.scale.is_set() { subs[i].scale = d.scale.clone(); moved[i].push(("scale", from)) }
+    }
+    // What was on a thing that an override took away goes with it, unless it is on another one now.
+    let gone = [i for i in 0..slots.all.len() if slots.all[i].layers.is_empty()]
+    // What is on each thing. Only the last one who says so counts.
+    let on_it: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    if !gone.is_empty() {
+        for at in 0..slots.all.len() {
+            let on = ""
+            for x in slots.all[at].layers { if !x.decl.parent.is_empty() { on = x.decl.parent.split(".")[0].clone() } }
+            if on.is_empty() { continue }
+            let all = on_it.remove(on) ?? []
+            all.push(at)
+            on_it.insert(on, all)
+        }
+    }
+    let i = 0u64
+    while i < gone.len() {
+        let (on, by) = (slots.all[gone[i]].key.clone(), slots.all[gone[i]].by)
+        for at in on_it.get(on) ?? [] {
+            let k = slots.all[at].clone()
+            if k.layers.is_empty() { continue }
+            if k.layers.len() > 1 {
+                r.refuse(r.within(k.layers[1].origin, core.Diagnostic { code: "scene.dangling_override", ..bad("", "'${k.key}' is on '${on}', which is taken away, so there is nothing here to change", "a thing that is still there", k.key, "take it out, or write parent = \"...\" to put it on another thing") }))?
+            }
+            // The same table took both.
+            if r.opts.keep_provenance { r.take_away(join(prefix, k.key), by) }
+            gone.push(at)
+            slots.take_out(at, by)
+        }
+        i += 1
+    }
+    for k in slots.all {
+        if k.layers.is_empty() { continue }
+        if out.len() >= MAX_ENTRIES { return r.too_many(core.Diagnostic { path: name.clone(), field: "placements" })? }
+        out.push(Unit { path: join(prefix, k.key), scene: prefix.clone(), layers: k.layers.clone(), base: at.base, targets: if r.opts.keep_provenance { targets_of(at.outer, name, k.key) } else { [] } })
+    }
+    for i in 0..subs.len() {
+        let x = subs[i]
+        if !sub_at.contains(x.key) { continue }
+        let asker = r.origin(name, "subscenes.${x.key}")
+        let here = at.base.compose(core.Transform { pos: or(x.at, core.V3 {}), rot: turned(or(x.turn, core.V3 {})), scale: or(x.scale, core.V3.one()) })
+        if r.opts.keep_provenance { r.inside.push(Inside { path: join(prefix, x.key), name: name.clone(), own: without_things(s.subscenes[i]), now: without_things(x), by: moved[i].clone(), base: at.base, world: here, outer: at.outer.clone() }) }
+        let outer = at.outer.clone()
+        outer.push((name.clone(), x.key.clone()))
+        r.collect(files, x.scene, Mount { prefix: join(prefix, x.key), base: here, asker: .Some(asker), outer }, inner[i], mut out)?
+    }
+}
+
+/// A whole scene in the scene, as it was found: all about it is worked out at the end, as there may be far too many of them.
+/// `own` is its table in the scene around it, which is `name`, `now` is that with every change to it, and `by` are the fields of the
+/// changes and who says them, the strongest last.
+priv struct Inside { path: str, name: str, own: SubSceneDecl, now: SubSceneDecl, by: Vec<(str, u32)>, base: core.Transform, world: core.Transform, outer: Vec<(str, str)> }
+priv fn without_things(x: SubSceneDecl) -> SubSceneDecl { SubSceneDecl { key: x.key.clone(), scene: x.scene.clone(), at: x.at.clone(), turn: x.turn.clone(), scale: x.scale.clone() } }
+priv fn Resolver.scene_inside(r: Resolver, x: Inside) -> SceneInside {
+    let table = dotted(["subscenes", x.own.key.clone()])
+    let targets = targets_of(x.outer, x.name, x.own.key)
+    if !assets.is_model_scene(x.name) { targets[targets.len() - 1].table = table.clone() }
+    for t in mut targets { t.base = x.base; t.uses = r.mounted.lookup(t.file) ?? 1u32 }
+    let provenance: Vec<Provenance> = []
+    for (field, here, value) in [
+        ("at", x.own.at.is_set(), v3_text(or(x.now.at, core.V3 {}), .Never)), ("scale", x.own.scale.is_set(), v3_text(or(x.now.scale, core.V3.one()), .All)), ("scene", true, quoted(x.now.scene)),
+        ("turn", x.own.turn.is_set(), v3_text(or(x.now.turn, core.V3 {}), .Yaw)),
+    ] {
+        let chain: Vec<Origin> = if here { [Origin { file: x.name.clone(), table: table.clone(), field: field.clone() }] } else { [] }
+        for (f, o) in x.by { if f == field { chain.push(r.told_as(o, field)) } }
+        if !chain.is_empty() { provenance.push(Provenance { field: field.clone(), value_toml: value.clone(), chain }) }
+    }
+    SceneInside { path: x.path.clone(), scene: x.now.scene.clone(), world: x.world, targets, provenance }
+}
+
+/// The path of what it is on, or empty, and who said so.
+priv fn parent_of(u: Unit) -> (str, u32) {
+    let (path, at) = ("", 0u32)
+    for x in u.layers { if !x.decl.parent.is_empty() { path = join(u.scene, x.decl.parent); at = x.origin } }
+    (path, at)
+}
+/// The nearest one of `index` that `path` is, or is a part of.
+priv fn nearest(index: Map<str, u64>, path: str) -> Option<u64> {
+    let head = path.clone()
+    loop {
+        if index.lookup(head) is .Some(k) { return .Some(k) }
+        let cut = head.split(".")
+        if cut.len() < 2 { return .None }
+        let _ = cut.pop() ?? ""
+        head = std.text.join(cut, ".")
+    }
+}
+/// Whether `path` may be missing only because of what was left out. `placed` are those of `entries`.
+priv fn Resolver.may_be(r: Resolver, placed: Map<str, u64>, path: str) -> bool {
+    if !r.lenient { return false }
+    if r.full || r.unsure.contains("") || nearest(r.unsure, path).is_some() { return true }
+    let .Some(i) = nearest(placed, path) else { return false }
+    let on = r.entries[i].path
+    if path.len() <= on.len() { return false }
+    let rest = path[on.len() + 1..].clone()
+    lost_with(r.marks[i].cuts, "parts.${rest.split(".")[0]}")
+}
+
+/// Where each of `left` leads back to itself: one ring after the other, each from its first member on.
+priv fn rings(owner: [Option<u64>], left: [u64]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let seen: Map<u64, u64> = Map.new<u64, u64>()
+    for start in left {
+        let way: Vec<u64> = []
+        let at = start
+        while seen.lookup(at).is_none() { seen.insert(at, start); way.push(at); at = owner[at] ?? break }
+        // Only what this walk came by itself is a new ring.
+        let .Some(from) = way.find_index({ x => x == at }) else { continue }
+        let ring = way[from..].to_vec()
+        let least = 0u64
+        for i in 1..ring.len() { if ring[i] < ring[least] { least = i } }
+        out.push([ring[(least + i) % ring.len()] for i in 0..ring.len()])
+    }
+    out
+}
+
+/// All things of a scene, with what they are on before them.
+priv fn all_things(mut r: Resolver, name: str, files: Library) -> ResolvedScene fails { core.Diagnostic } {
+    let units: Vec<Unit> = []
+    r.collect(files, name, Mount {}, [], mut units)?
+    if files.scenes.get_view(name) is .Some(s) { r.nav = s.nav.clone() }
+    units.sort_by({ x, y => x.path.cmp(y.path) })
+    // Which unit each one waits for: a parent may be a part of one.
+    let index: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..units.len() { index.insert(units[i].path.clone(), i) }
+    let after: Vec<Vec<u64>> = []
+    for _u in units { after.push([]) }
+    let owner: Vec<Option<u64>> = []
+    // Those that are on something that is not there.
+    let stray: Vec<bool> = []
+    let ready: Vec<u64> = []
+    let placed: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..units.len() {
+        let (path, at) = parent_of(units[i])
+        owner.push(if path.is_empty() { .None } else { nearest(index, path) })
+        stray.push(false)
+        if owner[i] is .Some(k) { after[k].push(i); continue }
+        ready.push(i)
+        if path.is_empty() { continue }
+        stray[i] = true
+        if !r.may_be(placed, path) {
+            r.no_parent(at, path, if r.wants_names("scene.unknown_parent", at, "parent", units.len()) { [u.path.clone() for u in units if u.path != units[i].path] } else { [] })?
+        }
+    }
+    // Those that wait come right after what they wait for.
+    ready.reverse()
+    let done: Vec<bool> = [false for _u in units]
+    loop {
+        while ready.len() > 0 {
+            let i = ready.pop() ?? break
+            let u = units[i]
+            let spot = Spot { base: u.base, targets: u.targets.clone(), lost: stray[i] }
+            let (path, at) = parent_of(u)
+            if !path.is_empty() && !stray[i] {
+                spot.parent = placed.lookup(path)
+                if spot.parent is .None {
+                    if !r.may_be(placed, path) { r.no_parent(at, path, if r.wants_names("scene.unknown_parent", at, "parent", r.entries.len()) { [e.path.clone() for e in r.entries] } else { [] })? }
+                    spot.lost = true
+                }
+            }
+            let from = r.entries.len()
+            r.place(files, u.path, u.layers, spot)?
+            for k in from..r.entries.len() { placed.insert(r.entries[k].path.clone(), k) }
+            done[i] = true
+            let waiting = after[i].clone()
+            waiting.reverse()
+            for w in waiting { ready.push(w) }
+        }
+        let left = [i for i in 0..units.len() if !done[i]]
+        if left.is_empty() { break }
+        for ring in rings(owner, left) {
+            let names = [units[i].path.clone() for i in ring]
+            names.push(units[ring[0]].path.clone())
+            let (_, origin) = parent_of(units[ring[0]])
+            r.refuse(r.within(origin, core.Diagnostic { code: "scene.parent_cycle", ..bad("parent", "these things are on each other", "a parent that does not lead back here", std.text.join(names, " -> "), "take one parent out") }))?
+        }
+        // They may have more to tell, wherever they are.
+        for i in left { stray[i] = true; after[i] = [] }
+        ready = left
+        ready.reverse()
+    }
+    let out = ResolvedScene { entries: std.mem.take(mut r.entries), removed: std.mem.take(mut r.removed) }
+    // Of more than one can hold nobody asks where each is.
+    if !r.full { out.scenes = [r.scene_inside(x) for x in r.inside] }
+    if r.lenient { let i = 0u64; out.entries.retain({ _e => { let stays = !r.marks[i].lost; i += 1; stays } }) }
+    if r.nav is .Some(t) { r.look_at_layers(name, t.clone(), out.entries) }
+    out.removed.sort_by({ x, y => x.path.cmp(y.path) })
+    out.scenes.sort_by({ x, y => x.path.cmp(y.path) })
+    for e in mut out.entries { for t in mut e.targets { t.uses = r.mounted.lookup(t.file) ?? 1u32 } }
+    out
+}
+
+/// Every thing of a scene, with its blueprints, sub-scenes and overrides worked out. `name` is a scene of `files`.
+///
+/// | Code | What |
+/// |---|---|
+/// | `scene.unknown_blueprint`, `scene.unknown_scene`, `scene.unknown_variant`, `scene.unknown_param`, `scene.unknown_socket`, `scene.unknown_parent`, `scene.unknown_kind` | a name of something that is not there |
+/// | `scene.extends_cycle`, `scene.parts_cycle`, `scene.subscene_cycle`, `scene.parent_cycle` | something leads back to itself |
+/// | `scene.trait_conflict`, `scene.bad_trait` | two traits disagree; a trait has what only a blueprint can |
+/// | `scene.dangling_override` | a change to a part, socket or placement that is gone or renamed |
+/// | `scene.same_key` | two paths whose instance keys are the same number |
+/// | `scene.missing_value`, `scene.bad_value`, `scene.too_many`, `schema.unknown_field` | |
+/// | `nav.unknown_area`, `nav.tilted_zone`, `nav.no_shape`; warning: `nav.unknown_layer` | only in a scene with `[nav]` |
+/// | warnings: `scene.deep_extends`, `scene.noop_remove`, `scene.negative_static_scale`, `scene.duplicate_socket`, `scene.socket_offset`, `scene.unused_field` | it goes on |
+pub fn resolve_scene(name: str, files: Library, opts: ResolveOptions) -> ResolveOutput fails { core.Diagnostic } {
+    opts.schema.check()?
+    let r = resolver(opts)
+    let made = all_things(mut r, name, files)?
+    ResolveOutput { scene: made, warnings: std.mem.take(mut r.warnings), nav: r.nav.clone() }
+}
+
+/// A blueprint alone, without a variant and with the defaults of its parameters. One that is only a base for others may lack
+/// something, which is `scene.missing_value`.
+pub fn resolve_blueprint(name: str, files: Library, opts: ResolveOptions) -> BlueprintOutput fails { core.Diagnostic } {
+    opts.schema.check()?
+    let r = resolver(opts)
+    if !files.blueprints.contains(name) { fail unknown_file("scene.unknown_blueprint", known_files(files, false), "", "", name) }
+    let at = r.origin(name, "")
+    let last = name.split("/")
+    let file = last[last.len() - 1]
+    let stem = if file.ends_with(BLUEPRINT) { file[..file.len() - BLUEPRINT.len()].clone() } else { file.clone() }
+    r.place(files, stem, [Layer { origin: at, env: 0u32, decl: PlacementDecl { key: stem.clone(), bp: name.clone(), patch: Patch {} } }], Spot {})?
+    let variants: Vec<str> = []
+    let params: Vec<ParamDecl> = []
+    if r.flats.get_view(name) is .Some(f) { for v in f.variants { note(mut variants, v.name) }; params = f.params.clone() }
+    variants.sort()
+    r.removed.sort_by({ x, y => x.path.cmp(y.path) })
+    BlueprintOutput { blueprint: ResolvedBlueprint { name: name.clone(), params, variants, scene: ResolvedScene { entries: std.mem.take(mut r.entries), removed: std.mem.take(mut r.removed) } }, warnings: std.mem.take(mut r.warnings) }
+}

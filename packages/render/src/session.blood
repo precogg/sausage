@@ -1,0 +1,413 @@
+namespace render
+
+/// A renderer with its pipelines, meshes, materials and targets. Close it exactly once, while its GPU is still open.
+pub linear struct Session {
+    pub handle: u64
+}
+
+pub fn Session.open(look: Look) -> Session needs { platform.Gpu } fails { core.Diagnostic } {
+    Session { handle: std.hot.box_new<Renderer>(open_renderer(look)?) }
+}
+
+/// Releases what it made, down to the last texture.
+pub fn Session.close(move s: Session) needs { platform.Gpu } {
+    let Session { handle } = s
+    let r = std.hot.box_take<Renderer>(handle)
+    r.device.close()
+    // Taking the value out leaves the box itself waiting for it.
+    std.hot.box_put<Renderer>(handle, r)
+    std.hot.box_drop<Renderer>(handle)
+}
+
+/// What the last frame drew, and what is loaded now.
+pub fn Session.stats(s: Session) -> Stats { std.hot.with_box<Renderer, Stats>(s.handle) { r => r.count() } }
+
+/// The last frame's passes: what each drew, from what, and what it kept; and the driver that ran it.
+pub fn Session.describe(s: Session) -> gpu.GraphView {
+    std.hot.with_box<Renderer, gpu.GraphView>(s.handle) { r => gpu.GraphView { driver: r.device.caps.driver, custom_vertex_draws: r.stats.custom_vertex_draws, pipelines: r.device.pipelines_made(), ..r.graph.view() } }
+}
+
+/// The formats the engine's own shaders have code in, as `sdl3.Session.open` takes them: SPIR-V, and what
+/// `bun tools/build_shaders.ts --formats` added (ADR 0069).
+pub fn shader_formats() -> u32 {
+    let out = 0u32
+    for (format, _, _) in gpu.shader_codes(FULLSCREEN_VERT) { out = out | format.bit() }
+    out
+}
+
+/// What pipelines have cost since the renderer was opened. Cheaper than `stats`.
+pub fn Session.pipelines(s: Session) -> gpu.PipelineTotals { std.hot.with_box<Renderer, gpu.PipelineTotals>(s.handle) { r => r.device.pipeline_totals() } }
+
+/// While it is on, `prepare_pipeline` and `prepare_quality` wait for what they started, and never say `Pending`. So the same
+/// calls give the same answers on every machine, as a tape needs. Pipelines still are made on other threads.
+pub fn Session.set_at_once(s: Session, on: bool) { std.hot.with_box_mut<Renderer, ()>(s.handle) { mut r => r.at_once = on } }
+
+/// A warning for each pipeline that a frame had to wait for, since the last call.
+pub fn Session.take_late_pipelines(s: Session) -> Vec<core.Diagnostic> {
+    let late = std.hot.with_box_mut<Renderer, Vec<gpu.PipelineMade>>(s.handle) { mut r => r.device.take_late() }
+    [core.Diagnostic {
+        code: "render.pipeline_late", severity: "warning", field: m.what.clone(), message: "a frame had to wait until this pipeline was made",
+        expected: "made before its first frame", actual: "${m.ms} ms", fix: if m.fix.is_empty() { "make it while loading, with platform.Render.prepare_pipeline" } else { m.fix.clone() },
+    } for m in late]
+}
+
+/// The last frame's opaque meshes as they share draw calls, in the order in which they are drawn.
+pub fn Session.batches(s: Session) -> Vec<BatchView> { std.hot.with_box<Renderer, Vec<BatchView>>(s.handle) { r => r.batches() } }
+
+/// The sets of kept meshes that are loaded, with the balls that decide what is in view.
+pub fn Session.kept(s: Session) -> Vec<KeptView> { std.hot.with_box<Renderer, Vec<KeptView>>(s.handle) { r => r.kept_views() } }
+
+/// Which lamps of the last frame have a shadow, which do not, and why (ADR 0098).
+pub fn Session.lamp_shadows(s: Session) -> LampShadowsView { std.hot.with_box<Renderer, LampShadowsView>(s.handle) { r => r.lamp_shadows_view() } }
+
+/// A warning when more lamps in view asked for a shadow in the last frame than there is room for.
+pub fn Session.lamp_shadow_warning(s: Session) -> Option<core.Diagnostic> { std.hot.with_box<Renderer, Option<core.Diagnostic>>(s.handle) { r => r.lamp_shadow_warning() } }
+
+pub fn Session.look(s: Session) -> Look { std.hot.with_box<Renderer, Look>(s.handle) { r => r.look } }
+
+pub fn Session.set_look(s: Session, look: Look) fails { core.Diagnostic } {
+    look.validate()?
+    std.hot.with_box_mut<Renderer, ()>(s.handle) { mut r =>
+        r.look = look
+        r.light = light_of(look)
+    }
+}
+
+/// Why the last `platform.Render` call that returned an invalid id or `false`, or released what was not there, did so. Asking forgets it.
+pub fn Session.last_error(s: Session) -> Option<core.Diagnostic> { take_error(s.handle) }
+
+/// `Session.last_error` for code that has only the handle.
+pub fn take_error(handle: u64) -> Option<core.Diagnostic> {
+    std.hot.with_box_mut<Renderer, Option<core.Diagnostic>>(handle) { mut r => r.error.take() }
+}
+
+/// Puts a layer over everything in the next frame: its quads, and on them its glyphs. Each covers the ones before it, and
+/// all of what the game draws. For tools: a game's own order is that of `render_frame`.
+pub fn add_overlay(handle: u64, quads: [platform.UiQuad], glyphs: [platform.GlyphQuad]) {
+    std.hot.with_box_mut<Renderer, ()>(handle) { mut r => r.overlay.add(quads, glyphs) }
+}
+
+/// Shows another PNG under the id of a loaded one, wherever it is used, and frees the old one. On failure the old one
+/// stays, and `last_error` says why.
+pub fn Session.replace_png(s: Session, id: platform.TextureId, png: [u8], srgb: bool, mipmaps: bool) -> bool needs { platform.Gpu } {
+    let r = std.hot.box_take<Renderer>(s.handle)
+    let ok = try { r.replace_png(id, png, srgb, mipmaps)?; true } catch { e => { r.error = .Some(e); false } }
+    std.hot.box_put<Renderer>(s.handle, r)
+    ok
+}
+
+/// The width and height of a live texture or target.
+pub fn texture_size(handle: u64, id: platform.TextureId) -> Option<(u32, u32)> {
+    std.hot.with_box<Renderer, Option<(u32, u32)>>(handle) { r => if r.device.texture_desc(id) is .Some(d) { .Some((d.width, d.height)) } else { .None } }
+}
+
+/// What a live material was made with, to inspect what it names.
+pub fn material_desc(handle: u64, id: platform.MaterialId) -> Option<platform.MaterialDesc> {
+    std.hot.with_box<Renderer, Option<platform.MaterialDesc>>(handle) { r => {
+        let i = id.raw.to_u64()
+        if i > 0 && i <= r.materials.len() { r.materials[i - 1] } else { .None }
+    } }
+}
+
+/// Bakes a target again under the id that `bake_target` gave before, wherever that is used. On failure the old picture stays.
+pub fn rebake_target(handle: u64, id: platform.TextureId, target: platform.TextureId, mipmaps: bool) -> bool needs { platform.Gpu } {
+    let r = std.hot.box_take<Renderer>(handle)
+    let ok = try { r.rebake_target(id, target, mipmaps)?; true } catch { e => { r.error = .Some(e); false } }
+    std.hot.box_put<Renderer>(handle, r)
+    ok
+}
+
+/// The same for a mesh. Draws that give it fewer joints than it now has are left out.
+pub fn Session.replace_mesh(s: Session, id: platform.MeshId, cooked: [u8]) -> bool needs { platform.Gpu } {
+    let r = std.hot.box_take<Renderer>(s.handle)
+    let ok = try { r.replace_mesh(id, cooked)?; true } catch { e => { r.error = .Some(e); false } }
+    std.hot.box_put<Renderer>(s.handle, r)
+    ok
+}
+
+/// `platform.Render` over an open session and any `platform.Gpu`.
+pub layer Live(handle: u64): platform.Render needs { platform.Gpu } {
+    fn load_mesh(cooked: [u8]) -> platform.MeshId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_mesh(cooked)? } catch { e => { r.error = .Some(e); platform.MeshId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn load_png(png: [u8], srgb: bool, mipmaps: bool) -> platform.TextureId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_png(png, srgb, mipmaps)? } catch { e => { r.error = .Some(e); platform.TextureId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn load_rgba(rgba: [u8], width: u32, mipmaps: bool) -> platform.TextureId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_rgba(rgba, width, mipmaps)? } catch { e => { r.error = .Some(e); platform.TextureId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn replace_rgba(id: platform.TextureId, rgba: [u8], width: u32, mipmaps: bool) -> bool {
+        let r = std.hot.box_take<Renderer>(handle)
+        let ok = try { r.replace_rgba(id, rgba, width, mipmaps)?; true } catch { e => { r.error = .Some(e); false } }
+        std.hot.box_put<Renderer>(handle, r)
+        ok
+    }
+
+    fn add_target(width: u32, height: u32) -> platform.TextureId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_target(width, height)? } catch { e => { r.error = .Some(e); platform.TextureId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn add_surface(cooked: [u8]) -> platform.SurfaceId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_surface(cooked)? } catch { e => { r.error = .Some(e); platform.SurfaceId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn reload_surface(surface: platform.SurfaceId, cooked: [u8]) -> bool {
+        let r = std.hot.box_take<Renderer>(handle)
+        let ok = try { r.reload_surface(surface, cooked)?; true } catch { e => { r.error = .Some(e); false } }
+        std.hot.box_put<Renderer>(handle, r)
+        ok
+    }
+
+    fn add_surface_pair(vert: [u8], frag: [u8]) -> platform.SurfaceId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_surface_pair(vert, frag)? } catch { e => { r.error = .Some(e); platform.SurfaceId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn reload_surface_vertex(surface: platform.SurfaceId, cooked: [u8]) -> bool {
+        let r = std.hot.box_take<Renderer>(handle)
+        let ok = try { r.reload_surface_vertex(surface, cooked)?; true } catch { e => { r.error = .Some(e); false } }
+        std.hot.box_put<Renderer>(handle, r)
+        ok
+    }
+
+    fn add_material(desc: platform.MaterialDesc) -> platform.MaterialId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_material(desc)? } catch { e => { r.error = .Some(e); platform.MaterialId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn release_mesh(id: platform.MeshId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_mesh(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn release_texture(id: platform.TextureId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_texture(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn release_surface(id: platform.SurfaceId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_surface(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn release_material(id: platform.MaterialId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_material(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn add_text_fx(cooked: [u8]) -> platform.TextFxId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_text_fx(cooked)? } catch { e => { r.error = .Some(e); platform.TextFxId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn reload_text_fx(fx: platform.TextFxId, cooked: [u8]) -> bool {
+        let r = std.hot.box_take<Renderer>(handle)
+        let ok = try { r.reload_text_fx(fx, cooked)?; true } catch { e => { r.error = .Some(e); false } }
+        std.hot.box_put<Renderer>(handle, r)
+        ok
+    }
+
+    fn release_text_fx(id: platform.TextFxId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_text_fx(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn set_ui_draws(cmds: [platform.UiCmd], quads: [platform.UiQuad2], verts: [platform.UiVert2], indices: [u32], glyphs: [platform.GlyphQuad]) {
+        std.hot.with_box_mut<Renderer, ()>(handle) { mut r => r.ui_list.set(cmds, quads, verts, indices, glyphs) }
+    }
+
+    fn add_ui_fx(cooked: [u8]) -> platform.UiFxId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.add_ui_fx(cooked)? } catch { e => { r.error = .Some(e); platform.UiFxId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn reload_ui_fx(fx: platform.UiFxId, cooked: [u8]) -> bool {
+        let r = std.hot.box_take<Renderer>(handle)
+        let ok = try { r.reload_ui_fx(fx, cooked)?; true } catch { e => { r.error = .Some(e); false } }
+        std.hot.box_put<Renderer>(handle, r)
+        ok
+    }
+
+    fn release_ui_fx(id: platform.UiFxId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_ui_fx(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn bake_target(target: platform.TextureId, mipmaps: bool) -> platform.TextureId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.bake_target(target, mipmaps)? } catch { e => { r.error = .Some(e); platform.TextureId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn set_frame_light(light: platform.SceneLight) {
+        std.hot.with_box_mut<Renderer, ()>(handle) { mut r =>
+            let look = Look.of(light)
+            try { look.validate()?; r.frame_light = .Some(light_of(look)) } catch { e => r.error = .Some(e) }
+        }
+    }
+
+    fn set_frame_look(world: platform.Environment, post: [platform.PostProcess]) {
+        std.hot.with_box_mut<Renderer, ()>(handle) { mut r => try { r.set_world(world, post)? } catch { e => r.error = .Some(e) } }
+    }
+
+    fn set_frame_lights(lights: [platform.PointLight]) {
+        std.hot.with_box_mut<Renderer, ()>(handle) { mut r => try { r.set_lamps(lights)? } catch { e => r.error = .Some(e) } }
+    }
+
+    fn keep_poses(joints: [platform.JointMatrix], row_joints: u32) -> platform.PosesId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.keep_poses(joints, row_joints)? } catch { e => { r.error = .Some(e); platform.PosesId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn keep_meshes(meshes: [platform.KeptMesh], parts: [platform.KeptPart], poses: platform.PosesId) -> platform.KeptId {
+        let r = std.hot.box_take<Renderer>(handle)
+        let id = try { r.keep_meshes(meshes, parts, poses)? } catch { e => { r.error = .Some(e); platform.KeptId {} } }
+        std.hot.box_put<Renderer>(handle, r)
+        id
+    }
+
+    fn release_poses(id: platform.PosesId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_poses(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn release_kept(id: platform.KeptId) {
+        if !id.valid() { return }
+        let r = std.hot.box_take<Renderer>(handle)
+        try { r.release_kept(id)? } catch { e => r.error = .Some(e) }
+        std.hot.box_put<Renderer>(handle, r)
+    }
+
+    fn set_frame_kept(draws: [platform.DrawKept]) { std.hot.with_box_mut<Renderer, ()>(handle) { mut r => r.set_kept(draws) } }
+    fn set_frame_kept_live(values: [platform.KeptLive]) { std.hot.with_box_mut<Renderer, ()>(handle) { mut r => r.set_kept_live(values) } }
+    fn set_frame_shapes(weights: [f32]) { std.hot.with_box_mut<Renderer, ()>(handle) { mut r => r.set_shapes(weights) } }
+
+    fn set_quality(quality: platform.RenderQuality) -> bool {
+        let r = std.hot.box_take<Renderer>(handle)
+        let ok = try { r.set_quality(quality)?; true } catch { e => { r.error = .Some(e); false } }
+        std.hot.box_put<Renderer>(handle, r)
+        ok
+    }
+
+    fn prepare_pipeline(use: platform.PipelineUse) -> platform.PrepareStep {
+        let r = std.hot.box_take<Renderer>(handle)
+        let step = try { r.prepare_pipeline(use)? } catch { e => { r.error = .Some(e); platform.PrepareStep.Refused } }
+        std.hot.box_put<Renderer>(handle, r)
+        step
+    }
+
+    fn prepare_quality(quality: platform.RenderQuality) -> platform.PrepareStep {
+        let r = std.hot.box_take<Renderer>(handle)
+        let step = try { r.prepare_quality(quality)? } catch { e => { r.error = .Some(e); platform.PrepareStep.Refused } }
+        std.hot.box_put<Renderer>(handle, r)
+        step
+    }
+
+    fn finish_pipelines() -> bool {
+        let r = std.hot.box_take<Renderer>(handle)
+        let ok = try { r.device.all_settled(true)? } catch { e => { r.error = .Some(e); false } }
+        std.hot.box_put<Renderer>(handle, r)
+        ok
+    }
+
+    fn graphics_caps() -> platform.GpuCaps { std.hot.with_box<Renderer, platform.GpuCaps>(handle) { r => r.device.caps } }
+
+    fn set_frame_extras(
+        particles: [platform.DrawParticle],
+        ribbons: [platform.DrawRibbonVert],
+        ribbon_spans: [platform.DrawRibbonSpan],
+        decals: [platform.DrawDecal],
+        glyph_quads: [platform.GlyphQuad],
+    ) {
+        std.hot.with_box_mut<Renderer, ()>(handle) { mut r => r.set_extras(particles, ribbons, ribbon_spans, decals, glyph_quads) }
+    }
+
+    fn render_frame(
+        viewports: [platform.Viewport],
+        boxes: [platform.DrawBox],
+        meshes: [platform.DrawMesh],
+        joints: [platform.JointMatrix],
+        debug_lines: [platform.DebugLine],
+        ui_quads: [platform.UiQuad],
+    ) -> bool {
+        draw_to(handle, platform.SCREEN, viewports, boxes, meshes, joints, debug_lines, ui_quads)
+    }
+
+    fn render_to(
+        target: platform.TextureId,
+        viewports: [platform.Viewport],
+        boxes: [platform.DrawBox],
+        meshes: [platform.DrawMesh],
+        joints: [platform.JointMatrix],
+        debug_lines: [platform.DebugLine],
+        ui_quads: [platform.UiQuad],
+    ) -> bool {
+        draw_to(handle, target, viewports, boxes, meshes, joints, debug_lines, ui_quads)
+    }
+}
+
+/// Takes the renderer out of its box for as long as it draws: a box cannot stay open across calls to a service.
+priv fn draw_to(
+    handle: u64,
+    target: platform.TextureId,
+    viewports: [platform.Viewport],
+    boxes: [platform.DrawBox],
+    meshes: [platform.DrawMesh],
+    joints: [platform.JointMatrix],
+    debug_lines: [platform.DebugLine],
+    ui_quads: [platform.UiQuad],
+) -> bool needs { platform.Gpu } {
+    let r = std.hot.box_take<Renderer>(handle)
+    r.device.set_drawing(true)
+    let ok = try { r.render(target, viewports, boxes, meshes, joints, debug_lines, ui_quads)?; true } catch { e => { r.error = .Some(e); false } }
+    r.device.set_drawing(false)
+    // They were for this frame, drawn or not.
+    r.clear_extras()
+    r.ui_list.clear()
+    r.overlay.clear()
+    std.hot.box_put<Renderer>(handle, r)
+    ok
+}

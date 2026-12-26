@@ -1,0 +1,589 @@
+/// The scene in a model, `level.glb#scene` (ADR 0081): what stands where, as somebody laid it out in Blender. The nodes become
+/// the text of a `.scene.toml`, so all that is true of a scene file is true of it: its fields, its checks, redirects. Nothing
+/// writes it anywhere, and nothing writes to the `.glb`.
+///
+/// - An object with a mesh is a thing with that mesh, `level.glb#scene/MESH`, as many as show it.
+/// - An empty that something hangs from is a thing with the tag `group`. One alone is a socket of the mesh or blueprint it hangs
+///   from, and elsewhere a marker of the kind that its name says: `spawn_point.001` is a `spawn_point`.
+/// - Custom properties are fields of a placement: `bp`, `marker`, `collider.box`, `data.hp`.
+/// - What a node hangs from is its `parent`.
+///
+/// Keys come from names and not from the order in the file, which is another one after each export.
+namespace cook
+
+/// What is in the file, as the text of a scene. `path` of the warnings is left to whoever knows it.
+priv struct Layout {
+    text: str = ""
+    warnings: Vec<core.Diagnostic> = []
+    /// The meshes that it places, by their number in the file, and what follows `#scene/`.
+    meshes: Vec<(u64, str)> = []
+}
+
+/// As deep as a `world.TransformGraph` can sort.
+priv const MOST_LEVELS: u64 = 64
+priv const LONGEST_KEY: u64 = 64
+
+// -------- places --------
+
+// `[[f64; 3]; 3]` has the columns of a turn, or of any linear map.
+priv const UPRIGHT: [[f64; 3]; 3] = [[1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64]]
+
+/// What a transform of a scene can say. With 64 bits, as places add up along the nodes.
+@derive(Copy)
+priv struct Stand { at: [f64; 3] = [0.0f64; 3], turn: [[f64; 3]; 3] = UPRIGHT, size: [f64; 3] = [1.0f64; 3] }
+
+/// A node's whole transform, which may be more than that.
+@derive(Copy)
+priv struct Whole { at: [f64; 3] = [0.0f64; 3], axes: [[f64; 3]; 3] = UPRIGHT }
+
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn len3(a: [f64; 3]) -> f64 { std.f64.sqrt(dot3(a, a)) }
+priv fn less3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+priv fn times3(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+priv fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn turned_by(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    let out = [0.0f64; 3]
+    for i in 0..3u64 { out[i] = m[0][i] * v[0] + m[1][i] * v[1] + m[2][i] * v[2] }
+    out
+}
+priv fn unturned(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] { [dot3(m[0], v), dot3(m[1], v), dot3(m[2], v)] }
+priv fn turn_times(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] { [turned_by(a, b[0]), turned_by(a, b[1]), turned_by(a, b[2])] }
+priv fn three64(v: core.V3) -> [f64; 3] { [v.x.to_f64(), v.y.to_f64(), v.z.to_f64()] }
+
+priv fn turn_of(q: core.Quat) -> [[f64; 3]; 3] {
+    let (x, y, z, w) = (q.x.to_f64(), q.y.to_f64(), q.z.to_f64(), q.w.to_f64())
+    let k = 2.0f64 / (x * x + y * y + z * z + w * w)
+    [
+        [1.0f64 - k * (y * y + z * z), k * (x * y + z * w), k * (x * z - y * w)],
+        [k * (x * y - z * w), 1.0f64 - k * (x * x + z * z), k * (y * z + x * w)],
+        [k * (x * z + y * w), k * (y * z - x * w), 1.0f64 - k * (x * x + y * y)],
+    ]
+}
+/// Degrees about x, then y, then z, as `turn` of a placement has them.
+priv fn degrees_of(m: [[f64; 3]; 3]) -> [f64; 3] {
+    let k = 180.0f64 / std.f64.atan2(0.0f64, -1.0f64)
+    let level = std.f64.hypot(m[0][0], m[0][1])
+    let y = std.f64.atan2(-m[0][2], level) * k
+    // Straight up or down, the turns about x and z are one.
+    if level < 1.0e-7f64 { return [std.f64.atan2(-m[2][1], m[1][1]) * k, y, 0.0f64] }
+    [std.f64.atan2(m[1][2], m[2][2]) * k, y, std.f64.atan2(m[0][1], m[0][0]) * k]
+}
+
+/// A thing on `p`, the way `core.Transform.compose` puts it there.
+priv fn put_on(p: Stand, l: Stand) -> Stand {
+    let out = Stand { turn: turn_times(p.turn, l.turn) }
+    let far = turned_by(p.turn, [p.size[0] * l.at[0], p.size[1] * l.at[1], p.size[2] * l.at[2]])
+    for i in 0..3u64 { out.at[i] = p.at[i] + far[i]; out.size[i] = p.size[i] * l.size[i] }
+    out
+}
+priv fn whole_of(l: Local) -> Whole {
+    if l.matrix is .Some(m) { return Whole { at: three64(m.o), axes: [three64(m.x), three64(m.y), three64(m.z)] } }
+    let (t, s) = (turn_of(l.turn), three64(l.size))
+    Whole { at: three64(l.at), axes: [times3(t[0], s[0]), times3(t[1], s[1]), times3(t[2], s[2])] }
+}
+priv fn whole_on(p: Whole, l: Whole) -> Whole {
+    let far = turned_by(p.axes, l.at)
+    Whole { at: [p.at[0] + far[0], p.at[1] + far[1], p.at[2] + far[2]], axes: turn_times(p.axes, l.axes) }
+}
+/// How far the axes of `s` are from those of `w`, as a part of the longest one.
+priv fn miss(s: Stand, w: Whole) -> f64 {
+    let (off, most) = (0.0f64, 0.0f64)
+    for k in 0..3u64 { off = std.num.max(off, len3(less3(times3(s.turn[k], s.size[k]), w.axes[k]))); most = std.num.max(most, len3(w.axes[k])) }
+    if most > 0.0f64 { off / most } else { 1.0f64 }
+}
+
+/// The turn that is nearest to three axes of length 1 that need not be square to each other. None when they lie in a plane.
+priv fn nearest_turn(axes: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let m = axes
+    for _ in 0..40 {
+        let d = dot3(m[0], cross3(m[1], m[2]))
+        if !(std.f64.abs(d) > 1.0e-9f64) { return .None }
+        // Halfway to what it would be if they were square, again and again.
+        let other = [times3(cross3(m[1], m[2]), 1.0f64 / d), times3(cross3(m[2], m[0]), 1.0f64 / d), times3(cross3(m[0], m[1]), 1.0f64 / d)]
+        let moved = 0.0f64
+        for k in 0..3u64 { for i in 0..3u64 { let next = (m[k][i] + other[k][i]) * 0.5f64; moved = std.num.max(moved, std.f64.abs(next - m[k][i])); m[k][i] = next } }
+        if moved < 1.0e-14f64 { break }
+    }
+    .Some(m)
+}
+
+/// Where a node stands on its parent.
+///
+/// `p` is where the scene has the parent, `w` where the file has the node, and `l` what the file says of the node itself. That is
+/// taken as it is when it leads to `w`. It does not where the parent is scaled unevenly, or mirrored, and the child is turned: a scene multiplies the scales
+/// of both axis by axis. So the child gets the turn and the scale that lead there. Where no turn and scale do, because the mesh would
+/// be skewed, it gets the nearest and `skewed` is true; its place is right all the same.
+priv fn stand_on(p: Stand, w: Whole, l: Stand) -> Option<(Stand, Stand, bool)> {
+    for k in 0..3u64 { if !(len3(w.axes[k]) > 1.0e-20f64) { return .None } }
+    let plain = put_on(p, l)
+    let reach = len3(less3(w.at, p.at)) * 1.0e-6f64 + len3(w.at) * 1.0e-7f64
+    if miss(plain, w) < 1.0e-6f64 && len3(less3(plain.at, w.at)) <= reach { return .Some((l, plain, false)) }
+    let axes = w.axes
+    let sign = [1.0f64; 3]
+    for k in 0..3u64 {
+        let long = len3(axes[k])
+        if plain.size[k] < 0.0f64 { sign[k] = -1.0f64 }
+        axes[k] = times3(axes[k], sign[k] / long)
+    }
+    // A matrix may have its mirror elsewhere.
+    if dot3(axes[0], cross3(axes[1], axes[2])) < 0.0f64 { for k in 0..3u64 { axes[k] = times3(axes[k], -1.0f64) } }
+    let turn = nearest_turn(axes) ?? return .None
+    let there = Stand { at: w.at, turn, size: [dot3(w.axes[0], turn[0]), dot3(w.axes[1], turn[1]), dot3(w.axes[2], turn[2])] }
+    let far = unturned(p.turn, less3(w.at, p.at))
+    let own = Stand { turn: [unturned(p.turn, turn[0]), unturned(p.turn, turn[1]), unturned(p.turn, turn[2])] }
+    for k in 0..3u64 {
+        if !(std.f64.abs(p.size[k]) > 1.0e-20f64) || !(std.f64.abs(there.size[k]) > 1.0e-20f64) { return .None }
+        own.at[k] = far[k] / p.size[k]
+        own.size[k] = there.size[k] / p.size[k]
+    }
+    .Some((own, there, miss(there, w) > 1.0e-4f64))
+}
+
+// -------- names --------
+
+/// A key of a scene from any name: letters, digits, `_` and `-` stay, other signs of ASCII are `_`, and any other letter is `u`
+/// and its number in Unicode, so that names without a Latin letter differ too.
+priv fn key_from(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.trim().chars() {
+        if c < 128u32 {
+            let b = c.to_u8()
+            let good = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+            out.push_byte(if good { b } else { '_' })
+        } else { out.push_str("u${hex_of(c.to_u64(), 0)}") }
+    }
+    if out.is_empty() { "unnamed" } else { short_key(std.text.from_utf8_lossy(out.view_of())) }
+}
+/// One that is too long keeps its beginning, and the hash of all of it.
+priv fn short_key(key: str) -> str { if key.len() <= LONGEST_KEY { key.clone() } else { "${key[..LONGEST_KEY - 17]}-${hex_of(core.fnv1a(std.bytes.of_str(key)), 16)}" } }
+/// At least `wide` digits.
+priv fn hex_of(x: u64, wide: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let left = x
+    while left > 0u64 || out.len() < wide { let d = left % 16u64; out = "${digits[d..d + 1]}${out}"; left = left / 16u64 }
+    out
+}
+/// Whether more was lost than the dots and spaces that every file has.
+priv fn is_odd(name: str) -> bool { key_from(name) != name.trim().replace(".", "_").replace(" ", "_") }
+
+/// `spawn_point.001` is one more `spawn_point`.
+priv fn without_number(name: str) -> str {
+    let at = name.rfind(".") ?? return name.clone()
+    let tail = std.bytes.of_str(name[at + 1..].clone())
+    if at == 0 || tail.len() < 3 { return name.clone() }
+    for b in tail { if b < '0' || b > '9' { return name.clone() } }
+    name[..at].clone()
+}
+
+// -------- custom properties --------
+
+/// A field of a placement, as TOML. `path` is such as `collider`, `box`.
+priv struct Prop { path: Vec<str>, toml: str }
+priv struct Props {
+    all: Vec<Prop> = []
+    /// `mesh = false`, and `mesh = true`.
+    hidden: bool = false
+    shown: bool = false
+    /// `collider = "box"` and the like: the facet and the word.
+    shapes: Vec<(str, str)> = []
+}
+pub fn Props.has(p: Props, head: str) -> bool { p.all.any({ x => x.path[0] == head }) }
+pub fn Props.at(p: Props, path: str) -> bool { p.all.any({ x => std.text.join(x.path, ".") == path }) }
+pub fn Props.is_empty(p: Props) -> bool { p.all.is_empty() && p.shapes.is_empty() }
+
+/// The fields of a placement that a property may say, and what one that is only a word or a number stands for.
+priv const PROPERTIES: [(str, str); 16] = [
+    ("bp", ""), ("variant", ""), ("params", ""), ("tags", ""), ("tags_add", ""), ("tags_remove", ""), ("disable", ""), ("mesh", "asset"), ("rig", "asset"),
+    ("collider", ""), ("area", ""), ("light", ""), ("audio", "cue"), ("marker", "kind"), ("nav", "role"), ("data", ""),
+]
+
+priv fn toml_value(v: std.json.Value) -> str {
+    match v {
+        .Null => "\"\"", .Bool { value } => "${value}", .Number { value } => value.text.clone(), .Str { value } => toml.format_toml_string(value),
+        .List { items } => "[${std.text.join([toml_value(items[i]) for i in 0..items.len()], ", ")}]",
+        .Object { keys, values } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() { out.push("${toml_key(keys[i])} = ${toml_value(values[i])}") }
+            "{ ${std.text.join(out, ", ")} }"
+        },
+    }
+}
+priv fn toml_key(key: str) -> str { let out = std.bytes.Bytes.new(); toml.write_toml_key_seg(mut out, key); std.text.from_utf8_lossy(out.view_of()) }
+
+/// `unknown` gets the names that no scene knows.
+priv fn read_props(extras: std.json.Value, name: str, field: str, mut unknown: Vec<str>) -> Props fails { core.Diagnostic } {
+    let out = Props {}
+    let .Object { keys, values } = extras else { return out }
+    for i in 0..keys.len() {
+        let words = [w.trim().clone() for w in keys[i].split(".")]
+        let head = plain_key(words[0])
+        // Notes, and what Blender keeps for itself.
+        if head == "meta" || keys[i].starts_with("_") || values[i] is .Null { continue }
+        let .Some(k) = PROPERTIES.find_index({ p => plain_key(p.0) == head }) else { unknown.push(keys[i].clone()); continue }
+        let (known, short) = PROPERTIES[k]
+        words[0] = known.clone()
+        out.add(words, short, values[i], name, "${field}.${keys[i]}")?
+    }
+    out.all.sort_by({ a, b => std.text.join(a.path, ".").cmp(std.text.join(b.path, ".")) })
+    out
+}
+pub fn Props.add(mut p: Props, words: Vec<str>, short: str, v: std.json.Value, name: str, field: str) fails { core.Diagnostic } {
+    let head = words[0].clone()
+    let mine = head is "data" | "params"
+    if v is .Object { keys, values } && words.len() < 8 {
+        for i in 0..keys.len() { let deeper = words.clone(); deeper.push(keys[i].clone()); p.add(deeper, short, values[i], name, field)? }
+        return
+    }
+    let is_facet = head is "mesh" | "rig" | "collider" | "area" | "light" | "audio" | "marker" | "nav"
+    let path = words.clone()
+    let value = toml_value(v)
+    if words.len() == 1 && is_facet {
+        // A tick in a box. Old files have 1 and 0.
+        let tick: Option<bool> = match v { .Bool { value } => .Some(value), .Number => .Some((v.as_f64() ?? 0.0f64) != 0.0f64), _ => .None }
+        if tick is .Some(on) {
+            if head == "mesh" { if on { p.shown = true } else { p.hidden = true }; return }
+            if !on { return }
+            if head != "marker" { fail bad_prop(field, name, "${head} is not a tick", if head is "collider" { "\"box\", \"hull\", \"mesh\", or ${head}.box and the like" } else { "${head}.${if short.is_empty() { "box" } else { short }} and the like" }, value, "say what it is") }
+            value = toml.format_toml_string(without_number(name))
+        }
+        if head is "collider" | "area" {
+            let word = if v is .Str { value } { plain_key(value) } else { "" }
+            if !(word == "box" || head == "collider" && word is "hull" | "mesh") {
+                fail bad_prop(field, name, "this is no shape that the object's own mesh gives", if head == "area" { "\"box\", or area.sphere = 1.0 and the like" } else { "\"box\", \"hull\" or \"mesh\", or collider.sphere = 1.0 and the like" }, value, "write one of these")
+            }
+            p.shapes.push((head, word))
+            return
+        }
+        if !short.is_empty() { path.push(short.clone()) }
+    }
+    let same = plain_path(path, mine)
+    if p.all.any({ x => plain_path(x.path, mine) == same }) { fail core.Diagnostic { code: "scene.given_twice", ..bad_prop(field, name, "${std.text.join(path, ".")} is here twice", "it once", value, "take one out") } }
+    p.all.push(Prop { path, toml: value })
+}
+/// As it is compared: names of the game's own count as they are.
+priv fn plain_path(path: [str], mine: bool) -> str { std.text.join([if mine { w.clone() } else { plain_key(w) } for w in path], ".") }
+priv fn bad_prop(field: str, name: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "scene.bad_value", field: field.clone(), message: "the object '${name}': ${message}", expected: expected.clone(), actual: actual.clone(), fix: "${fix}, in the custom properties of the object" }
+}
+
+/// The box around a mesh, from its middle, in the mesh's own space.
+priv fn box_around(doc: GltfDoc, mesh: u64) -> Option<([f64; 3], [f64; 3])> {
+    let (low, high) = ([1.0e30f64; 3], [-1.0e30f64; 3])
+    for x in doc.meshes[mesh].primitives {
+        if !makes_faces(x) { continue }
+        let a = (x.attributes.lookup("POSITION") ?? return .None).to_u64()
+        if a >= doc.accessors.len() || doc.accessors[a].component_type != 5126u32 { return .None }
+        let (lows, highs) = (numbers_in(doc.accessors[a].min), numbers_in(doc.accessors[a].max))
+        if lows.len() != 3 || highs.len() != 3 { return .None }
+        for k in 0..3u64 { low[k] = std.num.min(low[k], lows[k]); high[k] = std.num.max(high[k], highs[k]) }
+    }
+    let (middle, size) = ([0.0f64; 3], [0.0f64; 3])
+    for k in 0..3u64 { if !(high[k] >= low[k]) { return .None }; middle[k] = (low[k] + high[k]) * 0.5f64; size[k] = high[k] - low[k] }
+    .Some((middle, size))
+}
+priv fn numbers_in(v: std.json.Value) -> Vec<f64> { if v is .List { items } { [items[i].as_f64() ?? std.f64.from_bits(0x7ff8_0000_0000_0000u64) for i in 0..items.len()] } else { [] } }
+
+/// Whether there is something to draw.
+priv fn makes_faces(x: GltfPrimitive) -> bool { x.mode >= 4u32 && x.mode <= 6u32 && x.attributes.contains("POSITION") }
+
+// -------- the scene --------
+
+/// What a node comes to.
+@derive(Copy, Eq)
+priv enum NodeUse { Nothing, Thing, Group, Marker, Socket }
+
+/// Something about several nodes, told once.
+priv struct Several { names: Vec<str> = [], seen: Set<str> = Set.new<str>(), field: str = "" }
+pub fn Several.add(mut s: Several, name: str, field: str) { if s.names.is_empty() { s.field = field.clone() }; if s.seen.insert(name.clone()) { s.names.push(name.clone()) } }
+/// `'Post', and 3 more`.
+pub fn Several.tell(s: Several) -> str { "'${s.names[0]}'${if s.names.len() > 1 { ", and ${s.names.len() - 1} more," } else { "" }}" }
+
+priv fn is_lamp(n: GltfNode) -> bool { n.camera is .Some(_) || n.extensions.get_view("KHR_lights_punctual") is .Some(_) }
+
+/// The nodes that the file shows, as a scene. `file` is the model's name in assets/.
+priv fn read_layout(own: [u8], file: str) -> Layout fails { core.Diagnostic } {
+    let (doc, _) = open_gltf(own)?
+    let t = read_tree(doc)?
+    let n = doc.nodes.len()
+    let out = Layout {}
+
+    // Figures go by themselves: a scene has things that stand still, not bones.
+    let bones: Vec<bool> = [false for _ in 0..n]
+    for k in 0..doc.skins.len() { for j in 0..doc.skins[k].joints.len() { bones[gltf_index(doc.skins[k].joints[j], n, "skins[${k}].joints[${j}]", "node")?] = true } }
+    let (figures, lost, copies, unknown) = (Several {}, Several {}, Several {}, Several {})
+    for i in t.order {
+        if t.parent[i] != NO_JOINT && bones[t.parent[i].to_u64()] { bones[i] = true }
+        if doc.nodes[i].skin is .Some(_) { bones[i] = true; if t.shown[i] { figures.add(doc.nodes[i].name, "nodes[${i}]") } }
+    }
+
+    // What each is made of.
+    let props: Vec<Props> = []
+    let drawn: Vec<Option<u64>> = []
+    let solid: Vec<bool> = []
+    for i in 0..n {
+        let node = doc.nodes[i]
+        let (field, own_mesh, p) = ("nodes[${i}]", Option<u64>.None, Props {})
+        if t.shown[i] && !bones[i] {
+            let strange: Vec<str> = []
+            p = read_props(node.extras, node.name, "${field}.extras", mut strange)?
+            for x in strange { unknown.add(x, "${field}.extras.${x}") }
+            if node.mesh is .Some(m) {
+                let at = gltf_index(m, doc.meshes.len(), "${field}.mesh", "mesh")?
+                if doc.meshes[at].primitives.any({ x => makes_faces(x) }) { own_mesh = .Some(at) }
+                if node.extensions.get_view("EXT_mesh_gpu_instancing") is .Some(_) { copies.add(node.name, field) }
+            }
+            shapes_of(doc, node.name, "${field}.extras", own_mesh, mut p)?
+        }
+        // On a blueprint, the mesh is only what the artist sees of it.
+        let shows = own_mesh is .Some(_) && !p.hidden && !p.at("mesh.asset") && (p.shown || !p.has("bp"))
+        solid.push(shows || p.has("bp") || p.has("mesh") || p.has("rig"))
+        drawn.push(if shows || p.shapes.any({ s => s.1 != "box" }) { own_mesh } else { .None })
+        // Kept for later: whether the mesh is seen, or only stands in the way.
+        p.shown = shows
+        props.push(p)
+    }
+    let use_of_node: Vec<NodeUse> = [.Nothing for _ in 0..n]
+    for k in 0..n {
+        let i = t.order[n - 1 - k]
+        let node = doc.nodes[i]
+        if !t.shown[i] || bones[i] { continue }
+        let above: Option<u64> = if t.parent[i] == NO_JOINT || !t.shown[t.parent[i].to_u64()] { .None } else { .Some(t.parent[i].to_u64()) }
+        if props[i].shown || !props[i].is_empty() { use_of_node[i] = .Thing; continue }
+        if node.children.any({ c => use_of_node[c.to_u64()] != .Nothing }) { use_of_node[i] = .Group; continue }
+        if node.children.is_empty() && node.mesh is .None && !is_lamp(node) && !node.name.trim().is_empty() {
+            use_of_node[i] = if above is .Some(a) && solid[a] { .Socket } else { .Marker }
+            continue
+        }
+        if props[i].hidden || node.children.any({ c => bones[c.to_u64()] }) { continue }
+        lost.add(node.name, "nodes[${i}]")
+    }
+
+    let things = [i for i in t.order if use_of_node[i] is .Thing | .Group | .Marker]
+    // Before their names, which are longer the deeper things lie.
+    let deep: Vec<u64> = [0 for _ in 0..n]
+    for i in t.order {
+        if use_of_node[i] == .Nothing || t.parent[i] == NO_JOINT { continue }
+        let above = t.parent[i].to_u64()
+        if use_of_node[above] != .Nothing { deep[i] = deep[above] + 1 }
+        if deep[i] > MOST_LEVELS { fail bad_gltf("too_deep", "nodes[${i}]", "the object '${doc.nodes[i].name}' hangs from too many others", "at most ${MOST_LEVELS} above it", "more", "hang it from something nearer to the top") }
+    }
+    let keys = name_things(doc, t, things, mut out.warnings)?
+    let meshes = name_meshes(doc, things, drawn, keys)?
+
+    // Where each stands.
+    let wholes: Vec<Whole> = [Whole {} for _ in 0..n]
+    let stands: Vec<Stand> = [Stand {} for _ in 0..n]
+    let skewed = Several {}
+    let sockets: Vec<Vec<(str, str)>> = [[] for _ in 0..n]
+    let socket_keys: Set<(u64, str)> = Set.new<(u64, str)>()
+    let blocks: Vec<(str, str)> = []
+    for i in t.order {
+        let node = doc.nodes[i]
+        let local = t.locals[i]
+        let field = "nodes[${i}]"
+        let raw = whole_of(local)
+        wholes[i] = if t.parent[i] == NO_JOINT { raw } else { whole_on(wholes[t.parent[i].to_u64()], raw) }
+        if use_of_node[i] == .Nothing { continue }
+        let above: Option<u64> = if t.parent[i] == NO_JOINT || use_of_node[t.parent[i].to_u64()] == .Nothing { .None } else { .Some(t.parent[i].to_u64()) }
+        let base = if above is .Some(a) { stands[a] } else { Stand {} }
+        let said = Stand { at: three64(local.at), turn: turn_of(local.turn), size: three64(local.size) }
+        let .Some((own_place, there, is_skewed)) = stand_on(base, wholes[i], said) else {
+            fail bad_gltf("flat_node", "${field}.scale", "the object '${node.name}' is scaled to nothing", "a scale that is not 0 along any axis", "0", "give it a size, or leave it out of the export")
+        }
+        stands[i] = there
+        if is_skewed { skewed.add(node.name, field) }
+        if use_of_node[i] == .Socket {
+            let a = above ?? continue
+            let key = key_from(node.name)
+            if !socket_keys.insert((a, key.clone())) { fail bad_gltf("same_name", "${field}.name", "two empties on '${doc.nodes[a].name}' make a socket called ${key}", "a name of its own for each", node.name, "rename one of them") }
+            sockets[a].push((key, "{ ${std.text.join(place_lines(own_place, false), ", ")} }"))
+            continue
+        }
+        let lines: Vec<str> = []
+        if above is .Some(a) { lines.push("parent = \"${keys[a]}\"") }
+        for x in place_lines(own_place, true) { lines.push(x.clone()) }
+        if use_of_node[i] == .Group { lines.push("tags = [\"group\"]") }
+        if use_of_node[i] == .Marker { lines.push("marker.kind = ${literal_text(without_number(node.name.trim()))}") }
+        if drawn[i] is .Some(m) {
+            let asset = toml.format_toml_string("${file}${assets.SCENE_PART}/${meshes[m]}")
+            if props[i].shown { lines.push("mesh.asset = ${asset}") }
+            for (facet, word) in props[i].shapes { if word != "box" { lines.push("${facet}.${word} = ${asset}") } }
+        }
+        for p in props[i].all { lines.push("${std.text.join([toml_key(w) for w in p.path], ".")} = ${p.toml}") }
+        blocks.push((keys[i].clone(), std.text.join(lines, "\n")))
+    }
+    // Those on it came after the thing.
+    let named: Map<str, u64> = Map.new<str, u64>()
+    for i in things { named.insert(keys[i].clone(), i) }
+    blocks.sort_by({ a, b => a.0.cmp(b.0) })
+    let text = std.bytes.Bytes.new()
+    for (key, body) in blocks {
+        text.push_str("[placements.${key}]\n${body}\n")
+        let mine = sockets[named.lookup(key) ?? 0].clone()
+        mine.sort_by({ a, b => a.0.cmp(b.0) })
+        for (name, place) in mine { text.push_str("sockets.${name} = ${place}\n") }
+        text.push_str("\n")
+    }
+    out.text = std.text.from_utf8_lossy(text.view_of())
+
+    let placed: Vec<bool> = [false for _ in doc.meshes]
+    for i in things { if drawn[i] is .Some(m) && !placed[m] { placed[m] = true; out.meshes.push((m, meshes[m].clone())) } }
+    out.meshes.sort_by({ a, b => a.1.cmp(b.1) })
+    if !figures.names.is_empty() { out.warnings.push(gltf_warning("scene_figure", figures.field, "${figures.tell()} moves with bones, so the scene leaves it out, with its bones and what hangs from them", "put an empty where it stands, with the custom property bp = \"NAME\" of its blueprint")) }
+    if !lost.names.is_empty() { out.warnings.push(gltf_warning("scene_left_out", lost.field, "${lost.tell()} has nothing that a scene knows: it is a lamp, a camera, or without faces and name", "leave it out of the export, or give it a custom property such as light.range")) }
+    if !copies.names.is_empty() { out.warnings.push(gltf_warning("scene_copies", copies.field, "${copies.tell()} has copies that only the graphics card makes, and only the first is there", "take the tick from GPU Instances in the exporter")) }
+    if !unknown.names.is_empty() {
+        let known = [p.0.clone() for p in PROPERTIES]
+        let near = core.suggest_closest(unknown.names[0], known.view_of()) ?? ""
+        out.warnings.push(core.Diagnostic {
+            expected: std.text.join(known, ", "), actual: unknown.names[0].clone(), did_you_mean: near,
+            ..gltf_warning("unknown_property", unknown.field, "the custom property ${unknown.tell()} is no field of a scene, and does not count", "correct its name, write data. before it if it is the game's own, or meta. if it is a note")
+        })
+    }
+    if !skewed.names.is_empty() { out.warnings.push(gltf_warning("skewed", skewed.field, "${skewed.tell()} is turned on something that is scaled more one way than another, which would skew it: it is at its place, with the nearest turn and scale", "apply the scale of what it is on (Ctrl+A in Blender), and export again")) }
+    if blocks.is_empty() { out.warnings.push(gltf_warning("scene_empty", "", "no object of this file is a thing in a scene", "choose the objects to export")) }
+    out
+}
+
+/// `at`, `turn` and, for a thing, `scale`, without what is as it would be anyway.
+priv fn place_lines(s: Stand, scaled: bool) -> Vec<str> {
+    let out: Vec<str> = ["at = ${three_text(s.at)}"]
+    let turn = degrees_of(s.turn)
+    if turn[0] != 0.0f64 || turn[1] != 0.0f64 || turn[2] != 0.0f64 { out.push("turn = ${three_text(turn)}") }
+    if scaled && !(s.size[0].to_f32() == 1.0f32 && s.size[1].to_f32() == 1.0f32 && s.size[2].to_f32() == 1.0f32) { out.push("scale = ${three_text(s.size)}") }
+    out
+}
+priv fn three_text(v: [f64; 3]) -> str { "[${v[0].to_f32() + 0.0f32}, ${v[1].to_f32() + 0.0f32}, ${v[2].to_f32() + 0.0f32}]" }
+/// A name that begins with a dollar means itself.
+priv fn literal_text(s: str) -> str { toml.format_toml_string(if s.starts_with("$$") { "$$${s}" } else { s.clone() }) }
+
+/// What a collider or area of the object's own mesh comes to, but for the name of the mesh.
+priv fn shapes_of(doc: GltfDoc, name: str, field: str, mesh: Option<u64>, mut p: Props) fails { core.Diagnostic } {
+    for (facet, word) in p.shapes.clone() {
+        let at = "${field}.${facet}"
+        let .Some(m) = mesh else { fail bad_prop(at, name, "there is no mesh to take a shape from", "an object with faces", "none", "write ${facet}.box = [1.0, 1.0, 1.0] in its place") }
+        if word != "box" { continue }
+        let .Some((middle, size)) = box_around(doc, m) else { fail bad_prop(at, name, "the file does not say how large the mesh is", "min and max of its positions", "none", "write ${facet}.box = [1.0, 1.0, 1.0] in its place") }
+        let off = std.num.max(std.f64.abs(middle[0]), std.num.max(std.f64.abs(middle[1]), std.f64.abs(middle[2])))
+        let is_off = off > 1.0e-4f64 * std.num.max(size[0], std.num.max(size[1], size[2]))
+        if facet == "area" && is_off { fail bad_prop(at, name, "an area is around the object's origin, and this mesh is not", "the origin in the middle of the mesh", three_text(middle), "set the origin to the geometry; without a mesh, write area.box = [1.0, 1.0, 1.0]") }
+        if p.at("${facet}.box") { fail core.Diagnostic { code: "scene.given_twice", ..bad_prop(at, name, "${facet}.box is here twice", "it once", "box", "take one out") } }
+        p.all.push(Prop { path: [facet.clone(), "box"], toml: three_text(size) })
+        if is_off && !p.at("${facet}.at") { p.all.push(Prop { path: [facet.clone(), "at"], toml: three_text(middle) }) }
+    }
+}
+
+/// A key for each of `things`, by node. Those that share a name get the names of what they are on in front, all of them alike, so
+/// that no key depends on the order in the file.
+priv fn name_things(doc: GltfDoc, t: Tree, things: [u64], mut warnings: Vec<core.Diagnostic>) -> Vec<str> fails { core.Diagnostic } {
+    let names: Vec<str> = ["" for _ in doc.nodes]
+    let odd = Several {}
+    for i in things {
+        let raw = doc.nodes[i].name
+        let own = if raw.trim().is_empty() && doc.nodes[i].mesh is .Some(m) { doc.meshes[m.to_u64()].name.clone() } else { raw.clone() }
+        names[i] = key_from(own)
+        if is_odd(own) { odd.add(own, "nodes[${i}].name") }
+    }
+    let keys = names.clone()
+    // The one that is in front of the key now.
+    let front: Vec<u64> = [i for i in 0..doc.nodes.len()]
+    let shared = Several {}
+    loop {
+        // Where the things with a key are in `groups`.
+        let by_key: Map<str, u64> = Map.new<str, u64>()
+        let groups: Vec<Vec<u64>> = []
+        let twice: Vec<str> = []
+        for i in things {
+            if by_key.lookup(keys[i]) is .Some(g) {
+                if groups[g].len() == 1 { twice.push(keys[i].clone()) }
+                groups[g].push(i)
+            } else {
+                by_key.insert(keys[i].clone(), groups.len())
+                groups.push([i])
+            }
+        }
+        if twice.is_empty() { break }
+        twice.sort()
+        for key in twice {
+            let all = groups[by_key.lookup(key) ?? continue].clone()
+            let stuck: Vec<u64> = []
+            for i in all {
+                let up = t.parent[front[i]]
+                if up == NO_JOINT || names[up.to_u64()].is_empty() { stuck.push(i); continue }
+                front[i] = up.to_u64()
+                keys[i] = short_key("${names[front[i]]}-${keys[i]}")
+                shared.add(names[i], "nodes[${i}].name")
+            }
+            if stuck.len() > 1 {
+                stuck.sort()
+                let (a, b) = (doc.nodes[stuck[0]].name.clone(), doc.nodes[stuck[1]].name.clone())
+                fail bad_gltf("same_name", "nodes[${stuck[1]}].name", if a == b { "two objects are called '${a}', on the same thing or on nothing, so nobody could tell them apart" } else { "the objects '${a}' and '${b}' would both be ${key} in a scene" }, "names that differ in their letters and digits", b, "rename one of them")
+            }
+        }
+    }
+    if !odd.names.is_empty() { warnings.push(gltf_warning("odd_name", odd.field, "the object ${odd.tell()} has signs in its name that a scene cannot have; there it is ${key_from(odd.names[0])}", "use letters, digits, spaces, dots, _ and -")) }
+    if !shared.names.is_empty() {
+        let example = ""
+        for i in things { if keys[i] != names[i] && (example.is_empty() || keys[i] < example) { example = keys[i].clone() } }
+        warnings.push(gltf_warning("same_name", shared.field, "some objects have the same name, such as '${shared.names[0]}', so in a scene the names of what they are on come first: ${example}", "nothing, if they are copies of a collection; else give each a name of its own"))
+    }
+    keys
+}
+
+/// The name of each mesh that is placed, by its number: its own, or for one that shares it also that of the first thing with it.
+priv fn name_meshes(doc: GltfDoc, things: [u64], drawn: [Option<u64>], keys: [str]) -> Vec<str> fails { core.Diagnostic } {
+    let first: Vec<str> = ["" for _ in doc.meshes]
+    for i in things { if drawn[i] is .Some(m) && (first[m].is_empty() || keys[i] < first[m]) { first[m] = keys[i].clone() } }
+    let own = [if m.name.trim().is_empty() { "" } else { key_from(m.name) } for m in doc.meshes]
+    let count: Map<str, u64> = Map.new<str, u64>()
+    for m in 0..own.len() { if !first[m].is_empty() { count.insert(own[m].clone(), (count.lookup(own[m]) ?? 0) + 1) } }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    for m in 0..own.len() {
+        if first[m].is_empty() { out.push(""); continue }
+        let name = if own[m].is_empty() { first[m].clone() } else if (count.lookup(own[m]) ?? 0) > 1 { short_key("${own[m]}-${first[m]}") } else { own[m].clone() }
+        if !seen.insert(name.clone()) { fail bad_gltf("same_name", "meshes[${m}].name", "two meshes would both be ${name} in a scene", "names that differ in their letters and digits", doc.meshes[m].name, "rename one of them") }
+        out.push(name)
+    }
+    out
+}
+
+// -------- its meshes --------
+
+/// The meshes that the scene in a model places, each in its own space. What is wrong with them, cooking the model has told.
+/// `sources` are those of the model, and `name` is `level.glb#scene`.
+priv fn make_layout(sources: [Source], name: str) -> Cooked fails { core.Diagnostic } {
+    let own = sources[0]
+    let out = Cooked {}
+    try {
+        let spec = read_model_spec(utf8_of(sources[1].bytes) ?? "")?
+        let g = read_gltf(own.bytes, sources[2..])?
+        let bare = bare_ones(g.doc, spec)
+        let (told, folded, weights_left) = (MeshNotes {}, 0u64, 0u64)
+        let placed = read_layout(own.bytes, assets.file_of(name))?.meshes
+        let (asked, most) = (Asked {}, asked_in_all(g))
+        for (m, _) in placed {
+            let one = Asked {}
+            ask(g, m, MOST_ASKED, mut one)?
+            ask(g, m, most, mut asked)?
+        }
+        for (m, key) in placed {
+            let mesh = MeshOut {}
+            for p in 0..g.doc.meshes[m].primitives.len() {
+                let x = g.doc.meshes[m].primitives[p]
+                let field = "meshes[${m}].primitives[${p}]"
+                let is_bare = if x.material is .Some(k) { bare[gltf_index(k, bare.len(), "${field}.material", "material")?] } else { false }
+                read_primitive(g, Skeleton {}, x, field, Holder {}, is_bare, g.shape_names[m].view_of(), mut mesh, mut told)?
+            }
+            folded += mesh.folded_count()
+            if g.doc.meshes[m].weights.any({ w => w != 0.0f32 }) { weights_left += 1 }
+            let bytes = mesh.cooked(0)
+            render.check_mesh(bytes)?
+            out.parts.push(Part { name: "/${key}", kind: .Mesh, bytes })
+        }
+        // Else those of the model have said it.
+        if spec.meshes == "scene" { tell_meshes(weights_left, folded, told, mut out.warnings) }
+    } catch { d => fail core.Diagnostic { path: if d.code.starts_with("model.") { sources[1].path.clone() } else { own.path.clone() }, ..d } }
+    out
+}

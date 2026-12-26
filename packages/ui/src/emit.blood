@@ -1,0 +1,150 @@
+/// From the tree after layout to the draw list, in the order things were declared.
+namespace ui
+
+priv fn emit_view<Msg: Copy>(mut ctx: Context<Msg>, mut d: DrawList) {
+    d.time = if std.f32.is_finite(ctx.time) { ctx.time } else { 0.0f32 }
+    d.reduced_motion = ctx.reduced_motion
+    ctx.sizes.clear()
+    for i in 0..ctx.pen.done.len() { place_drawing(mut ctx, i) }
+    // The canvases drew right into what are now the list's own vectors.
+    if !d.plain {
+        std.mem.swap(mut ctx.pen.verts, mut d.verts)
+        std.mem.swap(mut ctx.pen.indices, mut d.indices)
+    }
+    emit_node(ctx, 0, mut d)
+    d.clip = [0u32; 4]
+    if !d.plain { end_clip(mut d) }
+}
+
+/// Moves what a canvas drew to where layout put it.
+priv fn place_drawing<Msg: Copy>(mut ctx: Context<Msg>, i: u64) {
+    let k = ctx.pen.done[i]
+    let n = ctx.nodes[k.node]
+    ctx.sizes.push(SeenSize { id: n.id, w: n.w, h: n.h })
+    let t = ctx.spaces[n.space.to_u64()].to_target.mul(core.Transform2D { a: share(n.w, k.w), d: share(n.h, k.h), tx: n.x, ty: n.y })
+    for j in k.vert..k.vert + k.verts {
+        let p = t.point(core.V2.new(ctx.pen.verts[j].x, ctx.pen.verts[j].y))
+        ctx.pen.verts[j].x = p.x
+        ctx.pen.verts[j].y = p.y
+    }
+}
+
+priv fn emit_node<Msg: Copy>(ctx: Context<Msg>, idx: u64, mut d: DrawList) {
+    let n = ctx.nodes[idx]
+    if ctx.spaces[n.space.to_u64()].from_target is .None { return }
+    // Where nothing is left of the target, nothing inside is seen either.
+    let .Some(px) = clip_px(ctx.clips, n.clip) else { return }
+    d.clip = px
+    emit_own(ctx, n, mut d)
+
+    let shape = if n.kind == .Mask && n.extra > 0u32 { n.extra.to_u64() } else { 0u64 }
+    if n.kind == .Clip || n.kind == .Scroll || shape > 0 { if d.plain { d.lost += 1u32 } }
+    if shape > 0 && !d.plain {
+        // Through a shape without any area nothing shows.
+        if ctx.pen.done[shape - 1].runs == 0 { return }
+        d.clip = px
+        end_clip(mut d)
+        let at = d.cmds.len()
+        d.cmds.push(platform.UiCmd { kind: .PushMask })
+        emit_drawing(ctx, shape - 1, mut d)
+        d.cmds[at].count = (d.cmds.len() - at - 1).to_u32()
+        d.sealed = d.cmds.len()
+    }
+    if n.kind == .Motions { emit_ghosts(ctx, n, mut d) }
+    let glide = if n.kind == .Glide { Option.Some(begin_glide(mut d)) } else { Option.None<GlideStart> }
+    let c = n.first_child
+    while c >= 0i32 {
+        emit_node(ctx, c.to_u64(), mut d)
+        c = ctx.nodes[c.to_u64()].next_sibling
+    }
+    if glide is .Some(s) { end_glide(ctx, n, s, mut d) }
+    if shape > 0 && !d.plain { d.cmds.push(platform.UiCmd { kind: .PopMask }) }
+    if n.kind == .Scroll { d.clip = px; emit_thumbs(ctx, idx, mut d) }
+}
+
+priv fn emit_drawing<Msg: Copy>(ctx: Context<Msg>, i: u64, mut d: DrawList) {
+    let k = ctx.pen.done[i]
+    for j in k.run..k.run + k.runs { let r = ctx.pen.runs[j]; add_triangles(mut d, r.first, r.count, r.paint) }
+}
+
+/// What a node draws itself, under its children.
+priv fn emit_own<Msg: Copy>(ctx: Context<Msg>, n: Node, mut d: DrawList) {
+    let st = n.box_cfg.style
+    let hot = can_focus(n) && is_focused(ctx.focus, n.id)
+    let xf = ctx.spaces[n.space.to_u64()].to_target
+    let r = node_rect(n)
+    if !std.f32.is_finite(r.x + r.y + r.w + r.h) || !(std.f32.abs(r.x) + std.f32.abs(r.y) + r.w + r.h < 1.0e8f32) { return }
+    // In a long list most of it is out of sight.
+    if n.clip > 0u32 && n.w > 0.0f32 && n.h > 0.0f32 {
+        let grow = std.f32.max(st.border_px, st.focus_border_px) + st.shadow_spread + std.f32.abs(st.shadow_offset.x) + std.f32.abs(st.shadow_offset.y) + text_reach(st)
+        if ctx.clips[n.clip.to_u64()].left is .Some(left) { if !left.intersects(bounds_through(xf, core.Rect.new(r.x - grow, r.y - grow, r.w + grow * 2.0f32, r.h + grow * 2.0f32))) { return } }
+    }
+
+    let bg = if hot { st.focus_bg } else { st.bg }
+    let border = if hot { st.focus_border } else { st.border }
+    let bpx = if hot { st.focus_border_px } else { st.border_px }
+    if n.kind == .Image { emit_image(ctx, n, mut d); return }
+    if (bg.a > 0.0f32 || bpx > 0.0f32 || st.shadow_color.a > 0.0f32) && n.w > 0.0f32 && n.h > 0.0f32 {
+        d.add_quad(box_quad(r, xf, st, bg, border, bpx), st.paint)
+    }
+
+    match n.kind {
+        .Bar => {
+            let iw = std.num.max(0.0f32, n.w - n.box_cfg.pad.horiz()) * n.bar_fill
+            let ih = std.num.max(0.0f32, n.h - n.box_cfg.pad.vert())
+            if iw > 0.0f32 && ih > 0.0f32 {
+                let rect = core.Rect.new(n.x + n.box_cfg.pad.left, n.y + n.box_cfg.pad.top, iw, ih)
+                d.add_quad(platform.UiQuad2 { rect, xf, fill: n.bar_color.to_core(), border: core.Color.transparent(), radius: std.num.max(0.0f32, st.radius - 1.0f32) })
+            }
+        },
+        .Text | .Button => {
+            let off = n.text_off.to_u64()
+            let slice = ctx.text_buf[off..off + n.text_len.to_u64()]
+            let (tw, th) = measure_label(ctx.mono, ctx.fonts, slice, st)
+            let tx = if n.kind == .Button { n.x + (n.w - tw) * 0.5f32 } else { n.x + n.box_cfg.pad.left }
+            let ty = n.y + (n.h - th) * 0.5f32
+            emit_label(ctx.mono, ctx.fonts, slice, tx, ty, st, xf, mut d)
+        },
+        .Canvas => if n.extra > 0u32 { emit_drawing(ctx, n.extra.to_u64() - 1, mut d) },
+        .Rich => {
+            let (from, to) = ctx.rich_runs[n.extra.to_u64()]
+            let at = d.glyphs.len()
+            let t = xf.mul(core.Transform2D.translate(n.x + n.box_cfg.pad.left, n.y + n.box_cfg.pad.top))
+            for i in from..to { d.glyphs.push(ctx.rich[i]) }
+            move_glyphs(mut d, at, t)
+        },
+        .TextInput => emit_text_box(ctx, n, mut d),
+        _ => (),
+    }
+}
+
+/// How far the letters' outline, glow and shadow reach beyond the box. An outline of no given width reaches as far as the atlas
+/// lets it, a few pixels.
+priv fn text_reach(st: Style) -> f32 {
+    let p = sound_paint(st.text_paint)
+    let edge = if p.outline.a > 0.0f32 { p.outline_px + p.glow_px + std.f32.max(8.0f32, st.scale) } else { 0.0f32 }
+    edge + if p.shadow.a > 0.0f32 { std.f32.abs(p.shadow_offset.x) + std.f32.abs(p.shadow_offset.y) + edge } else { 0.0f32 }
+}
+
+priv fn box_quad(rect: core.Rect, xf: core.Transform2D, st: Style, bg: Color, border: Color, border_px: f32) -> platform.UiQuad2 {
+    platform.UiQuad2 {
+        rect, xf, fill: bg.to_core(), border: border.to_core(), border_px, border_mode: st.border_mode, radius: st.radius,
+        shadow: st.shadow_color.to_core(), shadow_x: st.shadow_offset.x, shadow_y: st.shadow_offset.y, shadow_spread: st.shadow_spread,
+    }
+}
+
+/// How far a scroll is, as a thin line on its edge, where there is more than fits.
+priv fn emit_thumbs<Msg: Copy>(ctx: Context<Msg>, idx: u64, mut d: DrawList) {
+    let n = ctx.nodes[idx]
+    let (room_x, room_y) = scroll_reach(ctx.nodes, ctx.spaces, idx)
+    let xf = ctx.spaces[n.space.to_u64()].to_target
+    let thick = n.bar_fill
+    if !(thick > 0.0f32) { return }
+    for (room, size, at, down) in [(room_y, n.h, n.pin_y, true), (room_x, n.w, n.pin_x, false)] {
+        if !(room > 0.5f32) || !(size > 0.0f32) { continue }
+        let long = std.f32.max(size * size / (size + room), std.f32.min(thick * 3.0f32, size))
+        let from = (size - long) * at / room
+        let rect = if down { core.Rect.new(n.x + n.w - thick, n.y + from, thick, long) } else { core.Rect.new(n.x + from, n.y + n.h - thick, long, thick) }
+        d.add_quad(platform.UiQuad2 { rect, xf, fill: n.bar_color.to_core(), border: core.Color.transparent(), radius: thick * 0.5f32 })
+    }
+}

@@ -1,0 +1,333 @@
+/// `platform.Keeper` for the game (ADR 0086): the bytes that each tick was given from outside, and a note for each session,
+/// from which the next build goes on. The runner reads neither.
+///
+/// The bytes of ticks go on the tape, into the DVR and on takes. A note is only here: no take, log, crash report or state file
+/// has more of it than its length.
+namespace runner
+
+/// The longest note.
+pub const MOST_NOTE_BYTES: u64 = 65_536u64
+/// Sessions that have a note at the same time.
+pub const MOST_NOTES: u64 = 8u64
+/// Live ticks after which a note that was not written again is of a session that is gone, and makes room for another.
+priv const OLD_NOTE: u64 = 600u64
+
+/// The numbers of `platform.TickSource` in packages/guest/csrc/sausage_api.h.
+priv fn source_number(s: platform.TickSource) -> u64 { match s { .Live => 0u64, .Kept => 1u64, .Takeover => 2u64 } }
+
+/// The last note of a session, in a buffer that never moves, so that no old piece of it is left anywhere.
+priv struct Note { key: u32, data: std.bytes.Bytes, at: u64 }
+
+pub struct Keeping {
+    /// How the tick runs, and which it is.
+    pub source: platform.TickSource = .Live
+    /// Whether this program only replays a take, and nothing outside is to notice.
+    pub offline: bool = false
+    priv tick: u64 = 0u64
+    /// Whether a tick runs, or a build that is on trial. An `on_reload` before a tick that runs again is given nothing.
+    priv running: bool = false
+    /// Whether what is played again has bytes at all: then a tick without them lacks something.
+    priv whole: bool = false
+    /// What a tick that runs again is given, and a build on trial: then those of the tick before it.
+    priv given: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What the game kept of a tick that is played now. Too much for a tick when `lost`.
+    priv made: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lost: bool = false
+    /// Live ticks so far.
+    priv turns: u64 = 0u64
+    priv notes: Vec<Note> = []
+    /// The first tick that lacks bytes, or for which the game kept others than it was given, and which that was.
+    pub fault: Option<core.Diagnostic> = .None
+    pub fault_tick: u64 = 0u64
+    /// What was refused and nobody was told of yet, and the codes that were told since a build or a take was loaded.
+    priv problems: Vec<core.Diagnostic> = []
+    priv told: Vec<str> = []
+}
+
+/// For the state file.
+@derive(std.Json)
+pub struct KeeperView {
+    /// The bytes of the tick the game is at, and of all ticks of the DVR and of the tape.
+    pub tick_bytes: u64 = 0u64
+    pub dvr_bytes: u64 = 0u64
+    pub tape_bytes: u64 = 0u64
+    pub notes: Vec<NoteView> = []
+}
+/// A note may have secrets, so nothing is told but its length.
+@derive(std.Json)
+pub struct NoteView { pub key: u32 = 0u32, pub bytes: u64 = 0u64 }
+
+/// The bytes of the tick that runs, or that ran last.
+pub fn Keeping.bytes(k: Keeping) -> [u8] { if k.source == .Kept { k.given.view_of() } else { k.made.view_of() } }
+
+/// Told once, until a build or a take is loaded: a tick comes sixty times a second.
+pub fn Keeping.complain(mut k: Keeping, move d: core.Diagnostic) {
+    if k.told.contains(d.code) { return }
+    k.told.push(d.code.clone())
+    k.problems.push(d)
+}
+
+pub fn Keeping.take_problems(mut k: Keeping) -> Vec<core.Diagnostic> { std.mem.take(mut k.problems) }
+
+/// A build or a take was loaded: what is wrong now is news again.
+pub fn Keeping.listen_again(mut k: Keeping) { k.told.clear(); k.fault = .None; k.fault_tick = 0u64 }
+
+/// A tick is about to be played now.
+pub fn Keeping.begin(mut k: Keeping, tick: u64) {
+    k.source = .Live
+    k.tick = tick
+    k.running = true
+    k.lost = false
+    k.turns += 1u64
+    k.made.clear()
+}
+
+/// A tick is about to run again. Put its bytes into what this gives; `whole` says whether any tick beside it has some.
+pub fn Keeping.begin_again(mut k: Keeping, tick: u64, whole: bool) {
+    k.source = .Kept
+    k.tick = tick
+    k.running = true
+    k.lost = false
+    k.whole = whole
+    k.given.clear()
+}
+
+/// Between ticks, `on_reload` may run in a new instance: for ticks that run again after it (`Kept`), or where the game is, at
+/// `tick`. There it gets the bytes of that tick, as a build on trial does.
+pub fn Keeping.stand(mut k: Keeping, source: platform.TickSource, d: Dvr, tick: u64) {
+    if (k.source == .Kept) != (source == .Kept) { std.mem.swap(mut k.given, mut k.made) }
+    if source == .Takeover {
+        if d.has(tick) { d.bytes_into(tick, mut k.made) }
+        k.given.clear()
+        k.given.push_bytes(k.made.view_of())
+    }
+    k.source = source
+    k.running = false
+}
+
+/// A build goes on trial, in which one tick runs: `tick`. It gets the bytes of the tick the game is at, which the DVR has also
+/// where a trap or the timeline left it.
+pub fn Keeping.begin_trial(mut k: Keeping, d: Dvr, tick: u64) {
+    if k.source != .Kept { std.mem.swap(mut k.given, mut k.made) }
+    if d.has(tick - 1u64) { d.bytes_into(tick - 1u64, mut k.given) }
+    k.source = .Takeover
+    k.tick = tick
+    k.running = true
+    k.lost = false
+    k.made.clear()
+    k.listen_again()
+}
+
+/// What a build kept in its first tick counts when it took over. Else the tick has not been.
+pub fn Keeping.end_trial(mut k: Keeping, ok: bool) {
+    k.running = false
+    if !ok { std.mem.swap(mut k.given, mut k.made); k.lost = false }
+}
+
+priv fn keys_told(tick: [u8]) -> str {
+    let keys = observe.piece_keys(tick) ?? []
+    if keys.is_empty() { "none" } else { std.text.join(["session ${k}" for k in keys], ", ") }
+}
+
+pub fn Keeping.lacks(mut k: Keeping, key: u32) {
+    if k.fault is .Some(_) { return }
+    let d = core.Diagnostic {
+        code: "loop.no_tick_bytes", path: "${k.tick}", field: "tick ${k.tick}", message: "tick ${k.tick} is played again, and there is nothing of what session ${key} was given in it, so the game goes another way from here on",
+        expected: "the bytes of session ${key}", actual: keys_told(k.given.view_of()), did_you_mean: "a take that this build of the game recorded",
+        fix: "record it again; a game has to call `Keeper.keep_tick` in every tick in which it asks for `Keeper.tick`, before anything can trap",
+    }
+    k.fault = .Some(d.clone())
+    k.fault_tick = k.tick
+    k.complain(d)
+}
+
+pub fn Keeping.differs(mut k: Keeping, key: u32, data: [u8], was: Option<[u8]>) {
+    if k.fault is .Some(_) { return }
+    let d = core.Diagnostic {
+        code: "loop.other_tick_bytes", path: "${k.tick}", field: "tick ${k.tick}", message: "tick ${k.tick} is played again, and the game kept other bytes of session ${key} than it was given",
+        expected: if was is .Some(b) { "${b.len()} bytes, the same from byte ${std.bytes.common_prefix_len(b, data)} on" } else { "none, as when it was recorded" }, actual: "${data.len()} bytes", did_you_mean: "the bytes that `Keeper.tick` gave",
+        fix: "in a tick whose source is `Kept`, keep what `Keeper.tick` gave or nothing; if the encoding is new, record the take again",
+    }
+    k.fault = .Some(d.clone())
+    k.fault_tick = k.tick
+    k.complain(d)
+}
+
+/// `platform.Keeper.tick`: the source in the upper half, the whole length in the lower.
+pub fn Keeping.read_tick(mut k: Keeping, key: u32, mut into: [u8]) -> u64 {
+    let head = source_number(k.source) << 32u64
+    if k.source == .Live || (k.source == .Kept && !k.running) { return head }
+    let .Some((from, to)) = observe.piece_at(k.given.view_of(), key) else {
+        if k.source == .Kept && k.whole && key < platform.ENGINE_KEYS { k.lacks(key) }
+        return head
+    }
+    copy_whole(k.given.view_range(from, to), mut into)
+    head | (to - from)
+}
+
+/// All of it, or nothing.
+priv fn copy_whole(from: [u8], mut into: [u8]) {
+    if from.len() > into.len() { return }
+    let _ = std.slice.copy_bytes(mut into, from)
+}
+
+pub fn Keeping.keep(mut k: Keeping, key: u32, data: [u8]) {
+    if !k.running || k.lost { return }
+    if k.source == .Kept {
+        let was = observe.piece_at(k.given.view_of(), key)
+        let same = if was is .Some((a, b)) { std.bytes.eq(k.given.view_range(a, b), data) } else { false }
+        if k.whole && !same {
+            let old = k.given.clone()
+            k.differs(key, data, if was is .Some((a, b)) { .Some(old.view_range(a, b)) } else { .None })
+        }
+        return
+    }
+    // An empty piece only says that the tick heard something. It never takes the place of what was heard.
+    if data.is_empty() && observe.piece_at(k.made.view_of(), key) is .Some(_) { return }
+    if observe.put_piece(mut k.made, key, data) { return }
+    k.lost = true
+    let had = k.made.len()
+    k.made.clear()
+    k.complain(core.Diagnostic {
+        code: "keeper.tick_too_long", path: "${k.tick}", field: "session ${key}", message: "the bytes that the game keeps of one tick do not fit, so nothing before the end of this tick can be played again, and a recording ends before it",
+        expected: "at most ${observe.MOST_TICK_BYTES} bytes in a tick, with ${observe.PIECE_HEAD} for each session", actual: "${had + observe.PIECE_HEAD + data.len()} bytes", did_you_mean: "the number of what is large, and not its bytes",
+        fix: "keep less of a tick: only what its rules use, and large messages by a number",
+    })
+}
+
+/// The note of a session. Only a live tick writes it; elsewhere the last one stays, and that is no news to the game.
+pub fn Keeping.write(mut k: Keeping, key: u32, data: [u8]) -> bool {
+    if k.source != .Live || !k.running { return true }
+    let at = k.notes.len()
+    for i in 0u64..k.notes.len() { if k.notes[i].key == key { at = i } }
+    if data.is_empty() || data.len() > MOST_NOTE_BYTES {
+        // An old note in its place would be wrong.
+        if at < k.notes.len() { k.forget(at) }
+        if data.is_empty() { return true }
+        k.complain(core.Diagnostic {
+            code: "keeper.note_too_long", path: "${k.tick}", field: "session ${key}", message: "the note of this session does not fit, so the session ends with the next build",
+            expected: "at most ${MOST_NOTE_BYTES} bytes", actual: "${data.len()} bytes", did_you_mean: "what cannot be made again from the state", fix: "leave out of the note what the next build can make again from the state",
+        })
+        return false
+    }
+    if at == k.notes.len() {
+        if at == MOST_NOTES {
+            let oldest = 0u64
+            for i in 1u64..at { if k.notes[i].at < k.notes[oldest].at { oldest = i } }
+            if k.notes[oldest].at + OLD_NOTE > k.turns {
+                k.complain(core.Diagnostic {
+                    code: "keeper.too_many_notes", path: "${k.tick}", field: "session ${key}", message: "there are more sessions with a note than the runner keeps, so this one ends with the next build",
+                    expected: "at most ${MOST_NOTES} sessions", actual: "${MOST_NOTES + 1u64} sessions", did_you_mean: "`Keeper.note` with no bytes, for a session that is over", fix: "close the sessions that are over",
+                })
+                return false
+            }
+            k.forget(oldest)
+            at = k.notes.len()
+        }
+        k.notes.push(Note { key, data: std.bytes.Bytes.with_capacity(MOST_NOTE_BYTES), at: 0u64 })
+    }
+    k.notes[at].data.zeroize()
+    k.notes[at].data.clear()
+    k.notes[at].data.push_bytes(data)
+    k.notes[at].at = k.turns
+    true
+}
+
+pub fn Keeping.forget(mut k: Keeping, i: u64) {
+    k.notes[i].data.zeroize()
+    k.notes[i].data.clear()
+    let _ = k.notes.remove(i) ?? Note { key: 0u32, data: std.bytes.Bytes.new(), at: 0u64 }
+}
+
+/// Overwrites every note, before the memory goes.
+pub fn wipe_notes(ctx: u64) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => while !k.keeper.notes.is_empty() { k.keeper.forget(0u64) } } }
+
+@export("sausage_runner_keeper_tick")
+pub fn keeper_tick(ctx: u64, key: u32, mut into: [u8]) -> u64 {
+    let k: Kept = std.hot.box_take(ctx)
+    let out = k.keeper.read_tick(key, mut into)
+    std.hot.box_put(ctx, move k)
+    out
+}
+
+@export("sausage_runner_keeper_keep_tick")
+pub fn keeper_keep_tick(ctx: u64, key: u32, data: [u8]) { std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.keeper.keep(key, data) } }
+
+@export("sausage_runner_keeper_note")
+pub fn keeper_note(ctx: u64, key: u32, data: [u8]) -> u32 { if (std.hot.with_box_mut<Kept, bool>(ctx) { mut k => k.keeper.write(key, data) }) { 1u32 } else { 0u32 } }
+
+@export("sausage_runner_keeper_noted")
+pub fn keeper_noted(ctx: u64, key: u32, mut into: [u8]) -> u32 {
+    let k: Kept = std.hot.box_take(ctx)
+    let out = 0u32
+    for n in k.keeper.notes { if n.key == key { copy_whole(n.data.view_of(), mut into); out = n.data.len().to_u32() } }
+    std.hot.box_put(ctx, move k)
+    out
+}
+
+/// The tick that the tape just gave runs again, with its bytes. Else it is played now.
+pub fn Keeping.begin_with(mut k: Keeping, t: Tape, tick: u64) {
+    if t.mode != .Looping { k.begin(tick); return }
+    k.begin_again(tick, t.has_bytes())
+    t.bytes_into(mut k.given)
+    k.notice()
+}
+
+/// Tells when a tick that runs again had heard something that nobody kept.
+priv fn Keeping.notice(mut k: Keeping) {
+    let .Some(key) = observe.empty_piece(k.given.view_of()) else { return }
+    k.complain(core.Diagnostic {
+        code: "loop.not_kept", severity: "warning", path: "${k.tick}", field: "link ${key}", message: "tick ${k.tick} heard something over link ${key} that the game did not keep, so it may go another way now that it is played again",
+        expected: "the bytes of what it heard, from `Keeper.keep_tick(${key}, ..)`", actual: "nothing", did_you_mean: "netcode, which keeps what a tick is given",
+        fix: "keep what a tick hears with `Keeper.keep_tick` and the number of the link, and take it from `Keeper.tick` when the source is `Kept`",
+    })
+}
+
+/// A tick that the DVR has runs again.
+priv fn begin_kept(p: Play, tick: u64) needs { Raw } {
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => { k.keeper.begin_again(tick, p.dvr.has_bytes()); p.dvr.bytes_into(tick, mut k.keeper.given); k.keeper.notice() } }
+    tell_modules(p.ctx)
+}
+
+/// Gives the last tick of a recording the bytes of the tick that just ran, or that a trap ended: the game keeps them before
+/// its rules run.
+priv fn tell_tape(ctx: u64, mut t: Tape) {
+    std.hot.with_box<Kept, ()>(ctx) { k => t.give(k.keeper.bytes()) }
+}
+
+/// The DVR has a tick more, with its bytes. When those were too many, what was before them cannot be played again, and is
+/// forgotten; the next checkpoint is of this tick, and has it behind it.
+pub fn Play.push_tick(mut p: Play, input: platform.InputFrame, pads: Pads, seated: platform.Seated) {
+    p.dvr.push(input, pads, seated)
+    let first = p.dvr.first
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => if k.keeper.lost { p.dvr.start(p.dvr.head) } else if !p.dvr.store(k.keeper.bytes()) { k.keeper.complain(short_past(p.dvr, first)) } }
+}
+/// The past from `first` on had to go.
+priv fn short_past(d: Dvr, first: u64) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "dvr.short_past", severity: "warning", path: "${d.head}", field: "dvr", message: "the ticks have so many bytes from outside that fewer of them are kept than `--dvr` says",
+        expected: "at most ${DVR_BYTES} bytes in ${d.head + 1u64 - first} ticks", actual: "ticks ${d.first} to ${d.head} fill them", did_you_mean: "the number of what is large, and not its bytes", fix: "keep less of a tick, or go on with a shorter past",
+    }
+}
+
+/// After a tick: a recording that has no room for its bytes ended with the tick before. Whether it did.
+pub fn Play.recording_ends(mut p: Play) -> bool {
+    if p.tape.mode != .Recording { return false }
+    let ends = std.hot.with_box_mut<Kept, bool>(p.ctx) { mut k => {
+        if p.tape.full {
+            k.keeper.complain(core.Diagnostic {
+                code: "loop.tape_full", path: "${p.dvr.head}", field: "loop", message: "the recording has no room for the bytes of more ticks, and ends here", expected: "at most ${observe.MOST_TAPE_BYTES} bytes for all ticks",
+                actual: "${p.tape.bytes_kept()} bytes in ${p.tape.view().ticks} ticks", did_you_mean: "a shorter recording", fix: "record a shorter part, or keep less of a tick",
+            })
+        }
+        k.keeper.lost || p.tape.full
+    } }
+    if ends { p.tape.end_before_last() }
+    ends
+}
+
+pub fn Play.keeper_view(p: Play) -> KeeperView {
+    std.hot.with_box<Kept, KeeperView>(p.ctx) { k => KeeperView {
+        tick_bytes: k.keeper.bytes().len(), dvr_bytes: p.dvr.bytes_kept(), tape_bytes: p.tape.bytes_kept(), notes: [NoteView { key: n.key, bytes: n.data.len() } for n in k.keeper.notes],
+    } }
+}

@@ -1,0 +1,385 @@
+/// From the scene's light to the finished picture (ADR 0045): the lens, then the grade of each pane, FXAA, another size, and
+/// sharpening. Each is left out when nobody wants it, and the last one draws to the picture itself.
+///
+/// The screen and `Rgba8` keep numbers as they are, so the grade makes sRGB of the light, and all that comes after it works on
+/// that: FXAA and FSR look for edges as an eye does. In between it is in `Rgba16Float`, whose steps are finer than those of the
+/// screen, so that dither has something to work on.
+namespace render
+
+/// Each for the screen, for a target's image, and for a texture that another pass reads.
+@derive(Copy)
+priv struct PostPipes {
+    grade: [platform.PipelineId; 3] = [platform.PipelineId {}; 3]
+    view: [platform.PipelineId; 3] = [platform.PipelineId {}; 3]
+    fxaa: [platform.PipelineId; 3] = [platform.PipelineId {}; 3]
+    resize: [platform.PipelineId; 3] = [platform.PipelineId {}; 3]
+    upscale: [platform.PipelineId; 3] = [platform.PipelineId {}; 3]
+    sharpen: [platform.PipelineId; 3] = [platform.PipelineId {}; 3]
+}
+
+priv fn build_post_pipes(mut d: gpu.Device) -> PostPipes needs { platform.Gpu } fails { core.Diagnostic } {
+    PostPipes {
+        grade: build_post(mut d, "grade", GRADE_FRAG)?, view: build_post(mut d, "view", DEBUG_VIEW_FRAG)?, fxaa: build_post(mut d, "fxaa", FXAA_FRAG)?,
+        resize: build_post(mut d, "resize", RESIZE_FRAG)?, upscale: build_post(mut d, "upscale", UPSCALE_FRAG)?, sharpen: build_post(mut d, "sharpen", SHARPEN_FRAG)?,
+    }
+}
+
+priv fn build_post(mut d: gpu.Device, what: str, fragment: [u8]) -> [platform.PipelineId; 3] needs { platform.Gpu } fails { core.Diagnostic } {
+    let v = d.shader(FULLSCREEN_VERT)?
+    defer d.release_shader(v)
+    let f = d.shader(fragment)?
+    defer d.release_shader(f)
+    let out = [platform.PipelineId {}; 3]
+    let formats: [platform.PixelFormat; 3] = [.Screen, .Rgba8, HDR]
+    for i in 0..3 { out[i] = d.pipeline(platform.PipelineDesc { vertex: v, fragment: f, color: formats[i] }, [], "${what}, ${if i == 2 { "to the next pass" } else { place(i) }}")? }
+    out
+}
+
+/// Sizes in pixels: those of the scene, and those of the picture.
+@derive(Copy)
+pub struct Sizes { pub scene_w: u32, pub scene_h: u32, pub w: u32, pub h: u32 }
+
+priv fn Sizes.larger_scene(s: Sizes) -> bool { s.scene_w > s.w || s.scene_h > s.h }
+priv fn Sizes.smaller_scene(s: Sizes) -> bool { s.scene_w < s.w || s.scene_h < s.h }
+
+/// Which passes come between the grade and the picture.
+@derive(Copy, Eq)
+priv struct Steps {
+    fxaa: bool = false
+    resize: bool = false
+    upscale: bool = false
+    sharpen: bool = false
+}
+
+/// A smaller scene that is only smoothed needs no pass of its own: whatever reads it first does that on the way.
+priv fn steps_of(s: Sizes, q: platform.RenderQuality) -> Steps {
+    let fxaa = q.anti_aliasing == .Fxaa
+    let upscale = s.smaller_scene() && q.upscale == .Fsr1
+    Steps { fxaa, upscale, resize: s.larger_scene() || s.smaller_scene() && !upscale && fxaa, sharpen: q.sharpness > 0.0f32 }
+}
+
+priv fn Steps.count(s: Steps) -> u32 {
+    let n = 0u32
+    for wanted in [s.fxaa, s.resize, s.upscale, s.sharpen] { if wanted { n += 1u32 } }
+    n
+}
+
+/// Whether a pane's look needs more than the plain curve. Dither alone does not: it is for what the rest of a look makes smooth.
+priv fn Renderer.graded(r: Renderer, p: platform.PostProcess) -> bool {
+    p.tonemap != .Off || p.exposure != 1.0f32 || p.brightness != 1.0f32 || p.contrast != 1.0f32 || p.saturation != 1.0f32 || p.temperature != 0.0f32 || p.tint != 0.0f32
+        || bends(p) || p.lut.valid() && p.lut_amount > 0.0f32 || r.wants_bloom(p) || r.wants_shafts(p) || r.wants_dof(p)
+        || p.grain > 0.0f32 || p.vignette > 0.0f32 || p.aberration > 0.0f32 || p.flash_amount > 0.0f32 || (p.view != .Off && p.view != .Batches)
+}
+
+/// Whether lift, gamma or gain do anything.
+priv fn bends(p: platform.PostProcess) -> bool { p.lift != core.V3.zero() || p.gamma != core.V3.one() || p.gain != core.V3.one() }
+
+/// Whether anything but the plain display curve is wanted. If not, one draw does it all.
+pub fn Renderer.wants_post(r: Renderer, s: Sizes) -> bool {
+    if steps_of(s, r.quality) != (Steps {}) { return true }
+    for pane in r.panes { if r.graded(r.post_of(pane.at)) { return true } }
+    false
+}
+
+/// Whether a pane's effects read the scene's depth.
+pub fn Renderer.post_reads_depth(r: Renderer) -> bool {
+    for pane in r.panes {
+        let p = r.post_of(pane.at)
+        if r.wants_dof(p) || r.wants_shafts(p) || p.view == .Depth || p.view == .Normals || p.view == .Cascades { return true }
+    }
+    false
+}
+
+/// The last pass it adds draws to `image` over all of it, and is still open: the UI goes on in it. `kind` is 0 when `image` has
+/// the format of the screen, 1 for `Rgba8`.
+pub fn Renderer.draw_post(mut r: Renderer, hdr: platform.TextureId, flat: platform.TextureId, occlusion: platform.TextureId, image: platform.TextureId, kind: u64, s: Sizes) needs { platform.Gpu } fails { core.Diagnostic } {
+    let at = r.graph.data.len()
+    for x in background(r) { r.graph.push(x) }
+    let clear = r.graph.since(at)
+    // Only a scene of another size needs smoothing.
+    let sampler = if s.scene_w == s.w && s.scene_h == s.h { r.nearest } else { r.linear }
+    if !r.wants_post(s) {
+        r.graph.pass(gpu.Pass { name: "output", color: image, clear_color: background(r) })
+        r.graph.draw(platform.DrawCall {
+            pipeline: r.pipelines.present[kind], fragment_data: [clear, platform.Words {}], first_bind: r.graph.bind([platform.TextureBind { texture: hdr, sampler }]), bind_count: 1u32, count: 3u32,
+        })
+        return
+    }
+    let steps = steps_of(s, r.quality)
+    let focused = r.draw_dof(hdr, flat, s)?
+    let lit = if focused.valid() { focused } else { hdr }
+    let maps = LensMaps { scene: lit, shafts: r.draw_shafts(lit, flat, s)?, bloom: r.draw_bloom(lit, s)?, flat, occlusion }
+
+    let left = steps.count()
+    let t = Step { from_scene: true, to_scene: steps.fxaa || steps.resize || steps.upscale, last: left == 0u32, image, kind, sizes: s }
+    let read = r.open_step("grade", t)
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        let p = r.post_of(pane.at)
+        let clip = t.clip(pane.view)
+        if clip[2] == 0u32 || clip[3] == 0u32 { continue }
+        if t.last && !r.graded(p) {
+            r.graph.draw(platform.DrawCall {
+                pipeline: r.pipelines.present[kind], clip, fragment_data: [clear, platform.Words {}], first_bind: r.graph.bind([platform.TextureBind { texture: hdr, sampler }]), bind_count: 1u32, count: 3u32,
+            })
+        } else if p.view != .Off && p.view != .Clipping && p.view != .Batches { r.draw_view(pane, p, maps, t, clip) }
+        else { r.draw_grade(pane, p, maps, t, clip) }
+    }
+    if steps.fxaa {
+        left -= 1u32
+        t = Step { from_scene: true, to_scene: true, last: left == 0u32, ..t }
+        read = r.run_step("fxaa", r.post.fxaa, read, t)
+    }
+    if steps.upscale || steps.resize {
+        left -= 1u32
+        t = Step { from_scene: true, to_scene: false, last: left == 0u32, ..t }
+        read = if steps.upscale { r.run_step("upscale", r.post.upscale, read, t) } else { r.run_step("resize", r.post.resize, read, t) }
+    }
+    if steps.sharpen { let _ = r.run_step("sharpen", r.post.sharpen, read, Step { from_scene: false, to_scene: false, last: true, ..t }) }
+}
+
+@derive(Copy)
+priv struct LensMaps { scene: platform.TextureId, shafts: platform.TextureId, bloom: platform.TextureId, flat: platform.TextureId, occlusion: platform.TextureId }
+
+/// One pass of the chain. What it reads and what it draws are as large as the scene, or as the picture.
+@derive(Copy)
+pub struct Step {
+    pub from_scene: bool
+    pub to_scene: bool
+    /// It draws the picture itself.
+    pub last: bool
+    pub image: platform.TextureId
+    pub kind: u64
+    pub sizes: Sizes
+}
+
+priv fn Step.size(t: Step) -> (u32, u32) { t.sizes.of(t.to_scene) }
+priv fn Sizes.of(s: Sizes, scene: bool) -> (u32, u32) { if scene { (s.scene_w, s.scene_h) } else { (s.w, s.h) } }
+/// Which of the three pipelines.
+priv fn Step.format(t: Step) -> u64 { if t.last { t.kind } else { 2u64 } }
+
+/// First and last pixel that belongs to a pane along one side of a texture, as the GPU has it: those whose middle is inside. Two
+/// panes side by side share none.
+priv fn covered(at: f32, size: f32, most: u32) -> (u32, u32) {
+    let (low, high) = (std.f32.ceil(tidy(at) - 0.5f32), std.f32.ceil(tidy(at + size) - 0.5f32))
+    let begin = std.num.min(std.num.max(low, 0.0f32), most.to_f32())
+    (begin.to_u32(), std.num.min(std.num.max(high, begin), most.to_f32()).to_u32())
+}
+
+/// Without the last bits, in which a size differs that was multiplied and divided again.
+priv fn tidy(x: f32) -> f32 { std.f32.round(x * 256.0f32) / 256.0f32 }
+
+/// How many pixels there are for one of the scene, along and down. A scene has whole pixels, so this is not quite the render
+/// scale, and by that the last column of the picture would be left out.
+priv fn Sizes.per_scene(s: Sizes, scene: bool) -> (f32, f32) {
+    let (w, h) = s.of(scene)
+    (w.to_f32() / s.scene_w.to_f32(), h.to_f32() / s.scene_h.to_f32())
+}
+
+/// A pane's part of what the step draws; `view` is in pixels of the scene.
+pub fn Step.clip(t: Step, view: [f32; 4]) -> [u32; 4] {
+    let ((w, h), (kx, ky)) = (t.size(), t.sizes.per_scene(t.to_scene))
+    let ((x0, x1), (y0, y1)) = (covered(view[0] * kx, view[2] * kx, w), covered(view[1] * ky, view[3] * ky, h))
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// Opens the pass, and gives what it draws to.
+priv fn Renderer.open_step(mut r: Renderer, move name: str, t: Step) -> platform.TextureId {
+    let (width, height) = t.size()
+    let color = if t.last { t.image } else { r.graph.transient(platform.TextureDesc { width, height, format: HDR }) }
+    r.graph.pass(gpu.Pass { name: if t.last { "output" } else { name }, color, clear_color: background(r) })
+    color
+}
+
+/// A pass that reads the one before it, with a draw for each pane.
+priv fn Renderer.run_step(mut r: Renderer, move name: str, pipes: [platform.PipelineId; 3], read: platform.TextureId, t: Step) -> platform.TextureId {
+    let color = r.open_step(name, t)
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        let clip = t.clip(pane.view)
+        if clip[2] == 0u32 || clip[3] == 0u32 { continue }
+        let stage = r.push_stage(pane, r.post_of(pane.at), t)
+        r.graph.draw(platform.DrawCall {
+            pipeline: pipes[t.format()], clip, count: 3u32, fragment_data: [stage, platform.Words {}],
+            first_bind: r.graph.bind([platform.TextureBind { texture: read, sampler: r.linear }]), bind_count: 1u32,
+        })
+    }
+    color
+}
+
+/// The Stage of shaders/post.part.saus.wgsl.
+priv fn Renderer.push_stage(mut r: Renderer, pane: Pane, p: platform.PostProcess, t: Step) -> platform.Words {
+    let at = r.graph.data.len()
+    let v = pane.view
+    let ((w, h), (kx, ky), (tx, ty)) = (t.sizes.of(t.from_scene), t.sizes.per_scene(t.from_scene), t.sizes.per_scene(t.to_scene))
+    // The GPU cuts a pane off where its last whole pixel ends, and what is behind that was not drawn.
+    let ((x0, x1), (y0, y1)) = (covered(v[0] * kx, std.f32.floor(tidy((v[0] + v[2]) * kx)) - v[0] * kx, w), covered(v[1] * ky, std.f32.floor(tidy((v[1] + v[3]) * ky)) - v[1] * ky, h))
+    let raw = p.view != .Off
+    for x in [
+        x0.to_f32() + 0.5f32, y0.to_f32() + 0.5f32, std.num.max(x1, x0 + 1u32).to_f32() - 0.5f32, std.num.max(y1, y0 + 1u32).to_f32() - 0.5f32,
+        kx / tx, ky / ty, r.quality.sharpness, on_word(r.world().sky.kind == .Transparent),
+        if t.last && !raw { p.grain } else { 0.0f32 }, p.grain_size, on_word(t.last && p.dither && !raw), on_word(t.last),
+    ] { r.graph.push(x) }
+    for x in [std.f32.to_bits(r.world().seconds), 0u32, 0u32, 0u32] { r.graph.data.push(x) }
+    r.graph.since(at)
+}
+
+priv fn Renderer.bind_or_white(r: Renderer, id: platform.TextureId) -> platform.TextureBind { platform.TextureBind { texture: if id.valid() { id } else { r.white }, sampler: r.linear } }
+
+/// The Grade of shaders/grade.frag.saus.wgsl.
+priv fn Renderer.draw_grade(mut r: Renderer, pane: Pane, p: platform.PostProcess, maps: LensMaps, t: Step, clip: [u32; 4]) {
+    let stage = r.push_stage(pane, p, t)
+    let at = r.graph.data.len()
+    let side = r.lut_side(p)
+    let (bloom, shafts) = (maps.bloom.valid() && r.wants_bloom(p), maps.shafts.valid() && r.wants_shafts(p))
+    let m = balance(p.temperature, p.tint)
+    let edge = p.vignette_softness
+    let v = pane.view
+    for x in [
+        v[0], v[1], v[2], v[3],
+        p.exposure, curve_white(p), curve_word(p.tonemap), on_word(p.view == .Clipping),
+        m[0].x, m[0].y, m[0].z, 0.0f32, m[1].x, m[1].y, m[1].z, 0.0f32, m[2].x, m[2].y, m[2].z, 0.0f32,
+        p.brightness, p.contrast, p.saturation, p.lut_amount,
+        p.lift.x, p.lift.y, p.lift.z, side.to_f32(),
+        1.0f32 / p.gamma.x, 1.0f32 / p.gamma.y, 1.0f32 / p.gamma.z, on_word(bends(p)),
+        p.gain.x, p.gain.y, p.gain.z, 0.0f32,
+        if bloom { p.bloom } else { 0.0f32 }, match p.bloom_blend { .Add => 0.0f32, .SoftLight => 1.0f32 }, on_word(shafts), 0.0f32,
+        p.vignette_color.r, p.vignette_color.g, p.vignette_color.b, p.vignette,
+        // Around a ring three quarters of the way out to the corners, which are always full.
+        0.75f32 - 0.75f32 * edge, 0.75f32 + 0.25f32 * edge, p.aberration / 1000.0f32, 0.0f32,
+        p.flash.r, p.flash.g, p.flash.b, p.flash_amount,
+    ] { r.graph.push(x) }
+    let look = r.graph.since(at)
+    let exact = t.from_scene == t.to_scene && p.aberration == 0.0f32
+    r.graph.draw(platform.DrawCall {
+        pipeline: r.post.grade[t.format()], clip, count: 3u32, fragment_data: [stage, look], bind_count: 4u32,
+        first_bind: r.graph.bind([
+            platform.TextureBind { texture: maps.scene, sampler: if exact { r.nearest } else { r.linear } },
+            r.bind_or_white(maps.bloom), r.bind_or_white(maps.shafts), r.bind_or_white(if side > 0u32 { p.lut } else { platform.TextureId {} }),
+        ]),
+    })
+}
+
+/// The View of shaders/debug_view.frag.saus.wgsl.
+priv fn Renderer.draw_view(mut r: Renderer, pane: Pane, p: platform.PostProcess, maps: LensMaps, t: Step, clip: [u32; 4]) {
+    let stage = r.push_stage(pane, p, t)
+    let bloom = maps.bloom.valid() && r.wants_bloom(p)
+    for x in [
+        match p.view { .Off => 0.0f32, .Depth => 1.0f32, .Normals => 2.0f32, .Occlusion => 3.0f32, .ContactShadows => 4.0f32, .Cascades => 5.0f32, .Bloom => 6.0f32, .Clipping => 7.0f32, .Batches => 8.0f32 },
+        if bloom { p.bloom * p.exposure } else { 0.0f32 }, 0.0f32, 0.0f32,
+    ] { r.graph.push(x) }
+    let light = if p.view == .Occlusion || p.view == .ContactShadows { maps.occlusion } else { maps.bloom }
+    r.graph.draw(platform.DrawCall {
+        pipeline: r.post.view[t.format()], clip, count: 3u32, fragment_data: [pane.camera, platform.Words { count: stage.count + 4u32, ..stage }], bind_count: 3u32,
+        first_bind: r.graph.bind([platform.TextureBind { texture: maps.flat, sampler: r.nearest }, r.bind_or_white(maps.scene), r.bind_or_white(light)]),
+    })
+}
+
+/// How many colors a table has along each side, or 0 when it is not used. It may have been released since it was set.
+priv fn Renderer.lut_side(r: Renderer, p: platform.PostProcess) -> u32 {
+    if p.lut_amount <= 0.0f32 { return 0u32 }
+    if r.device.texture_desc(p.lut) is .Some(d) { d.height } else { 0u32 }
+}
+
+priv fn curve_word(t: platform.Tonemap) -> f32 { match t { .Off => 0.0f32, .Filmic => 1.0f32, .Neutral => 2.0f32, .Agx => 3.0f32, .Aces => 4.0f32 } }
+
+/// What a curve gives has to be multiplied by this, so that `PostProcess.white` comes out as 1.
+priv fn curve_white(p: platform.PostProcess) -> f32 {
+    match p.tonemap { .Filmic => 1.0f32 / hable(p.white), .Aces => 1.0f32 / hill(p.white * 1.8f32), .Off => 1.0f32, .Neutral => 1.0f32, .Agx => 1.0f32 }
+}
+
+priv fn hable(x: f32) -> f32 { (x * (0.88f32 * x + 0.06f32) + 0.002f32) / (x * (0.88f32 * x + 0.6f32) + 0.06f32) - 0.01f32 / 0.3f32 }
+priv fn hill(x: f32) -> f32 { (x * (x + 0.0245786f32) - 0.000090537f32) / (x * (0.983729f32 * x + 0.432951f32) + 0.238081f32) }
+
+priv fn each(c: core.V3, f: fn(f32) -> f32) -> core.V3 { core.V3.new(f(c.x), f(c.y), f(c.z)) }
+priv fn rows(m: [core.V3; 3], c: core.V3) -> core.V3 { core.V3.new(m[0].dot(c), m[1].dot(c), m[2].dot(c)) }
+priv fn grey(x: f32) -> core.V3 { core.V3.new(x, x, x) }
+
+priv fn neutral(color: core.V3) -> core.V3 {
+    let low = std.num.min(color.x, std.num.min(color.y, color.z))
+    let c = color.sub(grey(if low < 0.08f32 { low - 6.25f32 * low * low } else { 0.04f32 }))
+    let peak = std.num.max(c.x, std.num.max(c.y, c.z))
+    if peak < 0.76f32 { return c }
+    let top = 1.0f32 - 0.24f32 * 0.24f32 / (peak + 0.24f32 - 0.76f32)
+    c.scale(top / peak).lerp(grey(top), 1.0f32 - 1.0f32 / (0.15f32 * (peak - top) + 1.0f32))
+}
+
+priv fn agx_bend(x: f32) -> f32 {
+    let c = x * (0.021f32 + x * (4.0111f32 + x * (-25.682f32 + x * (70.359f32 + x * (-74.778f32 + x * 27.069f32)))))
+    std.f32.pow(std.num.max(c, 0.0f32), AGX_POWER)
+}
+
+/// What makes AgX less flat: "Punchy" of its author has 1.35 and 1.4.
+priv const AGX_POWER: f32 = 1.15f32
+priv const AGX_COLOR: f32 = 1.3f32
+
+priv fn agx(color: core.V3) -> core.V3 {
+    let inset = [core.V3.new(0.54490814f32, 0.37377946f32, 0.08138498f32), core.V3.new(0.14044006f32, 0.7541096f32, 0.10543359f32), core.V3.new(0.08882741f32, 0.17887712f32, 0.73225f32)]
+    let outset = [core.V3.new(1.96455096f32, -0.85585845f32, -0.10886711f32), core.V3.new(-0.29932243f32, 1.32645107f32, -0.02708402f32), core.V3.new(-0.16436834f32, -0.23822464f32, 1.40266535f32)]
+    let c = each(rows(inset, each(color, { x => std.num.max(x, 2.0e-10f32) })), { x => agx_bend(std.f32.clamp((std.f32.log2(x) + 12.4739312f32) / 16.5f32, 0.0f32, 1.0f32)) })
+    let mixed = grey(c.dot(core.V3.new(0.2126f32, 0.7152f32, 0.0722f32))).lerp(c, AGX_COLOR)
+    rows(outset, each(mixed, { x => std.f32.pow(std.num.max(x, 0.0f32), 2.4f32) }))
+}
+
+priv fn aces(color: core.V3) -> core.V3 {
+    let to_rrt = [core.V3.new(0.59719f32, 0.35458f32, 0.04823f32), core.V3.new(0.076f32, 0.90834f32, 0.01566f32), core.V3.new(0.0284f32, 0.13383f32, 0.83777f32)]
+    let from_odt = [core.V3.new(1.60475f32, -0.53108f32, -0.07367f32), core.V3.new(-0.10208f32, 1.10813f32, -0.00605f32), core.V3.new(-0.00327f32, -0.07276f32, 1.07602f32)]
+    rows(from_odt, each(rows(to_rrt, color.scale(1.8f32)), hill))
+}
+
+/// Rows of a matrix for linear light that moves the white of a scene to that of the display, in the cones of an eye (CAT02). A
+/// grey becomes warmer or cooler and stays as bright.
+priv fn balance(temperature: f32, tint: f32) -> [core.V3; 3] {
+    let one = [core.V3.new(1.0f32, 0.0f32, 0.0f32), core.V3.new(0.0f32, 1.0f32, 0.0f32), core.V3.new(0.0f32, 0.0f32, 1.0f32)]
+    if temperature == 0.0f32 && tint == 0.0f32 { return one }
+    let to_cones = [core.V3.new(0.390405f32, 0.549941f32, 0.00892632f32), core.V3.new(0.0708416f32, 0.963172f32, 0.00135775f32), core.V3.new(0.0231082f32, 0.128021f32, 0.936245f32)]
+    let from_cones = [core.V3.new(2.85847f32, -1.62879f32, -0.024891f32), core.V3.new(-0.210182f32, 1.1582f32, 0.000324281f32), core.V3.new(-0.041812f32, -0.118169f32, 1.06867f32)]
+    // The light that comes out white: along the line of daylight for the temperature, and across it for the tint. Eyes notice
+    // less of a step toward blue.
+    let x = 0.31271f32 - temperature * (if temperature < 0.0f32 { 0.1f32 } else { 0.05f32 })
+    let (from, to) = (cones_of(x, tint), cones_of(0.31271f32, 0.0f32))
+    let by = core.V3.new(to.x / from.x, to.y / from.y, to.z / from.z)
+    let out = one
+    for i in 0..3 {
+        let c = rows(from_cones, rows(to_cones, one[i]).mul(by))
+        out[0] = with(out[0], i, c.x)
+        out[1] = with(out[1], i, c.y)
+        out[2] = with(out[2], i, c.z)
+    }
+    let white = rows(out, core.V3.one()).dot(core.V3.new(0.2126f32, 0.7152f32, 0.0722f32))
+    [out[0].scale(1.0f32 / white), out[1].scale(1.0f32 / white), out[2].scale(1.0f32 / white)]
+}
+
+priv fn with(v: core.V3, i: u64, x: f32) -> core.V3 { if i == 0 { core.V3 { x, ..v } } else if i == 1 { core.V3 { y: x, ..v } } else { core.V3 { z: x, ..v } } }
+
+priv fn cones_of(x: f32, tint: f32) -> core.V3 {
+    let y = 2.87f32 * x - 3.0f32 * x * x - 0.27509507f32 + tint * 0.05f32
+    let (a, c) = (x / y, (1.0f32 - x - y) / y)
+    core.V3.new(0.7328f32 * a + 0.4296f32 - 0.1624f32 * c, -0.7036f32 * a + 1.6975f32 + 0.0061f32 * c, 0.003f32 * a + 0.0136f32 + 0.9834f32 * c)
+}
+
+priv fn from_linear(x: f32) -> f32 {
+    let c = std.f32.clamp(x, 0.0f32, 1.0f32)
+    if c <= 0.0031308f32 { c * 12.92f32 } else { 1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+/// What the display shows of a color of the scene, in linear light: exposure, white balance, the curve, and everything up to
+/// gain. Not in it are the table and what depends on the place in the picture. For tools, and for UI that has to match.
+pub fn graded_color(p: platform.PostProcess, light: core.V3) -> core.Color {
+    let seen = each(rows(balance(p.temperature, p.tint), light.scale(p.exposure)), { x => std.num.max(x, 0.0f32) })
+    let shown = match p.tonemap {
+        .Off => seen,
+        .Filmic => each(seen, hable).scale(curve_white(p)),
+        .Neutral => neutral(seen),
+        .Agx => agx(seen),
+        .Aces => aces(seen).scale(curve_white(p)),
+    }
+    let c = grey(0.5f32).lerp(each(shown, from_linear).scale(p.brightness), p.contrast)
+    c = grey((c.x + c.y + c.z) / 3.0f32).lerp(c, p.saturation)
+    if bends(p) {
+        c = core.V3.new(bent(c.x, p.lift.x, p.gamma.x, p.gain.x), bent(c.y, p.lift.y, p.gamma.y, p.gain.y), bent(c.z, p.lift.z, p.gamma.z, p.gain.z))
+    }
+    core.Color.rgb(std.f32.clamp(c.x, 0.0f32, 1.0f32), std.f32.clamp(c.y, 0.0f32, 1.0f32), std.f32.clamp(c.z, 0.0f32, 1.0f32))
+}
+
+priv fn bent(x: f32, lift: f32, gamma: f32, gain: f32) -> f32 { std.f32.pow(std.num.max(gain * (x + lift * (1.0f32 - x)), 0.0f32), 1.0f32 / gamma) }

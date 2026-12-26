@@ -1,0 +1,312 @@
+/// Several virtual cameras, and the one picture they make. One rig for each pane.
+namespace camera
+
+/// The blend that is under way.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct BlendState {
+    pub active: bool = false
+    /// The picture as it was when the blend began, in the middle of another one perhaps.
+    pub from: CameraPose = CameraPose {}
+    pub from_vcam: world.Handle<VirtualCamera> = world.Handle { index: 0u32, gen: 0u32 }
+    pub at: time.SimTime = time.SimTime {}
+    pub length: time.SimTime = time.SimTime {}
+    pub ease: time.Ease = .Linear
+}
+/// 0 to 1, before the easing. 1 when there is no blend.
+pub fn BlendState.progress(b: BlendState) -> f32 { if b.active { b.at.fraction_of(b.length) } else { 1.0f32 } }
+
+/// While somebody is in the area, the camera is enabled. `CameraRig.add_zone` turns it off until then.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct CameraZone {
+    pub area: time.AreaId = time.AreaId {}
+    pub vcam: world.Handle<VirtualCamera> = world.Handle { index: 0u32, gen: 0u32 }
+    /// Added to the camera's priority meanwhile. Of several occupied zones of one camera, the highest counts.
+    pub priority_boost: i32 = 0i32
+    /// Only this one counts, by its number in the events: a pane's own player. 0: anybody does.
+    pub only: u64 = 0u64
+    /// How many are inside.
+    pub occupants: u32 = 0u32
+}
+
+/// What a trauma of 1 does to the picture.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct ShakeSpec {
+    /// Metres to the right, up and forward.
+    pub offset: core.V3 = core.V3 { x: 0.35f32, y: 0.35f32, z: 0.1f32 }
+    pub roll_deg: f32 = 4.0f32
+}
+
+pub const DEFAULT_VCAMS: u32 = 16u32
+priv const MAX_ZONES: u64 = 64u64
+
+/// In each tick: put the targets into `group`, `track` the subjects, `apply_overlaps`, and then `step`. On each frame, `sample`.
+@derive(std.Json, core.HotState)
+pub struct CameraRig {
+    pub vcams: world.Pool<VirtualCamera> = world.Pool.with_capacity<VirtualCamera>(16u64)
+    priv limit: u32 = DEFAULT_VCAMS
+    priv zones: Vec<CameraZone> = Vec.with_capacity<CameraZone>(MAX_ZONES)
+    pub group: TargetGroup = TargetGroup {}
+    /// The pane's width by its height. `SplitLayout.fit` sets it.
+    pub aspect: f32 = 1.7777778f32
+    /// Shakes and kicks run on this.
+    pub clock: time.Clock = .WORLD
+    pub trauma: time.Trauma = time.Trauma {}
+    pub shake: ShakeSpec = ShakeSpec {}
+    /// What `kick` pushes, in metres and in degrees. Their `hz` and `zeta` are for the game to choose.
+    pub push: time.SpringV3 = time.SpringV3 { hz: 5.0f32 }
+    pub punch: time.Spring = time.Spring { hz: 5.0f32 }
+    /// The one that is shown. Invalid while none is enabled; the picture then stands still.
+    pub active: world.Handle<VirtualCamera> = world.Handle { index: 0u32, gen: 0u32 }
+    pub blend: BlendState = BlendState {}
+    /// The last tick has no way from the picture before it: `sample` shows no steps between.
+    pub cut_this_tick: bool = false
+    /// The picture before shakes and kicks.
+    pub base: CameraPose = CameraPose {}
+    pub prev_pose: CameraPose = CameraPose {}
+    pub curr_pose: CameraPose = CameraPose {}
+    /// It has shown something.
+    priv live: bool = false
+    priv snap: bool = false
+    pub arm: ArmState = ArmState {}
+}
+
+pub fn CameraRig.new() -> CameraRig { CameraRig.with_capacity(DEFAULT_VCAMS) }
+/// Room for that many virtual cameras. One more is a `camera.vcams_full`.
+pub fn CameraRig.with_capacity(vcams: u32) -> CameraRig {
+    CameraRig { vcams: world.Pool.with_capacity<VirtualCamera>(vcams.to_u64()), limit: vcams }
+}
+
+// -------- virtual cameras --------
+
+priv fn index_of(r: CameraRig, id: world.Handle<VirtualCamera>) -> u64 fails { core.Diagnostic } {
+    if r.vcams.dense_index(id) is .Some(i) { return i }
+    fail problem("camera.unknown_vcam", "vcam", "there is no such virtual camera", "one of this rig's", "${id.index}:${id.gen}", "", "it was removed, or belongs to another rig: keep the id that add gave")
+}
+
+/// It goes to its place at once when it is first enabled.
+pub fn CameraRig.add(mut r: CameraRig, v: VirtualCamera) -> world.Handle<VirtualCamera> fails { core.Diagnostic } {
+    v.check()?
+    if r.vcams.len() >= r.limit.to_u64() { fail problem("camera.vcams_full", "vcams", "there is no room for another virtual camera", "at most ${r.limit}", "${r.vcams.len()}", "", "remove one, or ask for more in with_capacity") }
+    r.vcams.insert(v)
+}
+/// Its zones go with it. False when it was not there.
+pub fn CameraRig.remove(mut r: CameraRig, id: world.Handle<VirtualCamera>) -> bool {
+    if r.vcams.remove(id) is .None { return false }
+    r.zones.retain { z => z.vcam != id }
+    true
+}
+pub fn CameraRig.get(r: CameraRig, id: world.Handle<VirtualCamera>) -> Option<VirtualCamera> { r.vcams.get(id) }
+
+/// Takes what an author wrote, after a file changed for instance. Where the camera is, its subject, and whether it is
+/// enabled stay as they are.
+pub fn CameraRig.set(mut r: CameraRig, id: world.Handle<VirtualCamera>, v: VirtualCamera) fails { core.Diagnostic } {
+    let i = index_of(r, id)?
+    v.check()?
+    let old = r.vcams.values[i]
+    r.vcams.values[i] = VirtualCamera { enabled: old.enabled, subject: old.subject, state: old.state, ..v }
+}
+pub fn CameraRig.set_enabled(mut r: CameraRig, id: world.Handle<VirtualCamera>, enabled: bool) fails { core.Diagnostic } {
+    let i = index_of(r, id)?
+    r.vcams.values[i].enabled = enabled
+}
+pub fn CameraRig.set_priority(mut r: CameraRig, id: world.Handle<VirtualCamera>, priority: i32) fails { core.Diagnostic } {
+    let i = index_of(r, id)?
+    r.vcams.values[i].priority = priority
+}
+/// Where its subject is in this tick.
+pub fn CameraRig.track(mut r: CameraRig, id: world.Handle<VirtualCamera>, subject: Subject) fails { core.Diagnostic } {
+    let i = index_of(r, id)?
+    check_place("subject.pos", subject.pos)?
+    check_place("subject.vel", subject.vel)?
+    check_place("subject.forward", subject.forward)?
+    r.vcams.values[i].subject = subject
+}
+/// Turns an orbit, from a stick for instance. The pitch stops short of straight up and down.
+pub fn CameraRig.set_orbit(mut r: CameraRig, id: world.Handle<VirtualCamera>, yaw: f32, pitch: f32, dist: f32) fails { core.Diagnostic } {
+    let i = index_of(r, id)?
+    let v = r.vcams.values[i]
+    v.follow = .Orbit { yaw, pitch: std.num.clamp(pitch, -89.0f32, 89.0f32), dist }
+    v.check()?
+    r.vcams.values[i].follow = v.follow
+}
+
+/// In the next step everything is at its goal at once, and nothing blends: after a teleport or a new level.
+pub fn CameraRig.cut(mut r: CameraRig) { r.snap = true }
+
+// -------- zones --------
+
+/// Its camera is off until somebody is in the area.
+pub fn CameraRig.add_zone(mut r: CameraRig, zone: CameraZone) fails { core.Diagnostic } {
+    let i = index_of(r, zone.vcam)?
+    for z in r.zones {
+        if z.area == zone.area && z.vcam == zone.vcam && z.only == zone.only { fail problem("camera.zone_exists", "area", "the area ${zone.area.raw} has this camera already", "one zone for each area and camera", "a second one", "", "remove the first with remove_zones") }
+    }
+    if r.zones.len() >= MAX_ZONES { fail problem("camera.zones_full", "zones", "there is no room for another zone", "at most ${MAX_ZONES}", "${r.zones.len()}", "", "remove the zones of areas that are gone") }
+    r.zones.push(CameraZone { occupants: 0u32, ..zone })
+    if !occupied(r.zones, zone.vcam) { r.vcams.values[i].enabled = false }
+}
+/// All zones of an area. Their cameras go off, unless another zone keeps them on. Returns how many there were.
+pub fn CameraRig.remove_zones(mut r: CameraRig, area: time.AreaId) -> u64 {
+    let before = r.zones.len()
+    for i in 0..before {
+        if r.zones[i].area != area { continue }
+        r.zones[i].occupants = 0u32
+        let id = r.zones[i].vcam
+        let on = occupied(r.zones, id)
+        if r.vcams.dense_index(id) is .Some(k) { r.vcams.values[k].enabled = on }
+    }
+    r.zones.retain { z => z.area != area }
+    before - r.zones.len()
+}
+pub fn CameraRig.zones(r: CameraRig) -> [CameraZone] { r.zones.view_of() }
+
+priv fn occupied(zones: Vec<CameraZone>, id: world.Handle<VirtualCamera>) -> bool {
+    for z in zones { if z.vcam == id && z.occupants > 0u32 { return true } }
+    false
+}
+
+/// A tick's events, of an `AreaSpace` or an `OverlapTracker`. Those of other areas do not matter. Whoever was inside
+/// before the zone was made is counted too, by the `Stay` that follows.
+pub fn CameraRig.apply_overlaps(mut r: CameraRig, events: [time.OverlapEvent]) {
+    for i in 0..r.zones.len() {
+        let z = r.zones[i]
+        let was = z.occupants
+        for e in events {
+            if e.area != z.area || z.only != 0u64 && e.other != z.only { continue }
+            match e.kind {
+                .Enter => { z.occupants += 1u32 },
+                .Stay => { if was == 0u32 { z.occupants += 1u32 } },
+                .Exit => { if z.occupants > 0u32 { z.occupants -= 1u32 } },
+            }
+        }
+        if z.occupants == was { continue }
+        r.zones[i] = z
+        let on = occupied(r.zones, z.vcam)
+        if r.vcams.dense_index(z.vcam) is .Some(k) { r.vcams.values[k].enabled = on }
+    }
+}
+
+// -------- impacts --------
+
+/// 0 to 1 more shaking. False when `amount` is no such number.
+pub fn CameraRig.add_trauma(mut r: CameraRig, amount: f32) -> bool { r.trauma.add(amount) }
+
+/// Pushes the picture about `strength` metres along `dir` and back, and widens it by about `fov_punch` degrees; a negative
+/// one narrows it. False, and nothing happens, when one of them is no number. It is not scaled by the player's shake option.
+pub fn CameraRig.kick(mut r: CameraRig, dir: core.V3, strength: f32, fov_punch: f32) -> bool {
+    if !in_reach(dir) || !(std.f32.abs(strength) <= 1.0e3f32) || !(std.f32.abs(fov_punch) <= 1.0e3f32) { return false }
+    // At 1 for zeta, a push of `v` gets as far as v / (e w).
+    r.push.velocity = r.push.velocity.add(dir.normalized().scale(strength * std.num.max(r.push.hz, 0.0f32) * 17.079468f32))
+    r.punch.velocity += fov_punch * std.num.max(r.punch.hz, 0.0f32) * 17.079468f32
+    true
+}
+
+// -------- the tick --------
+
+/// One tick, after `ClockTree.step`. `screen_shake_scale` is the player's option: 0 is no shaking, 1 is all of it.
+pub fn CameraRig.step(mut r: CameraRig, clocks: time.ClockTree, screen_shake_scale: f32) {
+    r.prev_pose = r.curr_pose
+    r.cut_this_tick = false
+    let aspect = if r.aspect >= 0.01f32 && r.aspect <= 100.0f32 { r.aspect } else { 1.7777778f32 }
+    for i in 0..r.vcams.values.len() {
+        if r.vcams.values[i].enabled {
+            advance_vcam(mut r.vcams.values[i], r.group, aspect, clocks.step_of(r.vcams.values[i].clock).dt, r.snap)
+        } else {
+            r.vcams.values[i].state.primed = false
+        }
+    }
+    blend_to_winner(mut r, clocks)
+
+    let dt = clocks.step_of(r.clock).dt
+    r.trauma.step(dt)
+    r.push.target = core.V3 {}
+    let _ = r.push.step(dt)
+    r.punch.target = 0.0f32
+    let _ = r.punch.step(dt)
+    let scale = if screen_shake_scale > 0.0f32 { std.num.min(screen_shake_scale, 10.0f32) } else { 0.0f32 }
+    let pose = shaken(r.base, r.trauma, r.shake, scale)
+    pose.eye = pose.eye.add(r.push.value)
+    pose.target = pose.target.add(r.push.value)
+    pose.fov_deg += r.punch.value
+    r.curr_pose = pose.guarded(r.base)
+    r.arm.open = r.curr_pose
+    r.arm.dt = dt
+    r.arm.occluded = false
+    r.arm.cast = false
+    if r.cut_this_tick { r.prev_pose = r.curr_pose }
+}
+
+priv fn shaken(p: CameraPose, t: time.Trauma, spec: ShakeSpec, scale: f32) -> CameraPose {
+    if !(t.level > 0.0f32 && scale > 0.0f32) { return p }
+    let axes = platform.view_axes(way_of(p, core.V3 { z: -1.0f32 }), p.roll_deg)
+    let by = t.offset().mul(spec.offset).scale(scale)
+    let off = axes.right.scale(by.x).add(axes.up.scale(by.y)).add(axes.forward.scale(by.z))
+    CameraPose { eye: p.eye.add(off), target: p.target.add(off), roll_deg: p.roll_deg + t.turns().z * spec.roll_deg * scale, ..p }
+}
+
+/// What it counts for, with the boost of its occupied zones.
+priv fn rank_of(r: CameraRig, i: u64) -> i64 {
+    let id = r.vcams.handle_at_dense(i)
+    let (boost, any) = (0i32, false)
+    for z in r.zones {
+        if z.occupants > 0u32 && z.vcam == id {
+            boost = if any { std.num.max(boost, z.priority_boost) } else { z.priority_boost }
+            any = true
+        }
+    }
+    r.vcams.values[i].priority.to_i64() + boost.to_i64()
+}
+
+priv fn winner_of(r: CameraRig) -> Option<u64> {
+    let (best, rank, found) = (0u64, 0i64, false)
+    for i in 0..r.vcams.values.len() {
+        if !r.vcams.values[i].enabled { continue }
+        let own = rank_of(r, i)
+        // The pool's order changes when one is removed, so equals go by index.
+        if !found || own > rank || own == rank && r.vcams.handle_at_dense(i).index < r.vcams.handle_at_dense(best).index {
+            best = i
+            rank = own
+            found = true
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn blend_to_winner(mut r: CameraRig, clocks: time.ClockTree) {
+    let .Some(i) = winner_of(r) else {
+        r.active = world.Handle.invalid<VirtualCamera>()
+        r.blend = BlendState {}
+        return
+    }
+    let (id, v) = (r.vcams.handle_at_dense(i), r.vcams.values[i])
+    if r.snap || !r.live {
+        r.cut_this_tick = true
+        r.blend = BlendState {}
+    } else if id != r.active {
+        r.cut_this_tick = !v.blend_in.duration.is_positive()
+        r.blend = if r.cut_this_tick { BlendState {} } else {
+            BlendState { active: true, from: r.base, from_vcam: r.active, length: v.blend_in.duration, ease: v.blend_in.ease }
+        }
+    }
+    r.active = id
+    r.live = true
+    r.snap = false
+    let pose = v.state.pose
+    if r.blend.active {
+        r.blend.at = r.blend.at.add(clocks.step_of(v.clock).dt)
+        if r.blend.at.subticks >= r.blend.length.subticks {
+            r.blend = BlendState {}
+        } else {
+            pose = r.blend.from.lerp(pose, r.blend.ease.apply(r.blend.progress()))
+        }
+    }
+    r.base = pose.guarded(r.base)
+}
+
+/// The picture for a frame, `alpha` of the way from the tick before to the last one: `core.FixedStep.alpha` has it. After a
+/// cut there is no way between them, and it is the last one.
+pub fn CameraRig.sample(r: CameraRig, alpha: f32) -> platform.Camera {
+    if r.cut_this_tick || !(alpha < 1.0f32) { return r.curr_pose.to_camera() }
+    let k = std.num.max(alpha, 0.0f32)
+    r.prev_pose.lerp(r.curr_pose, k).guarded(r.curr_pose).to_camera()
+}

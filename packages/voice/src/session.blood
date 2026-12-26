@@ -1,0 +1,488 @@
+/// Voice for one machine of a session, host or guest (ADR 0075). It is part of what is shown and heard: keep it in the game's
+/// show, never in its state, and let no rule read it.
+///
+/// The smallest use, on the link that `netcode` uses, which was opened with `voice.CHANNELS` channels on both sides:
+///
+///     // In on_reload, beside the netcode.Host or Guest. Nothing is captured yet.
+///     let v = voice.Session.host(voice.Options { link: s.link.raw, channels: [voice.Channel { id: 1u32 }] })?     // or .guest(..)
+///     v.open_mic(voice.DEFAULT_DEVICE)?                             // only when the player wants it
+///     v.tune(1u32, true)
+///
+///     // In each tick, over the link. `Beside` takes voice's packets out of what netcode polls.
+///     provide { voice.Beside(v.post()) } { host.hear(tick, s.seats, mut net) }
+///     host.guests(mut members)
+///     for m in members { v.meet(m, host.peer_of(m)) }               // the host only: who is on which connection
+///     for m in members { v.place(m, mouth_of(m)); v.ears(m, [head_of(m)]) }
+///     v.listen([camera.ears(head)])                                 // where this machine's players hear from
+///     v.press(if talk_key { .Radio { channel: 1u32 } } else if near_key { .Near } else { .Nobody })
+///     v.tick()                                                      // needs Net, Audio, Mic, Codec, Keeper
+///     while v.next_event() is .Some(e) { .. }                       // a busy tone, a squelch, a sign over somebody's head
+///
+///     // In on_rewind
+///     v.reset_playout()
+///
+/// A talker is a number that the game gives: the member of `netcode`, with 0 for the host. A guest does not tell its own; the
+/// host knows it by its connection.
+///
+/// **What the host trusts a guest with:** only its own voice, 50 frames a second of at most `frame_bytes`, on channels that it was
+/// let into. Whose voice it is, who hears it and how long it may hold a channel are the host's to say.
+///
+/// **Privacy:** samples and packets are in this package's buffers and in the mixer, and nowhere else: no view, event, log,
+/// diagnostic, take or note has them.
+///
+/// **Under `sausage dev`:** a tick that runs again captures, sends and plays nothing. After a reload `on_reload` opens the session
+/// anew; the host and its guests find each other again within a second, and the game has to tell all else again.
+///
+/// After the first second nothing here uses the heap, but `open_mic`, events of opening, and views.
+namespace voice
+
+/// To whom this machine's player talks.
+@derive(Copy, Eq, std.Json)
+pub enum Target {
+    Nobody
+    /// To all in earshot.
+    Near
+    Radio { channel: u32 }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum VoiceEvent {
+    /// Somebody else begins to be heard, or stops. `channel` is 0 for one who is near.
+    Began { talker: u32, channel: u32 }
+    Ended { talker: u32, channel: u32 }
+    /// More than one talk on it at once.
+    Collision { talker: u32, channel: u32 }
+    /// The host does not pass on what this machine's player says there. Nothing more is sent until `press` was let go. `holder` is
+    /// who talks, for `.Busy`.
+    Refused { channel: u32, why: Refusal, holder: u32 }
+    /// The microphone is gone, and closed.
+    MicLost
+}
+
+priv const MAX_EVENTS: u64 = 64u64
+/// Frames a second that a talker may send, in a tenth of a frame for each tick, and how many at once after a silence.
+priv const BURST: f32 = 25.0f32
+priv const FRAMES_A_SECOND: f32 = 55.0f32
+priv const CONTROLS_A_SECOND: f32 = 5.0f32
+priv const BEAT_US: u64 = 1_000_000u64
+/// Without a word from the host for this long, its voice is taken for switched off.
+priv const HOST_LASTS_US: u64 = 5_000_000u64
+/// The last frame of a press, which may get lost, is sent so many times.
+priv const ENDS: u32 = 3u32
+
+/// Somebody else, or on the host also itself, in slot 0.
+@derive(Copy)
+pub struct Talker {
+    pub used: bool = false
+    pub number: u32 = 0u32
+    /// The host's connection to it, 0 for none.
+    pub peer: u32 = 0u32
+    /// It said that it has voice.
+    pub here: bool = false
+    pub tuned: [u32; 8] = [0u32; 8]
+    /// Bit i for `channels[i]`.
+    pub admitted: u32 = 0u32
+    pub mouth: Option<core.V3> = .None
+    pub ears: [core.V3; 4] = [core.V3 {}; 4]
+    pub ear_count: u64 = 0u64
+    /// This machine's own wishes.
+    pub muted: bool = false
+    pub gain: f32 = 1.0f32
+    /// The host passes nothing of it on.
+    pub silenced: bool = false
+    /// The press and channel that were refused.
+    pub refused: Option<(u32, u32)> = .None
+    /// The press that it is in and its newest frame, and how many came in a row of a press before it.
+    pub press: u32 = 0u32
+    pub sequence: u32 = 0u32
+    pub behind: u32 = 5u32
+    pub room: f32 = 25.0f32
+    pub control_room: f32 = 5.0f32
+    pub frames: u64 = 0u64
+    pub broken: u64 = 0u64
+    pub over: u64 = 0u64
+    pub over_now: u32 = 0u32
+    pub over_last: u32 = 0u32
+    /// When it was last told of, to make room for others.
+    pub touched: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub enum Side { Host, Guest }
+
+/// What this machine's own player says.
+pub struct Speaking {
+    pub id: MicId = MicId {}
+    pub encoder: EncoderId = EncoderId {}
+    pub muted: bool = false
+    pub gain: f32 = 1.0f32
+    /// What `press` said last, and since when it is let go.
+    pub wish: Target = .Nobody
+    pub let_go: Option<u64> = .None
+    pub now: Target = .Nobody
+    pub refused: bool = false
+    pub number: u32 = 0u32
+    pub sequence: u32 = 0u32
+    /// Frames of a pause in a row.
+    pub pause: u32 = 0u32
+    pub ends: u32 = 0u32
+    pub end: Speech = Speech {}
+    pub gate_open_until: u64 = 0u64
+    pub level: f32 = 0.0f32
+    pub samples: Vec<f32> = Vec.filled<f32>(3840u64, 0.0f32)
+    pub have: u64 = 0u64
+    pub frame: Vec<f32> = Vec.filled<f32>(FRAME, 0.0f32)
+    pub frames: u64 = 0u64
+}
+
+pub struct Session {
+    priv side: Side
+    priv o: Options
+    priv box_id: u64
+    priv closed: bool = false
+    priv now: u64 = 0u64
+    priv step: u64
+    /// The last tick ran again.
+    priv past: bool = false
+    priv talkers: Vec<Talker>
+    priv floors: Vec<Floor>
+    priv rules: FloorRules
+    /// `near[a * talkers + b]`: b hears a.
+    priv near: Vec<bool>
+    priv me: u32 = 0u32
+    priv tuned: [u32; 8] = [0u32; 8]
+    priv listeners: [platform.Listener; 4] = [platform.Listener {}; 4]
+    priv listener_count: u64 = 0u64
+    /// Of a guest: the bytes that the host takes, 0 before it said so, and when it last did.
+    priv host_takes: u32 = 0u32
+    priv host_peer: u32 = 0u32
+    priv host_at: u64 = 0u64
+    priv problem: Option<core.Diagnostic> = .None
+    priv beat_at: u64 = 0u64
+    priv changed: bool = true
+    priv second: u64 = 0u64
+    priv speaking: Speaking
+    priv voices: Vec<Voice>
+    priv routes: [Route; 2] = [Route {}; 2]
+    priv turned_away: [Unheard; 8] = [Unheard {}; 8]
+    priv sound: Sound
+    priv events: Vec<VoiceEvent> = Vec.with_capacity<VoiceEvent>(MAX_EVENTS)
+    priv next_told: u64 = 0u64
+    priv packet: Vec<u8> = Vec.with_capacity<u8>(PACKET_BYTES)
+    /// A frame of ours, and what `hear_alone` reads into: so it has room for a head too.
+    priv payload: Vec<u8>
+    priv traffic: Traffic = Traffic {}
+}
+
+/// Refuses options that cannot be used, with `voice.bad_option`, `voice.bad_bitrate`, `voice.bad_distance` or
+/// `voice.bad_channel`. Makes every buffer and decoder.
+pub fn Session.host(move options: Options) -> Session needs { Codec } fails { core.Diagnostic } { open(.Host, move options)? }
+/// It hears nothing, and is silent, until the host says that it has voice too.
+pub fn Session.guest(move options: Options) -> Session needs { Codec } fails { core.Diagnostic } { open(.Guest, move options)? }
+
+priv fn seconds(s: f32) -> u64 { (s.to_f64() * 1_000_000.0f64).to_u64() }
+
+priv fn open(side: Side, move options: Options) -> Session needs { Codec } fails { core.Diagnostic } {
+    let o = options.checked()?
+    let voices: Vec<Voice> = []
+    for _ in 0u32..o.voices {
+        let decoder = try { Codec.open_decoder()? } catch { d => { for v in voices { Codec.close_decoder(v.decoder) }; fail d } }
+        voices.push(Voice { decoder, jitter: Jitter.sized(o.frame_bytes, o.delay_ms, o.most_delay_ms) })
+    }
+    let n = o.talkers.to_u64()
+    let talkers = Vec.filled<Talker>(n, Talker {})
+    if side == .Host { talkers[0] = Talker { used: true } }
+    let floors: Vec<Floor> = []
+    if side == .Host { for c in o.channels { floors.push(Floor { channel: c }) } }
+    let post = Post.sized(if side == .Host { n } else { 1u64 }, side == .Guest, HEAD_BYTES + o.frame_bytes.to_u64())
+    Session {
+        side, box_id: std.hot.box_new(move post), step: 1_000_000u64 / o.hz.to_u64(), talkers, floors, near: Vec.filled<bool>(n * n, false),
+        rules: FloorRules { lease: o.lease_ms.to_u64() * 1000u64, longest: seconds(o.longest_hold_s), turn: seconds(o.turn_s) },
+        speaking: Speaking {}, voices, sound: Sound {}, payload: Vec.filled<u8>(HEAD_BYTES + o.frame_bytes.to_u64(), 0u8), o,
+    }
+}
+
+/// Lets go of the microphone, the codec, the streams and the post. It does nothing after that.
+pub fn Session.close(mut s: Session) needs { platform.Audio, Mic, Codec } {
+    if s.closed { return }
+    s.close_mic()
+    s.reset_playout()
+    for v in s.voices { Codec.close_decoder(v.decoder) }
+    s.closed = true
+    std.hot.box_drop<Post>(s.box_id)
+}
+
+/// For `Beside`.
+pub fn Session.post(s: Session) -> u64 { s.box_id }
+/// Why a guest is not heard: `voice.version` when the host has another version of this package. `.None` while all is well.
+pub fn Session.problem(s: Session) -> Option<core.Diagnostic> { s.problem.clone() }
+
+// -------- who is who --------
+
+pub fn Session.slot_of(s: Session, number: u32) -> Option<u64> {
+    for i in 0u64..s.talkers.len() { if s.talkers[i].used && s.talkers[i].number == number { return .Some(i) } }
+    .None
+}
+/// Makes room, if it must by forgetting one that is only known by its place.
+pub fn Session.slot_for(mut s: Session, number: u32) -> Option<u64> {
+    if s.slot_of(number) is .Some(i) { return .Some(i) }
+    let best: Option<u64> = .None
+    for i in if s.side == .Host { 1u64 } else { 0u64 }..s.talkers.len() {
+        let t = s.talkers[i]
+        if !t.used { best = .Some(i); break }
+        if t.peer != 0u32 || t.muted || t.silenced || t.admitted != 0u32 || t.gain != 1.0f32 || t.touched + 2_000_000u64 > s.now { continue }
+        if best is .Some(b) { if s.talkers[b].touched <= t.touched { continue } }
+        best = .Some(i)
+    }
+    if best is .Some(i) { s.empty_slot(i); s.talkers[i] = Talker { used: true, number, touched: s.now }; return .Some(i) }
+    .None
+}
+pub fn Session.empty_slot(mut s: Session, i: u64) {
+    for f in mut s.floors { f.forget(i.to_u32()) }
+    let n = s.talkers.len()
+    for k in 0u64..n { s.near[i * n + k] = false; s.near[k * n + i] = false }
+    s.talkers[i] = Talker {}
+}
+
+/// The host: talker `number` is the peer `peer` of the link, or has no connection now. In every tick, or when it changes. False
+/// when there is no room, as there are more than `Options.talkers`; that one has no voice.
+pub fn Session.meet(mut s: Session, number: u32, peer: Option<u32>) -> bool {
+    if s.side != .Host || s.closed || number == 0u32 { return s.side == .Host }
+    let p = peer ?? 0u32
+    // Somebody away that nothing is known of needs no slot.
+    if p == 0u32 && s.slot_of(number).is_none() { return true }
+    let Option.Some(i) = s.slot_for(number) else { return false }
+    s.talkers[i].touched = s.now
+    if s.talkers[i].peer == p { return true }
+    for k in 1u64..s.talkers.len() { if p != 0u32 && s.talkers[k].peer == p { s.hang_up(k) } }
+    s.hang_up(i)
+    s.talkers[i].peer = p
+    let post = s.box_id
+    std.hot.with_box_mut<Post, ()>(post) { mut x => x.peers[i] = p }
+    // It hears at once that there is voice here.
+    s.beat_at = 0u64
+    true
+}
+pub fn Session.hang_up(mut s: Session, i: u64) {
+    if s.talkers[i].peer == 0u32 { return }
+    s.lose(i)
+    let post = s.box_id
+    std.hot.with_box_mut<Post, ()>(post) { mut x => x.peers[i] = 0u32 }
+}
+
+/// Talker `number` left for good: nothing of it is kept, not even that it was muted.
+pub fn Session.forget(mut s: Session, number: u32) {
+    let Option.Some(i) = s.slot_of(number) else { return }
+    if s.side == .Host && i == 0u64 || s.closed { return }
+    s.hang_up(i)
+    s.empty_slot(i)
+}
+
+/// The host: whether a talker may listen to a channel that is not `open`, and talk there.
+pub fn Session.admit(mut s: Session, number: u32, channel: u32, yes: bool) -> bool {
+    let Option.Some(c) = s.floor_of(channel) else { return false }
+    let Option.Some(i) = s.slot_for(number) else { return false }
+    let bit = 1u32 << c.to_u32()
+    s.talkers[i].admitted = if yes { s.talkers[i].admitted | bit } else { s.talkers[i].admitted & ~bit }
+    if !yes && !s.floors[c].channel.open { s.floors[c].forget(i.to_u32()) }
+    true
+}
+/// The host: nobody hears that talker any more, or again.
+pub fn Session.silence(mut s: Session, number: u32, yes: bool) -> bool {
+    if s.side != .Host { return false }
+    let Option.Some(i) = s.slot_for(number) else { return false }
+    s.talkers[i].silenced = yes
+    true
+}
+/// The host: that talker sends far more than speech takes, and most of it was dropped in the last second. Who does that for long
+/// may be removed from the session, which is the game's to do.
+pub fn Session.floods(s: Session, number: u32) -> bool { if s.slot_of(number) is .Some(i) { s.talkers[i].over_last > 50u32 } else { false } }
+
+pub fn Session.floor_of(s: Session, channel: u32) -> Option<u64> { s.floors.find_index({ f => f.channel.id == channel }) }
+pub fn Session.may_use(s: Session, slot: u64, floor: u64) -> bool { slot == 0u64 || s.floors[floor].channel.open || s.talkers[slot].admitted >> floor.to_u32() & 1u32 == 1u32 }
+
+// -------- where they are --------
+
+/// Where a talker's mouth is. The host needs it to know who is in earshot, and each machine to know how loud and on which side.
+/// A place that is not finite is not taken.
+pub fn Session.place(mut s: Session, number: u32, at: core.V3) {
+    if !at.is_finite() || s.closed { return }
+    if s.slot_for(number) is .Some(i) { s.talkers[i].mouth = .Some(at); s.talkers[i].touched = s.now }
+}
+/// The host: where the players of a talker's machine hear from, at most 4. With none it hears nobody who is near.
+pub fn Session.ears(mut s: Session, number: u32, at: [core.V3]) {
+    if s.closed { return }
+    let Option.Some(i) = s.slot_for(number) else { return }
+    let n = 0u64
+    for p in at { if p.is_finite() && n < 4u64 { s.talkers[i].ears[n] = p; n += 1u64 } }
+    s.talkers[i].ear_count = n
+    s.talkers[i].touched = s.now
+}
+/// Where the players of this machine hear from: one for each pane, at most 4.
+pub fn Session.listen(mut s: Session, ears: [platform.Listener]) {
+    let n = 0u64
+    for e in ears {
+        let fine = core.V3.new(e.x, e.y, e.z).is_finite() && core.V3.new(e.right_x, e.right_y, e.right_z).is_finite()
+        if fine && n < 4u64 { s.listeners[n] = e; n += 1u64 }
+    }
+    s.listener_count = n
+}
+
+// -------- what the player wants --------
+
+/// Starts to capture, and may make the system ask the player. Until then nothing is captured. The codec opens with it.
+pub fn Session.open_mic(mut s: Session, device: u32) needs { Mic, Codec } fails { core.Diagnostic } {
+    if s.closed { fail core.Diagnostic { code: "voice.closed", message: "this session is closed", fix: "open another" } }
+    if !s.speaking.encoder.valid() { s.speaking.encoder = Codec.open_encoder(EncoderOptions { bitrate_bps: s.o.bitrate_bps })? }
+    s.speaking.id = Mic.open(device)?
+    s.speaking.have = 0u64
+    Mic.set_muted(s.speaking.id, s.speaking.muted)
+}
+pub fn Session.close_mic(mut s: Session) needs { Mic, Codec } {
+    if s.speaking.id.valid() { Mic.close(s.speaking.id) }
+    if s.speaking.encoder.valid() { Codec.close_encoder(s.speaking.encoder) }
+    s.speaking.id = MicId {}
+    s.speaking.encoder = EncoderId {}
+    s.speaking.have = 0u64
+    s.speaking.level = 0.0f32
+}
+/// Muted, the microphone captures nothing, and nothing is sent, whatever is pressed.
+pub fn Session.mute_mic(mut s: Session, yes: bool) needs { Mic } {
+    s.speaking.muted = yes
+    if yes { s.speaking.have = 0u64; s.speaking.level = 0.0f32 }
+    if s.speaking.id.valid() { Mic.set_muted(s.speaking.id, yes || s.past) }
+}
+/// 0 to 4, on top of what the system does. Not a number leaves it as it was.
+pub fn Session.set_mic_gain(mut s: Session, gain: f32) { if std.f32.is_finite(gain) { s.speaking.gain = std.num.clamp(gain, 0.0f32, 4.0f32) } }
+
+/// To whom the player talks now: in every tick, while the button is down. When it is let go the microphone stays on the air for
+/// `Options.tail_ms`. For a microphone that is always on give the same one always, and set `Options.gate_db`.
+pub fn Session.press(mut s: Session, to: Target) {
+    let wish = match to { .Radio { channel } => if channel == 0u32 || channel > 65535u32 { Target.Nobody } else { to }, _ => to }
+    if wish == .Nobody {
+        if s.speaking.wish != .Nobody { s.speaking.let_go = .Some(s.now) }
+    } else { s.speaking.let_go = .None }
+    s.speaking.wish = wish
+}
+/// Listen to a radio channel, or no longer: at most `MAX_TUNED`. False for one more, and for a number that no channel has.
+pub fn Session.tune(mut s: Session, channel: u32, on: bool) -> bool {
+    if channel == 0u32 || channel > 65535u32 || (on && s.side == .Host && s.floor_of(channel).is_none()) { return false }
+    let free: Option<u64> = .None
+    for i in 0u64..MAX_TUNED {
+        if s.tuned[i] == channel { if !on { s.tuned[i] = 0u32; s.changed = true }; return true }
+        if s.tuned[i] == 0u32 && free.is_none() { free = .Some(i) }
+    }
+    if !on { return true }
+    let Option.Some(i) = free else { return false }
+    s.tuned[i] = channel
+    s.changed = true
+    true
+}
+
+/// This machine does not play what that talker says. False when there is no room to remember it.
+pub fn Session.mute(mut s: Session, number: u32, yes: bool) -> bool needs { Codec } {
+    let Option.Some(i) = s.slot_for(number) else { return false }
+    s.talkers[i].muted = yes
+    if yes { for k in 0u64..s.voices.len() { if s.voices[k].used && s.voices[k].talker == number { s.end_voice(k) } } }
+    true
+}
+/// 0 to 2, for this machine. Not a number is not taken.
+pub fn Session.set_gain(mut s: Session, number: u32, gain: f32) -> bool {
+    if !std.f32.is_finite(gain) { return false }
+    let Option.Some(i) = s.slot_for(number) else { return false }
+    s.talkers[i].gain = std.num.clamp(gain, 0.0f32, 2.0f32)
+    true
+}
+
+/// Whether that talker is heard now, for a sign over a head.
+pub fn Session.hears(s: Session, number: u32) -> bool { s.voices.any({ v => v.used && v.talker == number && v.told }) }
+/// How loud, 0 to 1, before distance: to move a mouth by.
+pub fn Session.level(s: Session, number: u32) -> f32 {
+    let most = 0.0f32
+    for v in s.voices { if v.used && v.talker == number { most = std.num.max(most, v.level) } }
+    most
+}
+/// To whom this machine is on the air: `.Nobody` while it is refused, muted, or below the gate.
+pub fn Session.on_air(s: Session) -> Target { if s.speaking.refused { .Nobody } else { s.speaking.now } }
+
+/// What happened since, the oldest first. Those that nobody takes are gone when 64 wait.
+pub fn Session.next_event(mut s: Session) -> Option<VoiceEvent> {
+    if s.next_told >= s.events.len() { s.events.clear(); s.next_told = 0u64; return .None }
+    s.next_told += 1u64
+    .Some(s.events[s.next_told - 1u64])
+}
+pub fn Session.tell(mut s: Session, e: VoiceEvent) { if s.events.len() < MAX_EVENTS { s.events.push(e) } }
+
+// -------- a tick --------
+
+/// Once a tick, after the link was polled through `Beside`: reads the post, speaks, passes on, and plays. In a tick that runs
+/// again under `sausage dev` it does nothing, and the first such tick ends all that is heard.
+pub fn Session.tick(mut s: Session) needs { platform.Net, platform.Audio, Mic, Codec, platform.Keeper } {
+    if s.closed { return }
+    match platform.Keeper.tick(s.o.link, mut s.payload[0u64..0u64]).source {
+        .Live => {},
+        // The code before may go on, and the microphone and the streams are its.
+        .Takeover => return,
+        .Kept => {
+            if !s.past { s.past = true; s.reset_playout(); if s.speaking.id.valid() { Mic.set_muted(s.speaking.id, true) } }
+            return
+        },
+    }
+    if s.past {
+        s.past = false
+        s.speaking.have = 0u64
+        if s.speaking.id.valid() { Mic.set_muted(s.speaking.id, s.speaking.muted) }
+    }
+    s.now += s.step
+    let post = s.box_id
+    let p: Post = std.hot.box_take(post)
+    s.read_post(p)
+    p.empty()
+    std.hot.box_put(post, move p)
+    s.keep_house()
+    s.speak()
+    s.beat()
+    s.play()
+}
+
+/// Reads a link that has nothing but voice on it, in place of whoever else would poll it. Inside `Beside`, before `tick`.
+pub fn Session.hear_alone(mut s: Session) needs { platform.Net } {
+    if s.closed { return }
+    for _ in 0u32..MAX_SKIPPED { if platform.Net.receive(mut s.payload).kind == .None { return } }
+}
+
+/// Each second, what was counted in it; and who may talk again.
+pub fn Session.keep_house(mut s: Session) {
+    for i in 0u64..s.floors.len() { s.floors[i].expire(s.now, s.rules) }
+    let hz = s.o.hz.to_f32()
+    for t in mut s.talkers {
+        if !t.used { continue }
+        t.room = std.num.min(t.room + FRAMES_A_SECOND / hz, BURST)
+        t.control_room = std.num.min(t.control_room + CONTROLS_A_SECOND / hz, 10.0f32)
+    }
+    if s.now / 1_000_000u64 == s.second { return }
+    s.second = s.now / 1_000_000u64
+    for t in mut s.talkers { t.over_last = t.over_now; t.over_now = 0u32 }
+    s.traffic.turn()
+}
+
+pub fn Session.read_post(mut s: Session, p: Post) needs { platform.Net, Codec } {
+    if s.side == .Host {
+        for i in 1u64..s.talkers.len() {
+            // It hung up.
+            if s.talkers[i].peer != 0u32 && p.peers[i] == 0u32 { s.lose(i) }
+            s.talkers[i].over += p.over[i].to_u64()
+            s.talkers[i].over_now += p.over[i]
+        }
+    } else {
+        s.host_peer = p.host
+        if p.host == 0u32 { s.host_takes = 0u32 }
+    }
+    s.traffic.strange = p.strange
+    for k in 0u64..p.count {
+        let h = p.heads[k]
+        let data = p.bytes[k * p.room..k * p.room + h.length.to_u64()]
+        s.traffic.came(h.length.to_u64())
+        if s.side == .Host { s.host_reads(h.peer, h.channel, data) } else { s.guest_reads(h.channel, data) }
+    }
+}

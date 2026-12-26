@@ -1,0 +1,233 @@
+namespace platform
+
+/// Which set of directories a program uses for config, saves, cache, logs and content (ADR 0028).
+@derive(Copy, Eq, std.Json)
+pub enum StorageMode {
+    /// Real OS user directories (XDG on Linux, Saved Games / LocalAppData on Windows, Library on macOS).
+    Ship
+    /// Project-local `.sausage/dev/{config,saves,cache,logs,content}` so dev never touches real player saves.
+    Dev
+    /// Pure in-memory stores for headless runs and tests.
+    Headless
+}
+
+/// The canonical OS storage buckets resolved once at host startup (ADR 0028).
+/// Only `save` is intended for cloud sync.
+@derive(Eq, std.Json)
+pub struct StoragePaths {
+    pub mode: StorageMode = .Headless
+    /// Machine-local config (`options.toml`, window rect). Never cloud-synced.
+    pub config: str = ""
+    /// Cloud-syncable player saves and profiles.
+    pub save: str = ""
+    /// Disposable shader / thumbnail caches.
+    pub cache: str = ""
+    /// Rolling runtime logs and crash flight-recorder bundles.
+    pub log: str = ""
+    /// What a player adds to a game that is out, and no save: mods are in `mods` in it (ADR 0089). Never cloud-synced.
+    pub content: str = ""
+}
+
+/// Metadata for one save slot returned by `SaveStore.list_slots`.
+@derive(Eq, std.Json)
+pub struct SlotInfo {
+    pub profile: str = "default"
+    pub slot: str = ""
+    pub bytes: u64 = 0u64
+    pub has_backup: bool = false
+}
+
+/// Outcome of the background atomic save writer.
+@derive(Eq, std.Json)
+pub enum SaveStatus {
+    Idle
+    Pending
+    Ok
+    Err(str)
+}
+
+/// Durable, crash-proof save-slot storage (ADR 0028).
+/// Implemented by `sdl3.SaveStore` (atomic temp+fsync+backup+rename) or `MemorySaveStore` / `NullSaveStore`.
+pub service SaveStore {
+    fn paths() -> StoragePaths
+    fn list_slots(profile: str) -> Vec<SlotInfo>
+    /// Reads at most `max_bytes` from the start of a slot (for fast header+summary peeking).
+    fn read_header(profile: str, slot: str, max_bytes: u64) -> Option<Vec<u8>>
+    fn read_slot(profile: str, slot: str) -> Option<Vec<u8>>
+    fn read_backup(profile: str, slot: str) -> Option<Vec<u8>>
+    /// Queues or executes an atomic write (temp -> fsync -> rotate `.bak` -> rename).
+    fn write_slot_atomic(profile: str, slot: str, data: [u8]) -> bool
+    fn delete_slot(profile: str, slot: str) -> bool
+    fn poll_status() -> SaveStatus
+    /// Whether another copy of the game had the same saves open when this one opened them. The player was told then.
+    fn second_copy() -> bool { false }
+}
+
+/// One in-memory slot entry held by `MemorySaveStoreState`.
+pub struct MemorySlot {
+    pub profile: str = "default"
+    pub slot: str = ""
+    pub primary: Vec<u8> = []
+    pub backup: Option<Vec<u8>> = .None
+}
+
+/// In-memory `SaveStore` state with deterministic fault injection for headless tests (ADR 0028).
+pub struct MemorySaveStoreState {
+    pub paths: StoragePaths = StoragePaths {}
+    pub slots: Vec<MemorySlot> = []
+    pub status: SaveStatus = .Idle
+    pub pending_ticks: u32 = 0u32
+    pub simulate_latency_ticks: u32 = 0u32
+    pub inject_corrupt_next: bool = false
+    pub inject_io_fail: bool = false
+    pub writes_completed: u32 = 0u32
+}
+
+/// Advances simulated async write latency by one tick in `MemorySaveStoreState`.
+pub fn tick_memory_save_store(box_id: u64) {
+    std.hot.with_box_mut<MemorySaveStoreState, ()>(box_id) { mut s =>
+        if s.pending_ticks > 0u32 {
+            s.pending_ticks -= 1u32
+            if s.pending_ticks == 0u32 {
+                s.status = .Ok
+                s.writes_completed += 1u32
+            }
+        }
+    }
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in src { out.push(b) }
+    out
+}
+
+/// Pure Ring 1 in-memory `SaveStore` backed by a `std.hot` box of `MemorySaveStoreState`.
+pub layer MemorySaveStore(box_id: u64): SaveStore {
+    fn paths() -> StoragePaths {
+        std.hot.with_box<MemorySaveStoreState, StoragePaths>(box_id) { s =>
+            StoragePaths { mode: s.paths.mode, config: s.paths.config.clone(), save: s.paths.save.clone(), cache: s.paths.cache.clone(), log: s.paths.log.clone(), content: s.paths.content.clone() }
+        }
+    }
+    fn list_slots(profile: str) -> Vec<SlotInfo> {
+        std.hot.with_box<MemorySaveStoreState, Vec<SlotInfo>>(box_id) { s =>
+            let out: Vec<SlotInfo> = []
+            for entry in s.slots {
+                if entry.profile == profile {
+                    out.push(SlotInfo {
+                        profile: entry.profile.clone(),
+                        slot: entry.slot.clone(),
+                        bytes: entry.primary.len(),
+                        has_backup: entry.backup is .Some(_),
+                    })
+                }
+            }
+            out
+        }
+    }
+    fn read_header(profile: str, slot: str, max_bytes: u64) -> Option<Vec<u8>> {
+        std.hot.with_box<MemorySaveStoreState, Option<Vec<u8>>>(box_id) { s =>
+            for entry in s.slots {
+                if entry.profile == profile && entry.slot == slot {
+                    let n = std.num.min(entry.primary.len(), max_bytes)
+                    let out: Vec<u8> = []
+                    for i in 0u64..n { out.push(entry.primary[i]) }
+                    return .Some(out)
+                }
+            }
+            .None
+        }
+    }
+    fn read_slot(profile: str, slot: str) -> Option<Vec<u8>> {
+        std.hot.with_box<MemorySaveStoreState, Option<Vec<u8>>>(box_id) { s =>
+            for entry in s.slots {
+                if entry.profile == profile && entry.slot == slot {
+                    return .Some(copy_bytes(entry.primary))
+                }
+            }
+            .None
+        }
+    }
+    fn read_backup(profile: str, slot: str) -> Option<Vec<u8>> {
+        std.hot.with_box<MemorySaveStoreState, Option<Vec<u8>>>(box_id) { s =>
+            for entry in s.slots {
+                if entry.profile == profile && entry.slot == slot {
+                    if entry.backup is .Some(b) {
+                        return .Some(copy_bytes(b))
+                    }
+                    return .None
+                }
+            }
+            .None
+        }
+    }
+    fn write_slot_atomic(profile: str, slot: str, data: [u8]) -> bool {
+        let s: MemorySaveStoreState = std.hot.box_take(box_id)
+        if s.inject_io_fail {
+            s.inject_io_fail = false
+            s.status = .Err("injected io failure")
+            std.hot.box_put(box_id, move s)
+            return false
+        }
+        let payload = data.to_vec()
+        if s.inject_corrupt_next {
+            s.inject_corrupt_next = false
+            if !payload.is_empty() { payload[payload.len() - 1u64] = payload[payload.len() - 1u64] ^ 0xFFu8 }
+        }
+        let found: Option<u64> = .None
+        for i in 0u64..s.slots.len() {
+            if s.slots[i].profile == profile && s.slots[i].slot == slot { found = .Some(i); break }
+        }
+        if found is .Some(idx) {
+            let prev = copy_bytes(s.slots[idx].primary)
+            s.slots[idx].backup = .Some(prev)
+            s.slots[idx].primary = payload
+        } else {
+            s.slots.push(MemorySlot { profile: profile.clone(), slot: slot.clone(), primary: payload, backup: .None })
+        }
+        if s.simulate_latency_ticks > 0u32 {
+            s.pending_ticks = s.simulate_latency_ticks
+            s.status = .Pending
+        } else {
+            s.status = .Ok
+            s.writes_completed += 1u32
+        }
+        std.hot.box_put(box_id, move s)
+        true
+    }
+    fn delete_slot(profile: str, slot: str) -> bool {
+        let s: MemorySaveStoreState = std.hot.box_take(box_id)
+        let removed = false
+        for i in 0u64..s.slots.len() {
+            if s.slots[i].profile == profile && s.slots[i].slot == slot {
+                let _ = s.slots.remove(i) ?? MemorySlot {}
+                removed = true
+                break
+            }
+        }
+        std.hot.box_put(box_id, move s)
+        removed
+    }
+    fn poll_status() -> SaveStatus {
+        std.hot.with_box<MemorySaveStoreState, SaveStatus>(box_id) { s =>
+            match s.status {
+                .Idle => .Idle,
+                .Pending => .Pending,
+                .Ok => .Ok,
+                .Err(msg) => .Err(msg.clone()),
+            }
+        }
+    }
+}
+
+/// No-op `SaveStore` for headless runs that never persist saves.
+pub layer NullSaveStore: SaveStore {
+    fn paths() -> StoragePaths { StoragePaths {} }
+    fn list_slots(_profile: str) -> Vec<SlotInfo> { [] }
+    fn read_header(_profile: str, _slot: str, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn read_slot(_profile: str, _slot: str) -> Option<Vec<u8>> { .None }
+    fn read_backup(_profile: str, _slot: str) -> Option<Vec<u8>> { .None }
+    fn write_slot_atomic(_profile: str, _slot: str, _data: [u8]) -> bool { false }
+    fn delete_slot(_profile: str, _slot: str) -> bool { false }
+    fn poll_status() -> SaveStatus { .Idle }
+}

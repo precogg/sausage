@@ -1,0 +1,163 @@
+/// `sausage request`: hands the game that `sausage dev` plays a request in the project's own JSON, between two ticks, and
+/// prints its reply. See docs/decisions/0057-dev-request-and-reply.md.
+namespace cli
+
+/// The most a body may have. A larger edit belongs in a file the game reads.
+priv const MOST_BODY: u64 = 65536u64
+/// Ten seconds of ticks at a time.
+priv const MOST_STEP: u64 = 600u64
+/// Where `--look` saves its picture when it names no file.
+priv const LOOK_FILE: str = ".sausage/dev/request.png"
+
+/// What the runner said, as the command prints it.
+@derive(std.Json)
+priv struct Replied {
+    ok: bool = false
+    request: str = ""
+    tick: u64 = 0u64
+    held: bool = false
+    halted: bool = false
+    /// Whether the game changed: then the DVR and a recording keep the request.
+    edited: bool = false
+    /// Whether a part failed, and all of it was undone.
+    undone: bool = false
+    reply: std.json.Value = .Null
+    diagnostic: Option<core.Diagnostic> = .None
+    /// The picture of the frame after the reply, as a PNG.
+    picture: str = ""
+    picture_error: Option<core.Diagnostic> = .None
+    /// As the runner left it.
+    pictures: str = ""
+}
+
+priv struct RequestArgs { body: str = "", hold: str = "", step: u64 = 0u64, look: str = "", timeout: u64 = PATIENCE, outcome: str = "" }
+
+priv fn bad_request(actual: str, why: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "cli.bad_request", field: "sausage request", message: why.clone(), actual: actual.clone(),
+        expected: "[--hold | --resume] [--step TICKS] [--look [FILE.png]] [--timeout SECONDS] [JSON], or --outcome ID [--look FILE.png]",
+        fix: "run e.g. `sausage request --hold '{\"go\":\"menu\"}'`, `sausage request --step 1 --look` or `sausage request --resume`",
+    }
+}
+
+/// Words that are not JSON are one JSON string, so `sausage request inspect all` is `"inspect all"`.
+pub fn request_body(words: [str]) -> str {
+    let text = std.text.join(words.to_vec(), " ").trim().clone()
+    if text.is_empty() { return "" }
+    let fine = try { let _ = std.json.decode<std.json.Value>(text)?; true } catch { std.json.Bad { .. } => false }
+    if fine { text } else { std.json.encode(text) }
+}
+
+priv fn parse_request_args(args: [str]) -> RequestArgs fails { core.Diagnostic } {
+    let a = RequestArgs {}
+    let words: Vec<str> = []
+    let i = 0u64
+    let said = std.text.join(args.to_vec(), " ")
+    while i < args.len() {
+        let x = args[i]
+        i += 1
+        if x == "--hold" || x == "--resume" {
+            let want = x[2..].clone()
+            if !a.hold.is_empty() && a.hold != want { fail bad_request(said, "hold and resume ask for two opposite things") }
+            a.hold = want
+        } else if x == "--step" || x == "--timeout" {
+            let given = if i < args.len() { args[i].clone() } else { "" }
+            i += 1
+            let n = std.num.parse_u64(given) ?? fail core.Diagnostic { field: x.clone(), expected: if x == "--step" { "ticks, 1 to ${MOST_STEP}" } else { "seconds, e.g. 100" }, ..bad_request(given, "this is not a whole number") }
+            if x == "--step" {
+                if n == 0u64 || n > MOST_STEP { fail core.Diagnostic { field: "--step", expected: "1 to ${MOST_STEP}", ..bad_request(given, "a step is 1 to ${MOST_STEP} ticks") } }
+                a.step = n
+            } else { a.timeout = std.num.min(n, 86_400u64) }
+        } else if x == "--outcome" {
+            a.outcome = if i < args.len() { args[i].clone() } else { "" }
+            i += 1
+            if a.outcome.is_empty() || !std.bytes.of_str(a.outcome).all({ b => b == 45u8 || b >= 48u8 && b <= 57u8 }) { fail core.Diagnostic { field: "--outcome", expected: "the id a request that timed out named, such as 1766000000000000000-4242", ..bad_request(a.outcome, "this is not the id of a request") } }
+        } else if x == "--look" {
+            a.look = if i < args.len() && args[i].ends_with(".png") { i += 1; args[i - 1].clone() } else { LOOK_FILE }
+        } else if x.starts_with("--") {
+            fail diag_with_code(core.unknown_field("sausage request", x, ["--hold", "--resume", "--step", "--look", "--timeout", "--outcome"]), "cli.unknown_arg")
+        } else { words.push(x.clone()) }
+    }
+    a.body = request_body(words)
+    if !a.outcome.is_empty() {
+        // The picture of a request that timed out comes with its outcome, and goes where `--look` says then.
+        if !a.body.is_empty() || !a.hold.is_empty() || a.step > 0u64 { fail core.Diagnostic { field: "--outcome", ..bad_request(said, "--outcome only waits for an earlier request, and takes nothing but --look and --timeout") } }
+        return a
+    }
+    if a.body.is_empty() && a.hold.is_empty() && a.step == 0u64 && a.look.is_empty() { fail bad_request(said, "say what to hand the game, or what to do with it") }
+    if a.body.len() > MOST_BODY { fail core.Diagnostic { expected: "at most ${MOST_BODY} bytes", ..bad_request("${a.body.len()} bytes", "the request is too long") } }
+    a
+}
+
+/// What a game without a function for requests is told, with the line it lacks.
+pub fn no_handler(p: Project) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "request.no_handler", path: join_path(p.dir, "sausage.toml"), field: "targets.request",
+        message: "the game takes no requests: sausage.toml names no function for them",
+        expected: "a function such as `pub fn on_request(mut s: ${p.state}, body: str) -> str fails { core.Diagnostic }` in package ${p.game}",
+        did_you_mean: "request = \"${p.game}.on_request\"", fix: "write that function, add `request = \"${p.game}.on_request\"` under [targets], and restart `sausage dev`",
+    }
+}
+
+/// `sausage request ...`. Returns the exit code: 0 for a reply, 1 for a refusal, 2 for wrong words, 4 when none came in time.
+pub fn run_request(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let a = try { parse_request_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    if !a.body.is_empty() && p.request.is_empty() {
+        if json_out { out_line(std.json.encode(Replied { diagnostic: .Some(no_handler(p)) })) } else { emit_diag(no_handler(p), false) }
+        return 1u8
+    }
+    let waiting = core.Diagnostic {
+        code: "request.waiting", message: "`sausage dev` took the request {id} but no reply came in time: it may still happen",
+        fix: "run `sausage request --outcome {id}` to wait for what came of it; do not send it again",
+    }
+    let text = if a.outcome.is_empty() {
+        let r = Request { cmd: "request", message: a.body.clone(), hold: a.hold.clone(), step: a.step, look: !a.look.is_empty() }
+        call(p, move r, a.timeout, waiting)
+    } else { await_answer(p, a.outcome, "", std.sys.Clock.now(), a.timeout, waiting) }
+    let got = try { std.json.decode<Replied>(text)? } catch { std.json.Bad { .. } => Replied { diagnostic: .Some(core.Diagnostic { code: "loop.bad_answer", message: "`sausage dev` gave an answer that makes no sense", actual: text.clone(), fix: "restart `sausage dev`, so that both are the same version" }) } }
+    // A refusal of `sausage dev` itself has no request: it is a plain answer.
+    if !got.ok && got.request.is_empty() && got.diagnostic is .None {
+        let plain = read_answer(text)
+        got.diagnostic = .Some(plain.diagnostic.clone())
+    }
+    // One that timed out names its id, which `--outcome` takes.
+    if got.request.is_empty() && got.diagnostic is .Some(d) && (d.code is "request.waiting" | "request.withdrawn" | "loop.nobody_plays") { got.request = d.actual.clone() }
+    if !got.pictures.is_empty() {
+        let path = picture_path(p.dir, a.look)
+        let saved = try { write_png(path, read_raw(std.sys.Fs.read(got.pictures)?.view_of())?)?; std.sys.Fs.remove(got.pictures)?; Option<core.Diagnostic>.None } catch {
+            std.sys.IoError { path, .. } => .Some(core.Diagnostic { code: "look.io_error", path, message: "the picture could not be saved", fix: "check that the folder exists" }),
+            d => .Some(d),
+        }
+        if saved is .Some(d) { got.picture_error = .Some(d) } else { got.picture = path }
+        got.pictures = ""
+    }
+    if json_out { out_line(std.json.encode(got)) } else if got.ok {
+        out_line(std.json.encode(got.reply))
+        let notes = "request ${got.request}, tick ${got.tick}${if got.held { ", held" } else { "" }}${if got.edited { ", edited" } else { "" }}${if got.picture.is_empty() { "" } else { ", picture ${got.picture}" }}"
+        out_line(notes)
+    } else if got.diagnostic is .Some(d) {
+        emit_diag(d, false)
+        if got.undone { std.sys.Stdio.eprintln("nothing of the request happened: the game is as it was before it") }
+    }
+    if !json_out && got.picture_error is .Some(d) { emit_diag(core.Diagnostic { severity: "warning", ..d }, false) }
+    if got.ok { 0u8 } else if (got.diagnostic is .Some(d) && (d.code.ends_with(".waiting") || d.code.ends_with(".withdrawn"))) { 4u8 } else { 1u8 }
+}
+
+/// Where the picture of a reply is saved: where `--look` said, in the project unless that is a whole path. A reply of an
+/// earlier request, which `--outcome` waited for without `--look`, has its picture where `--look` alone puts it.
+pub fn picture_path(dir: str, look: str) -> str {
+    join_path(dir, if look.is_empty() { LOOK_FILE } else { look })
+}
+
+/// The line for the runner. A picture goes next to the answers, by the request's id.
+pub fn Dev.request_command(d: Dev, r: Request) -> str {
+    let path = if r.look { join_path(d.dir, "${ANSWERS}/${r.id}.rgba") } else { "" }
+    "{\"cmd\":\"request\",\"request\":${std.json.encode(r.id)},\"message\":${std.json.encode(r.message)},\"hold\":${std.json.encode(r.hold)},\"step\":${r.step},\"path\":${std.json.encode(path)}}\n"
+}
+
+/// Answers the one who waits for this reply, whose id it has.
+pub fn Dev.replied(mut d: Dev, id: str, line: str) needs { std.sys.Fs } {
+    let still: Vec<Request> = []
+    for r in d.waiting { if r.cmd == "request" && r.id == id { put_answer(d.dir, r.id, line) } else { still.push(r.clone()) } }
+    d.waiting = still
+}

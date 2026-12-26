@@ -1,0 +1,411 @@
+/// The game's files while it runs. `sausage dev` cooks an edited one and says so; here it changes under the id the game
+/// already has, so that neither the game nor its state notices.
+namespace runner
+
+/// The cooked files, and what the game was given of them.
+pub struct Files {
+    priv library: assets.Library = assets.none()
+    /// The folder of mods over them, and the file that says what these may do. Empty for none.
+    priv mods: str = ""
+    priv mod_sdk: str = ""
+    /// The file that says which packs are not to be there, for `--simulate-missing`, and what it said. Empty for none.
+    priv away_file: str = ""
+    priv away: assets.AwayPacks = assets.AwayPacks {}
+    /// By name, what was given last. A file nobody asked for needs nothing done.
+    priv given: Map<str, assets.Content> = Map.new<str, assets.Content>()
+    /// The name, hashed, that last gave this content: how `Memory` knows what a loader is handed.
+    priv origins: Map<assets.Content, u64> = Map.new<assets.Content, u64>()
+    /// The good version of files whose newest one was refused.
+    priv held: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    /// Between the two calls that hand out one file.
+    priv reading: Vec<u8> = []
+    /// What the game's loader asked for and has not got, oldest first.
+    pub asked: Vec<(u64, str)> = []
+    /// The same of the instance before, while a new one is on trial: it gets its answers if it goes on after all.
+    priv aside: Vec<(u64, str)> = []
+    priv last_ask: u64 = 0u64
+    /// Between `load_next` and `load_take`.
+    pub answered: Vec<u8> = []
+    /// Whether a file was there when the game asked, by name.
+    priv asked_has: Map<str, bool> = Map.new<str, bool>()
+    /// What `platform.Assets.list` answered, by pattern.
+    priv asked_lists: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+}
+
+pub fn Files.ask(mut f: Files, name: str) -> u64 {
+    f.last_ask += 1u64
+    f.asked.push((f.last_ask, name.clone()))
+    f.last_ask
+}
+
+/// For a new instance. If answers to the one before came among its own, how much it loads in a tick would depend on what was there
+/// before it, and a replay would differ from what was recorded.
+pub fn Files.begin(mut f: Files) { f.aside = std.mem.take(mut f.asked) }
+pub fn Files.settle(mut f: Files, stays: bool) {
+    let before = std.mem.take(mut f.aside)
+    if !stays { f.asked = move before }
+}
+
+/// Reads the next file, as `platform.Assets.read` would, so that its edits are followed too. One of more than `max_bytes` is not even
+/// read, and stays the next, unless it may go `alone`.
+pub fn Files.answer(mut f: Files, max_bytes: u64, alone: bool) -> Option<platform.LoadHead> needs { std.sys.Fs } {
+    if f.asked.is_empty() { return .None }
+    if !alone && max_bytes != std.u64.MAX {
+        // What cannot be read has no size, and its answer says why.
+        let s = f.stat(f.asked[0].1.clone())
+        if s.resident() && s.size > max_bytes { return .None }
+    }
+    let (token, name) = f.asked.remove(0) ?? return .None
+    let (ok, away) = (1u32, 0u32)
+    f.answered = match f.try_give(name) {
+        .Ok(bytes) => move bytes,
+        .Err(e) => {
+            ok = 0u32
+            // It waits for the pack, or does without.
+            if e == .Unavailable { away = 1u32; std.bytes.of_str(f.library.stat(name).pack_id) } else {
+            // The game shows the stand-in then, which becomes the file once that is there.
+            let _ = f.give(name)
+            std.bytes.of_str(e.message()) }
+        },
+    }
+    .Some(platform.LoadHead { token, bytes: f.answered.len(), ok, away })
+}
+
+/// For the state file: which files there are, and which the game uses.
+@derive(std.Json)
+pub struct FilesView {
+    pub generation: u64 = 0u64
+    pub files: u64 = 0u64
+    pub used: Vec<assets.File> = []
+    /// Which packs of mods lie over the folder, what they replace, and which were refused and why.
+    pub vfs: assets.VfsView = assets.VfsView {}
+}
+
+@derive(std.Json)
+pub struct Swap {
+    pub id: u64 = 0u64
+    /// False when the renderer or the mixer refused a file. The old one stays, and `diagnostics` says why.
+    pub ok: bool = true
+    /// False when the cooked files could not be read at all, so that the game has all those of before.
+    pub given: bool = true
+    /// The names that show something new.
+    pub changed: Vec<str> = []
+    /// Whether one of them could not change in place, so that `on_reload` runs again.
+    pub on_reload: bool = false
+    pub diagnostics: Vec<core.Diagnostic> = []
+}
+
+priv fn origin_of(name: str) -> u64 { std.num.max(1u64, std.hash.wyhash(std.bytes.of_str(name).view_of(), 7u64)) }
+
+pub fn Files.view(f: Files) -> FilesView {
+    let used = [x.clone() for x in f.library.now.files if f.given.contains_str(x.name)]
+    FilesView { generation: f.library.now.id, files: f.library.now.files.len(), used, vfs: f.library.view() }
+}
+
+pub fn Files.take_problems(mut f: Files) -> Vec<core.Diagnostic> {
+    let out: Vec<core.Diagnostic> = []
+    while f.library.take_problem() is .Some(d) { out.push(d) }
+    // The game goes on without what is wrong with a mod.
+    for p in f.library.take_mod_problems() { out.push(core.Diagnostic { severity: "warning", message: if p.pack_id.is_empty() { p.what.message.clone() } else { "mod ${p.pack_id}: ${p.what.message}" }, ..p.what.clone() }) }
+    out
+}
+
+priv fn Files.give(mut f: Files, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let plain = assets.plain_name(name) ?? name.clone()
+    let bytes = try { f.held.get(plain)? } catch { std.NotFound { .. } => f.library.read(name) }
+    f.note(plain, bytes)
+    bytes
+}
+/// The game got these bytes for `plain`.
+priv fn Files.note(mut f: Files, plain: str, bytes: [u8]) {
+    let content = assets.content_of(bytes)
+    f.origins.insert(content, origin_of(plain))
+    f.given.insert(plain.clone(), content)
+}
+
+/// As `give`, without a stand-in and without a word about what is wrong.
+pub fn Files.try_give(mut f: Files, name: str) -> Result<Vec<u8>, platform.AssetError> needs { std.sys.Fs } {
+    let plain = assets.plain_name(name) ?? return .Err(.BadName)
+    // Which also says why it is not there.
+    if !f.has(name) { return f.library.try_read(name) }
+    let got = if f.held.lookup(plain) is .Some(b) { .Ok(b.clone()) } else { f.library.try_read(name) }
+    if got is .Ok(b) { f.note(plain, b) }
+    got
+}
+
+/// The cooked files in `folder` without those of the packs in `away`, and with the mods in `mods` over them. These are looked at anew
+/// each time.
+priv fn open_library(folder: str, mods: str, mod_sdk: str, away: assets.AwayPacks) -> assets.Library needs { std.sys.Fs } fails { core.Diagnostic } {
+    if mods.is_empty() { return assets.Library.open_folder(folder, assets.ModSource {}, .None, away)? }
+    // `sausage dev` writes it again when sausage.toml changes.
+    let host = assets.read_mod_sdk(mod_sdk)?.game.clone()
+    assets.Library.open_folder(folder, assets.ModSource { folder: mods.clone(), safe_start: false }, .Some(host), away)?
+}
+
+/// Which packs are not to be there, as `sausage dev` wrote it.
+priv fn read_away(path: str) -> assets.AwayPacks needs { std.sys.Fs } fails { core.Diagnostic } {
+    if path.is_empty() { return assets.AwayPacks {} }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    try { std.json.decode<assets.AwayPacks>(text)? } catch { std.json.Bad { .. } => fail core.Diagnostic { code: "runner.bad_away", path: path.clone(), message: "the list of packs that are not to be there cannot be read", expected: "what `sausage dev` wrote", actual: "something else", fix: "start `sausage dev` again" } }
+}
+
+pub fn open_assets(ctx: u64, folder: str, mods: str = "", mod_sdk: str = "", away_file: str = "") needs { std.sys.Fs } fails { core.Diagnostic } {
+    let away = read_away(away_file)?
+    let library = open_library(folder, mods, mod_sdk, away)?
+    let k: Kept = std.hot.box_take(ctx)
+    k.files.library = library
+    k.files.mods = mods.clone()
+    k.files.mod_sdk = mod_sdk.clone()
+    k.files.away_file = away_file.clone()
+    k.files.away = move away
+    std.hot.box_put(ctx, move k)
+}
+
+/// Whether `give` would hand out the file itself. What the game asked is noted, so that a file that comes or goes runs
+/// `on_reload` again.
+pub fn Files.has(mut f: Files, name: str) -> bool {
+    let plain = assets.plain_name(name) ?? return false
+    let there = f.held.contains_str(plain) || f.library.now.find_plain(plain) is .Some(_)
+    f.asked_has.insert(plain, there)
+    there
+}
+
+pub fn Files.stat(mut f: Files, name: str) -> platform.AssetStat {
+    let _ = f.has(name)
+    let s = f.library.now.stat(name)
+    // The good version of a file that was refused since.
+    if f.held.lookup(assets.plain_name(name) ?? return s) is .Some(bytes) { return platform.AssetStat { availability: .Resident, size: bytes.len(), generation: s.generation } }
+    s
+}
+
+/// What the game asked is noted here too.
+pub fn Files.list(mut f: Files, pattern: str) -> Vec<str> {
+    let names = f.library.list(pattern)
+    f.asked_lists.insert(pattern.clone(), names.clone())
+    names
+}
+
+pub fn Files.read_range(mut f: Files, name: str, offset: u64, mut out: [u8]) -> Result<u64, platform.AssetError> needs { std.sys.Fs } {
+    let plain = assets.plain_name(name) ?? return .Err(.BadName)
+    if !f.has(name) { return f.library.read_range(name, offset, mut out) }
+    if f.held.lookup(plain) is .Some(all) { return platform.part_of_file(all, offset, mut out) }
+    // An edit of it is for the game to follow, as nothing was made of the whole.
+    f.given.insert(plain.clone(), f.library.content(plain))
+    f.library.read_range(name, offset, mut out)
+}
+
+/// `platform.Assets.has` in the game.
+priv fn asset_there(ctx: u64, name: str) -> bool {
+    let k: Kept = std.hot.box_take(ctx)
+    let there = k.files.has(name)
+    std.hot.box_put(ctx, move k)
+    there
+}
+
+/// The two halves of `platform.Assets.read` in the game: see packages/guest/csrc/sausage_api.h.
+priv fn hand_out(ctx: u64, name: str, mut out: [u8]) -> u64 needs { std.sys.Fs } {
+    let k: Kept = std.hot.box_take(ctx)
+    if out.is_empty() { k.files.reading = k.files.give(name) }
+    let n = k.files.copy_out(mut out)
+    std.hot.box_put(ctx, move k)
+    n
+}
+/// How long what is to be handed out is. With room for it, it goes there, and is forgotten.
+priv fn Files.copy_out(mut f: Files, mut out: [u8]) -> u64 {
+    let n = f.reading.len()
+    if out.is_empty() { return n }
+    for i in 0..std.num.min(n, out.len()) { out[i] = f.reading[i] }
+    f.reading = []
+    n
+}
+
+/// The same for `try_read`, `list` and `read_range`.
+priv fn try_hand_out(ctx: u64, name: str, mut out: [u8]) -> u64 needs { std.sys.Fs } {
+    let k: Kept = std.hot.box_take(ctx)
+    let wrong: Option<platform.AssetError> = .None
+    if out.is_empty() { match k.files.try_give(name) { .Ok(bytes) => { k.files.reading = move bytes }, .Err(e) => { wrong = .Some(e) } } }
+    let n = if wrong is .Some(e) { platform.asset_wire(.Err(e)) } else { k.files.copy_out(mut out) }
+    std.hot.box_put(ctx, move k)
+    n
+}
+priv fn names_like(ctx: u64, pattern: str, mut out: [u8]) -> u64 {
+    let k: Kept = std.hot.box_take(ctx)
+    if out.is_empty() { k.files.reading = platform.names_in_bytes(k.files.list(pattern)) }
+    let n = k.files.copy_out(mut out)
+    std.hot.box_put(ctx, move k)
+    n
+}
+priv fn sim_packs_out(ctx: u64, mut out: [u8]) -> u64 {
+    let k: Kept = std.hot.box_take(ctx)
+    if out.is_empty() { k.files.reading = platform.sim_packs_in_bytes(k.files.library.sim_packs()) }
+    let n = k.files.copy_out(mut out)
+    std.hot.box_put(ctx, move k)
+    n
+}
+priv fn range_of(ctx: u64, name: str, offset: u64, mut out: [u8]) -> u64 needs { std.sys.Fs } {
+    let k: Kept = std.hot.box_take(ctx)
+    let got = k.files.read_range(name, offset, mut out)
+    std.hot.box_put(ctx, move k)
+    platform.asset_wire(got)
+}
+
+/// Takes over what `sausage cook` left in `folder` since the last time, and what became of the mods.
+///
+/// Every id made of an edited file gets the new bytes, whoever has it, unless the game changed it itself: of a pair of
+/// shaders, the half that is the file. All change, or none: when the engine refuses one, those that changed get the old
+/// bytes back. Any that cannot stay with the new ones, and the next edit, or the one that undoes this, changes them too.
+pub fn swap_assets(ctx: u64, view: render.Session, mixer: audio.Mixer, folder: str) -> Swap needs { platform.Render, platform.Gpu, audio.Raw, std.sys.Fs } {
+    settle(ctx)
+    let out = Swap {}
+    let (mods, mod_sdk, away_file) = std.hot.with_box<Kept, (str, str, str)>(ctx) { k => (k.files.mods.clone(), k.files.mod_sdk.clone(), k.files.away_file.clone()) }
+    let away = assets.AwayPacks {}
+    let new = try { away = read_away(away_file)?; open_library(folder, mods, mod_sdk, away)? } catch { d => { out.ok = false; out.given = false; out.diagnostics.push(d); return out } }
+    let k: Kept = std.hot.box_take(ctx)
+    new.follow(k.files.library)
+    let names = k.files.given.keys()
+    names.sort()
+    let before = k.files.given.clone()
+    for name in names {
+        let old = before.get(name) ?? assets.Content {}
+        let content = new.content(name)
+        let o = origin_of(name)
+        // Of either half of a pair. What is not of the new content yet: after an edit that was refused, some may be of it.
+        let mine = [a for a in k.assets.keys() if shows(a.kind) && (vert_of(a, o, content) || frag_of(a, o, content))]
+        let sounds = [a for a in k.shared.keys() if a.kind == .Sound && a.origin == o && a.content != content]
+        if content == old && mine.is_empty() && sounds.is_empty() {
+            // Also after an edit that was refused and then undone.
+            let _ = k.files.held.remove(name)
+            continue
+        }
+        let bytes = new.read(name)
+        let was = k.files.library.read(name)
+        let shown: Vec<Shown> = []
+        let refused: Option<core.Diagnostic> = .None
+        for a in mine {
+            for frag in [false, true] {
+                if !(if frag { frag_of(a, o, content) } else { vert_of(a, o, content) }) { continue }
+                // What the game changed itself stays as the game made it.
+                let mask = if a.kind == .Pair && !frag { VERT } else { FRAG }
+                for s in k.assets.lookup(a) ?? [] {
+                    if refused is .Some(_) || s.changed & mask != 0u8 { continue }
+                    if show(view, mixer, a, frag, s.id, bytes.view_of()) { shown.push(Shown { a, id: s.id, frag }) } else { refused = .Some(refusal(view, mixer, a, name)) }
+                }
+            }
+        }
+        for a in sounds {
+            if refused is .Some(_) { break }
+            let id = k.shared.lookup(a) ?? 0u32
+            if show(view, mixer, a, false, id, bytes.view_of()) { shown.push(Shown { a, id, frag: false }) } else { refused = .Some(refusal(view, mixer, a, name)) }
+        }
+        if refused is .Some(d) {
+            // The old bytes again. What cannot have them, as they are not at hand or are refused too, is of the new content.
+            for i in 0..shown.len() {
+                let x = shown[shown.len() - 1 - i]
+                let of = if x.frag { x.a.with } else { x.a.content }
+                if !(of == old && show(view, mixer, x.a, x.frag, x.id, was.view_of())) { k.move_to(x, content) }
+            }
+            if !k.files.held.contains_str(name) { k.files.held.insert(name.clone(), was.clone()) }
+            out.ok = false
+            out.diagnostics.push(d)
+            continue
+        }
+        // The next build that loads the new content finds them.
+        for a in mine {
+            let now = Asset { content: if vert_of(a, o, content) { content } else { a.content }, with: if frag_of(a, o, content) { content } else { a.with }, ..a }
+            let slots = k.assets.take_or(a, [])
+            let there = k.assets.take_or(now, [])
+            for s in slots { k.owners.insert(owner(a.kind, s.id), now); there.push(s) }
+            // In the order they were loaded, for the nth load of the next build.
+            there.sort_by({ x, y => x.serial.cmp(y.serial) })
+            k.assets.insert(now, move there)
+        }
+        for a in sounds { let id = k.shared.remove(a) ?? 0u32; k.shared.insert(Asset { content, ..a }, id) }
+        if content != old {
+            // Not loaded as what it is, so only the game knows what to do with it. Or another file had the same content,
+            // and then what was loaded may have been taken for the other's.
+            let made_of = k.assets.keys().any({ a => !shows(a.kind) && a.origin == o && a.content == old })
+            if (mine.is_empty() && sounds.is_empty()) || made_of || names.any({ n => n != name && (before.get(n) ?? assets.Content {}) == old }) { out.on_reload = true }
+        }
+        let _ = k.files.held.remove(name)
+        k.files.given.insert(name.clone(), content)
+        k.files.origins.insert(content, o)
+        out.changed.push(name.clone())
+    }
+    // A file the game asked after, which came or went: only the game knows what it does without it.
+    for name in k.files.asked_has.keys() {
+        let there = new.now.find_plain(name) is .Some(_)
+        if there == (k.files.asked_has.get(name) ?? there) { continue }
+        k.files.asked_has.insert(name.clone(), there)
+        out.on_reload = true
+        if !out.changed.contains(name) { out.changed.push(name.clone()) }
+    }
+    // The same for one that a list it asked for has, or had.
+    for pattern in k.files.asked_lists.keys() {
+        let (before, now) = (k.files.asked_lists.take_or(pattern, []), new.now.list(pattern) ?? [])
+        let moved = [n.clone() for n in before if !now.contains(n)]
+        for n in now { if !before.contains(n) { moved.push(n.clone()) } }
+        for name in moved {
+            out.on_reload = true
+            if !out.changed.contains(name) { out.changed.push(name.clone()) }
+        }
+        k.files.asked_lists.insert(pattern.clone(), move now)
+    }
+    k.files.away = move away
+    let old = std.mem.replace(mut k.files.library, new)
+    old.close()
+    std.hot.box_put(ctx, move k)
+    out
+}
+
+/// What got the new bytes of a file: of a pair, `frag` says which half.
+@derive(Copy)
+priv struct Shown { a: Asset, id: u32, frag: bool }
+
+/// Whether the file `o` is the shader, picture, mesh or effect `a` is made of, or the vertex shader of a pair, and has
+/// other bytes now.
+priv fn vert_of(a: Asset, o: u64, content: assets.Content) -> bool { a.origin == o && a.content != content }
+/// Whether it is the fragment shader of a pair, and has other bytes now.
+priv fn frag_of(a: Asset, o: u64, content: assets.Content) -> bool { a.kind == .Pair && a.with_origin == o && a.with != content }
+
+/// What got the new bytes and keeps them: it is of the new content now, apart from the others of its old one.
+priv fn Kept.move_to(mut k: Kept, x: Shown, content: assets.Content) {
+    if x.a.kind == .Sound {
+        let _ = k.shared.remove(x.a)
+        k.shared.insert(Asset { content, ..x.a }, x.id)
+        return
+    }
+    let from = k.owners.lookup(owner(x.a.kind, x.id)) ?? x.a
+    let slots = k.assets.take_or(from, [])
+    let moved = [s for s in slots if s.id == x.id]
+    slots.retain({ s => s.id != x.id })
+    if !slots.is_empty() { k.assets.insert(from, move slots) }
+    // The other half of a pair may have moved before.
+    let to = if x.frag { Asset { with: content, ..from } } else { Asset { content, ..from } }
+    let there = k.assets.take_or(to, [])
+    for s in moved { there.push(s) }
+    there.sort_by({ x, y => x.serial.cmp(y.serial) })
+    k.assets.insert(to, move there)
+    k.owners.insert(owner(x.a.kind, x.id), to)
+}
+
+/// Whether an edited file can change under the ids made of it. What else is made of its bytes, only the game can make again.
+priv fn shows(kind: Kind) -> bool { kind == .Png || kind == .Mesh || kind == .Surface || kind == .Pair || kind == .TextFx || kind == .UiFx }
+
+priv fn refusal(view: render.Session, mixer: audio.Mixer, a: Asset, name: str) -> core.Diagnostic needs { audio.Raw } {
+    core.Diagnostic { path: "assets/${name}", ..(if a.kind == .Sound { mixer.last_error() } else { view.last_error() }) ?? core.Diagnostic { code: "assets.refused", message: "the engine refused the file" } }
+}
+
+/// Puts the new bytes under the id that has the old ones, and frees those. `frag` says which half of a pair the file is.
+priv fn show(view: render.Session, mixer: audio.Mixer, a: Asset, frag: bool, id: u32, bytes: [u8]) -> bool needs { platform.Render, platform.Gpu, audio.Raw } {
+    match a.kind {
+        .Png => view.replace_png(platform.TextureId { raw: id }, bytes, a.how & 1u32 != 0u32, a.how & 2u32 != 0u32),
+        .Mesh => view.replace_mesh(platform.MeshId { raw: id }, bytes),
+        .Pair => if frag { platform.Render.reload_surface(platform.SurfaceId { raw: id }, bytes) } else { platform.Render.reload_surface_vertex(platform.SurfaceId { raw: id }, bytes) },
+        .Surface => platform.Render.reload_surface(platform.SurfaceId { raw: id }, bytes),
+        .TextFx => platform.Render.reload_text_fx(platform.TextFxId { raw: id }, bytes),
+        .UiFx => platform.Render.reload_ui_fx(platform.UiFxId { raw: id }, bytes),
+        .Sound => audio.replace_sound(mixer.handle, platform.SoundId { raw: id }, bytes, a.origin),
+        // Never made from a file as it is.
+        .Rgba | .RgbaMips | .Material | .Cursor | .CursorVariant | .Poses | .Kept | .Target | .Baked => true,
+    }
+}

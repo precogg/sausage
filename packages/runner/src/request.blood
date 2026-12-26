@@ -1,0 +1,258 @@
+/// Requests of `sausage request`: JSON in the project's own words, handed to the game between two ticks, also while it stands
+/// still. The reply goes out after the next frame is drawn. See docs/decisions/0057-dev-request-and-reply.md.
+namespace runner
+
+/// A reply that waits for the frame after it, and the file for a picture of that frame, if one was wanted.
+pub struct Replying { pub id: str = "", pub fields: str = "", pub picture: str = "" }
+
+/// The longest body the runner takes.
+pub const MOST_BODY: u64 = 65536u64
+
+/// Does what the command asks, in this order: stand still, hand the game the body, run ticks, go on. It is all or nothing:
+/// when a part fails, the game, its physics and mixer, the DVR, a recording and whether it stood still are as before, and
+/// the reply says `undone`.
+pub fn Play.request(mut p: Play, c: Command) -> Replying needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let (edited, undone) = (false, false)
+    let done: Result<str, core.Diagnostic> = try { .Ok(p.whole_request(c, mut edited, mut undone)?) } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        d => .Err(d),
+    }
+    // An open state panel shows what the request did in the very next frame, also when the game is held.
+    p.panel.due = 0u64
+    let head = ",\"request\":${std.json.encode(c.request)},\"edited\":${edited},\"undone\":${undone}"
+    match done {
+        .Ok(text) => Replying { id: c.request.clone(), fields: "${head},\"ok\":true,\"reply\":${text}", picture: c.path.clone() },
+        .Err(d) => Replying { id: c.request.clone(), fields: "${head},\"ok\":false,\"diagnostic\":${std.json.encode(d)}", picture: c.path.clone() },
+    }
+}
+
+/// The answer to a request that its frame did not get to, as what came before it failed: what failed, and nothing done.
+pub fn not_carried_out(c: Command, why: core.Diagnostic) -> Replying {
+    let d = core.Diagnostic { message: "the request was not carried out, as what came before it in the frame failed: ${why.message}", ..why.clone() }
+    Replying { id: c.request.clone(), fields: ",\"request\":${std.json.encode(c.request)},\"edited\":false,\"undone\":false,\"ok\":false,\"diagnostic\":${std.json.encode(d)}" }
+}
+
+/// What is refused before anything is done.
+priv fn Play.check_request(p: Play, c: Command) fails { core.Diagnostic } {
+    if !(c.hold is "" | "hold" | "resume") { fail core.unknown_field("hold", c.hold, ["hold", "resume"]) }
+    if c.message.len() > MOST_BODY { fail core.Diagnostic { code: "request.too_long", field: "request", message: "the body has ${c.message.len()} bytes", expected: "at most ${MOST_BODY} bytes", fix: "put a large setup in a file that the game reads" } }
+    if p.game.is_halted() { fail core.Diagnostic { code: "request.game_stopped", field: "request", message: "the game stopped at a trap", fix: "fix the code first; the game goes on from its last checkpoint, and takes requests again" } }
+    if p.tape.mode == .Looping && (c.step > 0u64 || !c.message.is_empty()) {
+        fail core.Diagnostic { code: "request.looping", field: if c.message.is_empty() { "step" } else { "request" }, message: "a loop repeats what was recorded, and a request would make it another", fix: "run `sausage loop stop` first, or make the request while recording" }
+    }
+}
+
+priv fn Play.whole_request(mut p: Play, c: Command, mut edited: bool, mut undone: bool) -> str needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    p.check_request(c)?
+    let before = p.before()?
+    // Whatever fails, also a file that could not be written, the game goes back.
+    let done: Result<str, core.Diagnostic> = try { .Ok(p.carry_out(c, mut edited)?) } catch {
+        std.sys.IoError { path, kind } => .Err(core.Diagnostic { code: "request.io_error", field: "request", path, message: "a file could not be written: ${kind}", fix: "check that the disk has room and that you may write to that folder" }),
+        d => .Err(d),
+    }
+    match done {
+        .Ok(text) => text,
+        .Err(d) => {
+            edited = false
+            let left: Option<core.Diagnostic> = try { p.undo(move before)?; .None } catch { e => .Some(e) }
+            if left is .Some(e) {
+                fail core.Diagnostic { code: "request.not_undone", field: d.field.clone(), message: "the request failed (${d.code}: ${d.message}), and the game could not be put back: ${e.code}: ${e.message}", fix: "restart `sausage dev`" }
+            }
+            undone = true
+            fail d
+        },
+    }
+}
+
+/// All that a request may change, as it was before.
+pub struct Before {
+    /// The checkpoint, of the generation there was.
+    pub at: Keyframe
+    pub dvr: Dvr
+    /// A recording, which steps and branches change.
+    pub tape: Option<Tape>
+    pub scrub: Scrub
+    pub shown: bool
+    /// What was told of ticks that a branch forgets; else only the newest tick, after which steps add.
+    pub told: Option<Told>
+    pub newest: u64
+    pub gain: f32
+    /// The seats of the tick it stood at, and where rumble went.
+    pub seating: SeatingBefore
+    /// The keys the game had bound (ADR 0058): a tick that a step ran may bind others before it traps.
+    pub keys: Vec<platform.KeyBinding>
+}
+
+pub fn Play.before(mut p: Play) -> Before needs { host.Raw, host.Outside, audio.Raw, sdl3.Raw } fails { core.Diagnostic } {
+    p.game.checkpoint()?
+    let past = p.scrub.on && p.scrub.at < p.dvr.newest()
+    Before {
+        at: p.newest_key(), dvr: p.dvr.clone(), tape: if p.tape.mode == .Recording { .Some(p.tape.clone()) } else { .None },
+        scrub: p.scrub.clone(), shown: p.strip.shown, told: if past { .Some(std.hot.with_box<Kept, Told>(p.ctx) { k => k.told.clone() }) } else { .None },
+        newest: p.dvr.newest(), gain: master_gain(p), seating: seating_now(p.ctx), keys: live_keys(window_of(p)),
+    }
+}
+
+priv fn master_gain(p: Play) -> f32 needs { audio.Raw } {
+    let buses = [audio.BusView {}; 5]
+    audio.Raw.buses(mixer_of(p), mut buses)
+    buses[platform.AudioBus.Master.index().to_u64()].gain
+}
+
+/// Puts back what `before` has. Not the generation: one that the request went into is no less another instance for it, and
+/// going back to the checkpoint of the one before runs `on_reload` (ADR 0071). The keys, the seats and the pause are put
+/// back also when that traps, and the game then stays stopped, as after new code that traps.
+pub fn Play.undo(mut p: Play, move b: Before) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } fails { core.Diagnostic } {
+    let (held, cursor) = (p.scrub.on, p.scrub.cursor)
+    let Before { at, dvr, tape, scrub, shown, told, newest, gain, seating, keys } = b
+    let (build, turns) = (p.dvr.build, p.dvr.turns)
+    p.dvr = move dvr
+    p.dvr.build = std.num.max(build, p.dvr.build)
+    p.dvr.turns = turns + 1u64
+    if move tape is .Some(t) { p.tape = move t }
+    let k: Kept = std.hot.box_take(p.ctx)
+    if move told is .Some(t) { k.told = move t } else { k.told.cut(newest) }
+    std.hot.box_put(p.ctx, move k)
+    let failed = try { let _ = p.enter(.Back(at))?; Option<core.Diagnostic>.None } catch { d => .Some(d) }
+    let _ = sdl3.Raw.bind_keys(window_of(p), keys.view_of())
+    p.scrub = move scrub
+    p.strip.shown = shown
+    set_replaying(p, p.scrub.on)
+    audio.Raw.set_bus_gain(mixer_of(p), platform.AudioBus.Master.index(), gain)
+    put_seating(p.ctx, seating)
+    if held && !p.scrub.on { sdl3.Raw.set_cursor_mode(window_of(p), [cursor]) }
+    if failed is .Some(d) { fail d }
+}
+
+priv fn Play.carry_out(mut p: Play, c: Command, mut edited: bool) -> str needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    if c.hold == "hold" || c.step > 0u64 { stand_still(mut p)? }
+    let reply = if c.message.is_empty() { "null" } else {
+        let (text, changed) = p.edit(c.message)?
+        edited = changed
+        text
+    }
+    if c.step > 0u64 { p.step(c.step)? }
+    if c.hold == "resume" { go_on(mut p)?; p.strip.shown = p.strip.pinned }
+    reply
+}
+
+/// Hands the game the body. The reply as JSON, and whether the game changed: then the DVR and a recording keep the request,
+/// to do it again whenever they go through this tick, and a game that stood still in its past goes on from here another way.
+pub fn Play.edit(mut p: Play, body: str) -> (str, bool) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } fails { core.Diagnostic } {
+    if p.game.is_halted() { fail core.Diagnostic { code: "request.game_stopped", field: "request", message: "the game stopped at a trap", fix: "fix the code first; the game goes on from its last checkpoint, and takes requests again" } }
+    if p.tape.mode == .Looping { fail core.Diagnostic { code: "request.looping", field: "request", message: "a loop repeats what was recorded, and a request would make it another", fix: "run `sausage loop stop` first, or make the request while recording" } }
+    // A game that stands still is hushed. The checkpoints of the request, which a recording may begin with, have the game's
+    // own loudness and not the pause's.
+    let held = p.scrub.on
+    if held { unhush(p) }
+    let loads = loads_of(p.ctx)
+    let got: Result<host.Reply, core.Diagnostic> = try { .Ok(p.ask_game(body)?) } catch { d => .Err(d) }
+    let r = match got {
+        .Ok(r) => r,
+        .Err(d) => {
+            if held { hush(p) }
+            fail d
+        },
+    }
+    let changed = print_of(r.before) != print_of(p.game.checkpoint_view())
+    if changed {
+        if held { branch_from(mut p, .Some(Keyframe { build: p.dvr.build, at: r.before.clone(), loads }))? }
+        p.dvr.keep(p.game.last_checkpoint(), loads_of(p.ctx))
+        p.dvr.note(body)
+        p.tape.note(body)
+        p.tape.look_again(p.game)?
+        if held { stand_still(mut p)? }
+    } else if held { hush(p) }
+    (as_json(r.text), changed)
+}
+
+/// Runs `n` ticks while the game stands still, and stands still again after them. Ticks that are kept are shown again; past
+/// the newest, new ones run, with nothing pressed.
+priv fn Play.step(mut p: Play, n: u64) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    if p.game.is_halted() { fail core.Diagnostic { code: "request.game_stopped", field: "step", message: "the game stopped at a trap", fix: "fix the code first" } }
+    let to = p.scrub.at + n
+    if p.scrub.at < p.dvr.newest() { scrub_to(mut p, std.num.min(to, p.dvr.newest()))? }
+    if to <= p.dvr.newest() { return }
+    let view = std.hot.with_box<Kept, platform.InputFrame>(p.ctx) { k => k.input }
+    branch(mut p)?
+    for _ in p.dvr.newest()..to {
+        // The pads that were there, at rest: nobody plugs anything in or out meanwhile.
+        let pads = platform.pads_at_rest(p.dvr.pads(p.dvr.newest()).pads)
+        let failed = try { p.tick(platform.InputFrame { view_w: view.view_w, view_h: view.view_h }, pads)?; Option<core.Diagnostic>.None } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            d => .Some(d),
+        }
+        if failed is .Some(d) {
+            // The trap leaves its folder, as any trap does, before the request is undone. Without it, it is undone all the same.
+            if d.code == "hot.trap" && p.game.is_halted() {
+                let taken: Result<str, str> = try { .Ok(write_crash(mut p, d, p.pending)?) } catch { std.sys.IoError { path, kind } => .Err("${path}: ${kind}") }
+                match taken {
+                    .Ok(dir) => fail core.Diagnostic { path: dir, ..d },
+                    .Err(why) => fail core.Diagnostic { message: "${d.message}; no crash take was written (${why})", ..d },
+                }
+            }
+            fail d
+        }
+    }
+    stand_still(mut p)?
+}
+
+/// Hands the game a request. One that traps leaves the game where it was before it, in a new instance that `enter` began:
+/// when `on_reload` ran in it, for its show, that took over (ADR 0071).
+priv fn Play.ask_game(mut p: Play, body: str) -> host.Reply needs { Raw, host.Raw, host.Outside, sdl3.Raw } fails { core.Diagnostic } {
+    p.same_instance()?
+    let got: Result<host.Reply, core.Diagnostic> = try { .Ok(p.game.request(body)?) } catch { d => .Err(d) }
+    match got {
+        .Ok(r) => r,
+        .Err(d) => {
+            if p.game.is_halted() { let _ = p.enter(.Back(p.newest_key()))? }
+            fail d
+        },
+    }
+}
+
+/// Does again what the tape has for this moment of its pass. A request the code now refuses leaves the game as it was. How
+/// many the DVR now has.
+pub fn Play.replay_requests(mut p: Play) -> u64 needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw } {
+    let noted = 0u64
+    for body in p.tape.due() {
+        try {
+            let r = p.ask_game(body)?
+            if print_of(r.before) != print_of(p.game.checkpoint_view()) {
+                p.dvr.keep(p.game.last_checkpoint(), loads_of(p.ctx))
+                p.dvr.note(body)
+                noted += 1u64
+            }
+        } catch { d => p.refused.push(core.Diagnostic { field: "request", ..d }) }
+    }
+    noted
+}
+
+/// Does again what the DVR has after `tick`, while it goes through it.
+priv fn redo_requests(mut p: Play, tick: u64) needs { Raw, host.Raw, host.Outside, sdl3.Raw } {
+    for body in p.dvr.asked_at(tick) {
+        try { let _ = p.ask_game(body)? } catch { d => p.refused.push(core.Diagnostic { field: "request", ..d }) }
+    }
+}
+
+/// The replies, after the frame of the state they tell of is drawn.
+pub fn Play.send_replies(mut p: Play) needs { platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for r in std.mem.take(mut p.replying) {
+        let more = ""
+        if !r.picture.is_empty() {
+            more = try { picture(p.ctx, r.picture, 16384u32)?; ",\"pictures\":${std.json.encode(r.picture)}" } catch {
+                std.sys.IoError { path, kind } => ",\"picture_error\":${std.json.encode(core.Diagnostic { code: "look.io_error", path, message: "the picture could not be saved: ${kind}", fix: "check that the disk has room" })}",
+                d => ",\"picture_error\":${std.json.encode(d)}",
+            }
+        }
+        emit("replied", "${r.fields},\"tick\":${p.game.tick_count()},\"held\":${p.scrub.on},\"halted\":${p.game.is_halted()}${more}")?
+    }
+}
+
+/// The game's reply as it is when it is JSON, on one line, and else as a JSON string of it. A line break of valid JSON is
+/// never inside a string, so it can become a space.
+pub fn as_json(text: str) -> str {
+    if text.trim().is_empty() { return "null" }
+    let fine = try { let _ = std.json.decode<std.json.Value>(text)?; true } catch { std.json.Bad { .. } => false }
+    if fine { text.trim().replace("\r", " ").replace("\n", " ") } else { std.json.encode(text) }
+}

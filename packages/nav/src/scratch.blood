@@ -1,0 +1,250 @@
+/// The memory of a search, and the search itself: A* over any map whose nodes are numbered from 0.
+namespace nav
+
+/// No node, as a parent or as the answer.
+pub const NO_NODE: u32 = 0xffff_ffffu32
+
+/// 24 bytes, so that a node is mostly one read from memory.
+@derive(Copy, std.Json, core.HotState)
+priv struct ScratchNode {
+    pub cost: u64 = 0u64
+    /// The search that this is of. In any other it was never seen.
+    pub stamp: u32 = 0u32
+    /// One more than its index in the heap. 0 when it is not in it, so it was taken.
+    pub heap_at: u32 = 0u32
+    pub parent: u32 = 0u32
+    pub via: u32 = 0u32
+}
+@derive(Copy, std.Json, core.HotState)
+priv struct HeapEntry {
+    /// The cost and what is left, together.
+    pub total: u64 = 0u64
+    pub left: u64 = 0u64
+    pub node: u32 = 0u32
+}
+
+/// What the last search did.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct QueryStats {
+    /// Nodes taken, and nodes seen but not taken.
+    pub taken: u32 = 0u32
+    pub waiting: u32 = 0u32
+    /// It ended at `max_nodes` and not because it was through: a way may still exist.
+    pub limited: bool = false
+    /// How many nodes the last `trace` went through, also when `corridor` had not room for all.
+    pub length: u32 = 0u32
+}
+
+/// The caller's memory for searches. Make one, and hand it to query after query; nothing of the one before shows in the next.
+///
+/// A map searches with it like this. Costs are whole numbers, as sums of those are exact and the same in any order; a map
+/// picks its own unit.
+///
+///     if !s.begin(node_count) { return .OutOfScratch }
+///     s.offer(start, 0u64, guess(start), NO_NODE, 0u32)
+///     while s.take() is .Some(n) {
+///         if n == goal { .. }
+///         for each neighbour: s.offer(neighbour, s.cost(n) + step, guess(neighbour), n, link)
+///     }
+///     let _ = s.trace(s.nearest())        // `corridor` is now the way there
+///
+/// A guess above the true cost still ends, with a way that may not be the cheapest.
+@derive(std.Json, core.HotState)
+pub struct QueryScratch {
+    /// A search takes no more nodes than this, but always its first. Lower it to bound the time of a query.
+    pub max_nodes: u32 = 0xffff_ffffu32
+    priv room: u32 = 0u32
+    priv max_corridor: u32 = 0u32
+    priv gen: u32 = 0u32
+    priv nodes: Vec<ScratchNode> = []
+    priv heap: Vec<HeapEntry> = []
+    priv corridor: Vec<u32> = []
+    priv nearest: u32 = 0xffff_ffffu32
+    priv nearest_left: u64 = 0u64
+    priv nearest_cost: u64 = 0u64
+    priv stats: QueryStats = QueryStats {}
+    /// Where a `NavAgent` puts the way that it has while it looks for a better one.
+    priv kept: NavCorridor = NavCorridor {}
+}
+
+/// For maps of up to `nodes` nodes, and ways of up to `max_corridor`. A grid has a node for each cell.
+pub fn QueryScratch.with_capacity(nodes: u32, max_corridor: u32) -> QueryScratch {
+    let s = QueryScratch { kept: NavCorridor.with_capacity(64u32) }
+    s.reserve(nodes, max_corridor)
+    s
+}
+/// Makes room for a larger map. It never makes it smaller.
+pub fn QueryScratch.reserve(mut s: QueryScratch, nodes: u32, max_corridor: u32) {
+    s.room = std.num.max(s.room, nodes)
+    s.max_corridor = std.num.max(s.max_corridor, max_corridor)
+    fill_nodes(mut s, s.room)
+    let (heap, corridor) = (s.heap.len(), s.corridor.len())
+    s.heap.reserve(s.room.to_u64() - heap)
+    s.corridor.reserve(s.max_corridor.to_u64() - corridor)
+}
+/// Forgets the last search and keeps the memory. A state that holds one packs almost nothing after this; the next search
+/// fills its nodes again, which is slower the larger the map is.
+pub fn QueryScratch.clear(mut s: QueryScratch) {
+    s.nodes.clear()
+    s.heap.clear()
+    s.corridor.clear()
+    s.kept.clear()
+    s.gen = 0u32
+    s.nearest = NO_NODE
+    s.stats = QueryStats {}
+}
+priv fn fill_nodes(mut s: QueryScratch, count: u32) {
+    let had = s.nodes.len()
+    if had >= count.to_u64() { return }
+    s.nodes.reserve(count.to_u64() - had)
+    for _ in had..count.to_u64() { s.nodes.push(ScratchNode {}) }
+}
+
+/// Starts a search over nodes 0 to `nodes` - 1. False when there is no room for so many: then nothing may be offered.
+pub fn QueryScratch.begin(mut s: QueryScratch, nodes: u32) -> bool {
+    s.heap.clear()
+    s.corridor.clear()
+    s.nearest = NO_NODE
+    s.stats = QueryStats {}
+    if nodes > s.room { return false }
+    // Does nothing unless it was cleared, or came out of a saved state.
+    fill_nodes(mut s, nodes)
+    s.heap.reserve(nodes.to_u64())
+    s.corridor.reserve(s.max_corridor.to_u64())
+    if s.gen == 0xffff_ffffu32 {
+        // The numbers begin again, so the marks of the first searches would look new.
+        for n in mut s.nodes { n.stamp = 0u32 }
+        s.gen = 0u32
+    }
+    s.gen += 1u32
+    true
+}
+
+/// Says that `node` can be reached for `cost` from `parent`, by the link or direction `via`, with a guess of `left` to the goal.
+/// True when that is new, or cheaper than before. The guess may be another one each time, as when it depends on the link. A node that was taken comes back if it is cheaper, which only happens when
+/// a guess was not consistent.
+pub fn QueryScratch.offer(mut s: QueryScratch, node: u32, cost: u64, left: u64, parent: u32, via: u32) -> bool {
+    let i = node.to_u64()
+    let known = s.nodes[i]
+    let at = 0u64
+    if known.stamp == s.gen {
+        if cost >= known.cost { return false }
+        at = known.heap_at.to_u64()
+    }
+    let entry = HeapEntry { total: cost + left, left, node }
+    if at == 0 {
+        s.heap.push(entry)
+        at = s.heap.len()
+    }
+    s.nodes[i] = ScratchNode { cost, stamp: s.gen, heap_at: at.to_u32(), parent, via }
+    // Up, moving those above down into the hole. Or down: the guess may be higher than the one before.
+    at -= 1
+    let from = at
+    while at > 0 {
+        let up = (at - 1) / 2
+        let above = s.heap[up]
+        if !comes_before(entry, above) { break }
+        s.heap[at] = above
+        s.nodes[above.node.to_u64()].heap_at = (at + 1).to_u32()
+        at = up
+    }
+    if at == from { sink(mut s, at, entry) } else {
+        s.heap[at] = entry
+        s.nodes[i].heap_at = (at + 1).to_u32()
+    }
+    true
+}
+/// Puts an entry into the hole at `from`, or below it.
+priv fn sink(mut s: QueryScratch, from: u64, entry: HeapEntry) {
+    let (at, end) = (from, s.heap.len())
+    loop {
+        let child = at * 2 + 1
+        if child >= end { break }
+        let below = s.heap[child]
+        if child + 1 < end {
+            let other = s.heap[child + 1]
+            if comes_before(other, below) { below = other; child += 1 }
+        }
+        if !comes_before(below, entry) { break }
+        s.heap[at] = below
+        s.nodes[below.node.to_u64()].heap_at = (at + 1).to_u32()
+        at = child
+    }
+    s.heap[at] = entry
+    s.nodes[entry.node.to_u64()].heap_at = (at + 1).to_u32()
+}
+
+/// The node whose way through it looks cheapest; of equal ones the one with less left, and then the lower number. `.None` when
+/// there is no more, or at `max_nodes`.
+pub fn QueryScratch.take(mut s: QueryScratch) -> Option<u32> {
+    let n = s.heap.len()
+    if n == 0 { return .None }
+    if s.stats.taken >= std.num.max(s.max_nodes, 1u32) { s.stats.limited = true; return .None }
+    let (top, last) = (s.heap[0], s.heap[n - 1])
+    s.heap.truncate(n - 1)
+    if n > 1 { sink(mut s, 0, last) }
+    s.nodes[top.node.to_u64()].heap_at = 0u32
+    s.stats.taken += 1u32
+    let cost = top.total - top.left
+    if s.nearest == NO_NODE || top.left < s.nearest_left || top.left == s.nearest_left && (cost < s.nearest_cost || cost == s.nearest_cost && top.node < s.nearest) {
+        s.nearest = top.node
+        s.nearest_left = top.left
+        s.nearest_cost = cost
+    }
+    .Some(top.node)
+}
+priv fn comes_before(a: HeapEntry, b: HeapEntry) -> bool {
+    if a.total != b.total { return a.total < b.total }
+    if a.left != b.left { return a.left < b.left }
+    a.node < b.node
+}
+
+/// Of the nodes that were taken, the one with the least left to the goal, by the guess. `NO_NODE` before the first.
+pub fn QueryScratch.nearest(s: QueryScratch) -> u32 { s.nearest }
+/// Whether this search has seen the node.
+pub fn QueryScratch.has_seen(s: QueryScratch, node: u32) -> bool { node.to_u64() < s.nodes.len() && s.gen != 0u32 && s.nodes[node.to_u64()].stamp == s.gen }
+/// Seen and taken, so its cost is final if the guesses are consistent.
+pub fn QueryScratch.is_taken(s: QueryScratch, node: u32) -> bool { s.has_seen(node) && s.nodes[node.to_u64()].heap_at == 0u32 }
+/// The three below are only for a node that was seen.
+pub fn QueryScratch.cost(s: QueryScratch, node: u32) -> u64 { s.nodes[node.to_u64()].cost }
+pub fn QueryScratch.parent(s: QueryScratch, node: u32) -> u32 { s.nodes[node.to_u64()].parent }
+pub fn QueryScratch.via(s: QueryScratch, node: u32) -> u32 { s.nodes[node.to_u64()].via }
+
+/// Puts the way from the start to `node`, both included, into `corridor`. When that has not room for all, it gets the first
+/// ones, which are those that are walked first. Returns how many there are.
+pub fn QueryScratch.trace(mut s: QueryScratch, node: u32) -> u32 {
+    s.corridor.clear()
+    s.stats.length = 0u32
+    if !s.has_seen(node) { return 0u32 }
+    let (n, at) = (0u32, node)
+    while at != NO_NODE { n += 1u32; at = s.nodes[at.to_u64()].parent }
+    let kept = std.num.min(n, s.max_corridor)
+    for _ in 0u32..kept { s.corridor.push(0u32) }
+    let i = n
+    at = node
+    while at != NO_NODE {
+        i -= 1u32
+        if i < kept { s.corridor[i.to_u64()] = at }
+        at = s.nodes[at.to_u64()].parent
+    }
+    s.stats.length = n
+    n
+}
+pub fn QueryScratch.corridor(s: QueryScratch) -> [u32] { s.corridor.view_of() }
+pub fn QueryScratch.stats(s: QueryScratch) -> QueryStats { QueryStats { waiting: s.heap.len().to_u32(), ..s.stats } }
+
+/// A length times a multiplier as a cost, for maps that measure in metres: 65,536 to the metre. What is no length costs
+/// nothing below 0, and as much as can be added up safely when it is not finite.
+pub fn whole_cost(metres: f64) -> u64 {
+    if metres <= 0.0f64 { return 0u64 }
+    if !(metres < 1.0e9f64) { return 65_536_000_000_000u64 }
+    std.f64.floor(metres * 65536.0f64 + 0.5f64).to_u64()
+}
+
+/// As JSON.
+pub fn QueryScratch.inspect(s: QueryScratch) -> str { std.json.encode(s.stats()) }
+/// One line.
+pub fn QueryScratch.inspect_text(s: QueryScratch) -> str {
+    let v = s.stats()
+    "${v.taken} nodes taken, ${v.waiting} waiting, ${v.length} in the way${if v.limited { ", ended at max_nodes" } else { "" }}"
+}

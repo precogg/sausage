@@ -1,0 +1,274 @@
+/// The ordered 2D draw list (ADR 0036) as draw calls: which of its commands can be drawn, and which can share a call.
+namespace render
+
+/// For the next frame. The vectors keep their room.
+@derive(std.Default)
+pub struct UiList {
+    pub cmds: Vec<platform.UiCmd> = []
+    pub quads: Vec<platform.UiQuad2> = []
+    pub verts: Vec<platform.UiVert2> = []
+    pub indices: Vec<u32> = []
+    pub glyphs: Vec<platform.GlyphQuad> = []
+    /// The commands whose quads, indices or glyphs go up.
+    pub taken: Vec<u64> = []
+    pub runs: Vec<UiRun> = []
+    /// Whether a mask is among them, which takes a stencil.
+    pub masked: bool = false
+    /// Where the first of its glyphs is among all of this frame.
+    pub first_glyph: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv enum UiShape { Quads, Triangles, Glyphs, Everything }
+
+/// What draws have in common that can share a call.
+@derive(Copy, Eq)
+priv struct UiLook {
+    shape: UiShape = .Quads
+    tex: u32 = 0u32
+    tex_1: u32 = 0u32
+    fx: u32 = 0u32
+    params: [f32; 8] = [0.0f32; 8]
+    time: f32 = 0.0f32
+    reduced_motion: u32 = 0u32
+    on: Layering = Layering {}
+}
+
+/// How what is drawn meets what is there. The default is that of the frame's own quads and glyphs.
+@derive(Copy, Eq)
+priv struct Layering {
+    blend: platform.UiBlend = .Alpha
+    clip: [u32; 4] = [0u32; 4]
+    stencil: platform.Stencil = .Off
+    stencil_ref: u32 = 0u32
+}
+
+/// A draw call. `first` counts what the runs before it took, except for glyphs, where it counts all of the frame.
+@derive(Copy)
+priv struct UiRun { look: UiLook, first: u32, count: u32 }
+
+pub fn UiList.set(mut u: UiList, cmds: [platform.UiCmd], quads: [platform.UiQuad2], verts: [platform.UiVert2], indices: [u32], glyphs: [platform.GlyphQuad]) {
+    u.clear()
+    for x in cmds { u.cmds.push(x) }
+    for x in quads { u.quads.push(x) }
+    for x in verts { u.verts.push(x) }
+    for x in indices { u.indices.push(x) }
+    for x in glyphs { u.glyphs.push(x) }
+}
+
+pub fn UiList.clear(mut u: UiList) {
+    u.cmds.clear()
+    u.quads.clear()
+    u.verts.clear()
+    u.indices.clear()
+    u.glyphs.clear()
+    u.taken.clear()
+    u.runs.clear()
+    u.masked = false
+}
+
+priv fn UiList.run(mut u: UiList, look: UiLook, first: u32, count: u32) {
+    let n = u.runs.len()
+    if n > 0 && u.runs[n - 1].look == look && look.shape != .Everything { u.runs[n - 1].count += count } else { u.runs.push(UiRun { look, first, count }) }
+}
+
+/// What is wrong with a command.
+priv struct UiFault { code: str, field: str, message: str, expected: str, actual: str, fix: str }
+
+/// `clip` within the target. None when nothing is left of it.
+priv fn cut(clip: [u32; 4], width: u32, height: u32) -> Option<[u32; 4]> {
+    if clip == [0u32; 4] { return .Some(clip) }
+    if clip[0] >= width || clip[1] >= height || clip[2] == 0u32 || clip[3] == 0u32 { return .None }
+    .Some([clip[0], clip[1], std.num.min(clip[2], width - clip[0]), std.num.min(clip[3], height - clip[1])])
+}
+
+priv fn has_all(c: platform.UiCmd, len: u64, what: str) -> Option<UiFault> {
+    if c.first.to_u64() + c.count.to_u64() <= len { return .None }
+    .Some(UiFault {
+        code: "ui_draw.bad_range", field: "first", message: "a command names ${what} that are not there", expected: "first + count of at most ${len}",
+        actual: "${c.first} + ${c.count}", fix: "count what was pushed since the command began",
+    })
+}
+
+priv fn not_finite(what: str, at: u64) -> Option<UiFault> {
+    .Some(UiFault {
+        code: "ui_draw.not_finite", field: what.clone(), message: "a value of ${what} is no number", expected: "finite numbers", actual: "NaN or infinity in number ${at}",
+        fix: "look for a division by 0 in what places it",
+    })
+}
+
+priv fn Renderer.tex_fault(r: Renderer, field: str, raw: u32) -> Option<UiFault> {
+    if raw == 0u32 || r.has_texture(raw) { return .None }
+    .Some(UiFault { code: "ui_draw.unknown_texture", field: field.clone(), message: "a command names a texture that is not loaded", expected: "0, or a texture's id", actual: "${raw}", fix: "load the texture first, and let go of its id when it is released" })
+}
+
+priv fn quad_finite(q: platform.UiQuad2) -> bool {
+    q.xf.is_finite() && all_finite([q.rect.x, q.rect.y, q.rect.w, q.rect.h, q.border_px, q.radius, q.shadow_x, q.shadow_y, q.shadow_spread])
+        && all_finite(q.uv) && color_finite(q.fill) && color_finite(q.border) && color_finite(q.shadow)
+}
+priv fn color_finite(c: core.Color) -> bool { all_finite([c.r, c.g, c.b, c.a]) }
+priv fn vert_finite(v: platform.UiVert2) -> bool { all_finite([v.x, v.y, v.u, v.v]) && color_finite(v.color) }
+
+/// What keeps a command that draws from being drawn.
+priv fn Renderer.ui_fault(r: Renderer, c: platform.UiCmd) -> Option<UiFault> {
+    let u = r.ui_list
+    let (from, to) = (c.first.to_u64(), c.first.to_u64() + c.count.to_u64())
+    if c.kind == .Glyphs {
+        if has_all(c, u.glyphs.len(), "glyphs") is .Some(f) { return .Some(f) }
+        for i in from..to {
+            if !r.has_glyph(u.glyphs[i]) {
+                return .Some(UiFault { code: "ui_draw.bad_glyph", field: "first", message: "a glyph cannot be drawn", expected: "finite numbers, a loaded texture and a text effect that was added", actual: "glyph ${i}", fix: "look at its place, `tex` and `fx`" })
+            }
+        }
+        return .None
+    }
+    if r.tex_fault("tex", c.tex) is .Some(f) { return .Some(f) }
+    if c.fx != 0u32 {
+        if c.fx.to_u64() >= r.ui_fx.len() || r.ui_fx[c.fx.to_u64()] is .None {
+            return .Some(UiFault { code: "ui_draw.unknown_fx", field: "fx", message: "a command names a UI effect that is not there", expected: "0, or an id from add_ui_fx", actual: "${c.fx}", fix: "add the effect first, and let go of its id when it is released" })
+        }
+        if r.tex_fault("tex_1", c.tex_1) is .Some(f) { return .Some(f) }
+        if !all_finite(c.params) || !std.f32.is_finite(c.time) { return not_finite("params", 0u64) }
+    }
+    if c.kind == .Quads {
+        if has_all(c, u.quads.len(), "quads") is .Some(f) { return .Some(f) }
+        for i in from..to { if !quad_finite(u.quads[i]) { return not_finite("quads", i) } }
+        return .None
+    }
+    if has_all(c, u.indices.len(), "indices") is .Some(f) { return .Some(f) }
+    if c.count % 3u32 != 0u32 {
+        return .Some(UiFault { code: "ui_draw.bad_count", field: "count", message: "the indices do not make whole triangles", expected: "a multiple of 3", actual: "${c.count}", fix: "push three indices for each triangle" })
+    }
+    for i in from..to {
+        let v = u.indices[i].to_u64()
+        if v >= u.verts.len() {
+            return .Some(UiFault { code: "ui_draw.bad_index", field: "indices", message: "an index names a vertex that is not there", expected: "below ${u.verts.len()}", actual: "${v}", fix: "indices count from the start of the vertices" })
+        }
+        if !vert_finite(u.verts[v]) { return not_finite("verts", v) }
+    }
+    .None
+}
+
+/// Counts a command as left out. The first of a frame is told, unless there is something else to tell.
+priv fn Renderer.skip_ui(mut r: Renderer, at: u64, f: UiFault) {
+    r.stats.skipped_ui_cmds += 1u32
+    if r.error is .Some(_) { return }
+    r.error = .Some(core.Diagnostic {
+        code: f.code.clone(), path: "cmds[${at}]", field: f.field.clone(), message: f.message.clone(), expected: f.expected.clone(), actual: f.actual.clone(), fix: f.fix.clone(),
+    })
+}
+
+/// Goes through the list once: what is broken is left out, and what agrees in everything becomes one draw call.
+priv fn Renderer.plan_ui(mut r: Renderer, width: u32, height: u32) {
+    let clip: Option<[u32; 4]> = .Some([0u32; 4])
+    // How many masks are around, and how many more were left out: those end first.
+    let (depth, refused) = (0u32, 0u32)
+    // Commands before these are the shape of a mask, and of one that was left out.
+    let (shape_end, hidden_end) = (0u64, 0u64)
+    let (quads, indices) = (0u32, 0u32)
+    for i in 0..r.ui_list.cmds.len() {
+        let c = r.ui_list.cmds[i]
+        let in_shape = i < shape_end
+        match c.kind {
+            .Clip => clip = cut(c.clip, width, height),
+            .PushMask => {
+                let end = i + 1 + c.count.to_u64()
+                let bad: Option<UiFault> = if end > r.ui_list.cmds.len() {
+                    has_all(platform.UiCmd { first: i.to_u32() + 1u32, count: c.count }, r.ui_list.cmds.len(), "commands")
+                } else if in_shape {
+                    .Some(UiFault { code: "ui_draw.nested_shape", field: "kind", message: "a mask begins inside of the shape of another", expected: "quads, triangles and glyphs", actual: "PushMask", fix: "end the shape first; what follows it can have masks" })
+                } else if depth == platform.UI_MASK_DEPTH || refused > 0u32 {
+                    .Some(UiFault { code: "ui_draw.mask_depth", field: "kind", message: "there are too many masks in each other", expected: "at most ${platform.UI_MASK_DEPTH}", actual: "one more", fix: "end a mask with PopMask before the next, or put their shapes into one" })
+                } else { .None }
+                if bad is .Some(f) {
+                    refused += 1u32
+                    // Where its shape ends is known, unless that is what is wrong.
+                    if end <= r.ui_list.cmds.len() { hidden_end = std.num.max(hidden_end, end) }
+                    r.skip_ui(i, f)
+                    continue
+                }
+                depth += 1u32
+                shape_end = end
+                r.ui_list.masked = true
+                r.stats.ui_masks += 1u32
+            },
+            .PopMask => {
+                if refused > 0u32 { refused -= 1u32; continue }
+                if depth == 0u32 || in_shape {
+                    r.skip_ui(i, UiFault { code: "ui_draw.no_mask", field: "kind", message: "there is no mask to end here", expected: "a PushMask, and its shape, before each PopMask", actual: "${depth} open", fix: "take one PopMask out, or push the mask it was for" })
+                    continue
+                }
+                r.ui_list.run(UiLook { shape: .Everything, on: Layering { stencil: .Pop, stencil_ref: depth } }, 0u32, 3u32)
+                depth -= 1u32
+            },
+            .Quads | .Triangles | .Glyphs => {
+                if i < hidden_end { continue }
+                if r.ui_fault(c) is .Some(f) { r.skip_ui(i, f); continue }
+                r.stats.ui_cmds += 1u32
+                let .Some(inside) = clip else { continue }
+                if c.count == 0u32 { continue }
+                let on = Layering {
+                    blend: if in_shape { .Alpha } else { c.blend }, clip: inside,
+                    stencil: if in_shape { .Push } else if depth > 0u32 { .Inside } else { .Off },
+                    stencil_ref: if in_shape { depth - 1u32 } else { depth },
+                }
+                let look = if c.kind == .Glyphs { UiLook { shape: .Glyphs, on } }
+                    // The shape of a mask has no effect, and the built-in look reads none of the rest.
+                    else if in_shape || c.fx == 0u32 { UiLook { shape: if c.kind == .Quads { .Quads } else { .Triangles }, tex: c.tex, on } }
+                    else { UiLook { shape: if c.kind == .Quads { .Quads } else { .Triangles }, tex: c.tex, tex_1: c.tex_1, fx: c.fx, params: c.params, time: c.time, reduced_motion: c.reduced_motion, on } }
+                let first = match c.kind { .Quads => quads, .Triangles => indices, _ => r.extras.glyphs.len().to_u32() }
+                r.ui_list.run(look, first, c.count)
+                r.ui_list.taken.push(i)
+                match c.kind {
+                    .Quads => quads += c.count,
+                    .Triangles => indices += c.count,
+                    _ => for k in c.first..c.first + c.count { r.extras.glyphs.push(r.ui_list.glyphs[k.to_u64()]) },
+                }
+            },
+        }
+    }
+    r.stats.ui_quads += quads
+    r.stats.ui_triangles = indices / 3u32
+}
+
+/// Uploads what `draw_ui` draws. `prepare_glyphs` comes after it and takes the glyphs along.
+pub fn Renderer.prepare_ui(mut r: Renderer, width: u32, height: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    r.ui_list.first_glyph = r.extras.glyphs.len()
+    if r.ui_list.cmds.is_empty() { return }
+    r.plan_ui(width, height)
+    // Out of the renderer while it reads from it.
+    let u = std.mem.take(mut r.ui_list)
+    defer r.ui_list = move u
+    let at = r.graph.data.len()
+    for i in u.taken {
+        let c = u.cmds[i]
+        if c.kind != .Quads { continue }
+        for k in c.first..c.first + c.count { push_ui_quad(mut r.graph, u.quads[k.to_u64()]) }
+    }
+    let _ = r.fill(UI_QUADS, platform.BUF_VERTEX, at)?
+    if r.stats.ui_triangles == 0u32 { return }
+    at = r.graph.data.len()
+    for v in u.verts {
+        // A broken one belongs to no command that is drawn.
+        let good = vert_finite(v)
+        for x in [v.x, v.y, v.u, v.v, v.color.r, v.color.g, v.color.b, v.color.a] { r.graph.push(if good { x } else { 0.0f32 }) }
+    }
+    let _ = r.fill(UI_VERTS, platform.BUF_VERTEX, at)?
+    at = r.graph.data.len()
+    for i in u.taken {
+        let c = u.cmds[i]
+        if c.kind != .Triangles { continue }
+        for k in c.first..c.first + c.count { r.graph.data.push(u.indices[k.to_u64()]) }
+    }
+    let _ = r.fill(UI_INDICES, platform.BUF_INDEX, at)?
+}
+
+/// As shaders/ui_quad.vert.saus.wgsl reads it.
+priv fn push_ui_quad(mut g: gpu.Graph, q: platform.UiQuad2) {
+    let width = std.num.max(q.border_px, 0.0f32)
+    let outside = match q.border_mode { .Inside => 0.0f32, .Center => width * 0.5f32, .Outside => width }
+    for x in [q.rect.x, q.rect.y, q.rect.w, q.rect.h, q.xf.a, q.xf.b, q.xf.c, q.xf.d, q.xf.tx, q.xf.ty, width, outside] { g.push(x) }
+    for x in q.uv { g.push(x) }
+    for c in [q.fill, q.border, q.shadow] { for x in [c.r, c.g, c.b, c.a] { g.push(x) } }
+    for x in [q.radius, q.shadow_x, q.shadow_y, q.shadow_spread] { g.push(x) }
+}

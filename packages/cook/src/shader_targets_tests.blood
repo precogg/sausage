@@ -1,0 +1,650 @@
+namespace cook
+
+/// The shaders in `folder`, but parts, in the order of their names; and those in its folders, when `deep`.
+priv fn shaders_below(folder: str, deep: bool, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder)? if !e.name.starts_with(".")]
+    names.sort()
+    for name in names {
+        let path = "${folder}/${name}"
+        if std.sys.Fs.stat(path)?.kind is .Dir { if deep { shaders_below(path, deep, mut out)? } } else if name.ends_with(".saus.wgsl") && !name.ends_with(assets.SHADER_PART) { out.push(path) }
+    }
+}
+
+/// A folder under .sausage/ that no other run of the tests has, as two runs at once would remove each other's.
+priv fn own_scratch(name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let n = 0u32
+    loop {
+        let folder = ".sausage/${name}-${std.sys.Clock.now()}-${n}"
+        std.sys.Fs.make_dir_all(folder)?
+        try { std.sys.Fs.close_quiet(std.sys.Fs.open("${folder}/.mine", .CreateNew)?); return folder } catch { std.sys.IoError { path, kind } => { if n == 63u32 { fail std.sys.IoError { path, kind } }; n += 1u32 } }
+    }
+}
+
+/// Every shader there is to cook: the engine's, the examples', and the surfaces of the games and the game template. Each with
+/// its parts, and whether it is a surface.
+priv fn every_shader() -> Vec<(str, Vec<Source>, bool)> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let folders: Vec<(str, str)> = [("shaders", "")]
+    for e in std.sys.Fs.list("examples")? { if std.sys.Fs.exists("examples/${e.name}/shaders") ?? false { folders.push(("examples/${e.name}/shaders", "")) } }
+    for e in std.sys.Fs.list("games")? { if std.sys.Fs.exists("games/${e.name}/assets") ?? false { folders.push(("games/${e.name}/assets", "games/${e.name}/assets")) } }
+    folders.push(("packages/cli/templates/game/assets", "packages/cli/templates/game/assets"))
+    let out: Vec<(str, Vec<Source>, bool)> = []
+    for (folder, root) in folders {
+        let paths: Vec<str> = []
+        // A game's assets are cooked from folders in folders too; the engine's and the examples' shaders are in one folder.
+        shaders_below(folder, !root.is_empty(), mut paths)?
+        for path in paths {
+            let sources = with_parts(Source { path: path.clone(), bytes: std.sys.Fs.read(path)? }, "shaders", root)?
+            let there = [x.clone() for x in sources if !x.absent]
+            // A game's shader is one of the kinds of assets; the others are cooked alone, as `sausage cook --shader` does.
+            let surface = !root.is_empty() && use_of(there.view_of())? == .Surface
+            out.push((path.clone(), there, surface))
+        }
+    }
+    out
+}
+
+test "every shader the engine, the examples and the games have is written in HLSL and in Metal's language" {
+    provide { std.sys.Host } {
+        let shaders = every_shader()?
+        assert shaders.len() > 80u64
+        let failed: Vec<str> = []
+        for (path, sources, surface) in shaders {
+            let refusal = try { std.text.join(check_tables(shader_texts(sources.view_of(), surface)?, path), "\n") } catch { d => "${path}: ${d.code} ${d.message}" }
+            if !refusal.is_empty() { failed.push(refusal) }
+        }
+        assert std.text.join(failed, "\n") == ""
+    }
+}
+
+/// SDL_CreateGPUShader's rules, from the comment above it in SDL_gpu.h, against what the code itself declares: a test of the
+/// text, not of the tables the cooker gave `bnaga`. Each number is below the count of its kind in the file's header, which
+/// the engine gives SDL: SDL (3.4.22 and `f169bac94`) makes each range of a root signature (D3D12) or of `set…:withRange:`
+/// (Metal) from 0 to that count, and fetches a uniform buffer for every number below it. A hole, as `slots.saus.wgsl` has, is
+/// a number in that range that the shader does not read; the engine binds every texture below the count all the same.
+priv fn check_tables(c: ShaderCode, path: str) -> Vec<str> {
+    let bad: Vec<str> = []
+    let vertex = c.stage == 0u32
+    let (t_space, b_space) = if vertex { (0u32, 1u32) } else { (2u32, 3u32) }
+    let textures: Vec<u32> = []
+    let samplers: Vec<u32> = []
+    for raw in c.hlsl.split("\n") {
+        let line = raw.clone()
+        let at = std.text.find_sub_in(line, 0, line.len(), " register(") ?? continue
+        // `register(t1, space2)`, or `register(t0)` for space 0.
+        let letter = line[at + 10..at + 11].clone()
+        let number = slot_number_at(line, at + 11, ",)")
+        let mid = std.text.find_sub_in(line, at, line.len(), "space") ?? 0u64
+        let space = if mid == 0u64 { 0u32 } else { slot_number_at(line, mid + 5, ")") }
+        match letter {
+            "b" => need(mut bad, line.starts_with("cbuffer ") && space == b_space && number < c.uniforms, "${path}: ${line}"),
+            "s" => { need(mut bad, line.starts_with("Sampler") && space == t_space, "${path}: ${line}"); samplers.push(number) },
+            "t" => if line.starts_with("ByteAddressBuffer ") {
+                // Storage buffers follow all textures, holes included.
+                need(mut bad, space == t_space && number >= c.samplers && number < c.samplers + c.buffers, "${path}: ${line}")
+            } else {
+                need(mut bad, line.starts_with("Texture") && space == t_space && number < c.samplers, "${path}: ${line}")
+                textures.push(number)
+            },
+            _ => need(mut bad, false, "${path}: ${line}"),
+        }
+    }
+    // A sampler has the number of the texture it reads.
+    for s in samplers { need(mut bad, textures.contains(s), "${path}: sampler s${s} has no texture t${s}") }
+    need(mut bad, !c.hlsl.contains("SamplerHeap") && !c.hlsl.contains("SamplerIndexArray") && !c.hlsl.contains("TEXCOORD"), path)
+    need(mut bad, c.hlsl.contains("${gpu.HLSL_ENTRY}("), path)
+
+    let (msl_textures, msl_samplers) = (Vec.new<u32>(), Vec.new<u32>())
+    for raw in c.msl.split("\n") {
+        let line = raw.clone()
+        for (kind, mark) in [("buffer", "[[buffer("), ("texture", "[[texture("), ("sampler", "[[sampler(")] {
+            let at = std.text.find_sub_in(line, 0, line.len(), mark) ?? continue
+            let n = slot_number_at(line, at + mark.len(), ")")
+            match kind {
+                "texture" => { need(mut bad, n < c.samplers, "${path}: ${line}"); msl_textures.push(n) },
+                "sampler" => msl_samplers.push(n),
+                _ => if line.contains("_buffer_sizes") {
+                    // Read by nothing, where SDL_GPU binds nothing: below the vertex buffers, which start at 14.
+                    need(mut bad, n == 13u32, "${path}: ${line}")
+                } else if line.contains("constant ") {
+                    need(mut bad, n < c.uniforms, "${path}: ${line}")
+                } else {
+                    // Storage buffers follow all uniform buffers.
+                    need(mut bad, line.contains("device ") && n >= c.uniforms && n < c.uniforms + c.buffers, "${path}: ${line}")
+                },
+            }
+        }
+    }
+    for s in msl_samplers { need(mut bad, msl_textures.contains(s), "${path}: sampler(${s}) has no texture(${s})") }
+    need(mut bad, !c.msl.contains("_buffer_sizes."), path)
+    need(mut bad, c.msl.contains(" ${gpu.MSL_ENTRY}("), path)
+    bad
+}
+
+/// The number that starts at byte `at`, up to one of `ends`; 999 when there is none.
+priv fn slot_number_at(line: str, at: u64, ends: str) -> u32 {
+    let b = std.bytes.of_str(line)
+    let (end, n) = (at, 0u32)
+    while end < b.len() && b[end] >= '0' && b[end] <= '9' { n = n * 10u32 + (b[end] - '0').to_u32(); end += 1 }
+    if end == at || end >= b.len() || !std.bytes.of_str(ends).contains(b[end]) { 999u32 } else { n }
+}
+
+priv fn need(mut bad: Vec<str>, ok: bool, what: str) { if !ok { bad.push(what.clone()) } }
+
+/// SAUSAGE_DXC, or what `bun tools/get_dxc.ts` fetched. Empty when neither is there.
+priv fn dxc_here() -> str needs { std.sys.Fs, std.sys.Env } {
+    let given = std.sys.Env.var("SAUSAGE_DXC") ?? ""
+    if !given.is_empty() { return given }
+    let fetched = if ON_WINDOWS { ".local/dxc/bin/x64/dxc.exe" } else { ".local/dxc/bin/dxc" }
+    if std.sys.Fs.exists(fetched) ?? false { fetched.clone() } else { "" }
+}
+
+test "DXC takes the HLSL of every shader, and signs its DXIL" {
+    provide { std.sys.Host } {
+        let path = dxc_here()
+        if path.is_empty() {
+            // DXC is a download, not a dependency. Where it has to be there (compat/checks.toml, `dxc-shaders`), SAUSAGE_REQUIRE_DXC is set.
+            assert (std.sys.Env.var("SAUSAGE_REQUIRE_DXC") ?? "") == ""
+            std.sys.Stdio.eprintln("SKIPPED: no DXC in .local/dxc and SAUSAGE_DXC is not set; `bun tools/get_dxc.ts` fetches it")
+            return
+        }
+        let scratch = own_scratch("dxc-test")?
+        defer std.sys.Fs.remove_tree(scratch) ?? ()
+        let s = Setup { formats: Formats { msl: true, dxil: true }, dxc: find_dxc(path, scratch)? }
+        let failed: Vec<str> = []
+        for (name, sources, surface) in every_shader()? {
+            let refusal = try {
+                let code = translate(sources.view_of(), surface, s.formats)?
+                let file = with_formats(code, s.formats, dxil_of(code, name, s.dxc)?.view_of(), name)?
+                let codes = gpu.shader_codes(file.view_of())
+                if !(codes.len() == 3u64 && codes[0].0 == .Spirv && codes[1].0 == .Msl && codes[2].0 == .Dxil) { fail core.Diagnostic { code: "test.codes", message: "not SPIR-V, MSL and DXIL" } }
+                let (_, from, len) = codes[2]
+                let dxil = file.view_of()[from..from + len]
+                let wrong = dxil_problem(dxil)
+                if !wrong.is_empty() { fail core.Diagnostic { code: "test.bad_dxil", message: wrong } }
+                ""
+            } catch { d => "${name}: ${d.code} ${d.message}" }
+            if !refusal.is_empty() { failed.push(refusal) }
+        }
+        assert std.text.join(failed, "\n") == ""
+    }
+}
+
+priv const LONE: str = "@slot(0) var<uniform> tint: vec4f;\n@slot(1) var t: texture_2d<f32>;\n@slot(1) var s: sampler;\n@fragment fn main(@builtin(position) p: vec4f) -> @location(0) vec4f { return tint * textureSample(t, s, p.xy); }\n"
+
+test "a shader for Vulkan alone is the file it always was, and one for more drivers has a table of codes" {
+    let sources = [Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }]
+    let only = cook_shader(sources)?
+    assert std.bytes.load_u32_le(only.view_of(), 0) == gpu.SHADER_MAGIC && std.bytes.load_u32_le(only.view_of(), 20) == 0x0723_0203u32
+    let code = translate(sources, false, Formats {})?
+    assert code.msl.is_empty() && code.hlsl.is_empty() && only == code.encode([])
+    let more = cook_shader(sources, false, Formats { msl: true })?
+    assert std.bytes.load_u32_le(more.view_of(), 0) == gpu.SHADER_MAGIC_MORE
+    // The same counts, and the same SPIR-V inside.
+    assert gpu.shader_desc(more.view_of())? == gpu.shader_desc(only.view_of())?
+    let (from, to) = gpu.shader_code(more.view_of(), .Vulkan)?
+    assert more.view_of()[from..to] == only.view_of()[20..only.len()]
+    let (msl_from, msl_to) = gpu.shader_code(more.view_of(), .Metal)?
+    assert (std.text.from_utf8(more.view_of()[msl_from..msl_to].to_vec()) ?? "") == translate(sources, false, Formats { msl: true })?.msl
+    // Each code starts at a multiple of 4.
+    for (_, at, _) in gpu.shader_codes(more.view_of()) { assert at % 4 == 0 }
+}
+
+test "a shader cooked without the code a driver takes says how to get it" {
+    let sources = [Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }]
+    for cooked in [cook_shader(sources)?, cook_shader(sources, false, Formats { msl: true })?] {
+        let d = try { let _ = gpu.shader_code(cooked.view_of(), .Direct3d12)?; core.Diagnostic {} } catch { d => d }
+        assert d.code == "shader.no_format" && d.expected == "DXIL" && d.fix.contains("[shaders]") && d.fix.contains("SAUSAGE_GPU_DRIVER=vulkan")
+    }
+    let d = try { let _ = gpu.shader_code(cook_shader(sources)?.view_of(), .Metal)?; core.Diagnostic {} } catch { d => d }
+    assert d.code == "shader.no_format" && d.actual == "SPIR-V"
+}
+
+test "a table that points outside of its file is no cooked shader" {
+    let cooked = cook_shader([Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }], false, Formats { msl: true })?
+    let cut = cooked.view_of()[0..cooked.len() - 8].to_vec()
+    assert gpu.shader_codes(cut.view_of()).is_empty()
+    assert (try { let _ = gpu.shader_desc(cut.view_of())?; "" } catch { d => d.code }) == "shader.bad_format"
+}
+
+/// `b` with the word at `at` made `v`.
+priv fn poke(b: [u8], at: u64, v: u32) -> Vec<u8> {
+    let out = b.to_vec()
+    for i in 0u64..4u64 { out[at + i] = ((v >> (8u64 * i).to_u32()) & 255u32).to_u8() }
+    out
+}
+
+test "a table of codes is read only when each code is where it says, once, whole, and SPIR-V is one" {
+    let good = cook_shader([Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }], false, Formats { msl: true })?
+    let b = good.view_of()
+    assert gpu.shader_codes(b).len() == 2u64
+    // The table: SPIR-V's format, start and length at 24, Metal's at 36.
+    let spirv_at = std.bytes.load_u32_le(b, 28u64)
+    let bad = [
+        poke(b, 44u64, 0u32),                 // no bytes
+        poke(b, 36u64, 0u32),                 // SPIR-V twice
+        poke(b, 40u64, spirv_at),             // over SPIR-V
+        poke(poke(b, 40u64, std.bytes.load_u32_le(b, 40u64) + 1u32).view_of(), 44u64, std.bytes.load_u32_le(b, 44u64) - 1u32), // not at a multiple of 4
+        poke(b, 40u64, 24u64.to_u32()),       // in the table
+        poke(b, 36u64, 7u32),                 // no format there is
+        poke(b, 24u64, 1u32),                 // no SPIR-V
+        poke(b, 0u64, 0x3353_4753u32),        // "SGS3"
+        poke(b, 20u64, 0u32),                 // no codes
+        poke(b, 32u64, std.bytes.load_u32_le(b, 32u64) - 2u32),   // SPIR-V that is not whole words
+    ]
+    let read = [gpu.shader_codes(x.view_of()).len() for x in bad]
+    assert read == [0u64; 10].to_vec()
+    for x in bad { assert (try { let _ = gpu.shader_desc(x.view_of())?; "" } catch { d => d.code }) == "shader.bad_format" }
+}
+
+test "formats are named as the drivers are too, and HLSL is told that it is not one" {
+    assert parse_formats(["Vulkan", " METAL ", "d3d12"], "", "f")? == Formats { msl: true, dxil: true }
+    assert parse_formats(["spirv"], "", "f")?.only_spirv() && parse_formats([], "", "f")?.only_spirv()
+    let d = try { let _ = parse_formats(["hlsl"], "sausage.toml", "shaders.formats")?; core.Diagnostic {} } catch { d => d }
+    assert d.code == "shader.unknown_format" && d.field == "shaders.formats" && d.fix.contains("dxil")
+    let typo = try { let _ = parse_formats(["mls"], "", "f")?; core.Diagnostic {} } catch { d => d }
+    assert typo.did_you_mean == "msl"
+    assert Formats { dxil: true }.names() == ["spirv", "dxil"].to_vec()
+}
+
+test "DXIL without a DXC is refused with the way to get one" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let code = translate([Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }], false, Formats { dxil: true })?
+        let d = try { let _ = dxil_of(code, "lone.saus.wgsl", Dxc {})?; core.Diagnostic {} } catch { d => d }
+        assert d.code == "shader.no_dxc" && d.fix.contains("get_dxc.ts")
+        let none = try { let _ = find_dxc("/nowhere/dxc", "")?; core.Diagnostic {} } catch { d => d }
+        assert none.code == "shader.no_dxc"
+    }
+}
+
+test "a sampler that SDL_GPU cannot bind on its own is refused, not left to fail on the driver" {
+    let c = ShaderCode { stage: 1u32, samplers: 1u32, uniforms: 0u32 }
+    let used = [Used { from: bnaga.ResourceBinding { group: 0u32, binding: 1u32 }, kind: .Sampler, slot: 0u32 }]
+    let fine = "SamplerState nagaSamplerHeap[2048]: register(s0, space200);\nStructuredBuffer<uint> nagaGroup0SamplerIndexArray : register(t0, space202);\nstatic const SamplerState s = nagaSamplerHeap[nagaGroup0SamplerIndexArray[0]];\nfloat4 main() : SV_Target { return 0; }"
+    assert own_samplers(fine, used, c, "a")? == "SamplerState s : register(s0, space2);\nfloat4 main() : SV_Target { return 0; }"
+    // One at a slot that is no sampler's, or reached by an index, stays a heap: refused.
+    // A name of the shader's own that only looks like one is the shader's.
+    assert own_samplers("${fine}\nstatic float mySamplerIndexArray[2];", used, c, "a")?.ends_with("mySamplerIndexArray[2];")
+    assert !has_index_array("nagaGroupSamplerIndexArray naga_Group1SamplerIndexArray") && has_index_array("x nagaGroup12SamplerIndexArray")
+    let elsewhere = fine.replace("IndexArray[0]]", "IndexArray[5]]")
+    assert (try { let _ = own_samplers(elsewhere, used, c, "a")?; "" } catch { d => d.code }) == "shader.unsupported"
+}
+
+test "a name of the shader's own that begins as one of bnaga's is the shader's, in HLSL and in Metal's language" {
+    let text = "@slot(0) var t: texture_2d<f32>;\n@slot(0) var s: sampler;\nstruct Sizes { x: f32 }\n@fragment fn main(@builtin(position) p: vec4f) -> @location(0) vec4f {\n    var nagaSamplerHeapCounter = p.x;\n    var nagaComparisonSamplerHeap2 = p.y;\n    var nagaGroup0SamplerIndexArrayFoo = p.z;\n    var my_buffer_sizes = Sizes(p.w);\n    return textureSample(t, s, p.xy) * (nagaSamplerHeapCounter + nagaComparisonSamplerHeap2 + nagaGroup0SamplerIndexArrayFoo + my_buffer_sizes.x);\n}\n"
+    let c = translate([Source { path: "own.saus.wgsl", bytes: std.bytes.of_str(text) }], false, Formats { msl: true, dxil: true })?
+    assert names_one(c.hlsl, "nagaSamplerHeapCounter") && names_one(c.hlsl, "nagaComparisonSamplerHeap2_") && names_one(c.hlsl, "nagaGroup0SamplerIndexArrayFoo") && c.msl.contains("my_buffer_sizes.x")
+    // What bnaga makes of an arrayLength, and of a heap it is left with, is still refused, as whole names.
+    assert reads_member("1 + (_buffer_sizes.size0 - 4) / 4", "_buffer_sizes") && !reads_member("my_buffer_sizes.x", "_buffer_sizes") && !reads_member("_buffer_sizes [[buffer(13)]]", "_buffer_sizes")
+    assert names_one("x = nagaSamplerHeap[i];", "nagaSamplerHeap") && !names_one("nagaSamplerHeapCounter + 1", "nagaSamplerHeap")
+}
+
+priv fn codes_of_glow() -> u64 needs { std.sys.Fs } fails { core.Diagnostic } {
+    let l = assets.Library.open_folder(assets.FOLDER)?
+    let cooked = l.read("glow.saus.wgsl")
+    gpu.shader_codes(cooked.view_of()).len()
+}
+
+test "other formats cook every shader again, though no file was touched, and so do the old ones again" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let only = Setup { shaders: "engine" }
+        let metal = Setup { formats: Formats { msl: true }, ..only.clone() }
+        let fill = "@slot(4) var tex_3: texture_2d<f32>;\n@slot(4) var smp_3: sampler;\n"
+        save("engine/surface.part.saus.wgsl", std.bytes.of_str(fill))?
+        save("assets/glow.saus.wgsl", std.bytes.of_str("#include \"surface\"\n@fragment fn main(@location(2) uv: vec2f) -> @location(0) vec4f { return textureSample(tex_3, smp_3, uv); }\n"))?
+        // Older than the cooker's look at it, so that only the stamps would say what changed.
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        assert cook(only)?.cooked == 1 && cook(only)?.cooked == 0 && codes_of_glow()? == 1u64
+        assert cook(metal)?.cooked == 1 && codes_of_glow()? == 2u64 && cook(metal)?.cooked == 0
+        assert cook(only)?.cooked == 1 && codes_of_glow()? == 1u64
+    }
+}
+
+test "what makes the code of other drivers is in the cooking key, and nothing of it for Vulkan alone" {
+    let dxil = Formats { dxil: true }
+    let a = Dxc { path: "a/dxc", version: "libdxcompiler.so: 1.10(a)" }
+    assert shader_print(Formats {}, a) == 0u64 && shader_print(Formats { msl: true }, a) == shader_print(Formats { msl: true }, Dxc {})
+    assert shader_print(dxil, a) != shader_print(dxil, Dxc { version: "libdxcompiler.so: 1.10(b)", ..a.clone() })
+    assert shader_print(dxil, a) != shader_print(dxil, Dxc { id: 7u64, ..a.clone() }) && shader_print(dxil, a) != shader_print(Formats { msl: true }, a)
+}
+
+/// A container of `parts`, each a fourcc and no content, signed with `hash`.
+priv fn container(parts: [str], hash: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str("DXBC").view_of())
+    for _ in 0..16 { b.push_byte(hash) }
+    let size = 32u64 + 4u64 * parts.len() + 8u64 * parts.len()
+    for x in [0x0001_0001u32, size.to_u32(), parts.len().to_u32()] { b.push_u32_le(x) }
+    for i in 0u64..parts.len() { b.push_u32_le((32u64 + 4u64 * parts.len() + 8u64 * i).to_u32()) }
+    for p in parts { b.push_bytes(std.bytes.of_str(p).view_of()); b.push_u32_le(0u32) }
+    b.into_vec()
+}
+
+test "what DXC wrote is DXIL only if it is a signed container, whole, with a DXIL part" {
+    assert dxil_problem(container(["SFI0", "DXIL"], 7u8).view_of()) == ""
+    assert dxil_problem([]).contains("0 bytes") && dxil_problem(std.bytes.of_str("not a container at all, and long enough").view_of()).contains("DXBC")
+    assert dxil_problem(container(["DXIL"], 0u8).view_of()).contains("not signed")
+    assert dxil_problem(container(["SFI0"], 7u8).view_of()).contains("no DXIL part")
+    let cut = container(["DXIL"], 7u8)
+    let _ = cut.pop() ?? 0u8
+    assert dxil_problem(cut.view_of()).contains("says")
+}
+
+test "a shader asked for in a format that did not come is not cooked" {
+    let code = translate([Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }], false, Formats {})?
+    let d = try { let _ = with_formats(code, Formats { msl: true, dxil: true }, [], "lone.saus.wgsl")?; core.Diagnostic {} } catch { d => d }
+    assert d.code == "shader.missing_format" && d.actual == "msl, dxil"
+}
+
+test "cooks side by side write DXC's files under names of their own" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("scratch")?
+        let a = claim("scratch", 5u64, std.bytes.of_str("one").view_of())?
+        let b = claim("scratch", 5u64, std.bytes.of_str("two").view_of())?
+        assert a != b && std.sys.Fs.read_text("${a}.hlsl")? == "one" && std.sys.Fs.read_text("${b}.hlsl")? == "two"
+    }
+}
+
+test "a DXC that says it made DXIL and wrote nothing, or something else, cooks nothing" {
+    // A stand-in DXC, run by bun as the repository's scripts are. Windows runs no file by its first line.
+    if ON_WINDOWS { return }
+    provide { std.sys.Host } {
+        let dir = ".sausage/fake-dxc"
+        std.sys.Fs.make_dir_all(dir)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let code = translate([Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }], false, Formats { dxil: true })?
+        let got: Vec<str> = []
+        for (name, write) in [("nothing", ""), ("junk", "Bun.write(out, 'DXBC but not a container')")] {
+            let path = "${dir}/${name}"
+            let script = "#!/usr/bin/env bun\nconst a = process.argv.slice(2);\nif (a[0] === '--version') { console.log('libdxcompiler.so: 1.10(fake)'); process.exit(0); }\nconst out = a[a.indexOf('-Fo') + 1];\n${write}\n"
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(script))?
+            let chmod = std.sys.command("chmod")
+            chmod.args = ["+x", path.clone()].to_vec()
+            let _ = std.sys.Process.run_status(chmod)?
+            let dxc = find_dxc(path, "${dir}/scratch")?
+            got.push(try { let _ = dxil_of(code, "lone.saus.wgsl", dxc)?; "cooked" } catch { d => d.code.clone() })
+        }
+        assert got == ["shader.does_not_compile", "shader.bad_dxil"].to_vec()
+    }
+}
+
+test "a slot beyond what SDL_GPU takes is refused before it is a number of Direct3D or Metal" {
+    let far = "@slot(256) var<uniform> tint: vec4f;\n@fragment fn main() -> @location(0) vec4f { return tint; }\n"
+    let src = [Source { path: "far.saus.wgsl", bytes: std.bytes.of_str(far) }]
+    let d = try { let _ = translate(src, false, Formats { msl: true })?; core.Diagnostic {} } catch { d => d }
+    assert d.code == "shader.too_many_slots" && d.actual == "257 slots" && d.expected == "slots 0 to 3"
+    let many = "@slot(16) var t: texture_2d<f32>;\n@slot(16) var s: sampler;\n@fragment fn main() -> @location(0) vec4f { return textureSample(t, s, vec2f(0.5)); }\n"
+    assert (try { let _ = translate([Source { path: "m.saus.wgsl", bytes: std.bytes.of_str(many) }], false, Formats { dxil: true })?; "" } catch { d => d.code }) == "shader.too_many_slots"
+    // For Vulkan alone, the cooker is as it was.
+    let _ = translate(src, false, Formats {})?
+}
+
+/// One element of a signature in DXC's listing.
+@derive(Eq)
+priv struct SigElement { name: str = "", index: u32 = 0u32, mask: str = "", register: u32 = 0u32, format: str = "" }
+
+/// The table under "; `which` signature:" in DXC's listing: name, index, mask, register, system value, format, and the
+/// part used, which is blank for what is not. Refused unless it is all read: each row, or "no parameters", and as many rows
+/// as the listing's `Sig…Elements` says, where it says so.
+priv fn signature(listing: str, which: str) -> Vec<SigElement> fails { core.Diagnostic } {
+    let out: Vec<SigElement> = []
+    let lines = listing.split("\n")
+    let i = 0u64
+    while i < lines.len() && lines[i].trim() != "; ${which} signature:" { i += 1u64 }
+    if i + 4u64 >= lines.len() || !lines[i + 2u64].contains("Name") || !lines[i + 3u64].contains("-----") { fail core.Diagnostic { code: "test.listing", message: "DXC's listing has no ${which} signature" } }
+    i += 4u64
+    if lines[i].trim() == "; no parameters" { i += 1u64 } else {
+        while i < lines.len() && lines[i].trim() != ";" {
+            let words = [w.clone() for w in lines[i].split(" ") if !w.is_empty() && w != ";"]
+            if !(words.len() == 6u64 || words.len() == 7u64) { fail core.Diagnostic { code: "test.listing", message: "a row of the ${which} signature is not read: ${lines[i]}" } }
+            out.push(SigElement { name: words[0].clone(), index: slot_number_at("${words[1]};", 0u64, ";"), mask: words[2].clone(), register: slot_number_at("${words[3]};", 0u64, ";"), format: words[5].clone() })
+            i += 1u64
+        }
+        if out.is_empty() { fail core.Diagnostic { code: "test.listing", message: "the ${which} signature has neither rows nor \"no parameters\"" } }
+    }
+    for line in lines {
+        let said = "; Sig${which}Elements: "
+        if line.starts_with(said) && line[said.len()..line.len()].trim() != "${out.len()}" { fail core.Diagnostic { code: "test.listing", message: "the ${which} signature has ${out.len()} rows, and the listing says ${line}" } }
+    }
+    out
+}
+
+/// What a pixel shader reads that its vertex shader does not give in the same register, as the same scalar, as Direct3D 12
+/// links them. What the rasterizer makes, as which side a triangle shows, comes from no vertex shader.
+priv fn unlinked(vertex: [SigElement], pixel: [SigElement]) -> Vec<str> {
+    let bad: Vec<str> = []
+    for p in pixel {
+        if p.name is "SV_IsFrontFace" | "SV_SampleIndex" | "SV_Coverage" | "SV_PrimitiveID" { continue }
+        let given = [v.clone() for v in vertex if v.name == p.name && v.index == p.index]
+        let fits = !given.is_empty() && given[0].register == p.register && given[0].format == p.format && std.bytes.of_str(p.mask).all({ c => std.bytes.of_str(given[0].mask).contains(c) })
+        if !fits {
+            bad.push("${p.name}${p.index} ${p.mask} ${p.format} in register ${p.register}, given ${if given.is_empty() { "nowhere" } else { "${given[0].mask} ${given[0].format} in register ${given[0].register}" }}")
+        }
+    }
+    bad
+}
+
+/// DXC's listing of a shader's HLSL.
+priv fn listing_of(path: str, sources: [Source], surface: bool, dxc: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic, std.sys.IoError } {
+    let c = translate(sources, surface, Formats { dxil: true })?
+    let base = claim(scratch, std.hash.wyhash(std.bytes.of_str(c.hlsl), 0u64), std.bytes.of_str(c.hlsl).view_of())?
+    defer { std.sys.Fs.remove("${base}.hlsl") ?? (); std.sys.Fs.remove("${base}.dxil") ?? (); std.sys.Fs.remove("${base}.txt") ?? () }
+    let cmd = std.sys.command(dxc)
+    cmd.args = ["-Fc", "${base}.txt"].to_vec()
+    for a in dxc_args(c.stage, "${base}.hlsl", "${base}.dxil") { cmd.args.push(a.clone()) }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code } && code == 0u8) { fail core.Diagnostic { code: "test.dxc", path: path.clone(), message: out.stderr.clone() } }
+    std.text.from_utf8_lossy(std.sys.Fs.read("${base}.txt")?.view_of())
+}
+
+/// The file of an engine shader's constant: `BLOOM_FIRST_FRAG` is shaders/bloom_first.frag.saus.wgsl.
+priv fn file_of_const(name: str) -> str {
+    let at = std.text.find_sub_in(name, 0u64, name.len(), if name.ends_with("_VERT") { "_VERT" } else { "_FRAG" }) ?? 0u64
+    let stem = std.text.ascii_lower_str(name[0..at].clone())
+    "shaders/${stem}.${if name.ends_with("_VERT") { "vert" } else { "frag" }}.saus.wgsl"
+}
+
+/// The words of `line` that are names.
+priv fn names_in(line: str) -> Vec<str> {
+    let b = std.bytes.of_str(line)
+    let out: Vec<str> = []
+    let (start, i) = (0u64, 0u64)
+    while i <= b.len() {
+        let is_name = i < b.len() && (b[i] == 95u8 || (b[i] >= 48u8 && b[i] <= 57u8) || (b[i] >= 65u8 && b[i] <= 90u8) || (b[i] >= 97u8 && b[i] <= 122u8))
+        if !is_name { if i > start { out.push(line[start..i].clone()) }; start = i + 1u64 }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_name_byte(c: u8) -> bool { c == 95u8 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 46u8 }
+
+/// Each call of `name` in Blood source `text`, but its own `fn`: its line, and its arguments as written, split at the commas
+/// outside of brackets and strings.
+priv fn calls_of(text: str, name: str) -> Vec<(u64, Vec<str>)> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<(u64, Vec<str>)> = []
+    let (line, i) = (1u64, 0u64)
+    let opener = "${name}("
+    while i < b.len() {
+        if b[i] == 10u8 { line += 1u64 }
+        let starts = text[i..b.len()].starts_with(opener) && (i == 0u64 || !is_name_byte(b[i - 1u64])) && !(i >= 3u64 && text[i - 3u64..i] == "fn ")
+        if !starts { i += 1u64; continue }
+        let (j, depth, quoted, from) = (i + opener.len(), 0u64, false, i + opener.len())
+        let args: Vec<str> = []
+        while j < b.len() {
+            let c = b[j]
+            if quoted { if c == 92u8 { j += 1u64 } else if c == 34u8 { quoted = false } }
+            else if c == 34u8 { quoted = true }
+            else if c == 40u8 || c == 91u8 || c == 123u8 { depth += 1u64 }
+            else if (c == 41u8 || c == 93u8 || c == 125u8) && depth > 0u64 { depth -= 1u64 }
+            else if c == 41u8 { args.push(text[from..j].trim().clone()); break }
+            else if c == 44u8 && depth == 0u64 { args.push(text[from..j].trim().clone()); from = j + 1u64 }
+            j += 1u64
+        }
+        out.push((line, args))
+        i += opener.len()
+    }
+    out
+}
+
+priv fn add_pair(mut out: Vec<(str, str)>, v: str, f: str) { if !out.contains((v.clone(), f.clone())) { out.push((v.clone(), f.clone())) } }
+
+/// The argument of a call that names an engine shader, or "" with a problem told.
+priv fn shader_arg(args: [str], at: u64, names: [str], where: str, mut problems: Vec<str>) -> str {
+    if at < args.len() && names.any({ n => n == args[at] }) { return file_of_const(args[at]) }
+    problems.push("${where}: not an engine shader as argument ${at + 1u64}: ${if at < args.len() { args[at] } else { "none" }}")
+    ""
+}
+
+/// Every vertex and fragment shader that the engine puts in one pipeline, as their files. From the engine's source, so
+/// that a new pipeline is in it: `build` and `build_lit` name both, `build_post` the fragment shader after fullscreen.vert;
+/// a surface (and an asset is one unless its part says otherwise) is drawn after mesh.vert and after a game's own vertex
+/// shader, and both are drawn with the passes of surfaces.blood; UI effects after the UI's quads and triangles, text
+/// effects after glyph.vert. (A stencil mask is popped with fullscreen.vert and depth.frag, which `build` names too.) What
+/// is not read is a problem: a call whose shaders are not the engine's constants, and a constant in no pair.
+priv fn pipeline_pairs(shaders: [(str, Vec<Source>, bool)], mut problems: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, core.Diagnostic } {
+    let names: Vec<str> = []
+    for raw in std.text.from_utf8_lossy(std.sys.Fs.read("packages/render/src/shaders_gen.blood")?.view_of()).split("\n") {
+        let words = names_in(raw)
+        if words.len() > 2u64 && words[0] == "pub" && words[1] == "const" && (words[2].ends_with("_VERT") || words[2].ends_with("_FRAG")) { names.push(words[2].clone()) }
+    }
+    if names.len() < 40u64 { problems.push("packages/render/src/shaders_gen.blood: ${names.len()} shader constants read") }
+    let out: Vec<(str, str)> = []
+    let mesh_passes: Vec<str> = []
+    let files = [e.name.clone() for e in std.sys.Fs.list("packages/render/src")? if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") && e.name != "shaders_gen.blood"]
+    files.sort()
+    for file in files {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("packages/render/src/${file}")?.view_of())
+        for call in ["build", "build_lit"] {
+            for (line, args) in calls_of(text, call) {
+                let v = shader_arg(args.view_of(), 2u64, names.view_of(), "${file}:${line} ${call}", mut problems)
+                let f = shader_arg(args.view_of(), 3u64, names.view_of(), "${file}:${line} ${call}", mut problems)
+                if !v.is_empty() && !f.is_empty() { add_pair(mut out, v, f) }
+            }
+        }
+        for (line, args) in calls_of(text, "build_post") {
+            let f = shader_arg(args.view_of(), 2u64, names.view_of(), "${file}:${line} build_post", mut problems)
+            if !f.is_empty() { add_pair(mut out, "shaders/fullscreen.vert.saus.wgsl", f) }
+        }
+        if file == "surfaces.blood" { for (_, args) in calls_of(text, "d.shader") { if args.len() == 1u64 && args[0].ends_with("_FRAG") && names.contains(args[0]) { mesh_passes.push(file_of_const(args[0])) } } }
+    }
+    if mesh_passes.is_empty() { problems.push("surfaces.blood: no pass of a surface read") }
+    let uses: Vec<(str, Option<ShaderUse>)> = []
+    for (path, sources, _) in shaders { uses.push((path.clone(), linked_use(sources.view_of(), !path.starts_with("shaders/") && !path.starts_with("examples/"))?)) }
+    let surface_verts = [p.clone() for (p, u) in uses if u == .Some(ShaderUse.SurfaceVert)]
+    for (path, u) in uses {
+        if u == .Some(ShaderUse.Surface) {
+            add_pair(mut out, "shaders/mesh.vert.saus.wgsl", path)
+            for v in surface_verts { add_pair(mut out, v, path) }
+        }
+    }
+    for (path, sources, _) in shaders {
+        if includes_part(sources.view_of(), "ui_fx") { for v in ["ui_quad", "ui_tri"] { add_pair(mut out, "shaders/${v}.vert.saus.wgsl", path) } }
+        if includes_part(sources.view_of(), "text_fx") { add_pair(mut out, "shaders/glyph.vert.saus.wgsl", path) }
+    }
+    // An engine surface's passes are drawn after mesh.vert too.
+    surface_verts.push("shaders/mesh.vert.saus.wgsl")
+    for v in surface_verts { for f in mesh_passes { add_pair(mut out, v, f) } }
+    for n in names {
+        let file = file_of_const(n)
+        if !out.any({ p => p.0 == file || p.1 == file }) { problems.push("${n}: in no pipeline that was read") }
+    }
+    out
+}
+
+test "every pair of shaders the engine makes a pipeline of links on Direct3D 12" {
+    provide { std.sys.Host } {
+        // Without DXC too: what the engine pairs is read in full, or this says what was not.
+        let shaders = every_shader()?
+        let problems: Vec<str> = []
+        let pairs = pipeline_pairs(shaders.view_of(), mut problems)?
+        assert std.text.join(problems, "\n") == ""
+        assert pairs.len() > 60u64
+        let dxc = dxc_here()
+        if dxc.is_empty() {
+            assert (std.sys.Env.var("SAUSAGE_REQUIRE_DXC") ?? "") == ""
+            std.sys.Stdio.eprintln("SKIPPED: no DXC in .local/dxc and SAUSAGE_DXC is not set; `bun tools/get_dxc.ts` fetches it")
+            return
+        }
+        let scratch = own_scratch("dxc-pairs")?
+        defer std.sys.Fs.remove_tree(scratch) ?? ()
+        let listings: Vec<(str, str)> = []
+        let failed: Vec<str> = []
+        for (v, f) in pairs {
+            let sides: Vec<str> = []
+            for path in [v.clone(), f.clone()] {
+                let had = [l.clone() for (p, l) in listings if p == path]
+                if !had.is_empty() { sides.push(had[0].clone()); continue }
+                let found = [(s.clone(), surface) for (p, s, surface) in shaders if p == path]
+                if found.is_empty() { failed.push("${path}: no such shader"); sides.push(""); continue }
+                let l = try { listing_of(path, found[0].0.view_of(), found[0].1, dxc, scratch)? } catch { std.sys.IoError { kind, .. } => { failed.push("${path}: ${kind}"); "" }, d => { failed.push("${path}: ${d.message}"); "" } }
+                listings.push((path.clone(), l.clone()))
+                sides.push(l)
+            }
+            if sides[0].is_empty() || sides[1].is_empty() { continue }
+            let problems = try { unlinked(signature(sides[0], "Output")?.view_of(), signature(sides[1], "Input")?.view_of()) } catch { d => ["${d.message}"].to_vec() }
+            for problem in problems { failed.push("${v} -> ${f}: ${problem}") }
+        }
+        assert std.text.join(failed, "\n") == ""
+    }
+}
+
+test "what the engine pairs is read from its calls however they are written, or it is a problem" {
+    let text = "fn build(a: u32) {}\nlet p = build(mut d, \"sky, $${place(i)}\",\n    FULLSCREEN_VERT,\n    SKY_FRAG, platform.PipelineDesc { a: 1, b: [1, 2] }, [])?\nlet q = rebuild(X)\nlet r = build(mut d, \"x\", v, SKY_FRAG, d, [])?\n"
+    let calls = calls_of(text, "build")
+    assert calls.len() == 2u64 && calls[0].0 == 2u64 && calls[0].1.len() == 6u64 && calls[0].1[2] == "FULLSCREEN_VERT" && calls[0].1[3] == "SKY_FRAG" && calls[1].0 == 6u64
+    let problems: Vec<str> = []
+    let names = ["FULLSCREEN_VERT", "SKY_FRAG"]
+    assert shader_arg(calls[0].1.view_of(), 2u64, names, "a", mut problems) == "shaders/fullscreen.vert.saus.wgsl"
+    assert shader_arg(calls[1].1.view_of(), 2u64, names, "b", mut problems) == "" && problems == ["b: not an engine shader as argument 3: v"].to_vec()
+}
+
+test "a pixel shader links only to what its vertex shader gives in the same register, as the same scalar" {
+    let head = "\n;\n; Name                 Index   Mask Register SysValue  Format   Used\n; -------------------- ----- ------ -------- -------- ------- ------\n"
+    let listing = "; Output signature:${head}; LOC                      0   xy          0     NONE   float   xy  \n; LOC                      1   x           2     NONE    uint\n; SV_Position              0   xyzw        1      POS   float   xyzw\n;\n; SigOutputElements: 3\n"
+    let given = signature(listing, "Output")?
+    assert given == [SigElement { name: "LOC", index: 0u32, mask: "xy", register: 0u32, format: "float" }, SigElement { name: "LOC", index: 1u32, mask: "x", register: 2u32, format: "uint" }, SigElement { name: "SV_Position", index: 0u32, mask: "xyzw", register: 1u32, format: "float" }].to_vec()
+    assert unlinked(given.view_of(), [SigElement { name: "LOC", mask: "xy", format: "float" }, SigElement { name: "SV_Position", mask: "xyzw", register: 1u32, format: "float" }, SigElement { name: "SV_IsFrontFace", register: 2u32 }]).is_empty()
+    assert unlinked(given.view_of(), [SigElement { name: "SV_Position", mask: "xyzw", format: "float" }]) == ["SV_Position0 xyzw float in register 0, given xyzw float in register 1"].to_vec()
+    assert unlinked(given.view_of(), [SigElement { name: "LOC", index: 3u32, mask: "x", register: 2u32, format: "float" }]).len() == 1u64
+    assert unlinked(given.view_of(), [SigElement { name: "LOC", index: 1u32, mask: "x", register: 2u32, format: "float" }]).len() == 1u64
+    // An empty table is one that says so; one that cannot be read, or has fewer rows than the listing counts, is refused.
+    assert signature("; Input signature:${head}; no parameters\n;\n; SigInputElements: 0\n", "Input")?.is_empty()
+    assert (try { let _ = signature("; Input signature:${head};\n", "Input")?; "" } catch { d => d.code }) == "test.listing"
+    assert (try { let _ = signature("; Input signature:${head}; LOC 0 xy\n;\n", "Input")?; "" } catch { d => d.code }) == "test.listing"
+    assert (try { let _ = signature("; Input signature:${head}; LOC 0 xy 0 NONE float xy\n;\n; SigInputElements: 2\n", "Input")?; "" } catch { d => d.code }) == "test.listing"
+    assert (try { let _ = signature("no listing", "Input")?; "" } catch { d => d.code }) == "test.listing"
+}
+
+/// The code of an asset made for Direct3D 12 against the engine's own shaders, or why not. No DXC: one that is let through
+/// stops at `shader.no_dxc`.
+priv fn d3d12_refusal(text: str) -> core.Diagnostic needs { std.sys.Fs, std.sys.Process } {
+    let s = Setup { shaders: "shaders", formats: Formats { dxil: true } }
+    try {
+        let sources = with_parts(Source { path: "assets/mine.saus.wgsl", bytes: std.bytes.of_str(text) }, s.shaders, "")?
+        let _ = make_shader(s, sources.view_of())?
+        core.Diagnostic {}
+    } catch { std.sys.IoError { kind, .. } => core.Diagnostic { code: "io", message: "${kind}" }, d => d }
+}
+
+test "a surface that does not take what mesh.vert gives, in its order, is refused for Direct3D 12 with what to write" {
+    provide { std.sys.Host } {
+        let bare = "@fragment fn main(@location(1) normal: vec3f) -> @location(0) vec4f { return vec4f(normal, 1.0); }\n"
+        let d = d3d12_refusal(bare)
+        assert d.code == "shader.d3d12_inputs" && d.path == "assets/mine.saus.wgsl" && d.fix.contains("s: Surface") && d.actual.starts_with("LOC1")
+        // The position after fewer than all of them is in another register too.
+        assert d3d12_refusal("@fragment fn main(@location(0) w: vec3f, @builtin(position) p: vec4f) -> @location(0) vec4f { return p; }\n").code == "shader.d3d12_inputs"
+        assert d3d12_refusal("@fragment fn main(@location(0) @interpolate(flat) w: vec4u) -> @location(0) vec4f { return vec4f(w); }\n").code == "shader.d3d12_inputs"
+        // What comes first, and all of a Surface, are fine: they get as far as DXC.
+        assert d3d12_refusal("@fragment fn main(@location(0) w: vec3f, @location(1) n: vec2f) -> @location(0) vec4f { return vec4f(w, n.x); }\n").code == "shader.no_dxc"
+        assert d3d12_refusal("#include \"surface\"\n@fragment fn main(s: Surface) -> @location(0) vec4f { return vec4f(s.normal, 1.0); }\n").code == "shader.no_dxc"
+        assert d3d12_refusal("@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }\n").code == "shader.no_dxc"
+        // A vertex hook gives all that mesh.vert gives.
+        let short = "#include \"surface_vert\"\nstruct Mine { @location(0) world: vec3f, @builtin(position) clip: vec4f }\n@vertex fn main(v: Vertex, i: Instance) -> Mine { let o = mesh_vertex(v, i); return Mine(o.world, o.clip); }\n"
+        let hook = d3d12_refusal(short)
+        assert hook.code == "shader.d3d12_outputs" && hook.fix.contains("VertOut")
+        // For Vulkan alone, as it always was.
+        let sources = with_parts(Source { path: "assets/mine.saus.wgsl", bytes: std.bytes.of_str(bare) }, "shaders", "")?
+        let _ = make_shader(Setup { shaders: "shaders" }, sources.view_of())?
+    }
+}

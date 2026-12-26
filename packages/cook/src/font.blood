@@ -1,0 +1,394 @@
+/// Reads TrueType fonts: which glyph a character has, its outline, and its measures. Lengths come out in ems, with y down.
+namespace cook
+
+@derive(Copy)
+priv struct Table { at: u64 = 0u64, len: u64 = 0u64 }
+
+pub struct Font {
+    priv bytes: Vec<u8>
+    priv units: f32
+    priv long_places: bool
+    priv glyph_count: u64
+    priv wide_count: u64
+    /// The list of characters used, as a table of its own.
+    priv cmap: Table
+    priv cmap_format: u32
+    priv glyf: Table
+    priv loca: Table
+    priv hmtx: Table
+    priv kern: Table
+    priv gpos: Table = Table {}
+    priv gsub: Table = Table {}
+    priv fvar: Table = Table {}
+    priv avar: Table = Table {}
+    priv gvar: Table = Table {}
+    priv hvar: Table = Table {}
+    priv gdef: Table = Table {}
+    /// How many steps reading kerning, tabular figures and variations has taken so far, against `work_limit`.
+    priv work: u64 = 0u64
+    priv work_limit: u64 = FONT_WORK
+    /// Where the font is set on each of its axes, from -1 to 1 after `avar`; empty where it is as the file has it.
+    priv coords: Vec<f32> = []
+    /// 100 to 900, as `OS/2` says; 0 where it says nothing.
+    pub weight_class: u32 = 0u32
+    pub ascent: f32
+    pub descent: f32
+    pub line_gap: f32
+    pub cap_height: f32
+    pub x_height: f32
+    /// The widest of 0 to 9.
+    pub max_digit_advance: f32
+}
+
+priv fn bad_font(message: str, expected: str, actual: str, fix: str = "get the font again, or export it as TrueType (.ttf)") -> core.Diagnostic {
+    core.Diagnostic { code: "font.bad_file", message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: fix.clone() }
+}
+
+/// How many steps reading one font's kerning, tabular figures and variations may take in all: each feature, lookup, subtable,
+/// pair, cell of a class matrix, variation and delta is one. The largest fonts of many scripts take less than a tenth of it; a
+/// font that asks for more is built to make a cook take hours, and is refused.
+priv const FONT_WORK: u64 = 40_000_000u64
+
+/// Points of one glyph with all its parts. A letter has some 50, and the finest ornament some thousands.
+priv const MOST_GLYPH_POINTS: u64 = 100_000u64
+
+/// Counts `n` more steps of work, and refuses the font once there are more than it may take.
+pub fn spend_work(mut work: u64, limit: u64, n: u64) fails { core.Diagnostic } {
+    let used = work + n
+    work = used
+    if used > limit {
+        fail core.Diagnostic {
+            code: "font.too_complex", message: "the font's kerning, figures or variations take more work to read than any real font does", expected: "at most ${limit} steps",
+            actual: "more", fix: "subset the font, for example with fonttools: pyftsubset font.ttf --unicodes=U+0020-00FF, or use another font",
+        }
+    }
+}
+
+/// The bytes of a table, or of a part of one, alone: what is read from them cannot be past their end.
+pub fn Font.table_bytes(f: Font, t: Table) -> [u8] { f.bytes.view_of()[t.at..t.at + t.len] }
+/// The bytes from `at` on, to the end of `b`; none past it.
+priv fn bytes_from(b: [u8], at: u64) -> [u8] { if at >= b.len() { b[b.len()..b.len()] } else { b[at..b.len()] } }
+
+priv fn u16_at(b: [u8], i: u64) -> u32 fails { core.Diagnostic } {
+    if i + 2 > b.len() { fail bad_font("the font ends too early", "more than ${i + 1} bytes", "${b.len()} bytes") }
+    (b[i].to_u32() << 8u32) | b[i + 1].to_u32()
+}
+priv fn u32_at(b: [u8], i: u64) -> u32 fails { core.Diagnostic } { (u16_at(b, i)? << 16u32) | u16_at(b, i + 2)? }
+priv fn i16_at(b: [u8], i: u64) -> f32 fails { core.Diagnostic } { let x = u16_at(b, i)?.to_i32(); (if x >= 32768i32 { x - 65536i32 } else { x }).to_f32() }
+
+priv fn byte_at(b: [u8], i: u64) -> u32 fails { core.Diagnostic } {
+    if i >= b.len() { fail bad_font("the font ends too early", "more than ${i} bytes", "${b.len()} bytes") }
+    b[i].to_u32()
+}
+priv fn i8_at(b: [u8], i: u64) -> f32 fails { core.Diagnostic } { let x = byte_at(b, i)?.to_f32(); if x >= 128.0f32 { x - 256.0f32 } else { x } }
+
+priv fn find_table(b: [u8], base: u64, name: str) -> Option<Table> fails { core.Diagnostic } {
+    for i in 0..u16_at(b, base + 4)?.to_u64() {
+        let at = base + 12 + i * 16
+        let _ = u32_at(b, at + 12)?
+        if std.text.from_utf8_lossy(b[at..at + 4]) == name {
+            let t = Table { at: u32_at(b, at + 8)?.to_u64(), len: u32_at(b, at + 12)?.to_u64() }
+            if t.at + t.len > b.len() { fail bad_font("the table ${name} lies outside of the file", "at most ${b.len()} bytes", "${t.at + t.len} bytes") }
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn table(b: [u8], base: u64, name: str) -> Table fails { core.Diagnostic } { find_table(b, base, name)? ?? fail bad_font("the font has no table ${name}", "a TrueType font", "a font without it") }
+
+/// Takes a `.ttf`, an `.otf` with TrueType outlines, or the first font of a `.ttc`.
+pub fn Font.read(bytes: Vec<u8>) -> Font fails { core.Diagnostic } {
+    let b = bytes.view_of()
+    let base = 0u64
+    let kind = u32_at(b, 0)?
+    if kind == 0x7474_6366u32 {
+        base = u32_at(b, 12)?.to_u64()
+        kind = u32_at(b, base)?
+    }
+    if kind == 0x4F54_544Fu32 { fail bad_font("the font has PostScript outlines", "TrueType outlines", "OTTO", "convert it, for example with fonttools: otf2ttf font.otf") }
+    if kind == 0x774F_4646u32 || kind == 0x774F_4632u32 { fail bad_font("this is a web font", "a .ttf file", "WOFF", "unpack it, for example: fonttools ttLib.woff2 decompress font.woff2") }
+    if kind != 0x0001_0000u32 && kind != 0x7472_7565u32 { fail bad_font("this is not a font", "a .ttf file", "${b.len()} other bytes") }
+    let (head, hhea, maxp, cmap) = (table(b, base, "head")?, table(b, base, "hhea")?, table(b, base, "maxp")?, table(b, base, "cmap")?)
+    let (hb, hh, mb) = (b[head.at..head.at + head.len], b[hhea.at..hhea.at + hhea.len], b[maxp.at..maxp.at + maxp.len])
+    let units = u16_at(hb, 18)?.to_f32()
+    if units < 16.0f32 { fail bad_font("the size of an em makes no sense", "16 to 16384 units", "${units}") }
+    let (at, format) = pick_cmap(b, cmap)?
+    let out = Font {
+        bytes: [], units, long_places: u16_at(hb, 50)? != 0u32, glyph_count: u16_at(mb, 4)?.to_u64(), wide_count: u16_at(hh, 34)?.to_u64(),
+        cmap: at, cmap_format: format, glyf: table(b, base, "glyf")?, loca: table(b, base, "loca")?, hmtx: table(b, base, "hmtx")?, kern: find_table(b, base, "kern")? ?? Table {},
+        ascent: i16_at(hh, 4)? / units, descent: -(i16_at(hh, 6)?) / units, line_gap: std.num.max(i16_at(hh, 8)?, 0.0f32) / units,
+        cap_height: 0.0f32, x_height: 0.0f32, max_digit_advance: 0.0f32,
+    }
+    if out.wide_count == 0 || out.wide_count * 4 > out.hmtx.len { fail bad_font("the font has no widths, or fewer than it says", "at least one, of 4 bytes each", "${out.wide_count} in ${out.hmtx.len} bytes") }
+    if out.wide_count == 0 { fail bad_font("the font has no widths", "at least one", "none") }
+    if !(out.ascent + out.descent > 0.0f32) { fail bad_font("the font has no height", "an ascent above its descent", "${out.ascent} and ${out.descent} em") }
+    out.bytes = bytes.clone()
+    out.gpos = find_table(b, base, "GPOS")? ?? Table {}
+    out.gsub = find_table(b, base, "GSUB")? ?? Table {}
+    out.fvar = find_table(b, base, "fvar")? ?? Table {}
+    out.avar = find_table(b, base, "avar")? ?? Table {}
+    out.gvar = find_table(b, base, "gvar")? ?? Table {}
+    out.hvar = find_table(b, base, "HVAR")? ?? Table {}
+    out.gdef = find_table(b, base, "GDEF")? ?? Table {}
+    // Fonts say it since version 2 of this table; of the others, the letters are measured.
+    if find_table(b, base, "OS/2")? is .Some(t) && t.len >= 90 && u16_at(b, t.at)? >= 2u32 {
+        out.x_height = i16_at(b, t.at + 86)? / units
+        out.cap_height = i16_at(b, t.at + 88)? / units
+    }
+    if find_table(b, base, "OS/2")? is .Some(t) && t.len >= 6 { out.weight_class = u16_at(b, t.at + 4)? }
+    if !(out.cap_height > 0.0f32) { out.cap_height = out.height_of(72u32)? ?? out.ascent * 0.75f32 }
+    if !(out.x_height > 0.0f32) { out.x_height = out.height_of(120u32)? ?? out.cap_height * 0.72f32 }
+    out.measure_digits()?
+    out
+}
+
+pub fn Font.measure_digits(mut f: Font) fails { core.Diagnostic } {
+    f.max_digit_advance = 0.0f32
+    for ch in 48u32..=57u32 {
+        let g = f.glyph_of(ch)?
+        if g != 0u32 { f.max_digit_advance = std.num.max(f.max_digit_advance, f.advance(g)?) }
+    }
+}
+
+/// How far a character reaches above the baseline.
+priv fn Font.height_of(mut f: Font, ch: u32) -> Option<f32> fails { core.Diagnostic } {
+    let g = f.glyph_of(ch)?
+    if g == 0u32 { return .None }
+    if f.outline(g)?.bounds() is .Some(b) && b[1] < 0.0f32 { .Some(-b[1]) } else { .None }
+}
+
+/// The list of characters to use: one of all of Unicode if there is one.
+/// It is a table of its own, as long as it says, inside `cmap`.
+priv fn pick_cmap(all: [u8], cmap: Table) -> (Table, u32) fails { core.Diagnostic } {
+    let b = all[cmap.at..cmap.at + cmap.len]
+    let best = (Table {}, 0u32)
+    for i in 0..u16_at(b, 2)?.to_u64() {
+        let platform = u16_at(b, 4 + i * 8)?
+        let encoding = u16_at(b, 6 + i * 8)?
+        let at = u32_at(b, 8 + i * 8)?.to_u64()
+        if !(platform == 0u32 || (platform == 3u32 && encoding is 1 | 10)) { continue }
+        let format = u16_at(b, at)?
+        if !(format is 4 | 12 && format > best.1) { continue }
+        let len = if format == 4u32 { u16_at(b, at + 2)?.to_u64() } else { u32_at(b, at + 4)?.to_u64() }
+        if at + len > cmap.len { fail bad_font("the list of characters lies outside of its table", "at most ${cmap.len} bytes", "${at + len} bytes") }
+        best = (Table { at: cmap.at + at, len }, format)
+    }
+    if best.1 == 0u32 { fail bad_font("the font has no list of Unicode characters that can be read", "a cmap of format 4 or 12", "none") }
+    best
+}
+
+/// 0 for a character it has not.
+pub fn Font.glyph_of(f: Font, ch: u32) -> u32 fails { core.Diagnostic } {
+    let b = f.table_bytes(f.cmap)
+    if f.cmap_format == 12u32 {
+        for i in 0..u32_at(b, 12)?.to_u64() {
+            let at = 16 + i * 12
+            let first = u32_at(b, at)?
+            if ch >= first && ch <= u32_at(b, at + 4)? { return f.inside(u32_at(b, at + 8)?.to_u64() + (ch - first).to_u64()) }
+        }
+        return 0u32
+    }
+    if ch > 0xffffu32 { return 0u32 }
+    let twice = u16_at(b, 6)?.to_u64()
+    for i in 0..twice / 2 {
+        let end_at = 14 + i * 2
+        if ch > u16_at(b, end_at)? { continue }
+        let first = u16_at(b, end_at + twice + 2)?
+        if ch < first { return 0u32 }
+        let shift = u16_at(b, end_at + twice * 2 + 2)?
+        let jump_at = end_at + twice * 3 + 2
+        let jump = u16_at(b, jump_at)?.to_u64()
+        if jump == 0 { return f.inside(((ch + shift) & 0xffffu32).to_u64()) }
+        let g = u16_at(b, jump_at + jump + (ch - first).to_u64() * 2)?
+        return if g == 0u32 { 0u32 } else { f.inside(((g + shift) & 0xffffu32).to_u64()) }
+    }
+    0u32
+}
+priv fn Font.inside(f: Font, g: u64) -> u32 { if g < f.glyph_count { g.to_u32() } else { 0u32 } }
+
+/// How far the pen moves on, in ems.
+pub fn Font.advance(mut f: Font, glyph: u32) -> f32 fails { core.Diagnostic } {
+    let work = f.work
+    let delta = f.advance_delta(glyph, mut work)?
+    f.work = work
+    (u16_at(f.table_bytes(f.hmtx), std.num.min(glyph.to_u64(), f.wide_count - 1) * 4)?.to_f32() + delta) / f.units
+}
+
+/// The outline of a glyph; a blank has none.
+pub fn Font.outline(mut f: Font, glyph: u32) -> Outline fails { core.Diagnostic } {
+    let out = Outline {}
+    let (budget, points) = (64u32, MOST_GLYPH_POINTS)
+    let work = f.work
+    f.add_outline(glyph, [1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32], 0u32, mut budget, mut points, mut work, mut out)?
+    f.work = work
+    out
+}
+
+/// `m` takes a point of the glyph to where its part of the whole is, in units with y up: x' = m0 x + m2 y + m4.
+priv fn Font.add_outline(f: Font, glyph: u32, m: [f32; 6], depth: u32, mut budget: u32, mut points: u64, mut work: u64, mut out: Outline) fails { core.Diagnostic } {
+    if depth > 6u32 || budget == 0u32 || glyph.to_u64() >= f.glyph_count { fail bad_font("glyph ${glyph} is made of parts without end, or of one that is not there", "at most 64 parts", "more", "simplify the glyph in a font editor") }
+    budget -= 1u32
+    let place = f.glyph_place(glyph)?
+    if place.len == 0 { return }
+    let b = f.table_bytes(place)
+    let loops = i16_at(b, 0)?
+    if loops < 0.0f32 { f.add_parts(glyph, b, m, depth, mut budget, mut points, mut work, mut out)?; return }
+    f.add_points(glyph, b, loops.to_u64(), m, mut points, mut work, mut out)?
+}
+
+/// Where the outline of a glyph is in the file, as `loca` says; none for a blank, and a diagnostic for one that lies outside
+/// of `glyf`.
+pub fn Font.glyph_place(f: Font, glyph: u32) -> Table fails { core.Diagnostic } {
+    let b = f.table_bytes(f.loca)
+    let i = glyph.to_u64()
+    let (from, to) = if f.long_places { (u32_at(b, i * 4)?.to_u64(), u32_at(b, i * 4 + 4)?.to_u64()) } else { (u16_at(b, i * 2)?.to_u64() * 2, u16_at(b, i * 2 + 2)?.to_u64() * 2) }
+    if to <= from { return Table {} }
+    if to > f.glyf.len { fail bad_font("glyph ${glyph} lies outside of its table", "at most ${f.glyf.len} bytes", "${to} bytes") }
+    Table { at: f.glyf.at + from, len: to - from }
+}
+
+/// A part of a glyph made of others: which glyph, and how it is moved and turned. `moves` is whether `p[4]` and `p[5]` are an
+/// offset, which a variable font can move.
+@derive(Copy)
+priv struct GlyphPart { glyph: u32 = 0u32, p: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32], moves: bool = false }
+
+/// The parts of a glyph, from its bytes `b`.
+pub fn parts_of(b: [u8]) -> Vec<GlyphPart> fails { core.Diagnostic } {
+    let out: Vec<GlyphPart> = []
+    let at = 10u64
+    loop {
+        if out.len() >= 1024 { fail bad_font("a glyph has more parts than a font may have", "at most 1024", "more", "simplify the glyph in a font editor") }
+        let flags = u16_at(b, at)?
+        let part = GlyphPart { glyph: u16_at(b, at + 2)? }
+        let (dx, dy) = if flags & 1u32 != 0u32 { (i16_at(b, at + 4)?, i16_at(b, at + 6)?) } else { (i8_at(b, at + 4)?, i8_at(b, at + 5)?) }
+        // Without this bit the two are points to lay on each other, which hardly any font does.
+        if flags & 2u32 != 0u32 { part.p[4] = dx; part.p[5] = dy; part.moves = true }
+        at += if flags & 1u32 != 0u32 { 8 } else { 6 }
+        if flags & 8u32 != 0u32 { part.p[0] = i16_at(b, at)? / 16384.0f32; part.p[3] = part.p[0]; at += 2 }
+        else if flags & 0x40u32 != 0u32 { part.p[0] = i16_at(b, at)? / 16384.0f32; part.p[3] = i16_at(b, at + 2)? / 16384.0f32; at += 4 }
+        else if flags & 0x80u32 != 0u32 { for k in 0..4 { part.p[k] = i16_at(b, at + k * 2)? / 16384.0f32 }; at += 8 }
+        out.push(part)
+        if flags & 0x20u32 == 0u32 { break }
+    }
+    out
+}
+
+/// A glyph made of others, such as an accented letter.
+priv fn Font.add_parts(f: Font, glyph: u32, b: [u8], m: [f32; 6], depth: u32, mut budget: u32, mut points: u64, mut work: u64, mut out: Outline) fails { core.Diagnostic } {
+    let parts = parts_of(b)?
+    if !f.coords.is_empty() {
+        let (dx, dy) = f.deltas(glyph, parts.len(), [], [], [], mut work)?
+        for i in 0..parts.len() { if parts[i].moves { parts[i].p[4] += dx[i]; parts[i].p[5] += dy[i] } }
+    }
+    for part in parts {
+        let p = part.p
+        let whole = [
+            m[0] * p[0] + m[2] * p[1], m[1] * p[0] + m[3] * p[1], m[0] * p[2] + m[2] * p[3], m[1] * p[2] + m[3] * p[3],
+            m[0] * p[4] + m[2] * p[5] + m[4], m[1] * p[4] + m[3] * p[5] + m[5],
+        ]
+        f.add_outline(part.glyph, whole, depth + 1u32, mut budget, mut points, mut work, mut out)?
+    }
+}
+
+/// A glyph of loops, from its bytes `b`.
+priv fn Font.add_points(f: Font, glyph: u32, b: [u8], loops: u64, m: [f32; 6], mut points: u64, mut work: u64, mut out: Outline) fails { core.Diagnostic } {
+    if loops == 0 { return }
+    let from = 10u64
+    let count = u16_at(b, from + loops * 2 - 2)?.to_u64() + 1
+    if count > points {
+        fail core.Diagnostic { code: "font.too_complex", message: "a glyph has more points with all its parts than any real one", expected: "at most ${MOST_GLYPH_POINTS}", actual: "more", fix: "simplify glyph ${glyph} in a font editor, or use another font" }
+    }
+    points -= count
+    let at = from + loops * 2 + 2 + u16_at(b, from + loops * 2)?.to_u64()
+    let flags: Vec<u32> = []
+    while flags.len() < count {
+        let flag = byte_at(b, at)?
+        at += 1
+        flags.push(flag)
+        if flag & 8u32 != 0u32 {
+            let repeats = byte_at(b, at)?.to_u64()
+            if flags.len() + repeats > count { fail bad_font("the points of glyph ${glyph} have more flags than points", "${count}", "${flags.len() + repeats}") }
+            for _ in 0..repeats { flags.push(flag) }
+            at += 1
+        }
+    }
+    let axes: Vec<Vec<f32>> = []
+    for (short, same) in [(2u32, 16u32), (4u32, 32u32)] {
+        let xs = Vec.with_capacity<f32>(count)
+        let x = 0.0f32
+        for flag in flags {
+            if flag & short != 0u32 {
+                let d = byte_at(b, at)?.to_f32()
+                x += if flag & same != 0u32 { d } else { -d }
+                at += 1
+            } else if flag & same == 0u32 { x += i16_at(b, at)?; at += 2 }
+            xs.push(x)
+        }
+        axes.push(xs)
+    }
+    let ends: Vec<u64> = []
+    let before = 0u64
+    for l in 0..loops {
+        let end = u16_at(b, from + l * 2)?.to_u64() + 1
+        if end < before || end > count { fail bad_font("the loops of a glyph are out of order", "each after the one before", "point ${end} after ${before}") }
+        ends.push(end)
+        before = end
+    }
+    if !f.coords.is_empty() {
+        let (dx, dy) = f.deltas(glyph, count, ends, axes[0], axes[1], mut work)?
+        for k in 0..count { axes[0][k] += dx[k]; axes[1][k] += dy[k] }
+    }
+    let first = 0u64
+    for end in ends {
+        let ps = [(Point { x: (m[0] * axes[0][k] + m[2] * axes[1][k] + m[4]) / f.units, y: -(m[1] * axes[0][k] + m[3] * axes[1][k] + m[5]) / f.units }, flags[k] & 1u32 != 0u32) for k in first..end]
+        first = end
+        if ps.len() >= 2 { out.loops.push(join_points(ps)) }
+    }
+}
+
+/// Points on the edge and points that pull at it. Between two of those there is one on the edge that nobody wrote down.
+priv fn join_points(ps: Vec<(Point, bool)>) -> Vec<Curve> {
+    let n = ps.len()
+    let start = ps.find_index({ p => p.1 })
+    let (skip, home) = if start is .Some(i) { (i, ps[i].0) } else { (0u64, between(ps[n - 1].0, ps[0].0, 0.5f32)) }
+    let out: Vec<Curve> = []
+    let here = home
+    let pull: Option<Point> = .None
+    // Without one on the edge, the first point pulls, so all of them come after `home`.
+    let shift = if start is .Some(_) { 1u64 } else { 0u64 }
+    for k in shift..n {
+        let (p, on) = ps[(skip + k) % n]
+        if pull is .Some(c) {
+            let to = if on { p } else { between(c, p, 0.5f32) }
+            out.push(Curve.quad(here, c, to))
+            here = to
+        } else if on { out.push(Curve.line(here, p)); here = p }
+        pull = if on { .None } else { .Some(p) }
+    }
+    if pull is .Some(c) { out.push(Curve.quad(here, c, home)) } else if here != home { out.push(Curve.line(here, home)) }
+    out
+}
+
+/// How much further apart than their widths two glyphs stand, in ems, from the font's old `kern` table.
+pub fn Font.old_kerning(f: Font, mut work: u64) -> Map<u64, f32> fails { core.Diagnostic } {
+    let out = Map.new<u64, f32>()
+    let b = f.table_bytes(f.kern)
+    if f.kern.len < 4 || u16_at(b, 0)? != 0u32 { return out }
+    let at = 4u64
+    for _ in 0u32..u16_at(b, 2)? {
+        let (len, coverage) = (u16_at(b, at + 2)?.to_u64(), u16_at(b, at + 4)?)
+        // Format 0, for lines that run across. Its length is not trusted, as it is too small for one of more than 10,920 pairs.
+        if coverage & 0xff07u32 == 1u32 {
+            let pairs = u16_at(b, at + 6)?.to_u64()
+            spend_work(mut work, f.work_limit, pairs)?
+            for i in 0..pairs {
+                let pair = at + 14 + i * 6
+                out.insert(u32_at(b, pair)?.to_u64(), i16_at(b, pair + 4)? / f.units)
+            }
+        }
+        if len == 0 { break }
+        at += len
+    }
+    out
+}
