@@ -1,0 +1,238 @@
+/// Which cooked asset goes into which pack, and what is wrong with that (ADR 0089, section 2). It reads and writes nothing:
+/// the same `Content` and the same assets always give the same plan.
+///
+///     let plan = cook.plan_packs(content, cook.cooked_assets(assets.FOLDER)?)
+///     if plan.problems.is_empty() { for p in plan.packs { .. p.decl.id .. for a in p.assets { .. a.file .. } } }
+///
+/// All that is made from one source file goes together, by `assets.file_of`: a model, its meshes, clips, sockets and scene.
+/// Packs that stay out take first, then those with patterns, and the fallback has the rest.
+namespace cook
+
+/// Why an asset is where it is.
+@derive(Eq, std.Json)
+pub enum Rule {
+    /// This pattern of the pack's `include`.
+    Include { pattern: str }
+    /// No pattern of any pack matches it.
+    Fallback
+}
+
+@derive(std.Json)
+pub struct PlannedAsset { pub file: assets.File = assets.File {}, pub rule: Rule = .Fallback }
+
+/// One pack with all that goes into it.
+@derive(std.Json)
+pub struct PlannedPack {
+    pub decl: PackDecl = PackDecl {}
+    /// By name.
+    pub assets: Vec<PlannedAsset> = []
+    /// What they take, each content once.
+    pub bytes: u64 = 0u64
+    /// Where its folders begin: `Content.align_for` its bytes.
+    pub bucket_align: u64 = 0u64
+}
+
+/// The whole division.
+@derive(std.Json)
+pub struct PackPlan {
+    /// Those to write: boot first, a patch after the pack it is for. One may be empty.
+    pub packs: Vec<PlannedPack> = []
+    /// Those that are not written.
+    pub left_out: Vec<PlannedPack> = []
+    /// With any of these there is nothing to write.
+    pub problems: Vec<core.Diagnostic> = []
+    pub warnings: Vec<core.Diagnostic> = []
+}
+
+/// The files that ship, each once and by name: a model is one.
+pub fn PackPlan.file_names(p: PackPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.packs { for a in x.assets { out.push(assets.file_of(a.file.name)) } }
+    once_sorted(out)
+}
+
+/// The pack that has the asset, of those that ship. The name of a file is there if any part of it is.
+pub fn PackPlan.pack_of(p: PackPlan, name: str) -> Option<PackDecl> {
+    for x in p.packs { if x.assets.any({ a => a.file.name == name || assets.file_of(a.file.name) == name }) { return .Some(x.decl.clone()) } }
+    .None
+}
+
+/// A source file with all that was cooked from it.
+priv struct Family { name: str = "", assets: Vec<u64> = [], pack: u64 = 0u64, rule: Rule = .Fallback }
+
+/// Divides `all`. `c` is as `Content.normalized` gives it. `source` and `manifest` are for what is wrong: where assets/ and
+/// sausage.toml are. `bundle_optional` allows packs that are delivered on their own in a program of one file.
+pub fn plan_packs(c: Content, all: [CookedAsset], source: str = "assets", manifest: str = "sausage.toml", bundle_optional: bool = false) -> PackPlan {
+    let out = PackPlan {}
+    let order = [a.clone() for a in all]
+    order.sort_by({ a, b => a.file.name.cmp(b.file.name) })
+    let families: Vec<Family> = []
+    let at = Map.new<str, u64>()
+    for i in 0..order.len() {
+        let name = assets.file_of(order[i].file.name)
+        let f = at.lookup(name) ?? families.len()
+        if f == families.len() { at.insert(name.clone(), f); families.push(Family { name }) }
+        families[f].assets.push(i)
+    }
+    divide(c, manifest, mut families, mut out)
+    check_reach(c, order.view_of(), families.view_of(), at, source, mut out)
+    for f in families {
+        if !std.text.ascii_lower_str(f.name).starts_with("${assets.RESERVED_FOLDER}/") { continue }
+        out.problems.push(core.Diagnostic { path: "${source}/${f.name}", ..bad_pack("reserved_name", "", "this folder is the engine's in a pack, where it keeps the catalog", "a name that does not start with ${assets.RESERVED_FOLDER}/", f.name, "", "move the file to another folder") })
+    }
+    if c.layout == .SingleFile && !bundle_optional {
+        for p in c.packs {
+            if !(p.install is .Optional | .Patch) { continue }
+            out.problems.push(core.Diagnostic { path: manifest.clone(), ..bad_pack("single_file", "content.layout", "a program of one file has no \"${p.id}\" that comes on its own", "only boot and required packs", p.install.label(), "packs", "write layout = \"packs\", or make \"${p.id}\" required") })
+        }
+    }
+    // The assets of each pack.
+    for i in 0..c.packs.len() {
+        let p = PlannedPack { decl: c.packs[i].clone() }
+        for f in families { if f.pack == i { for n in f.assets { p.assets.push(PlannedAsset { file: order[n].file.clone(), rule: f.rule.clone() }) } } }
+        p.assets.sort_by({ a, b => a.file.name.cmp(b.file.name) })
+        let counted = Set.new<assets.Content>()
+        for a in p.assets { if counted.insert(a.file.content) { p.bytes += a.file.content.bytes } }
+        if p.assets.is_empty() && !p.decl.fallback && p.decl.install != .Boot && p.decl.include.any({ x => families.any({ f => assets.pattern_matches(x, f.name) }) }) {
+            out.warnings.push(core.Diagnostic { severity: "warning", path: manifest.clone(), ..bad_pack("empty", p.decl.include_field(), "\"${p.decl.id}\" has nothing in it: other packs took all that it names", "at least one asset", "none", "", "take the pack out, or narrow the pattern of the other one") })
+        }
+        if p.decl.install == .Exclude { out.left_out.push(p); continue }
+        p.bucket_align = c.align_for(p.bytes)
+        if nearly_large(c, p.bytes) { out.warnings.push(grows(p, manifest)) }
+        out.packs.push(p)
+    }
+    for (field, given) in [("cosmetic_only", c.cosmetic_only.clone()), ("optional_refs", c.optional_refs.clone()), ("mods.protect", c.mods.protect.clone()), ("mods.allow_override", c.mods.allow_override.clone())] {
+        for x in given { if !families.any({ f => assets.pattern_matches(x, f.name) }) { out.warnings.push(core.Diagnostic { severity: "warning", ..unused(x, "content.${field}", families.view_of(), manifest) }) } }
+    }
+    out
+}
+
+/// Whether a pack is about to get other places for its folders by nothing but its growth.
+priv fn nearly_large(c: Content, bytes: u64) -> bool { c.bucket_align is .None && c.layout == .Packs && bytes < LARGE_PACK && bytes >= NEARLY_LARGE }
+priv fn grows(p: PlannedPack, manifest: str) -> core.Diagnostic {
+    core.Diagnostic { severity: "warning", path: manifest.clone(), ..bad_pack("grows", "content.bucket_align", "\"${p.decl.id}\" is nearly ${LARGE_PACK / 1_000_000} MB. From there on its folders begin at every 1 MiB, and players get all of it again, once",
+        "less than ${NEARLY_LARGE / 1_000_000} MB, or a bucket_align", "${p.bytes / 1_000_000} MB", "", "write bucket_align = ${assets.BUCKET_ALIGN} under [content] before the game ships, or ${SMALL_ALIGN} to keep it as it is") }
+}
+
+/// Gives every family its pack: what stays out, then patterns, then the fallback.
+priv fn divide(c: Content, manifest: str, mut families: Vec<Family>, mut out: PackPlan) {
+    let rest = c.packs.find_index({ p => p.fallback }) ?? 0u64
+    let used = [[false for _ in p.include] for p in c.packs]
+    // Two packs that want the same are told once, with the first file and how many more there are.
+    let clashes: Vec<(u64, u64, str, str, str, u64)> = []
+    for f in mut families {
+        // The first pattern of each pack that matches.
+        let claims: Vec<(u64, str)> = []
+        for i in 0..c.packs.len() {
+            let hit = false
+            for k in 0..c.packs[i].include.len() {
+                if !assets.pattern_matches(c.packs[i].include[k], f.name) { continue }
+                used[i][k] = true
+                if !hit { claims.push((i, c.packs[i].include[k].clone())); hit = true }
+            }
+        }
+        f.pack = rest
+        if claims.is_empty() { continue }
+        let win = claims.find_index({ x => c.packs[x.0].install == .Exclude }) ?? 0u64
+        if c.packs[claims[win].0].install != .Exclude {
+            // A patch is there to take over what its pack has.
+            if claims.find_index({ x => c.packs[x.0].install == .Patch && claims.any({ y => c.packs[y.0].id == c.packs[x.0].patches }) }) is .Some(i) { win = i }
+            for (i, pattern) in claims {
+                let (a, b) = (c.packs[claims[win].0].clone(), c.packs[i].clone())
+                if a.id == b.id || a.patches == b.id { continue }
+                if clashes.find_index({ x => x.0 == claims[win].0 && x.1 == i }) is .Some(n) { clashes[n].5 += 1u64 } else { clashes.push((claims[win].0, i, f.name.clone(), claims[win].1.clone(), pattern.clone(), 0u64)) }
+            }
+        }
+        f.pack = claims[win].0
+        f.rule = .Include { pattern: claims[win].1.clone() }
+    }
+    for (a, b, name, first, second, more) in clashes {
+        let (one, two) = (c.packs[a].clone(), c.packs[b].clone())
+        out.problems.push(core.Diagnostic {
+            path: manifest.clone(), ..bad_pack("overlap", two.include_field(), "\"${one.id}\" and \"${two.id}\" both take ${name}${if more == 0 { "" } else { " and ${more} more" }}", "each file in one pack",
+                "\"${first}\" in ${one.id}, \"${second}\" in ${two.id}", "", "narrow one of the two patterns, or move ${name} to another folder"),
+        })
+    }
+    for i in 0..c.packs.len() {
+        for k in 0..used[i].len() {
+            if used[i][k] { continue }
+            let d = unused(c.packs[i].include[k], c.packs[i].include_field(), families.view_of(), manifest)
+            out.problems.push(if c.packs[i].id == LEAVE_OUT { core.Diagnostic { code: "build.leave_out_unused", message: "this pattern leaves out no asset", ..d } } else { d })
+        }
+    }
+}
+
+priv fn unused(pattern: str, field: str, families: [Family], manifest: str) -> core.Diagnostic {
+    // Files, and the folders that they are in.
+    let near: Vec<str> = []
+    let folders = Set.new<str>()
+    let deep = pattern.ends_with("/**")
+    for f in families {
+        near.push(f.name.clone())
+        let end = 0u64
+        for part in f.name.split("/") {
+            if end > 0 && folders.insert(f.name[0..end - 1].clone()) { near.push(if deep { "${f.name[0..end - 1]}/**" } else { f.name[0..end - 1].clone() }) }
+            end += part.len() + 1
+        }
+    }
+    core.Diagnostic {
+        path: manifest.clone(), ..bad_pack("unused_pattern", field, "this pattern matches no asset", "a pattern that matches one of the ${families.len()} files in assets/ that are cooked",
+            pattern, core.suggest_closest(pattern, near) ?? "", "correct it, or take it out; `sausage cook` lists the assets"),
+    }
+}
+
+/// Sees to it that what an asset names is there whenever the asset is: in its own pack, in one that is always there, or in one
+/// that its pack depends on. A patch is where its pack is.
+priv fn check_reach(c: Content, all: [CookedAsset], families: [Family], at: Map<str, u64>, source: str, mut out: PackPlan) {
+    // By pack: where its assets are at home, and the packs that are there with it.
+    let homes = [if p.install == .Patch { p.patches.clone() } else { p.id.clone() } for p in c.packs]
+    let always = [p.id.clone() for p in c.packs if p.install is .Boot | .Required]
+    let near = [depends_of(h, c.packs.view_of()) for h in homes]
+    let names = Set.new<str>()
+    for a in all { let _ = names.insert(a.file.name.clone()) }
+    for f in families {
+        let from = c.packs[f.pack]
+        if from.install == .Exclude { continue }
+        for i in f.assets {
+            for r in all[i].refs {
+                let path = "${source}/${f.name}"
+                let .Some(t) = at.lookup(assets.file_of(r.name)) else { out.warnings.push(missing_ref(path, r, families)); continue }
+                let to = c.packs[families[t].pack]
+                if to.install == .Exclude {
+                    let by = if families[t].rule is .Include { pattern } { pattern.clone() } else { "" }
+                    out.problems.push(left_out_named(c, path, r.at, r.name, by))
+                    continue
+                }
+                if !names.contains(r.name) { out.warnings.push(missing_ref(path, r, families)) }
+                let home = homes[families[t].pack]
+                if always.contains(home) || near[f.pack].contains(home) { continue }
+                let own = homes[f.pack]
+                // A pack that may not be there can wait for another one, unless that waits for it.
+                let waits = !always.contains(own) && !depends_of(home, c.packs.view_of()).contains(own)
+                out.problems.push(core.Diagnostic {
+                    code: "build.cross_pack_ref", path, field: r.at.clone(), message: "this is in the pack \"${from.id}\", and names an asset of \"${to.id}\", which may not be there",
+                    expected: "an asset of ${std.text.join(reachable(always, near[f.pack]), ", ")}", actual: r.name.clone(),
+                    fix: "${if waits { "add \"${home}\" to depends of [content.packs.${own}], or " } else { "" }}put ${families[t].name} and ${f.name} into one pack, or ${families[t].name} into a required one",
+                })
+            }
+        }
+    }
+}
+
+priv fn reachable(always: Vec<str>, near: Vec<str>) -> Vec<str> { let out = always.clone(); for n in near { if !out.contains(n) { out.push(n.clone()) } }; out }
+
+priv fn missing_ref(path: str, r: Ref, families: [Family]) -> core.Diagnostic {
+    let names = [f.name.clone() for f in families]
+    let near = core.suggest_closest(r.name, names) ?? ""
+    core.Diagnostic { severity: "warning", path: path.clone(), ..bad_pack("missing_asset", r.at, "there is no asset of this name, so no pack can have it", "a file in assets/", r.name, near, if near.is_empty() { "add the file, or take the name out" } else { "write \"${near}\", or add the file" }) }
+}
+
+/// A name in something that ships, of an asset that `by` keeps out of the program.
+pub fn left_out_named(c: Content, path: str, field: str, name: str, by: str) -> core.Diagnostic {
+    let i = c.packs.find_index({ p => p.install == .Exclude && p.include.contains(by) }) ?? c.packs.len()
+    let (words, place) = if i == c.packs.len() || c.packs[i].id == LEAVE_OUT { ("[assets] leave_out", "leave_out") } else { (c.packs[i].include_words(), "[content.packs.${c.packs[i].id}]") }
+    core.Diagnostic {
+        code: "build.left_out_named", path: path.clone(), field: field.clone(), message: "this names an asset that \"${by}\" in ${words} keeps out of the program", expected: "assets that ship",
+        actual: name.clone(), fix: "take it out of ${place} in sausage.toml, or stop naming it here; code that can do without it asks platform.Assets.has(\"${name}\") first",
+    }
+}

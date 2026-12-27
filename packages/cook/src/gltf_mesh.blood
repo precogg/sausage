@@ -1,0 +1,472 @@
+/// All meshes of a glTF scene as one cooked mesh, each where its node has it.
+///
+/// Vertices are in the scene's space, or for a file with a skeleton in its bind pose. A mesh without a skin that hangs
+/// from a joint, such as a helmet, goes with that joint. What a transform mirrors keeps its outside outside.
+namespace cook
+
+priv const MOST_VERTICES: u64 = 8_000_000u64
+priv const MOST_CORNERS: u64 = 30_000_000u64
+/// Numbers of shape keys in one mesh: six for each vertex and key. A face of 64 keys may have 260,000 vertices.
+priv const MOST_MOVES: u64 = 100_000_000u64
+
+/// How much of a file the meshes ask for. Many of them may show the same numbers, so a small file can ask for very much.
+@derive(Copy)
+priv struct Asked { vertices: u64 = 0u64, corners: u64 = 0u64, moves: u64 = 0u64 }
+priv const MOST_ASKED: Asked = Asked { vertices: MOST_VERTICES, corners: MOST_CORNERS, moves: MOST_MOVES }
+
+/// The most that the meshes of a level may ask for together, each of which is cooked by itself: what one mesh may, and all that
+/// a file of this size can hold once.
+priv fn asked_in_all(g: Gltf) -> Asked { let n = g.held(); Asked { vertices: MOST_VERTICES + n / 6, corners: MOST_CORNERS + n * 3, moves: MOST_MOVES + n } }
+
+/// Adds what reading a mesh will take, by the counts of its accessors, and refuses what is too much before any of it is read.
+priv fn ask(g: Gltf, mesh: u64, most: Asked, mut a: Asked) fails { core.Diagnostic } {
+    let all = g.doc.meshes[mesh].primitives
+    for p in 0..all.len() { ask_one(g, all[p], "meshes[${mesh}].primitives[${p}]", most, mut a)? }
+}
+priv fn ask_one(g: Gltf, x: GltfPrimitive, field: str, most: Asked, mut a: Asked) fails { core.Diagnostic } {
+    // Points and lines are not read.
+    if x.mode < 4u32 { return }
+    let vertices = if x.attributes.lookup("POSITION") is .Some(i) { g.count_of(i) } else { 0 }
+    let listed = if x.indices is .Some(i) { g.count_of(i) } else { vertices }
+    // Three for each step of a strip or fan.
+    let corners = if x.mode == 4u32 { listed } else { listed * 3 }
+    // Without normals each corner gets a vertex of its own.
+    let made = if x.attributes.contains("NORMAL") { vertices } else { std.num.max(vertices, corners) }
+    a.vertices += made
+    a.corners += corners
+    a.moves += made * x.targets.len() * 6
+    if a.vertices > most.vertices || a.corners > most.corners {
+        fail bad_gltf("too_large", field, "the file has too many vertices or triangles", "at most ${most.vertices} vertices and ${most.corners / 3} triangles", "more", "split the model, or make it simpler")
+    }
+    if a.moves > most.moves { fail too_many_moves(field, most.moves) }
+}
+priv fn too_many_moves(field: str, most: u64) -> core.Diagnostic {
+    bad_gltf("too_large", "${field}.targets", "the shape keys move too many vertices", "at most ${most / 6} vertices, counted once for each key", "more", "split the model, or give the keys only to the part that they move")
+}
+
+/// The cooked mesh as it grows. The bare triangles go behind all others in the end.
+pub struct MeshOut {
+    pub vertices: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub count: u64 = 0u64
+    pub outlined: Vec<u32> = []
+    pub bare: Vec<u32> = []
+    /// One for each vertex. They are kept only when one of them is not white.
+    pub colors: Vec<[u16; 4]> = []
+    pub colored: bool = false
+    /// One for each vertex, from `_GLOW` (ADR 0065). They are kept only when one of them is not 0.
+    pub glows: Vec<u16> = []
+    pub glowing: bool = false
+    /// Shape keys by name, with six numbers for each vertex: the move of its position and its normal. Past the end of one
+    /// the vertices do not move.
+    pub shapes: Vec<ShapeOut> = []
+    /// Meshes whose shape keys have a weight in the file, which is not applied.
+    pub weights_left: u64 = 0u64
+}
+pub struct ShapeOut { pub name: str = "", pub moves: Vec<f32> = [] }
+priv const WHITE: [u16; 4] = [65535u16; 4]
+
+/// How a mesh gets into the scene, and what moves it there.
+priv struct Holder {
+    place: anim.Affine = anim.Affine {}
+    /// The skin whose joints the vertices name.
+    skin: Option<u64> = .None
+    /// The joint for vertices that name none.
+    joint: u32 = 0u32
+}
+
+/// What a vertex is before it is packed.
+@derive(Copy)
+pub struct Corner {
+    pub pos: core.V3 = core.V3 {}
+    pub normal: core.V3 = core.V3 {}
+    pub uv: core.V2 = core.V2 {}
+    pub uv2: core.V2 = core.V2 {}
+    pub joints: [u8; 4] = [0u8; 4]
+    pub weights: [u16; 4] = [0u16; 4]
+    /// Linear, with alpha.
+    pub color: [u16; 4] = WHITE
+    pub glow: u16 = 0u16
+}
+
+pub fn MeshOut.push(mut m: MeshOut, c: Corner) {
+    for x in [c.pos.x, c.pos.y, c.pos.z, c.normal.x, c.normal.y, c.normal.z, c.uv.x, c.uv.y, c.uv2.x, c.uv2.y] { m.vertices.push_u32_le(std.f32.to_bits(x)) }
+    for x in c.joints { m.vertices.push_byte(x) }
+    for x in c.weights { m.vertices.push_u16_le(x) }
+    m.colors.push(c.color)
+    if c.color != WHITE { m.colored = true }
+    m.glows.push(c.glow)
+    if c.glow != 0u16 { m.glowing = true }
+    m.count += 1
+}
+
+/// The shape key of that name, made with no moves if there is none yet.
+priv fn MeshOut.shape(mut m: MeshOut, name: str) -> u64 {
+    if m.shapes.find_index({ s => s.name == name }) is .Some(k) { return k }
+    m.shapes.push(ShapeOut { name: name.clone() })
+    m.shapes.len() - 1
+}
+
+/// Whether it has to be "GSM4".
+pub fn MeshOut.shaped(m: MeshOut) -> bool { m.glowing || !m.shapes.is_empty() }
+
+pub fn MeshOut.cooked(m: MeshOut, joints: u64) -> Vec<u8> {
+    let shaped = m.shaped()
+    let out = std.bytes.Bytes.with_capacity(28 + m.vertices.len() + m.colors.len() * 8 + (m.outlined.len() + m.bare.len()) * 4 + m.shapes.len() * m.count * 24)
+    let magic = if shaped { render.SHAPED_MESH_MAGIC } else if m.colored { render.COLORED_MESH_MAGIC } else { render.MESH_MAGIC }
+    for x in [magic, m.count.to_u32(), (m.outlined.len() + m.bare.len()).to_u32(), m.outlined.len().to_u32(), joints.to_u32()] { out.push_u32_le(x) }
+    if shaped { for x in [if m.glowing { render.MESH_GLOWS } else { 0u32 }, m.shapes.len().to_u32()] { out.push_u32_le(x) } }
+    if m.colored || shaped {
+        let size = render.MESH_VERTEX_BYTES.to_u64()
+        for i in 0..m.count {
+            let at = i * size
+            if m.glowing {
+                out.push_bytes(m.vertices.view_of()[at..at + 40])
+                let (j, w) = three_joints(m.vertices.view_of()[at + 40..at + 52])
+                for x in j { out.push_byte(x) }
+                for x in [w[0], w[1], w[2], m.glows[i]] { out.push_u16_le(x) }
+            } else { out.push_bytes(m.vertices.view_of()[at..at + size]) }
+            for x in m.colors[i] { out.push_u16_le(x) }
+        }
+    } else { out.push_bytes(m.vertices.view_of()) }
+    for i in m.outlined { out.push_u32_le(i) }
+    for i in m.bare { out.push_u32_le(i) }
+    for s in m.shapes {
+        let name = std.bytes.of_str(s.name)
+        out.push_u32_le(name.len().to_u32())
+        out.push_bytes(name)
+        while out.len() % 4 != 0 { out.push_byte(0u8) }
+    }
+    for s in m.shapes {
+        for k in 0..m.count * 6 { out.push_u32_le(std.f32.to_bits(if k < s.moves.len() { s.moves[k] } else { 0.0f32 })) }
+    }
+    out.into_vec()
+}
+
+/// The joints and weights of a vertex with three joints, the fourth weight being its glow: the fourth joint, which pulls
+/// least, gives its weight to the others as they share it.
+priv fn three_joints(b: [u8]) -> ([u8; 4], [u16; 3]) {
+    let w = [std.bytes.load_u16_le(b, 4).to_u64(), std.bytes.load_u16_le(b, 6).to_u64(), std.bytes.load_u16_le(b, 8).to_u64(), std.bytes.load_u16_le(b, 10).to_u64()]
+    let j = [b[0], b[1], b[2], 0u8]
+    let total = w[0] + w[1] + w[2]
+    if w[3] == 0 || total == 0 { return (if w[3] == 0 { [b[0], b[1], b[2], b[3]] } else { j }, [w[0].to_u16(), w[1].to_u16(), w[2].to_u16()]) }
+    let (sum, previous, out) = (0u64, 0u64, [0u16; 3])
+    for k in 0..3u64 {
+        sum += w[k]
+        let end = (sum * 65535 + total / 2) / total
+        out[k] = (end - previous).to_u16()
+        previous = end
+    }
+    (j, out)
+}
+
+/// How many vertices of a skin lose their fourth joint to the glow.
+pub fn MeshOut.folded_count(m: MeshOut) -> u64 {
+    if !m.glowing { return 0 }
+    let n = 0u64
+    for i in 0..m.count { if std.bytes.load_u16_le(m.vertices.view_of(), i * render.MESH_VERTEX_BYTES.to_u64() + 50) != 0u16 { n += 1 } }
+    n
+}
+
+priv fn read_meshes(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, mut told: MeshNotes) -> MeshOut fails { core.Diagnostic } {
+    let (out, asked) = (MeshOut {}, Asked {})
+    for i in t.order {
+        let .Some(at) = g.doc.nodes[i].mesh else { continue }
+        let mesh = gltf_index(at, g.doc.meshes.len(), "nodes[${i}].mesh", "mesh")?
+        if t.shown[i] { ask(g, mesh, MOST_ASKED, mut asked)? }
+    }
+    for i in t.order {
+        if g.doc.nodes[i].mesh is .None { continue }
+        if t.shown[i] { read_node(g, t, s, bare, i, false, mut out, mut told)? }
+    }
+    out
+}
+
+/// One mesh of the file under its own name.
+pub struct Named { pub name: str, pub mesh: MeshOut }
+
+/// Each mesh that the file shows, by the name of its node, which is what the modelling program calls the object. It is turned
+/// and scaled as it is in the file, and its own origin is at 0. In a file with a skeleton it stays where the bones have it.
+priv fn read_named(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, mut told: MeshNotes, mut warnings: Vec<core.Diagnostic>) -> Vec<Named> fails { core.Diagnostic } {
+    let out: Vec<Named> = []
+    let seen = Map.new<str, u64>()
+    // Copies of a collection have the same names again, so this is told once.
+    let (same, same_at, same_first) = (0u64, "", "")
+    for i in t.order {
+        let .Some(at) = g.doc.nodes[i].mesh else { continue }
+        if !t.shown[i] { continue }
+        let name = if g.doc.nodes[i].name.is_empty() { g.doc.meshes[at.to_u64()].name.clone() } else { g.doc.nodes[i].name.clone() }
+        // Without one nobody can ask for it. It is in the whole.
+        if name.is_empty() { continue }
+        let field = "nodes[${i}].name"
+        if "#${name}" == assets.ANIM_PART || "#${name}" == assets.SOCKETS_PART || "#${name}" == assets.SCENE_PART || name.starts_with("scene/") {
+            warnings.push(gltf_warning("reserved_name", field, "a mesh called ${name} cannot be read by its name, which stands for something else", "give the object another name"))
+            continue
+        }
+        // The same as a pack would say of it, but now, and with the object.
+        let odd = assets.odd_name("a.glb#${name}")
+        if !odd.is_empty() {
+            warnings.push(gltf_warning("odd_name", field, "a mesh called ${name} cannot be read by its name: ${odd}", "give the object another name"))
+            continue
+        }
+        if seen.lookup(name) is .Some(first) {
+            if same == 0 { same_at = field; same_first = "nodes[${first}] is called ${name} too, and is the one that is read by this name" }
+            same += 1
+            continue
+        }
+        seen.insert(name.clone(), i)
+        let mesh = MeshOut {}
+        read_node(g, t, s, bare, i, true, mut mesh, mut told)?
+        if mesh.count > 0 { out.push(Named { name, mesh }) }
+    }
+    if same > 0 { warnings.push(gltf_warning("same_name", same_at, "${same_first}${if same > 1 { "; ${same - 1} more objects share a name" } else { "" }}", "give each object a name of its own")) }
+    out
+}
+
+/// The mesh of node `i`, which has one. `alone` puts the node's origin at 0 when no bones hold it.
+priv fn read_node(g: Gltf, t: Tree, s: Skeleton, bare: Vec<bool>, i: u64, alone: bool, mut out: MeshOut, mut told: MeshNotes) fails { core.Diagnostic } {
+    let n = g.doc.nodes[i]
+    let mesh = (n.mesh ?? 0u32).to_u64()
+    let rigid = Holder { place: t.wholes[i] }
+    if !s.nodes.is_empty() {
+        // One that no joint carries stays with the first.
+        rigid.joint = if s.above[i] == NO_JOINT { 0u32 } else { s.above[i] }
+        let j = rigid.joint.to_u64()
+        let back = inverted(s.inverse_bind[j]) ?? fail flat_skin("nodes[${i}]", s.names[j])
+        rigid.place = back.then_apply(s.rest[j].back()).then_apply(t.wholes[i])
+    } else if alone { rigid.place.o = core.V3 {} }
+    let skin: Option<u64> = if n.skin is .Some(k) { .Some(k.to_u64()) } else { .None }
+    if g.doc.meshes[mesh].weights.any({ w => w != 0.0f32 }) || n.weights.any({ w => w != 0.0f32 }) { out.weights_left += 1 }
+    let names = g.shape_names[mesh].view_of()
+    for p in 0..g.doc.meshes[mesh].primitives.len() {
+        let x = g.doc.meshes[mesh].primitives[p]
+        let field = "meshes[${mesh}].primitives[${p}]"
+        let is_bare = if x.material is .Some(m) { bare[gltf_index(m, bare.len(), "${field}.material", "material")?] } else { false }
+        // Without joints in the primitive, its skin moves nothing.
+        let holder = if skin is .Some(k) && x.attributes.contains("JOINTS_0") && s.skins[k] is .Some(m) { Holder { place: m, skin } } else { rigid }
+        read_primitive(g, s, x, field, holder, is_bare, names, mut out, mut told)?
+    }
+}
+
+/// What was made up or left out, told once for the whole file.
+pub struct MeshNotes { pub no_normals: Places = Places {}, pub no_surface: Places = Places {}, pub unnamed_shapes: Places = Places {}, pub more_joints: Places = Places {}, pub no_weights: Places = Places {}, pub bad_colors: Places = Places {}, pub bad_glow: Places = Places {}, pub flat_shapes: Places = Places {} }
+
+/// Where something was seen, in order and each place once.
+pub struct Places { pub all: Vec<str> = [], pub seen: Set<str> = Set.new<str>() }
+
+pub fn MeshNotes.tell(n: MeshNotes, mut out: Vec<core.Diagnostic>) {
+    let all = [
+        (n.no_normals.all.clone(), "no_normals", "has no normals, so each triangle is flat", "tick Data > Mesh > Normals in the exporter"),
+        (n.no_surface.all.clone(), "no_surface", "is made of points or lines, which are not drawn", "give it faces, or leave it out of the export"),
+        (n.unnamed_shapes.all.clone(), "unnamed_shapes", "has shape keys without names, or names in extras.targetNames that are no list of text: they go by their number from 0", "export with Blender, which names them, or ask for them by number"),
+        (n.flat_shapes.all.clone(), "flat_shapes", "has shape keys but no normals: its triangles stay lit as they were", "tick Data > Mesh > Normals in the exporter"),
+        (n.bad_glow.all.clone(), "bright_glow", "glows outside of 0 to 1 in _GLOW, which is cut off", "make the colour brighter in the material instead, such as p1 of the built-in surface"),
+        (n.more_joints.all.clone(), "many_joints", "has vertices with more than 4 joints; the 4 that pull most are kept", "limit the weights to 4 for each vertex, to see it in the modelling program as it will be"),
+        (n.bad_colors.all.clone(), "bright_colors", "has vertex colours outside of 0 to 1, which are cut off", "keep the brightness for the light, or for the material's parameters"),
+        (n.no_weights.all.clone(), "no_weights", "has vertices that no joint pulls; they stay with one joint", "give all vertices of the mesh a weight"),
+    ]
+    for (places, code, what, fix) in all {
+        if places.is_empty() { continue }
+        let more = if places.len() > 1 { ", and ${places.len() - 1} more," } else { "" }
+        out.push(gltf_warning(code, places[0], "this${more} ${what}", fix))
+    }
+}
+priv fn note(mut places: Places, field: str) { if places.seen.insert(field.clone()) { places.all.push(field.clone()) } }
+
+/// The corners of all triangles, three for each.
+priv fn corners(g: Gltf, x: GltfPrimitive, field: str, vertices: u64) -> Vec<u32> fails { core.Diagnostic } {
+    let list: Vec<u32> = if x.indices is .Some(a) { g.wholes(a, "${field}.indices", ["SCALAR"], [5121u32, 5123u32, 5125u32])? } else { [i.to_u32() for i in 0..vertices] }
+    for k in 0..list.len() { if list[k].to_u64() >= vertices { fail bad_gltf("bad_index", "${field}.indices", "index ${k} names a vertex that is not there", "less than ${vertices}", "${list[k]}", EXPORT_AGAIN) } }
+    if list.len() < 3 || (x.mode == 4u32 && list.len() % 3 != 0) { fail bad_gltf("bad_index", "${field}.indices", "these make no triangles", if x.mode == 4u32 { "3 for each triangle" } else { "3 or more" }, "${list.len()}", EXPORT_AGAIN) }
+    if x.mode == 4u32 { return list }
+    let out: Vec<u32> = []
+    for k in 2..list.len() {
+        // A fan turns about its first corner, and each second triangle of a strip goes the other way round.
+        let (a, b) = if x.mode == 6u32 { (list[0], list[k - 1]) } else if k % 2 == 0 { (list[k - 2], list[k - 1]) } else { (list[k - 1], list[k - 2]) }
+        for v in [a, b, list[k]] { out.push(v) }
+    }
+    out
+}
+
+/// Numbers of one attribute for each vertex, or none when the primitive does not have it.
+priv fn attribute(g: Gltf, x: GltfPrimitive, field: str, name: str, types: [str], vertices: u64) -> Vec<f32> fails { core.Diagnostic } {
+    let .Some(a) = x.attributes.lookup(name) else { return [] }
+    let place = "${field}.attributes.${name}"
+    let out = g.reals(a, place, types)?
+    let count = g.doc.accessors[a.to_u64()].count.to_u64()
+    if count != vertices { fail uneven_attribute(place, vertices, count) }
+    out
+}
+
+priv fn uneven_attribute(place: str, vertices: u64, count: u64) -> core.Diagnostic { bad_gltf("bad_accessor", place, "there is not one for each vertex", "${vertices}", "${count}", EXPORT_AGAIN) }
+
+/// The glow of each vertex: a custom attribute that Blender's exporter writes for an attribute whose name begins with `_`.
+priv fn glow_attribute(x: GltfPrimitive) -> str {
+    for name in ["_GLOW", "_glow", "_Glow"] { if x.attributes.contains(name) { return name.clone() } }
+    ""
+}
+
+priv fn read_primitive(g: Gltf, s: Skeleton, x: GltfPrimitive, field: str, h: Holder, is_bare: bool, names: [str], mut out: MeshOut, mut told: MeshNotes) fails { core.Diagnostic } {
+    if x.mode < 4u32 { note(mut told.no_surface, field); return }
+    if x.mode > 6u32 { fail bad_gltf("bad_mesh", "${field}.mode", "there is no such kind of surface", "0 to 6", "${x.mode}", EXPORT_AGAIN) }
+    if x.targets.len() > render.MOST_SHAPES.to_u64() { fail bad_gltf("too_many_shapes", "${field}.targets", "a mesh can have no more shape keys", "at most ${render.MOST_SHAPES}", "${x.targets.len()}", "make faces of fewer keys, or two meshes") }
+    let .Some(a) = x.attributes.lookup("POSITION") else { fail bad_gltf("missing_positions", "${field}.attributes", "this mesh does not say where its vertices are", "POSITION", "${x.attributes.len()} other attributes", EXPORT_AGAIN) }
+    let at = g.reals(a, "${field}.attributes.POSITION", ["VEC3"])?
+    let vertices = at.len() / 3
+    let list = corners(g, x, field, vertices)?
+    let normals = attribute(g, x, field, "NORMAL", ["VEC3"], vertices)?
+    let uv = attribute(g, x, field, "TEXCOORD_0", ["VEC2"], vertices)?
+    let uv2 = attribute(g, x, field, "TEXCOORD_1", ["VEC2"], vertices)?
+    let colors = attribute(g, x, field, "COLOR_0", ["VEC3", "VEC4"], vertices)?
+    let glow_name = glow_attribute(x)
+    let glows = if glow_name.is_empty() { Vec.new<f32>() } else { attribute(g, x, field, glow_name, ["SCALAR"], vertices)? }
+    let parts = if vertices > 0 { colors.len() / vertices } else { 0 }
+    let flat = normals.is_empty()
+    if flat { note(mut told.no_normals, field) }
+
+    let m = h.place
+    let mirrored = determinant(m) < 0.0f32
+    // What keeps a normal upright on a surface that is stretched.
+    let sign = if mirrored { -1.0f32 } else { 1.0f32 }
+    let upright = anim.Affine { x: m.y.cross(m.z).scale(sign), y: m.z.cross(m.x).scale(sign), z: m.x.cross(m.y).scale(sign) }
+    let whole: Vec<Corner> = []
+    for i in 0..vertices {
+        let c = Corner { pos: m.point(three_at(at, i)) }
+        if !is_near(c.pos) { fail bad_gltf("not_finite", "${field}.attributes.POSITION", "vertex ${i} is too far away", "less than ${FAR} metres", "more", "look at the scale of the objects, and export the model again") }
+        if !flat { c.normal = direction_or_up(upright.dir(three_at(normals, i).normalized())) }
+        if !uv.is_empty() { c.uv = core.V2 { x: uv[i * 2], y: uv[i * 2 + 1] } }
+        if !uv2.is_empty() { c.uv2 = core.V2 { x: uv2[i * 2], y: uv2[i * 2 + 1] } }
+        for k in 0..parts {
+            let v = colors[i * parts + k]
+            if v < 0.0f32 || v > 1.0f32 { note(mut told.bad_colors, field) }
+            c.color[k] = (std.num.clamp(v, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u16()
+        }
+        if !glows.is_empty() {
+            let v = glows[i]
+            if v < 0.0f32 || v > 1.0f32 { note(mut told.bad_glow, field) }
+            c.glow = (std.num.clamp(v, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u16()
+        }
+        if !s.nodes.is_empty() { c.joints[0] = h.joint.to_u8(); c.weights[0] = 65535u16 }
+        whole.push(c)
+    }
+    if h.skin is .Some(k) { read_weights(g, s, x, field, k, mut whole, mut told)? }
+    let moves = read_targets(g, x, field, whole.len(), m, upright, normals, names, mut told)?
+
+    let base = out.count.to_u32()
+    let into: Vec<u32> = []
+    // Which vertex of the primitive each new one is, for the shape keys.
+    let made: Vec<u32> = []
+    for k in 0..list.len() / 3 {
+        let (a, b, c) = (list[k * 3], if mirrored { list[k * 3 + 2] } else { list[k * 3 + 1] }, if mirrored { list[k * 3 + 1] } else { list[k * 3 + 2] })
+        if !flat { for v in [a, b, c] { into.push(base + v) }; continue }
+        let (p, q, r) = (whole[a.to_u64()].pos, whole[b.to_u64()].pos, whole[c.to_u64()].pos)
+        let normal = direction_or_up(q.sub(p).normalized().cross(r.sub(p).normalized()))
+        for v in [a, b, c] { into.push(out.count.to_u32()); out.push(Corner { normal, ..whole[v.to_u64()] }); made.push(v) }
+    }
+    if !flat { for i in 0..whole.len() { out.push(whole[i]); made.push(i.to_u32()) } }
+    for (name, own) in moves {
+        let k = out.shape(name)
+        if out.shapes.len() > render.MOST_SHAPES.to_u64() { fail bad_gltf("too_many_shapes", "${field}.targets", "all meshes of the file as one can have no more shape keys", "at most ${render.MOST_SHAPES}", "more", "give keys that move together one name, or write meshes = \"parts\" in the .model.toml") }
+        // In the cooked mesh each key has a move for each vertex.
+        if out.shapes.len() * out.count * 6 > MOST_MOVES { fail too_many_moves(field, MOST_MOVES) }
+        while out.shapes[k].moves.len() < base.to_u64() * 6 { out.shapes[k].moves.push(0.0f32) }
+        for v in made { for c in 0..6u64 { out.shapes[k].moves.push(own[v.to_u64() * 6 + c]) } }
+    }
+    if is_bare { out.bare.append_move(move into) } else { out.outlined.append_move(move into) }
+}
+
+priv fn direction_or_up(v: core.V3) -> core.V3 { let n = v.normalized(); if n == core.V3.zero() { core.V3 { y: 1.0f32 } } else { n } }
+
+/// Up to 8 joints for each vertex, of which the 4 that pull most are kept.
+priv fn read_weights(g: Gltf, s: Skeleton, x: GltfPrimitive, field: str, skin: u64, mut whole: Vec<Corner>, mut told: MeshNotes) fails { core.Diagnostic } {
+    let joints = g.doc.skins[skin].joints
+    let names: Vec<Vec<u32>> = []
+    let pulls: Vec<Vec<f32>> = []
+    for set in 0..2u64 {
+        let .Some(a) = x.attributes.lookup("JOINTS_${set}") else { break }
+        let place = "${field}.attributes.JOINTS_${set}"
+        let own = g.wholes(a, place, ["VEC4"], [5121u32, 5123u32])?
+        if own.len() / 4 != whole.len() { fail uneven_attribute(place, whole.len(), own.len() / 4) }
+        let w = attribute(g, x, field, "WEIGHTS_${set}", ["VEC4"], whole.len())?
+        if w.is_empty() { fail bad_gltf("bad_skin", "${field}.attributes", "it has joints but no weights", "WEIGHTS_${set}", "nothing", EXPORT_AGAIN) }
+        names.push(own)
+        pulls.push(w)
+    }
+    for i in 0..whole.len() {
+        let best: Vec<(u32, f32)> = []
+        for set in 0..names.len() {
+            for k in 0..4u64 {
+                let w = pulls[set][i * 4 + k]
+                if w < 0.0f32 { fail bad_gltf("bad_skin", "${field}.attributes.WEIGHTS_${set}", "a joint pushes vertex ${i}", "a weight of 0 or more", "${w}", EXPORT_AGAIN) }
+                if w == 0.0f32 { continue }
+                let j = names[set][i * 4 + k]
+                if j.to_u64() >= joints.len() { fail bad_gltf("bad_index", "${field}.attributes.JOINTS_${set}", "vertex ${i} names a joint that is not there", "less than ${joints.len()}", "${j}", EXPORT_AGAIN) }
+                best.push((s.above[joints[j.to_u64()].to_u64()], w))
+            }
+        }
+        best.sort_by({ (a: (u32, f32), b: (u32, f32)) -> std.Ordering => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } })
+        if best.len() > 4 { note(mut told.more_joints, field); best.truncate(4) }
+        let sum = 0.0f64
+        for (_, w) in best { sum += w.to_f64() }
+        if best.is_empty() {
+            // The skin's own first joint, in the skeleton's order.
+            let first = NO_JOINT
+            for j in joints { first = std.num.min(first, s.above[j.to_u64()]) }
+            note(mut told.no_weights, field)
+            whole[i].joints = [first.to_u8(), 0u8, 0u8, 0u8]
+            whole[i].weights = [65535u16, 0u16, 0u16, 0u16]
+            continue
+        }
+        let left = 65535u64
+        whole[i].joints = [0u8; 4]
+        whole[i].weights = [0u16; 4]
+        for k in 0..best.len() {
+            let share = std.num.min((best[k].1.to_f64() / sum * 65535.0f64).to_u64(), left)
+            left -= share
+            if share == 0 && k > 0 { continue }
+            whole[i].joints[k] = best[k].0.to_u8()
+            whole[i].weights[k] = share.to_u16()
+        }
+        // What rounding left over, so that they are 1 together.
+        whole[i].weights[0] = (whole[i].weights[0].to_u64() + left).to_u16()
+    }
+}
+
+/// The shape keys of a primitive (ADR 0065) by name, with six numbers for each of its vertices: how far each moves the
+/// position and the normal, in the space of the cooked mesh. A key that leaves out NORMAL keeps the normals.
+priv fn read_targets(g: Gltf, x: GltfPrimitive, field: str, vertices: u64, m: anim.Affine, upright: anim.Affine, normals: [f32], names: [str], mut told: MeshNotes) -> Vec<(str, Vec<f32>)> fails { core.Diagnostic } {
+    let out: Vec<(str, Vec<f32>)> = []
+    if !x.targets.is_empty() && normals.is_empty() { note(mut told.flat_shapes, field) }
+    for t in 0..x.targets.len() {
+        let place = "${field}.targets[${t}]"
+        let named = t < names.len() && !names[t].is_empty()
+        if !named { note(mut told.unnamed_shapes, field) }
+        let name = if named { names[t].clone() } else { "${t}" }
+        if std.bytes.of_str(name).len() > render.LONGEST_SHAPE_NAME.to_u64() { fail bad_gltf("bad_shape", place, "the name of a shape key is too long", "at most ${render.LONGEST_SHAPE_NAME} bytes", "${std.bytes.of_str(name).len()}", "give it a shorter name") }
+        if out.find_index({ o => o.0 == name }) is .Some(_) { fail bad_gltf("same_shape_name", place, "two shape keys of one mesh are called ${name}", "a name of its own for each", name, "rename one of them") }
+        let target = x.targets[t]
+        let at = if target.lookup("POSITION") is .Some(a) { g.reals(a, "${place}.POSITION", ["VEC3"])? } else { Vec.new<f32>() }
+        if !at.is_empty() && at.len() / 3 != vertices { fail uneven_attribute("${place}.POSITION", vertices, at.len() / 3) }
+        let turn = if !normals.is_empty() && target.lookup("NORMAL") is .Some(a) { g.reals(a, "${place}.NORMAL", ["VEC3"])? } else { Vec.new<f32>() }
+        if !turn.is_empty() && turn.len() / 3 != vertices { fail uneven_attribute("${place}.NORMAL", vertices, turn.len() / 3) }
+        let own = Vec.with_capacity<f32>(vertices * 6)
+        for i in 0..vertices {
+            let d = if at.is_empty() { core.V3 {} } else { m.dir(three_at(at, i)) }
+            if !core.is_shape_move3(d) { fail far_move(place, "POSITION", name, i, d) }
+            // The cooked normal is the file's, turned and made of length 1: the move is turned and shrunk with it.
+            let n = core.V3 {}
+            if !turn.is_empty() {
+                let raw = three_at(normals, i)
+                let along = upright.dir(raw.normalized()).len() * raw.len()
+                if along > 0.0f32 { n = upright.dir(three_at(turn, i)).scale(1.0f32 / along) }
+            }
+            if !core.is_shape_move3(n) { fail far_move(place, "NORMAL", name, i, n) }
+            for v in [d.x, d.y, d.z, n.x, n.y, n.z] { own.push(v) }
+        }
+        out.push((name, move own))
+    }
+    out
+}
+
+priv fn far_move(place: str, what: str, name: str, i: u64, by: core.V3) -> core.Diagnostic {
+    bad_gltf("not_finite", "${place}.${what}", "shape key ${name} moves vertex ${i} by what is no number, or too far", "each number of a move between -${core.FARTHEST_SHAPE_MOVE} and ${core.FARTHEST_SHAPE_MOVE} in the cooked mesh", std.json.encode(by), "look at the scale of the objects, and export the model again")
+}

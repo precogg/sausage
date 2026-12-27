@@ -1,0 +1,191 @@
+/// Ribbons behind what moves.
+namespace vfx
+
+/// Where a trail's head is now.
+@derive(Copy, Eq, std.Json)
+pub struct TrailPoint {
+    pub pos: core.V3 = core.V3 {}
+    /// Which side of a locked ribbon is up here. Zero: as the definition says.
+    pub up: core.V3 = core.V3 {}
+    /// Times the definition's.
+    pub width: f32 = 1.0f32
+}
+
+@derive(Copy)
+priv struct Sample {
+    pub at: TrailPoint = TrailPoint {}
+    /// On the trail's own time.
+    pub born: time.SimTime = time.SimTime {}
+    /// Metres from where the trail began.
+    pub along: f32 = 0.0f32
+}
+
+@derive(Copy)
+pub struct Trail {
+    priv kind: u64 = 0u64
+    priv clock: time.Clock = .WORLD
+    priv priority: Priority = .Ambient
+    priv tint: core.Color = core.Color {}
+    priv order: u64 = 0u64
+    priv now: time.SimTime = time.SimTime {}
+    priv head: Sample = Sample {}
+    priv detached: bool = false
+    /// The oldest point's place in the trail's ring, and how many there are.
+    priv first: u64 = 0u64
+    priv count: u64 = 0u64
+}
+
+priv struct TrailKind { pub def: TrailDef, pub look: Look }
+
+priv struct Trails {
+    pub kinds: Vec<TrailKind> = []
+    pub live: world.Pool<Trail> = world.Pool.new<Trail>()
+    /// `MAX_TRAIL_POINTS` for each slot of the pool.
+    pub samples: Vec<Sample> = []
+    pub limit: u64 = 0u64
+    pub order: u64 = 0u64
+}
+
+priv fn new_trails(b: Budget) -> Trails {
+    let limit = b.trails.to_u64()
+    Trails { live: world.Pool.with_capacity<Trail>(limit), samples: [Sample {} for _ in 0..limit * MAX_TRAIL_POINTS.to_u64()], limit }
+}
+
+priv fn ring_at(slot: u32, t: Trail, room: u64, i: u64) -> u64 { slot.to_u64() * MAX_TRAIL_POINTS.to_u64() + (t.first + i) % room }
+
+/// Invalid when there was no room.
+priv fn begin_trail(mut s: Trails, kind: u64, at: TrailPoint, clock: time.Clock, tint: core.Color, mut stats: Stats) -> world.Handle<Trail> {
+    let priority = s.kinds[kind].def.priority
+    if s.live.len() >= s.limit {
+        let victim: Option<u64> = .None
+        for i in 0..s.live.len() {
+            let t = s.live.values[i]
+            if t.priority.rank() >= priority.rank() { continue }
+            let better = match victim {
+                .None => true,
+                .Some(k) => { let v = s.live.values[k]; t.priority.rank() < v.priority.rank() || t.priority == v.priority && t.order < v.order },
+            }
+            if better { victim = .Some(i) }
+        }
+        let .Some(i) = victim else { stats.drops.count(priority); return world.Handle.invalid<Trail>() }
+        stats.steals.count(s.live.values[i].priority)
+        let _ = s.live.remove(s.live.handle_at_dense(i))
+    }
+    s.order += 1u64
+    let h = s.live.insert(Trail { kind, clock: s.kinds[kind].def.clock.pick(clock), priority, tint, order: s.order, head: Sample { at } })
+    if s.live.dense_index(h) is .Some(d) { add_sample(mut s, h.index, d, Sample { at }) }
+    h
+}
+
+/// The oldest makes room.
+priv fn add_sample(mut s: Trails, slot: u32, d: u64, x: Sample) {
+    let t = s.live.values[d]
+    let room = s.kinds[t.kind].def.max_points.to_u64()
+    if t.count == room { t.first = (t.first + 1) % room; t.count -= 1 }
+    s.samples[ring_at(slot, t, room, t.count)] = x
+    t.count += 1
+    s.live.values[d] = t
+}
+
+priv fn pull_trail(mut s: Trails, h: world.Handle<Trail>, at: TrailPoint) -> bool {
+    let .Some(d) = s.live.dense_index(h) else { return false }
+    let t = s.live.values[d]
+    if t.detached { return false }
+    let room = s.kinds[t.kind].def.max_points.to_u64()
+    // While it stood still its points ran out, and the next piece begins where it stands.
+    if t.count == 0 { add_sample(mut s, h.index, d, Sample { at: t.head.at, born: t.now, along: t.head.along }); t = s.live.values[d] }
+    let last = s.samples[ring_at(h.index, t, room, t.count - 1)]
+    let gap = last.at.pos.distance(at.pos)
+    let head = Sample { at, born: t.now, along: last.along + gap }
+    s.live.values[d].head = head
+    if gap >= s.kinds[t.kind].def.min_distance { add_sample(mut s, h.index, d, head) }
+    true
+}
+
+/// It gets no longer, and goes when its last point does.
+priv fn end_trail(mut s: Trails, h: world.Handle<Trail>) -> bool {
+    let .Some(d) = s.live.dense_index(h) else { return false }
+    let t = s.live.values[d]
+    if t.detached { return false }
+    s.live.values[d].detached = true
+    if t.count == 0 { return true }
+    let last = s.samples[ring_at(h.index, t, s.kinds[t.kind].def.max_points.to_u64(), t.count - 1)]
+    // The piece up to the head stays too.
+    if last.at.pos != t.head.at.pos { add_sample(mut s, h.index, d, Sample { born: t.now, ..t.head }) }
+    true
+}
+
+priv fn step_trails(mut s: Trails, clocks: time.ClockTree) {
+    let i = 0u64
+    while i < s.live.len() {
+        let h = s.live.handle_at_dense(i)
+        let t = s.live.values[i]
+        let (room, life) = (s.kinds[t.kind].def.max_points.to_u64(), s.kinds[t.kind].def.lifetime)
+        t.now = t.now.add(clocks.step_of(t.clock).dt)
+        while t.count > 0 && t.now.sub(s.samples[ring_at(h.index, t, room, 0)].born).subticks >= life.subticks { t.first = (t.first + 1) % room; t.count -= 1 }
+        s.live.values[i] = t
+        if t.detached && t.count == 0 { let _ = s.live.remove(h) } else { i += 1 }
+    }
+}
+
+/// How many points it is drawn through: the head counts while it is attached and has moved on.
+priv fn spine_len(s: Trails, slot: u32, t: Trail) -> u64 {
+    if t.detached || t.count == 0 { return t.count }
+    let last = s.samples[ring_at(slot, t, s.kinds[t.kind].def.max_points.to_u64(), t.count - 1)]
+    t.count + (if last.at.pos == t.head.at.pos { 0 } else { 1 })
+}
+
+/// From the oldest, 0, to the newest.
+priv fn spine_at(s: Trails, slot: u32, t: Trail, i: u64) -> Sample {
+    if i >= t.count { return Sample { born: t.now, ..t.head } }
+    s.samples[ring_at(slot, t, s.kinds[t.kind].def.max_points.to_u64(), i)]
+}
+
+/// Two corners for each point, so each trail is one triangle strip. One that faces the camera has a strip for each eye,
+/// which only that eye's pane draws: `eyes[i]` is that of the frame's `viewports[i]`. A single eye is for all panes, as
+/// every locked strip is.
+priv fn draw_trails(s: Trails, eyes: [core.V3], reduce_flashes: bool, mut verts: Vec<platform.DrawRibbonVert>, mut spans: Vec<platform.DrawRibbonSpan>) {
+    for i in 0..s.live.len() {
+        let t = s.live.values[i]
+        let slot = s.live.handle_at_dense(i).index
+        if spine_len(s, slot, t) < 2 { continue }
+        match s.kinds[t.kind].def.facing {
+            .Camera => for e in 0..eyes.len() {
+                let panes = if eyes.len() == 1 { 0u32 } else { 1u32 << e.to_u32() }
+                draw_strip(s, slot, t, eyes[e], panes, reduce_flashes, mut verts, mut spans)
+            },
+            .Locked => draw_strip(s, slot, t, core.V3.zero(), 0u32, reduce_flashes, mut verts, mut spans),
+        }
+    }
+}
+
+priv fn draw_strip(s: Trails, slot: u32, t: Trail, eye: core.V3, panes: u32, reduce_flashes: bool, mut verts: Vec<platform.DrawRibbonVert>, mut spans: Vec<platform.DrawRibbonSpan>) {
+    let n = spine_len(s, slot, t)
+    let def: view TrailDef = s.kinds[t.kind].def
+    let first = verts.len().to_u32()
+    let (tail, tip) = (spine_at(s, slot, t, 0).along, spine_at(s, slot, t, n - 1).along)
+    let scroll = def.uv_scroll * t.now.to_secs()
+    let side = core.V3 {}
+    for k in 0..n {
+        let x = spine_at(s, slot, t, k)
+        let ahead = spine_at(s, slot, t, std.num.min(k + 1, n - 1)).at.pos
+        let behind = spine_at(s, slot, t, if k == 0 { 0 } else { k - 1 }).at.pos
+        let up = match def.facing { .Camera => eye.sub(x.at.pos), .Locked { up } => if x.at.up == core.V3.zero() { up } else { x.at.up } }
+        let across = up.normalized().cross(ahead.sub(behind).normalized())
+        // Looking along it, or right after it turned back, there is no across: go on as before.
+        if across.len_sq() > 1.0e-6f32 { side = across.normalized() } else if side == core.V3.zero() { side = any_across(ahead.sub(behind)) }
+        let age = t.now.sub(x.born).fraction_of(def.lifetime)
+        let half = side.scale(def.width.at(age) * x.at.width * 0.5f32)
+        let c = calm(color_at(def.color, age).mul(t.tint), def.blend, reduce_flashes)
+        let u = if def.uv_per_meter > 0.0f32 { x.along * def.uv_per_meter } else if tip > tail { (tip - x.along) / (tip - tail) } else { 0.0f32 }
+        for (at, v) in [(x.at.pos.add(half), 0.0f32), (x.at.pos.sub(half), 1.0f32)] {
+            verts.push(platform.DrawRibbonVert { x: at.x, y: at.y, z: at.z, u: u + scroll, v, r: c.r, g: c.g, b: c.b, a: c.a })
+        }
+    }
+    spans.push(platform.DrawRibbonSpan { first_vert: first, vert_count: (n * 2).to_u32(), tex: s.kinds[t.kind].look.texture.raw, blend: def.blend, panes })
+}
+
+priv fn any_across(way: core.V3) -> core.V3 {
+    let a = way.cross(core.V3 { y: 1.0f32 }).normalized()
+    if a == core.V3.zero() { core.V3 { x: 1.0f32 } } else { a }
+}

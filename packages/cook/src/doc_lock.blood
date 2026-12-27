@@ -1,0 +1,142 @@
+/// Who may write the scenes and blueprints of a project, and how a file is replaced without ever being half there (ADR 0093).
+///
+///     let held = cook.DocLock.take(".sausage/edit", cook.LOCK_PATIENCE)?
+///     defer cook.DocLock.free(move held)
+///     cook.replace_file(held, "assets/levels/yard.scene.toml", old, new)?
+///
+/// It is a lock of the operating system on a file, so it ends with the process that has it, however that ends. Programs that know
+/// nothing of it, such as a text editor, are not kept out: `replace_file` looks at the file once more right before it changes.
+namespace cook
+
+/// Beside the project's file: the lock, the history of changes, and what was about to be written.
+pub const EDIT_FOLDER: str = ".sausage/edit"
+priv const DOC_LOCK: str = "doc.lock"
+/// How long to wait for another program that is writing.
+pub const LOCK_PATIENCE: u64 = 10_000_000_000u64
+priv const LOCK_LOOK: i64 = 20_000_000i64
+
+pub linear struct DocLock { pub raw: i32 }
+
+/// `folder` is made when it is not there. `patience` is in nanoseconds.
+///
+/// | Code | What |
+/// |---|---|
+/// | `edit.locked` | another program still has it after that time |
+/// | `edit.no_lock` | the lock's file cannot be made or locked here |
+pub fn DocLock.take(folder: str, patience: u64) -> DocLock needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Diagnostic } {
+    let path = "${folder}/${DOC_LOCK}"
+    let start = std.sys.Clock.now()
+    loop {
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+            let mine = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { kind, path: at } => { if kind != .WouldBlock { std.sys.Fs.close_quiet(move fd); fail std.sys.IoError { kind, path: at } }; false } }
+            // Somebody may have deleted the folder, and another one may have the lock on a new file already.
+            if mine && is_that_file(fd, path) {
+                // Only for the message of another one. The lock holds without it.
+                let _told = try { std.sys.Fs.truncate(fd, 0u64)?; let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str("${std.sys.Process.pid()}\n"))?; true } catch { std.sys.IoError { .. } => false }
+                return DocLock { raw: std.os.into_raw(move fd) }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        } catch { std.sys.IoError { kind, .. } => fail core.Diagnostic {
+            code: "edit.no_lock", path: path.clone(), message: "this file cannot be locked, and without that two programs could write one scene at once: ${kind}", expected: "a folder of this computer that you may write to", actual: "${kind}",
+            fix: "check that you may write to ${folder}, and that the project is not on a network drive without locks",
+        } }
+        if std.sys.Clock.now() - start >= patience {
+            // On Windows nobody else can read it while it is locked.
+            let who = (std.sys.Fs.read_text(path) ?? "").trim().clone()
+            fail core.Diagnostic {
+                code: "edit.locked", path: path.clone(), message: "another program is changing the scenes of this project${if who.is_empty() { "" } else { ": process ${who}" }}", expected: "to be the only one for a moment", actual: if who.is_empty() { "the lock is held" } else { "held by process ${who}" },
+                fix: "wait for it and try again; if it hangs, end it, and the lock is free",
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOCK_LOOK })
+    }
+}
+priv fn is_that_file(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let (a, b) = (std.sys.Fs.stat_fd(fd)?.file_id(), std.sys.Fs.stat(path)?.file_id())
+        // Some file systems give a file no number. There nobody can tell, and the lock is what there is.
+        if a is .Some(x) && b is .Some(y) { x == y } else { true }
+    } catch { std.sys.IoError { .. } => false }
+}
+pub fn DocLock.free(move held: DocLock) needs { std.sys.Fs } {
+    let DocLock { raw } = held
+    let fd = std.os.from_raw(raw)
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn folder_of(path: str) -> str {
+    let p = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    if p.is_empty() { "." } else { p }
+}
+
+/// The name of the file that is written before it takes the place of `path`. Nothing in assets/ that begins with a dot is cooked.
+/// One that a program left when it died is replaced by the next.
+pub fn staged_name(path: str) -> str {
+    let cut = 0u64
+    let raw = std.bytes.of_str(path)
+    for i in 0..raw.len() { if raw[i] == '/' || (ON_WINDOWS && raw[i] == '\\') { cut = i + 1 } }
+    "${path[..cut]}.${path[cut..]}.sausage-edit"
+}
+
+/// Gives a file new bytes, all of them or none: whoever reads it, and whatever goes wrong, finds the old text or the new one. A
+/// link stays one, and so do the file's permissions.
+///
+/// | Code | What |
+/// |---|---|
+/// | `edit.changed_meanwhile` | the file does not have the bytes `was` any more; it stays as it is |
+/// | `edit.read_only` | it may not be written |
+/// | `edit.not_written` | the disk is full, or something else is wrong with it; the file is as it was |
+pub fn replace_file(held: DocLock, path: str, was: [u8], now: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    let _ = held.raw
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { kind, .. } => fail not_written(path, "it is not there: ${kind}") }
+    check_writable(path)?
+    let next = staged_name(real)
+    try {
+        // What a program left there when it died. A link that somebody put there is not followed.
+        std.sys.Fs.remove(next) ?? ()
+        let mode = std.sys.Fs.stat(real)?.mode.to_u32() & 0o777u32
+        {
+            let fd = std.sys.Fs.open(next, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, now)?
+            // There are none in a file system that is only in memory.
+            if mode != 0u32 { std.sys.set_file_mode(fd, mode) ?? () }
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        // A program that does not know the lock may have saved it in the meantime.
+        if std.sys.Fs.read(real)?.view_of() != was { fail changed_meanwhile(path) }
+        move_over(next, real)?
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Fs.remove(next) ?? (); fail not_written(path, "${kind}") },
+        d => { std.sys.Fs.remove(next) ?? (); fail d },
+    }
+    sync_folder_of(real)
+}
+pub fn changed_meanwhile(path: str) -> core.Diagnostic { core.Diagnostic { code: "edit.changed_meanwhile", path: path.clone(), message: "somebody has written this file while the change was made, and theirs stays", expected: "the text that the change goes by", actual: "another one", fix: "ask for the scene again, and make the change to that" } }
+priv fn not_written(path: str, why: str) -> core.Diagnostic { core.Diagnostic { code: "edit.not_written", path: path.clone(), message: "this file could not be written, and is as it was: ${why}", expected: "a file and a folder that you may write to, and room on the disk", actual: why.clone(), fix: "make room, or check who may write there, and try again" } }
+
+/// Whether a file could be changed. Without this one that is only for reading would be replaced where its folder can be written to.
+pub fn check_writable(path: str) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let why = try {
+        let mode = std.sys.Fs.stat(path)?.mode.to_u32()
+        std.sys.Fs.close_quiet(std.sys.Fs.open(path, .ReadWrite)?)
+        if mode != 0u32 && (mode & 0o222u32) == 0u32 { "nobody may write to it" } else { "" }
+    } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { fail not_written(path, "it is not there") }; "${kind}" } }
+    if !why.is_empty() { fail core.Diagnostic { code: "edit.read_only", path: path.clone(), message: "this file is only for reading: ${why}", expected: "a file that you may write to", actual: why, fix: "make it writable, for example by checking it out, and try again" } }
+}
+
+/// `from` takes the place of `to`. On Windows that is refused for a moment while another program, such as a virus scanner or a
+/// running game, has the file open.
+pub fn move_over(from: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let left: u64 = if ON_WINDOWS { 50 } else { 0 }
+    loop {
+        try { std.sys.Fs.rename(from, to)?; return } catch { std.sys.IoError { kind, path } => { if left == 0 || kind is .NotFound { fail std.sys.IoError { kind, path } } } }
+        left -= 1
+        std.sys.Clock.sleep(std.time.Duration { ns: LOCK_LOOK })
+    }
+}
+/// So that a new name is still there after the power went. Not every system can do it, and the file is right without it.
+pub fn sync_folder_of(path: str) needs { std.sys.Fs } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_of(path))) ?? () }

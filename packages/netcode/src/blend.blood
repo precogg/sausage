@@ -1,0 +1,147 @@
+/// A row for the time that is drawn, from the samples there are (ADR 0079, section 8).
+///
+/// Where the samples lie is the caller's business. All it gives is a buffer of steps and a list that says what is where:
+///
+///     samples.clear()                                      // a Vec<TimedRow> with room for all, made once
+///     for each row kept of that slot { samples.push(TimedRow { tick, life, gone, at }) }
+///     match figure.blend(samples, steps, time, reach_ticks, mut row) {
+///         .Nothing => hide(slot),
+///         .Between | .Reached | .Held => draw(slot, mut row),
+///     }
+///
+/// The list may be in any order and have gaps, so a ring needs no sorting. Nothing here uses the heap when `row` comes from
+/// `RowPlan.row`.
+namespace netcode
+
+/// How a row came to be drawn.
+@derive(Copy, Eq, std.Json)
+pub enum Shown {
+    /// The slot is empty at that time, or nothing is known of it yet. The row has no values.
+    Nothing
+    /// From the samples on either side, or from the one of that very tick.
+    Between
+    /// Past the newest sample: its place moved on, and the rest as it was.
+    Reached
+    /// It stands where it was.
+    Held
+}
+
+/// A sample of one slot: whose tick it is, and where its steps begin in the buffer that goes with it.
+@derive(Copy, Eq, std.Json)
+pub struct TimedRow {
+    pub tick: u32 = 0u32
+    /// As it came in the packet. Two samples with different ones are not the same thing, or it jumped between them.
+    pub life: u32 = 0u32
+    /// The slot is empty from this tick on. Its steps are not looked at.
+    pub gone: bool = false
+    pub at: u64 = 0u64
+}
+
+/// Puts the row of `time`, in ticks, into `row`, and says how it got it.
+///
+/// - Before the first sample there is `Nothing`: a thing is not drawn before it is there.
+/// - It never moves on for more than `reach_ticks`, and then stands where that took it. One that is not above 0, or is not
+///   finite, does not move on at all. Neither does a row with one sample of its life, or without a `Place`.
+/// - A `time` that is no number counts as one long after the newest sample.
+/// - Of two samples with one tick, the first in the list counts.
+pub fn RowPlan.blend(p: RowPlan, samples: [TimedRow], steps: [u32], time: f64, reach_ticks: f32, mut row: Row) -> Shown {
+    row.clear()
+    let now = if std.f64.is_nan(time) { std.f64.INFINITY } else { time }
+    let .Some(a) = last_before(samples, now, true) else { return .Nothing }
+    if a.gone { return .Nothing }
+    let old = p.steps_of(a, steps)
+    let tick = a.tick.to_f64()
+    // Exact to the bit, which a blend by 0 need not be.
+    if now == tick { p.unpack(old, mut row); return .Between }
+
+    if first_after(samples, now) is .Some(b) {
+        if !same_life(a, b) { p.unpack(old, mut row); return .Held }
+        p.put_between(old, p.steps_of(b, steps), (now - tick) / (b.tick.to_f64() - tick), mut row)
+        return .Between
+    }
+
+    let reach = if reach_ticks > 0.0f32 && std.f32.is_finite(reach_ticks) { reach_ticks.to_f64() } else { 0.0f64 }
+    let before = last_before(samples, tick, false)
+    if before is .Some(b) && same_life(a, b) && p.place.is_some() && reach > 0.0f64 {
+        let (from, to) = (p.place(p.steps_of(b, steps)), p.place(old))
+        // Counted from the older one, so 1 is the newest sample itself.
+        let t = 1.0f64 + std.f64.min(now - tick, reach) / (tick - b.tick.to_f64())
+        let place = mix_v3(from, to, t)
+        if place.is_finite() {
+            p.put_moved(old, place, mut row)
+            return if now - tick <= reach { .Reached } else { .Held }
+        }
+    }
+    p.unpack(old, mut row)
+    .Held
+}
+
+priv fn RowPlan.steps_of(p: RowPlan, r: TimedRow, steps: [u32]) -> [u32] { steps[r.at..r.at + p.size.to_u64()] }
+
+@inline
+priv fn same_life(a: TimedRow, b: TimedRow) -> bool { a.life == b.life && !a.gone && !b.gone }
+
+/// The newest before `time`, or at it when `or_at`.
+priv fn last_before(samples: [TimedRow], time: f64, or_at: bool) -> Option<TimedRow> {
+    let best: Option<TimedRow> = .None
+    for s in samples {
+        let tick = s.tick.to_f64()
+        if tick > time || (tick == time && !or_at) { continue }
+        if best is .Some(b) && b.tick >= s.tick { continue }
+        best = .Some(s)
+    }
+    best
+}
+
+/// The oldest after `time`.
+priv fn first_after(samples: [TimedRow], time: f64) -> Option<TimedRow> {
+    let best: Option<TimedRow> = .None
+    for s in samples {
+        if s.tick.to_f64() <= time { continue }
+        if best is .Some(b) && b.tick <= s.tick { continue }
+        best = .Some(s)
+    }
+    best
+}
+
+/// `t` of the way from one row to a later one, above 0 and below 1.
+priv fn RowPlan.put_between(p: RowPlan, a: [u32], b: [u32], t: f64, mut row: Row) {
+    let middle = mix_v3(p.place(a), p.place(b), t)
+    for i in 0u32..p.fields.len().to_u32() {
+        let old = p.local(a, i)
+        row.put(match old {
+            // There is nothing between two of these, so the change comes at its own tick.
+            .Flag(_) | .Uint(_) | .Int(_) => old,
+            .Real(x) => if p.local(b, i) is .Real(y) { Value.Real(if p.fields[i.to_u64()] is .Angle { mix_angle(x, y, t) } else { mix_f32(x, y, t) }) } else { old },
+            .Vector(x) => if p.fields[i.to_u64()] is .Near && p.local(b, i) is .Vector(y) { Value.Vector(middle.add(mix_v3(x, y, t))) } else { Value.Vector(middle) },
+            .Turn(x) => if p.local(b, i) is .Turn(y) { Value.Turn(x.slerp(y, t.to_f32())) } else { old },
+        })
+    }
+}
+
+/// The row as it was, at another place. What is near to it goes along.
+priv fn RowPlan.put_moved(p: RowPlan, steps: [u32], place: core.V3, mut row: Row) {
+    for i in 0u32..p.fields.len().to_u32() {
+        let v = p.local(steps, i)
+        row.put(if v is .Vector(off) { Value.Vector(if p.fields[i.to_u64()] is .Near { place.add(off) } else { place }) } else { v })
+    }
+}
+
+/// In f64, so that what stands still does so to the bit, and nothing between two numbers comes out beyond them.
+@inline
+priv fn mix_f32(a: f32, b: f32, t: f64) -> f32 { (a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_f32() }
+@inline
+priv fn mix_v3(a: core.V3, b: core.V3, t: f64) -> core.V3 { core.V3.new(mix_f32(a.x, b.x, t), mix_f32(a.y, b.y, t), mix_f32(a.z, b.z, t)) }
+
+priv const LEAST_ANGLE: f32 = -3.1415927f32
+
+/// The short way round. Both are from -pi up to pi, and so is what comes out.
+priv fn mix_angle(a: f32, b: f32, t: f64) -> f32 {
+    let way = b.to_f64() - a.to_f64()
+    if way > std.f64.PI { way -= std.f64.TAU } else if way < -std.f64.PI { way += std.f64.TAU }
+    let v = a.to_f64() + way * t
+    // The f32 nearest to pi is a little above it, so the least angle there is lies a little below -pi.
+    if v >= std.f64.PI { v -= std.f64.TAU } else if v < LEAST_ANGLE.to_f64() { v += std.f64.TAU }
+    let out = v.to_f32()
+    if out >= -LEAST_ANGLE { LEAST_ANGLE } else { out }
+}

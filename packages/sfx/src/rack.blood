@@ -1,0 +1,202 @@
+/// Routes and optional stages, in the same form whether read from a file or made in code.
+namespace sfx
+
+@derive(Eq, std.Json)
+pub struct Send {
+    pub to: str = ""
+    pub gain: f32 = 1.0f32
+}
+
+@derive(Eq, std.Json)
+pub struct Delay {
+    pub dry: f32 = 1.0f32
+    pub taps: Vec<platform.BusTap> = []
+    /// Zero disables feedback.
+    pub feedback_ms: f32 = 0.0f32
+    pub feedback_db: f32 = -12.0f32
+    pub lowpass_hz: f32 = 20000.0f32
+}
+
+@derive(Eq, std.Json)
+pub struct Compressor {
+    /// Empty selects the input of this compressor.
+    pub by: str = ""
+    pub threshold_db: f32 = -18.0f32
+    pub ratio: f32 = 3.0f32
+    pub attack_ms: f32 = 5.0f32
+    pub release_ms: f32 = 120.0f32
+    pub makeup_db: f32 = 0.0f32
+}
+
+@derive(Eq, std.Json)
+pub struct BusDef {
+    pub name: str = ""
+    /// Empty routes to Master. Master itself has no output route.
+    pub parent: str = ""
+    pub gain: f32 = 1.0f32
+    pub sends: Vec<Send> = []
+    pub highpass_hz: Option<f32> = .None
+    pub lowpass_hz: Option<f32> = .None
+    pub eq: Vec<platform.BusBand> = []
+    pub drive: Option<platform.BusDrive> = .None
+    pub delay: Option<Delay> = .None
+    pub reverb: Option<platform.BusReverb> = .None
+    pub compressor: Option<Compressor> = .None
+    pub ceiling_db: Option<f32> = .None
+}
+
+/// Standard buses are always present, even when omitted.
+@derive(Eq, std.Json)
+pub struct BusRack { pub buses: Vec<BusDef> = [] }
+
+/// Keep file and typed diagnostics equally useful, including errors from the underlying TOML parser.
+priv fn at_path(move d: core.Diagnostic, path: str) -> core.Diagnostic {
+    d.path = if path.is_empty() { d.field.clone() } else { path.clone() }
+    if d.path.is_empty() { d.path = "buses" }
+    if d.expected.is_empty() { d.expected = "valid TOML" }
+    if d.actual.is_empty() { d.actual = d.message.clone() }
+    if d.did_you_mean.is_empty() { d.did_you_mean = d.expected.clone() }
+    move d
+}
+
+priv fn route_error(field: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "audio.bad_route", ..bad(field, "invalid bus route", expected, actual, fix) }
+}
+
+priv fn bus_name(name: str) -> str {
+    let key = squeezed(name)
+    for n in BUS_NAMES { if n == key { return key } }
+    name.trim()
+}
+
+priv fn standard_slots() -> Vec<str> {
+    let names = BUS_NAMES.to_vec()
+    for _ in 5..16 { names.push("") }
+    names
+}
+
+priv fn slot(names: Vec<str>, name: str, field: str) -> u64 fails { core.Diagnostic } {
+    let n = bus_name(name)
+    if !n.is_empty() {
+        if names.find_index({ x => x == n }) is .Some(i) { return i }
+    }
+    let choices: Vec<str> = []
+    for x in names { if !x.is_empty() { choices.push(x.clone()) } }
+    fail name_error("sfx.unknown_name", field, "no bus named '${name}'", choices, name, "declare the bus in the rack first")
+}
+
+/// The opaque token used by the mixer and its inspection view. A rack rejects collisions before submission.
+pub fn bus_binding(name: str) -> u32 {
+    let hash = std.hash.wyhash(std.bytes.of_str(bus_name(name)), 0u64)
+    std.num.max(1u32, (hash & 0xffffffffu64).to_u32())
+}
+
+priv struct BoundRack {
+    pub names: Vec<str> = []
+    pub desc: platform.BusRackDesc = platform.BusRackDesc {}
+}
+
+/// Never give a new name a slot being retired by this transaction. For slots retired by earlier
+/// transactions the backend checks acknowledgement before it accepts the proposed binding.
+priv fn BusRack.bindings(r: BusRack, previous: Vec<str>) -> Vec<str> fails { core.Diagnostic } {
+    let names = standard_slots()
+    let declared: Vec<str> = []
+    let pending: Vec<str> = []
+    for b in r.buses {
+        let n = bus_name(b.name)
+        need_text("buses", n, "a bus name")?
+        if declared.contains(n) { fail route_error("buses.${n}", "one declaration", n, "combine the two definitions") }
+        declared.push(n.clone())
+        if BUS_NAMES.to_vec().contains(n) { continue }
+        if previous.find_index({ x => x == n }) is .Some(i) { names[i] = n } else { pending.push(n) }
+    }
+    pending.sort()
+    for n in pending {
+        let i = 5u64
+        while i < 16 && (!names[i].is_empty() || !previous[i].is_empty()) { i += 1 }
+        if i == 16 { fail route_error("buses.${n}", "a free Aux slot (11 total)", n, "remove an unused bus and let the mixer retire its slot before adding another") }
+        names[i] = n.clone()
+    }
+    names
+}
+
+priv fn check_sends(sends: Vec<Send>, field: str) fails { core.Diagnostic } {
+    if sends.len() > 2 { fail route_error(field, "at most two sends", "${sends.len()}", "remove an extra send") }
+    for i in 0..sends.len() {
+        let at = "${field}[${i}]"
+        need_text("${at}.to", sends[i].to, "a return bus")?
+        check_number("${at}.gain", sends[i].gain, 0.0f32, MAX_GAIN)?
+        if i > 0 && bus_name(sends[0].to) == bus_name(sends[i].to) { fail route_error("${at}.to", "distinct sends", sends[i].to, "keep just one send to this return") }
+    }
+}
+
+pub fn BusRack.resolve(r: BusRack, previous: Vec<str>) -> BoundRack fails { core.Diagnostic } {
+    let out = BoundRack { names: r.bindings(previous)? }
+    let edges: Vec<Edge> = []
+    for i in 0..16 {
+        let name = out.names[i]
+        if name.is_empty() { continue }
+        if name.len() > 63 || name.contains("\0") { fail route_error("buses", "up to 63 UTF-8 bytes without NUL", name, "shorten or rename this bus") }
+        for j in 0..name.len() { out.desc.buses[i].name[j] = name.byte(j) }
+        if i >= 5 {
+            let token = bus_binding(name)
+            for j in 5..i {
+                if out.desc.buses[j].binding == token { fail route_error("buses.${name}", "distinct bus tokens", out.names[j], "rename one of the two buses") }
+            }
+            out.desc.buses[i].binding = token
+        }
+    }
+    for b in r.buses {
+        let at = "buses.${b.name}"
+        let i = slot(out.names, b.name, at)?
+        check_number("${at}.gain", b.gain, 0.0f32, MAX_GAIN)?
+        check_sends(b.sends, "${at}.sends")?
+        if i == 0 && (!b.parent.is_empty() || !b.sends.is_empty()) { fail route_error(at, "Master outputs only to the device", b.name, "remove its parent and sends") }
+        let route = out.desc.buses[i]
+        route.trim = b.gain
+        if !b.parent.is_empty() { route.parent = slot(out.names, b.parent, "${at}.parent")?.to_u32() }
+        for j in 0..b.sends.len() {
+            let field = "${at}.sends[${j}].to"
+            let to = slot(out.names, b.sends[j].to, field)?
+            if to < 5 || to == route.parent.to_u64() { fail route_error(field, "an Aux other than the dry parent", b.sends[j].to, "choose a separate return bus") }
+            route.sends[j] = platform.BusSend { to: to.to_u32(), gain: b.sends[j].gain }
+            route.send_count += 1u32
+            edges.push(Edge { from: i, to, kind: "send" })
+        }
+        route.effects = resolve_effects(b, at, out.names, i)?
+        if route.effects.mask & platform.BUS_COMPRESSOR != 0u32 && route.effects.compressor.by.to_u64() != i {
+            edges.push(Edge { from: route.effects.compressor.by.to_u64(), to: i, kind: "detector" })
+        }
+        out.desc.buses[i] = route
+    }
+    for i in 1..16 {
+        if !out.names[i].is_empty() { edges.push(Edge { from: i, to: out.desc.buses[i].parent.to_u64(), kind: "parent" }) }
+    }
+    let visited: Vec<u64> = []
+    let path: Vec<Edge> = []
+    for i in 0..16 { visit_bus(i, out.names, edges, mut visited, mut path)? }
+    out
+}
+
+priv struct Edge { pub from: u64, pub to: u64, pub kind: str }
+
+/// The backend sorts the graph. Walk it here while the names and edge kinds are still available.
+priv fn visit_bus(i: u64, names: Vec<str>, edges: Vec<Edge>, mut visited: Vec<u64>, mut path: Vec<Edge>) fails { core.Diagnostic } {
+    if visited.contains(i) { return }
+    if path.find_index({ e => e.from == i }) is .Some(start) {
+        let cycle = names[i].clone()
+        for j in start..path.len() { cycle.push(" -${path[j].kind}-> ${names[path[j].to]}") }
+        fail core.Diagnostic { code: "audio.bus_cycle", ..bad("buses.${names[i]}", "bus cycle: ${cycle}", "acyclic routes", cycle, "remove a send or detector edge, or route a bus to Master") }
+    }
+    for e in edges {
+        if e.from != i { continue }
+        path.push(e.clone())
+        visit_bus(e.to, names, edges, mut visited, mut path)?
+        let _ = path.pop() ?? continue
+    }
+    visited.push(i)
+}
+
+pub fn BusRack.check(r: BusRack) fails { core.Diagnostic } {
+    try { let _ = r.resolve(standard_slots())? } catch { d => fail at_path(move d, "buses") }
+}

@@ -1,0 +1,247 @@
+/// A picture that a scope loads (ADR 0027), on a real GPU or a software one.
+namespace render_proof
+
+/// The picture at its own size and at a half, a quarter and an eighth of it, where the GPU takes smaller mipmaps.
+priv fn sizes_of(s: sdl3.Session, tex: platform.TextureId, w: f32, h: f32) -> Shot needs { platform.Render, sdl3.Raw } {
+    let quads: Vec<platform.UiQuad> = []
+    let (x, part) = (0.0f32, 1.0f32)
+    for _ in 0..4 {
+        quads.push(platform.UiQuad { x, w: w * part, h: h * part, tex: tex.raw })
+        x += w * part
+        part /= 2.0f32
+    }
+    assert platform.Render.render_frame([], [], [], [], [], quads) && s.stats().refused == 0u32
+    shot(s)
+}
+
+/// Loads `m` whole, and says whether every picture is there and none is a stand-in.
+priv fn load_all(mut store: assets.AssetStore, m: assets.ScopeManifest) -> bool needs { sdl3.Raw, platform.AssetLoader, platform.Render, platform.Audio } {
+    let id = store.preload(m.scope, m)
+    for _ in 0..5000 {
+        let _ = store.finish_loading()
+        if store.state(id) != .Loading { break }
+        sdl3.delay_ms(1u32)
+    }
+    store.state(id) == .Ready
+}
+
+test "a picture that the loader decodes looks as one from load_png, mipmaps and all" {
+    provide { std.sys.Host, sdl3.Raw } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let set = cook.Setup { source: "${t.path()}/assets", out: "${t.path()}/out" }
+        std.sys.Fs.make_dir_all(set.source)?
+        // Three channels and four, and sizes that do not halve evenly.
+        let glass: Vec<u8> = []
+        for i in 0u64..101u64 * 67u64 { for c in [i * 7u64, i * i, i / 101u64 * 3u64, 255u64 - i % 101u64] { glass.push((c & 255u64).to_u8()) } }
+        std.sys.Fs.write_atomic("${set.source}/sky.png", evening(200u32, 90u32)?)?
+        std.sys.Fs.write_atomic("${set.source}/glass.png", image.png_encode(image.Image { w: 101u32, h: 67u32, pixels: glass })?)?
+        assert cook.cook(set)?.ok
+        let files = assets.Session.open_folder(set.out)?
+        defer files.close()
+        let loader = sdl3.Loader.open_folder(set.out)?
+        defer loader.close()
+        let queue = assets.SyncSession.open()
+        defer queue.close()
+        let ears = std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {})
+        defer std.hot.box_drop<platform.AudioProbeState>(ears)
+        let s = sdl3.Session.open("test", 400u32, 100u32, true)?
+        defer s.close()
+        provide { sdl3.Gpu(s.handle), assets.Live(files.handle), platform.AudioProbe(ears) } {
+            let gfx = render.Session.open(render.Look {})?
+            defer gfx.close()
+            provide { render.Live(gfx.handle) } {
+                for (name, w, h) in [("sky.png", 200.0f32, 90.0f32), ("glass.png", 101.0f32, 67.0f32)] {
+                    let shots: Vec<Shot> = []
+                    for mipmaps in [true, false] {
+                        let direct = platform.Render.load_png(platform.Assets.read(name).view_of(), true, mipmaps)
+                        assert direct.valid()
+                        shots.push(sizes_of(s, direct, w, h))
+                        let key = assets.AssetKey.texture(name, true, mipmaps)?
+                        let of = assets.ScopeId.new(.Scene, 1u64)
+                        let bytes: Vec<u64> = []
+                        for background in [true, false] {
+                            let store = assets.AssetStore.new()
+                            let m = assets.ScopeManifest.new(of).with(key.clone())
+                            // On the worker, and as `sausage dev` and tests do it.
+                            if background { provide { sdl3.AssetLoader(loader.handle) } { assert load_all(mut store, m) } } else { provide { assets.SyncLoader(queue.handle) } { assert load_all(mut store, m) } }
+                            assert sizes_of(s, store.texture(key), w, h).rgba == shots[shots.len() - 1].rgba
+                            bytes.push(store.view().gpu_bytes)
+                            provide { platform.NullAssetLoader } { let _ = store.unload_scope(of) }
+                        }
+                        assert bytes[0] == bytes[1]
+                    }
+                    // So the test would see mipmaps that are not there.
+                    assert shots[0].rgba != shots[1].rgba
+                }
+                // What the worker gives are pixels already.
+                provide { sdl3.AssetLoader(loader.handle) } {
+                    let _ = platform.AssetLoader.enqueue(platform.LoadReq { name: "sky.png", kind: .Rgba8FromPng, mipmaps: true })
+                    let got: Vec<platform.LoadReady> = []
+                    for _ in 0..5000 { if got.len() > 0 { break }; sdl3.delay_ms(1u32); got = platform.AssetLoader.poll(1u32, std.u64.MAX, true) }
+                    assert got.len() == 1 && got[0].width == 200u32 && got[0].height == 90u32 && got[0].bytes.len() == 200 * 90 * 4
+                }
+            }
+        }
+    }
+}
+
+/// What a scope makes of `names`: the samples of each sound, as a mixer plays them, what is wrong, and what the mixer decoded
+/// itself. `left` is what the mixer still holds without the scope.
+priv struct Heard { samples: Vec<Vec<f32>>, wrong: str, stats: audio.MixerStats, left: u64 }
+
+priv fn hear(names: [str]) -> Heard needs { audio.Raw, sdl3.Raw, platform.AssetLoader, platform.Render } fails { core.Diagnostic } {
+    let m = audio.Mixer.open(.Offline)
+    defer m.close()
+    let store = assets.AssetStore.new()
+    let of = assets.ScopeId.new(.Scene, 2u64)
+    let list = assets.ScopeManifest.new(of)
+    for name in names { list = list.sound(name) }
+    let out: Vec<Vec<f32>> = []
+    let wrong = ""
+    provide { audio.Live(m.handle) } {
+        let _ = load_all(mut store, list)
+        wrong = std.json.encode(store.batch(store.preload(of, list)).diagnostics)
+        for name in names {
+            let voice = platform.Audio.play(platform.AudioCue { sound: store.sound(assets.AssetKey.sound(name)?).raw })
+            out.push(m.render(14_400u64))
+            platform.Audio.stop(voice, 0.0f32)
+            let _ = m.render(4_800u64)
+        }
+    }
+    let stats = m.stats()
+    provide { platform.NullAssetLoader, audio.Live(m.handle) } { let _ = store.unload_scope(of) }
+    Heard { samples: move out, wrong, stats, left: m.stats().sound_bytes }
+}
+
+test "sounds that the loader decodes are those the mixer decodes, and the mixer decodes none" {
+    provide { std.sys.Host, sdl3.Raw, audio.Raw } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let ogg = tone()?
+        let kick = std.sys.Fs.read("games/ragball/assets/kick.wav")?
+        let files = [
+            ("tone.ogg", ogg.clone()), ("kick.wav", kick.clone()),
+            ("cut.ogg", ogg[0..2000].to_vec()), ("cut.wav", kick[0..200].to_vec()), ("text.wav", b"no sound at all".to_vec()),
+        ]
+        let index = assets.Index { version: assets.INDEX_VERSION }
+        for (name, data) in move files {
+            let content = assets.content_of(data)
+            std.sys.Fs.write_atomic("${t.path()}/${content.file()}", data)?
+            index.files.push(assets.File { name, kind: .Sound, content })
+        }
+        std.sys.Fs.write_atomic("${t.path()}/${assets.INDEX}", std.bytes.of_str(std.json.encode(index)))?
+        let s = sdl3.Session.open("test", 64u32, 64u32, true)?
+        defer s.close()
+        provide { sdl3.Gpu(s.handle) } {
+            let gfx = render.Session.open(render.Look {})?
+            defer gfx.close()
+            provide { render.Live(gfx.handle) } {
+                let all = ["tone.ogg", "kick.wav", "cut.ogg", "cut.wav", "text.wav"]
+                let runs: Vec<Heard> = []
+                for ahead in [false, true] {
+                    let loader = sdl3.Loader.open_folder(t.path())?
+                    defer loader.close()
+                    if ahead { loader.decode_sounds_with(audio.sound_decoder()) }
+                    provide { sdl3.AssetLoader(loader.handle) } {
+                        runs.push(hear(all)?)
+                        // Without a stand-in, which the mixer always decodes.
+                        assert hear(all[0..2])?.stats.decoded == if ahead { 0u32 } else { 2u32 }
+                        // Decoded, and given back without being asked for.
+                        for kind in [platform.AssetLoadKind.PcmFromAudio, .Raw] { let _ = platform.AssetLoader.enqueue(platform.LoadReq { name: "kick.wav", kind }) }
+                        for _ in 0..5000 { if loader.stats().ready == 2u32 { break }; sdl3.delay_ms(1u32) }
+                        assert loader.stats().ready_bytes == kick.len() * 2 + if ahead { (kick.len() - 44) / 2 * 2 } else { 0 }
+                    }
+                }
+                assert runs[0].samples == runs[1].samples && runs[0].wrong == runs[1].wrong && runs[0].stats.sound_bytes == runs[1].stats.sound_bytes
+                assert runs[0].wrong.contains("cut.ogg") && runs[0].wrong.contains("cut.wav") && runs[0].wrong.contains("text.wav")
+                assert runs[0].samples[0] != runs[0].samples[1] && runs[0].samples[0] != runs[0].samples[2]
+                assert runs[0].left == 0u64 && runs[1].left == 0u64
+                assert runs[0].stats.decoded == 6u32 && runs[1].stats.decoded == 1u32
+            }
+        }
+    }
+}
+
+/// The OGG of the tests of packages/audio.
+priv fn tone() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("packages/audio/src/tone_tests.blood")?
+    let out = [0u8; 4096]
+    let n = std.enc.base64_decode_into(std.bytes.of_str(text.split("\"\"\"")[1].replace("\r", "").replace("\n", "").replace(" ", "")).view_of(), .Standard, mut out)?
+    out[0..n].to_vec()
+}
+
+test "music of a scope is checked by the loader, plays from its file, and goes on when the scope is over" {
+    provide { std.sys.Host, sdl3.Raw, audio.Raw } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let ogg = tone()?
+        let bent = ogg.clone()
+        bent[2000] = bent[2000] ^ 1u8
+        let index = assets.Index { version: assets.INDEX_VERSION }
+        for (name, data) in move [("tone.ogg", ogg.clone()), ("bent.ogg", bent), ("wave.ogg", std.sys.Fs.read("games/ragball/assets/kick.wav")?), ("cut.ogg", ogg[0..2000].to_vec())].to_vec() {
+            let content = assets.content_of(data)
+            std.sys.Fs.write_atomic("${t.path()}/${content.file()}", data)?
+            index.files.push(assets.File { name, kind: .Sound, content })
+        }
+        std.sys.Fs.write_atomic("${t.path()}/${assets.INDEX}", std.bytes.of_str(std.json.encode(index)))?
+        let s = sdl3.Session.open("test", 64u32, 64u32, true)?
+        defer s.close()
+        let how = platform.StreamPlayback { looping: 1u32 }
+        let direct = audio.Mixer.open(.Offline)
+        defer direct.close()
+        provide { audio.Live(direct.handle) } { assert platform.Audio.open_ogg_stream(ogg.view_of(), platform.StreamDesc {}, how).valid() }
+        let want = direct.render(96_000u64)
+        provide { sdl3.Gpu(s.handle) } {
+            let gfx = render.Session.open(render.Look {})?
+            defer gfx.close()
+            provide { render.Live(gfx.handle) } {
+                for checks in [true, false] {
+                    let loader = sdl3.Loader.open_folder(t.path())?
+                    defer loader.close()
+                    if checks { loader.decode_sounds_with(audio.sound_decoder()) }
+                    let m = audio.Mixer.open(.Offline)
+                    defer m.close()
+                    let store = assets.AssetStore.new()
+                    provide { sdl3.AssetLoader(loader.handle), audio.Live(m.handle) } {
+                        let of = assets.ScopeId.new(.Scene, 1u64)
+                        let list = assets.ScopeManifest.new(of).stream("tone.ogg")
+                        assert load_all(mut store, list)
+                        let _ = store.commit_scope(of)?
+                        assert store.view().stream_bytes == ogg.len() && m.stats().sound_bytes == 0u64 && m.stats().decoded == 0u32
+                        let id = store.open_stream(assets.AssetKey.stream("tone.ogg")?, platform.StreamDesc {}, how)
+                        assert id.valid()
+                        let got = m.render(40_000u64)
+                        // In the middle of it the game goes elsewhere.
+                        let _ = store.unload_scope(of)
+                        assert store.view().audio_bytes == 0u64 && m.stats().stream_bytes == ogg.len()
+                        for x in m.render(56_000u64) { got.push(x) }
+                        assert got == want
+                        platform.Audio.close_stream(id, 0.0f32)
+                        let _ = m.render(9_600u64)
+                        assert m.stats().stream_bytes == 0u64
+
+                        // What cannot play is told when it is loaded, and the beeps in its place do play.
+                        let bad = ["bent.ogg", "cut.ogg", "wave.ogg"]
+                        let broken = assets.ScopeManifest.new(of)
+                        for name in bad { broken = broken.stream(name) }
+                        let _ = load_all(mut store, broken)
+                        let told = store.batch(store.preload(of, broken)).diagnostics
+                        assert told.len() == if checks { 3 } else { 1 }
+                        assert std.json.encode(told).contains(if checks { "changed since it was written" } else { "wave.ogg" })
+                        for name in bad {
+                            if !checks && name != "wave.ogg" { continue }
+                            let beeps = store.open_stream(assets.AssetKey.stream(name)?, platform.StreamDesc {}, how)
+                            assert beeps.valid() && m.render(4_800u64).any({ x => std.f32.abs(x) > 0.05f32 })
+                            platform.Audio.close_stream(beeps, 0.0f32)
+                            let _ = m.render(9_600u64)
+                        }
+                        // Not looked at before, so the mixer finds it.
+                        if !checks { assert !store.open_stream(assets.AssetKey.stream("bent.ogg")?, platform.StreamDesc {}, how).valid() && (m.last_error() ?? core.Diagnostic {}).code == "sound.damaged" }
+                        let _ = store.unload_scope(of)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,351 @@
+/// All effects of a game, in pools of fixed size.
+///
+/// Once for each tick, after `clocks.step`: `World.step`. Once for each picture: `World.emit`, or `World.emit_panes` for a
+/// split screen, into lists that are kept.
+/// Neither takes memory. Rewinding a game calls `World.clear`: effects are only looked at, so they are in no checkpoint.
+namespace vfx
+
+priv const PRIORITIES: [Priority; 3] = [.Ambient, .Gameplay, .Critical]
+
+/// How many there may be at once.
+@derive(Copy, Eq, std.Json)
+pub struct Budget {
+    pub particles: u32 = 2048u32
+    pub emitters: u32 = 128u32
+    pub trails: u32 = 64u32
+    /// An eighth more, and at least 4, may be fading out early to make room.
+    pub decals: u32 = 256u32
+    /// Metres from the nearest eye. From here on `Gameplay` gives off less and less, and `Ambient` nothing.
+    pub lod_far: f32 = 60.0f32
+    /// Panes that one picture draws ribbons for, so that `Batch.for_budget` has room for each its own strip of a trail that
+    /// faces the camera (`World.emit_panes`). 0 counts as 1, and more than `platform.RIBBON_PANES` as that.
+    pub panes: u32 = 1u32
+}
+
+pub fn Budget.decal_slots(b: Budget) -> u64 { if b.decals == 0u32 { 0 } else { b.decals.to_u64() + std.num.max(b.decals.to_u64() / 8, 4) } }
+/// The most corners that all trails have together, in all panes.
+pub fn Budget.ribbon_verts(b: Budget) -> u64 { b.ribbon_spans() * (MAX_TRAIL_POINTS.to_u64() + 1) * 2 }
+/// The most strips: one for each trail and pane.
+pub fn Budget.ribbon_spans(b: Budget) -> u64 { b.trails.to_u64() * std.num.clamp(b.panes, 1u32, platform.RIBBON_PANES).to_u64() }
+
+/// What the game's loader made of the asset names in a definition.
+@derive(Copy, Eq, std.Json)
+pub struct Look {
+    pub texture: platform.TextureId = platform.TextureId {}
+    pub mesh: platform.MeshId = platform.MeshId {}
+    pub material: platform.MaterialId = platform.MaterialId {}
+}
+
+/// A definition that a `World` keeps. 0 is none.
+@derive(Copy, Eq, std.Json, core.HotState) pub struct EmitterId { pub raw: u32 = 0u32 }
+@derive(Copy, Eq, std.Json, core.HotState) pub struct TrailId { pub raw: u32 = 0u32 }
+@derive(Copy, Eq, std.Json, core.HotState) pub struct DecalId { pub raw: u32 = 0u32 }
+
+/// A number for each priority.
+@derive(Copy, Eq, std.Json)
+pub struct ByPriority { pub critical: u64 = 0u64, pub gameplay: u64 = 0u64, pub ambient: u64 = 0u64 }
+pub fn ByPriority.count(mut b: ByPriority, p: Priority) { match p { .Critical => b.critical += 1u64, .Gameplay => b.gameplay += 1u64, .Ambient => b.ambient += 1u64 } }
+pub fn ByPriority.total(b: ByPriority) -> u64 { b.critical + b.gameplay + b.ambient }
+
+/// Since the world was made, or since `reset_stats`.
+@derive(Copy, Eq, std.Json)
+pub struct Stats {
+    pub peak_particles: u64 = 0u64
+    pub peak_emitters: u64 = 0u64
+    pub peak_trails: u64 = 0u64
+    pub peak_decals: u64 = 0u64
+    /// What found no room, by its own priority.
+    pub drops: ByPriority = ByPriority {}
+    /// What had to go for something else, by the priority of what went.
+    pub steals: ByPriority = ByPriority {}
+    /// Not begun, as it was too far away or the density is 0.
+    pub culled: u64 = 0u64
+}
+
+/// What decides how much is given off.
+priv struct Viewing {
+    pub eyes: Vec<core.V3> = []
+    pub far: f32 = 60.0f32
+    pub density: f32 = 1.0f32
+    pub reduce_flashes: bool = false
+}
+
+/// To the nearest eye; 0 when nobody said where one is.
+priv fn eye_distance(v: Viewing, pos: core.V3) -> f32 {
+    if v.eyes.is_empty() { return 0.0f32 }
+    let least = pos.distance_sq(v.eyes[0])
+    for e in v.eyes { least = std.num.min(least, pos.distance_sq(e)) }
+    std.f32.sqrt(least)
+}
+priv fn beyond_far(v: Viewing, pos: core.V3) -> f32 { std.num.max(eye_distance(v, pos) - v.far, 0.0f32) }
+/// How much of what the definition says is given off here, 0 to 1.
+priv fn share_of(v: Viewing, p: Priority, pos: core.V3) -> f32 {
+    if p == .Critical { return 1.0f32 }
+    let d = eye_distance(v, pos)
+    if d <= v.far { return v.density }
+    if p == .Ambient { 0.0f32 } else { v.density * v.far / d }
+}
+
+pub struct World {
+    priv budget: Budget
+    priv view: Viewing
+    priv particles: Particles
+    priv trails: Trails
+    priv decals: DecalPool
+    priv stats: Stats = Stats {}
+    /// Spawns so far that brought no seed.
+    priv spawned: u64 = 0u64
+}
+
+/// Takes all the memory it will need.
+pub fn World.new() -> World { World.with_budget(Budget {}) }
+/// A `lod_far` that is no distance counts as endless.
+pub fn World.with_budget(b: Budget) -> World {
+    World {
+        budget: b, view: Viewing { eyes: Vec.with_capacity<core.V3>(MAX_EYES), far: if b.lod_far > 0.0f32 { b.lod_far } else { 1.0e18f32 } },
+        particles: new_particles(b), trails: new_trails(b), decals: new_decals(b),
+    }
+}
+pub fn World.budget(w: World) -> Budget { w.budget }
+
+priv const MAX_EYES: u64 = 8
+
+/// Where the cameras are, one for each pane; more than 8 are left out. With none, nothing is far away. What is no place
+/// is left out too.
+pub fn World.set_eyes(mut w: World, eyes: [core.V3]) {
+    w.view.eyes.clear()
+    for e in eyes { if e.is_finite() && w.view.eyes.len() < MAX_EYES { w.view.eyes.push(e) } }
+}
+
+/// The player's options. `vfx_density`, 0 to 1, thins out what is not `Critical` and shortens how long decals hold.
+/// `reduce_flashes` dims additive light to `CALM_LIGHT`. Both can change at any time.
+pub fn World.set_options(mut w: World, vfx_density: f32, reduce_flashes: bool) {
+    w.view.density = if std.f32.is_finite(vfx_density) { std.num.clamp(vfx_density, 0.0f32, 1.0f32) } else { 1.0f32 }
+    w.view.reduce_flashes = reduce_flashes
+}
+
+// -------- definitions --------
+
+/// Keeps a definition. Do it once for each, when the game loads: this takes memory.
+pub fn World.add_emitter(mut w: World, move def: EmitterDef, look: Look) -> EmitterId fails { core.Diagnostic } {
+    w.particles.kinds.push(emitter_kind(move def, look)?)
+    EmitterId { raw: w.particles.kinds.len().to_u32() }
+}
+pub fn World.add_trail(mut w: World, move def: TrailDef, look: Look) -> TrailId fails { core.Diagnostic } {
+    def.check()?
+    w.trails.kinds.push(TrailKind { def: move def, look })
+    TrailId { raw: w.trails.kinds.len().to_u32() }
+}
+pub fn World.add_decal(mut w: World, move def: DecalDef, look: Look) -> DecalId fails { core.Diagnostic } {
+    def.check()?
+    w.decals.kinds.push(DecalKind { def: move def, look })
+    DecalId { raw: w.decals.kinds.len().to_u32() }
+}
+
+/// For a file that changed while the game runs. What is alive looks like the new one from now on; its lifetime, speed and
+/// priority stay. When the new one is bad, the old one stays.
+pub fn World.replace_emitter(mut w: World, id: EmitterId, move def: EmitterDef, look: Look) fails { core.Diagnostic } {
+    let i = index_of(id.raw, w.particles.kinds.len(), "emitter")?
+    w.particles.kinds[i] = emitter_kind(move def, look)?
+}
+/// As `replace_emitter`. Trails that are alive end when the number of points changes, as they are laid out by it.
+pub fn World.replace_trail(mut w: World, id: TrailId, move def: TrailDef, look: Look) fails { core.Diagnostic } {
+    let i = index_of(id.raw, w.trails.kinds.len(), "trail")?
+    def.check()?
+    if def.max_points != w.trails.kinds[i].def.max_points {
+        let k = 0u64
+        while k < w.trails.live.len() {
+            if w.trails.live.values[k].kind == i { let _ = w.trails.live.remove(w.trails.live.handle_at_dense(k)) } else { k += 1 }
+        }
+    }
+    w.trails.kinds[i] = TrailKind { def: move def, look }
+}
+pub fn World.replace_decal(mut w: World, id: DecalId, move def: DecalDef, look: Look) fails { core.Diagnostic } {
+    let i = index_of(id.raw, w.decals.kinds.len(), "decal")?
+    def.check()?
+    w.decals.kinds[i] = DecalKind { def: move def, look }
+}
+
+priv fn index_of(raw: u32, len: u64, what: str) -> u64 fails { core.Diagnostic } {
+    if raw == 0u32 || raw.to_u64() > len {
+        fail vfx_error("vfx.unknown_id", what, "this world has no such ${what}", if len == 0 { "an id from add_${what}" } else { "1 to ${len}" }, "${raw}", "", "add it first with add_${what}")
+    }
+    raw.to_u64() - 1
+}
+
+priv fn check_place(pos: core.V3, rot: core.Quat, scale: f32, tint: core.Color, field: str) fails { core.Diagnostic } {
+    let sum = rot.x + rot.y + rot.z + rot.w + tint.r + tint.g + tint.b + tint.a
+    if !pos.is_finite() || !std.f32.is_finite(sum) || !(scale >= 0.0f32 && scale < 1.0e9f32) {
+        fail vfx_error("vfx.bad_place", field, "an effect cannot be here", "finite numbers, and a scale of 0 or more", "position [${pos.x}, ${pos.y}, ${pos.z}], scale ${scale}", "", "look for a division by 0 before this")
+    }
+}
+
+// -------- particles --------
+
+/// Begins an emitter, and gives off its burst at once, so that a hitstop shows it. The handle is invalid when there was no
+/// room or it is too far away, which `view` counts. It fails only for what is a mistake.
+pub fn World.spawn(mut w: World, id: EmitterId, at: Spawn) -> world.Handle<Emitter> fails { core.Diagnostic } {
+    let kind = index_of(id.raw, w.particles.kinds.len(), "emitter")?
+    check_place(at.pos, at.rot, at.scale, at.tint, "at")?
+    if !at.velocity.is_finite() { fail vfx_error("vfx.bad_place", "velocity", "this is no velocity", "three finite numbers", "[${at.velocity.x}, ${at.velocity.y}, ${at.velocity.z}]", "", "look for a division by 0 before this") }
+    let rng = core.Rng.from_seed(at.seed)
+    if at.seed == 0u64 { w.spawned += 1u64; rng = core.Rng.from_seed(0u64).fork(w.spawned) }
+    let h = spawn_emitter(mut w.particles, kind, at, rng, w.view, mut w.stats)
+    w.note_peaks()
+    h
+}
+
+/// Where it is now. False when it is over, or the place is none.
+pub fn World.move_emitter(mut w: World, h: world.Handle<Emitter>, pos: core.V3, rot: core.Quat) -> bool {
+    let .Some(i) = w.particles.emitters.dense_index(h) else { return false }
+    if !pos.is_finite() || !std.f32.is_finite(rot.x + rot.y + rot.z + rot.w) { return false }
+    w.particles.emitters.values[i].at.pos = pos
+    w.particles.emitters.values[i].at.rot = rot
+    true
+}
+
+/// It gives off no more. What it gave off lives on. False when it was over already.
+pub fn World.stop_emitter(mut w: World, h: world.Handle<Emitter>) -> bool {
+    let .Some(i) = w.particles.emitters.dense_index(h) else { return false }
+    let was = w.particles.emitters.values[i].stopped
+    w.particles.emitters.values[i].stopped = true
+    !was
+}
+/// Whether it still gives off particles, or carries local ones. One that only bursts is over with the next `step`.
+pub fn World.emitter_alive(w: World, h: world.Handle<Emitter>) -> bool { w.particles.emitters.contains(h) }
+
+// -------- trails --------
+
+/// Begins a ribbon. Whoever owns it calls `move_trail` each tick, and `detach_trail` at the end. The handle is invalid when
+/// there was no room, or it is too far away.
+pub fn World.start_trail(mut w: World, id: TrailId, at: TrailPoint, clock: time.Clock, tint: core.Color) -> world.Handle<Trail> fails { core.Diagnostic } {
+    let kind = index_of(id.raw, w.trails.kinds.len(), "trail")?
+    check_place(at.pos, core.Quat {}, at.width, tint, "at")?
+    let priority = w.trails.kinds[kind].def.priority
+    if priority == .Ambient && beyond_far(w.view, at.pos) > 0.0f32 { w.stats.culled += 1u64; return world.Handle.invalid<Trail>() }
+    let h = begin_trail(mut w.trails, kind, at, clock, tint, mut w.stats)
+    w.note_peaks()
+    h
+}
+/// False when it is over or detached, or the place is none.
+pub fn World.move_trail(mut w: World, h: world.Handle<Trail>, at: TrailPoint) -> bool {
+    if !at.pos.is_finite() || !at.up.is_finite() || !std.f32.is_finite(at.width) { return false }
+    pull_trail(mut w.trails, h, at)
+}
+/// It gets no longer, and stays until it has faded out. False when it was over or detached already.
+pub fn World.detach_trail(mut w: World, h: world.Handle<Trail>) -> bool { end_trail(mut w.trails, h) }
+pub fn World.trail_alive(w: World, h: world.Handle<Trail>) -> bool { w.trails.live.contains(h) }
+
+// -------- decals --------
+
+/// The handle is invalid when all there are matter more.
+pub fn World.place_decal(mut w: World, id: DecalId, at: DecalAt) -> world.Handle<Decal> fails { core.Diagnostic } {
+    let kind = index_of(id.raw, w.decals.kinds.len(), "decal")?
+    check_place(at.pos, at.rot, at.scale, at.tint, "at")?
+    if w.decals.kinds[kind].def.priority == .Ambient && beyond_far(w.view, at.pos) > 0.0f32 { w.stats.culled += 1u64; return world.Handle.invalid<Decal>() }
+    let h = stick_decal(mut w.decals, kind, at, w.view, mut w.stats)
+    w.note_peaks()
+    h
+}
+/// It fades out now, in `EVICT_FADE`. False when it is over.
+pub fn World.fade_decal(mut w: World, h: world.Handle<Decal>) -> bool {
+    let .Some(i) = w.decals.live.dense_index(h) else { return false }
+    hurry(mut w.decals, i)
+    true
+}
+pub fn World.decal_alive(w: World, h: world.Handle<Decal>) -> bool { w.decals.live.contains(h) }
+
+// -------- time and drawing --------
+
+/// One tick, after `clocks.step`.
+pub fn World.step(mut w: World, clocks: time.ClockTree) {
+    step_particles(mut w.particles, clocks, w.view, mut w.stats)
+    step_trails(mut w.trails, clocks)
+    step_decals(mut w.decals, clocks)
+    w.note_peaks()
+}
+
+/// Everything is gone at once, and spawns without a seed begin their row again. Definitions, options and counts stay.
+/// Call it when the game rewinds, or a level ends.
+pub fn World.clear(mut w: World) {
+    for l in mut w.particles.lanes { l.items.clear(); l.head = 0 }
+    w.particles.emitters.clear()
+    w.trails.live.clear()
+    w.decals.live.clear()
+    w.spawned = 0u64
+}
+
+pub fn World.reset_stats(mut w: World) { w.stats = Stats {}; w.note_peaks() }
+
+priv fn World.note_peaks(mut w: World) {
+    w.stats.peak_particles = std.num.max(w.stats.peak_particles, particle_count(w.particles))
+    w.stats.peak_emitters = std.num.max(w.stats.peak_emitters, w.particles.emitters.len())
+    w.stats.peak_trails = std.num.max(w.stats.peak_trails, w.trails.live.len())
+    w.stats.peak_decals = std.num.max(w.stats.peak_decals, w.decals.live.len())
+}
+
+/// Lists for one picture. `for_budget` gives them all the room they can need.
+pub struct Batch {
+    pub particles: Vec<platform.DrawParticle> = []
+    pub meshes: Vec<platform.DrawMesh> = []
+    pub ribbons: Vec<platform.DrawRibbonVert> = []
+    pub ribbon_spans: Vec<platform.DrawRibbonSpan> = []
+    pub decals: Vec<platform.DrawDecal> = []
+}
+pub fn Batch.for_budget(b: Budget) -> Batch {
+    Batch {
+        particles: Vec.with_capacity<platform.DrawParticle>(b.particles.to_u64()), meshes: Vec.with_capacity<platform.DrawMesh>(b.particles.to_u64()),
+        ribbons: Vec.with_capacity<platform.DrawRibbonVert>(b.ribbon_verts()), ribbon_spans: Vec.with_capacity<platform.DrawRibbonSpan>(b.ribbon_spans()),
+        decals: Vec.with_capacity<platform.DrawDecal>(b.decal_slots()),
+    }
+}
+
+/// Replaces what is in `out` with all there is to draw for a camera at `eye`.
+pub fn World.emit(w: World, eye: core.V3, mut out: Batch) {
+    out.particles.clear()
+    out.meshes.clear()
+    out.ribbons.clear()
+    out.ribbon_spans.clear()
+    out.decals.clear()
+    w.emit_particles(mut out.particles, mut out.meshes)
+    w.emit_ribbons(eye, mut out.ribbons, mut out.ribbon_spans)
+    w.emit_decals(mut out.decals)
+}
+
+/// The same for a frame of several panes, with `eyes[i]` the eye of `viewports[i]`.
+pub fn World.emit_panes(w: World, eyes: [core.V3], mut out: Batch) fails { core.Diagnostic } {
+    out.particles.clear()
+    out.meshes.clear()
+    out.ribbons.clear()
+    out.ribbon_spans.clear()
+    out.decals.clear()
+    w.emit_pane_ribbons(eyes, mut out.ribbons, mut out.ribbon_spans)?
+    w.emit_particles(mut out.particles, mut out.meshes)
+    w.emit_decals(mut out.decals)
+}
+
+/// Adds to lists the game has already, such as its own meshes. The least important come first, and of those the oldest.
+/// A mesh has its color in `param_0` to `param_3` and its flipbook frame in `inst_0`. Colors have straight alpha,
+/// whatever the blend.
+pub fn World.emit_particles(w: World, mut out: Vec<platform.DrawParticle>, mut meshes: Vec<platform.DrawMesh>) { draw_particles(w.particles, w.view.reduce_flashes, mut out, mut meshes) }
+/// The only one that depends on the camera. Each span is one triangle strip, for all panes. A frame of several panes needs
+/// `emit_pane_ribbons`, or a trail that faces one camera is on edge to another.
+pub fn World.emit_ribbons(w: World, eye: core.V3, mut verts: Vec<platform.DrawRibbonVert>, mut spans: Vec<platform.DrawRibbonSpan>) { draw_trails(w.trails, [eye], w.view.reduce_flashes, mut verts, mut spans) }
+/// From one history, a strip that faces `eyes[i]` for each pane `i` and each trail that faces the camera, which only that
+/// pane draws (`DrawRibbonSpan.panes`); and each locked trail once, for all panes. With one eye it is `emit_ribbons`, and
+/// with none only the locked trails. More eyes than `platform.RIBBON_PANES`, or one that is nowhere, add nothing and fail.
+pub fn World.emit_pane_ribbons(w: World, eyes: [core.V3], mut verts: Vec<platform.DrawRibbonVert>, mut spans: Vec<platform.DrawRibbonSpan>) fails { core.Diagnostic } {
+    check_eyes(eyes)?
+    draw_trails(w.trails, eyes, w.view.reduce_flashes, mut verts, mut spans)
+}
+
+priv fn check_eyes(eyes: [core.V3]) fails { core.Diagnostic } {
+    if eyes.len() > platform.RIBBON_PANES.to_u64() {
+        fail vfx_error("vfx.too_many_eyes", "eyes", "a ribbon can name only the first ${platform.RIBBON_PANES} panes", "at most ${platform.RIBBON_PANES} eyes, one for each viewport", "${eyes.len()}", "", "draw fewer panes, or give their ribbons a single eye with emit_ribbons")
+    }
+    for i in 0..eyes.len() {
+        let e = eyes[i]
+        if !e.is_finite() { fail vfx_error("vfx.bad_place", "eyes[${i}]", "this eye is nowhere", "three finite numbers", "[${e.x}, ${e.y}, ${e.z}]", "", "give the pane's camera eye") }
+    }
+}
+pub fn World.emit_decals(w: World, mut out: Vec<platform.DrawDecal>) { draw_decals(w.decals, w.view.reduce_flashes, mut out) }

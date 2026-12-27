@@ -1,0 +1,451 @@
+namespace net
+
+// What somebody can send who does not use ENet but writes its datagrams by hand. Each of these cost the host its memory, its
+// time or its other players before the fix that came with it.
+
+priv extern service Inside {
+    fn service(ctx: u64) = "sausage_net_service"
+    fn held(ctx: u64, mut out: [u64]) = "sausage_net_held"
+    fn hear_closed_ports(ctx: u64) = "sausage_net_hear_closed_ports"
+    fn limits(ctx: u64, after_ms: u32, peer_bytes: u64, all_bytes: u64) = "sausage_net_hold_limits"
+}
+
+/// A socket that speaks ENet's protocol as far as a test needs it.
+priv linear struct Foe {
+    fd: std.os.Fd
+    to: std.sys.SocketAddr
+    /// Its place at the host, with the session in it, as each datagram begins. The place 0xFFF is a peer that is not there yet.
+    head: u32 = 0xFFFu32
+}
+
+priv const RELIABLE_BIT: u32 = 0x80u32
+priv const CONNECT: u32 = 2u32
+priv const VERIFY_CONNECT: u32 = 3u32
+priv const DISCONNECT: u32 = 4u32
+priv const SEND_RELIABLE: u32 = 6u32
+priv const SEND_UNRELIABLE: u32 = 7u32
+priv const SEND_FRAGMENT: u32 = 8u32
+
+/// The numbers of ENet's wire, the highest byte first: pairs of a value and its size in bytes.
+priv fn raw(parts: [(u32, u32)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (value, size) in parts { for k in 0u32..size { out.push((value >> (8u32 * (size - 1u32 - k)) & 255u32).to_u8()) } }
+    out
+}
+priv fn word(data: [u8], at: u64) -> u32 { data[at].to_u32() << 8u32 | data[at + 1u64].to_u32() }
+
+priv fn foe(port: u16) -> Foe needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    Foe { fd, to: std.sys.SocketAddr.localhost(port) }
+}
+priv fn Foe.close(move f: Foe) needs { std.sys.Net } { let Foe { fd, .. } = f; std.sys.Net.close_quiet(move fd) }
+priv fn Foe.datagram(f: Foe, data: [u8]) needs { std.sys.Net } { let _ = std.sys.Net.send_to(f.fd, f.to, data) ?? 0u64 }
+/// Commands of a peer, with the time in front as ENet wants it for all that is acknowledged.
+priv fn Foe.say(f: Foe, commands: [u8]) needs { std.sys.Net } {
+    let out = raw([(f.head | 0x8000u32, 2u32), (1u32, 2u32)])
+    for b in commands { out.push(b) }
+    f.datagram(out)
+}
+/// The first datagram of a connection. `id` tells one from another, and `mtu` is the longest datagram that it asks for.
+priv fn Foe.knock(f: Foe, id: u32, mtu: u32 = 1392u32) needs { std.sys.Net } {
+    f.datagram(raw([(0x8FFFu32, 2u32), (1u32, 2u32), (CONNECT | RELIABLE_BIT, 1u32), (0xFFu32, 1u32), (1u32, 2u32), (0u32, 2u32), (0xFFu32, 1u32), (0xFFu32, 1u32), (mtu, 4u32), (65536u32, 4u32),
+        (2u32, 4u32), (0u32, 4u32), (0u32, 4u32), (5000u32, 4u32), (2u32, 4u32), (2u32, 4u32), (id, 4u32), (0u32, 4u32)]))
+}
+/// The next datagram that came. Empty when there is none.
+priv fn Foe.hear(f: Foe) -> Vec<u8> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.with_capacity(8192u64)
+    try { let _ = std.sys.Net.recv_from(f.fd, mut got, 8192u64)?; got.view_of().to_vec() } catch { std.sys.IoError { .. } => [] }
+}
+/// The first command of a datagram, which comes after the head and, in most, the time. 0 is none.
+priv fn first_command(data: [u8]) -> u32 {
+    let at = if !data.is_empty() && data[0] >= 128u8 { 4u64 } else { 2u64 }
+    if data.len() > at { data[at].to_u32() & 15u32 } else { 0u32 }
+}
+/// Whether the host answered that knock. Then this is a peer, as soon as the host has polled.
+priv fn Foe.enter(mut f: Foe) -> bool needs { std.sys.Net } {
+    let d = f.hear()
+    if d.len() < 48u64 || first_command(d) != VERIFY_CONNECT { return false }
+    f.head = word(d, 8u64) | d[11].to_u32() << 12u32
+    f.say(raw([(1u32, 1u32), (0xFFu32, 1u32), (1u32, 2u32), (word(d, 6u64), 2u32), (word(d, 2u64), 2u32)]))
+    true
+}
+
+priv fn heard(host: Endpoint) -> platform.NetEvent needs { Raw } { provide { Live(host.handle) } { platform.Net.poll() } }
+priv fn held(host: Endpoint) -> (u64, u64) needs { Inside } { let out = [0u64; 2]; Inside.held(host.handle, mut out); (out[0], out[1]) }
+
+/// A peer of the host, as it is when its Connected was heard.
+priv fn intruder(host: Endpoint, mtu: u32 = 1392u32) -> Foe needs { Raw, std.sys.Net } fails { std.sys.IoError } {
+    let f = foe(host.stats().port.to_u16())?
+    f.knock(7u32, mtu)
+    for _ in 0..20000 {
+        if f.enter() { break }
+        let _ = heard(host)
+    }
+    for _ in 0..20000 { if heard(host).kind == .Connected { break } }
+    f
+}
+
+test "one small datagram cannot make the host set aside as much memory as it names" {
+    provide { Raw, Inside, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let f = intruder(host)?
+        assert host.stats().peers == 1u32
+        // A piece of one byte, of a packet of 1 GiB in 2 pieces.
+        for n in 1u32..5u32 { f.say(raw([(SEND_FRAGMENT | RELIABLE_BIT, 1u32), (0u32, 1u32), (2u32 * n, 2u32), (2u32 * n, 2u32), (1u32, 2u32), (2u32, 4u32), (0u32, 4u32), (0x40000000u32, 4u32), (0u32, 4u32), (9u32, 1u32)])) }
+        for _ in 0..2000 { let _ = heard(host) }
+        let (_, bytes) = held(host)
+        assert bytes <= 8u64 << 20u64
+        f.close()
+    }
+}
+
+test "empty packets that wait for one that never comes are not kept for ever" {
+    provide { Raw, Inside, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let f = intruder(host)?
+        assert host.stats().peers == 1u32
+        // Unreliable ones behind the reliable packet 9, which was never sent. 170 to a datagram.
+        let (most, number) = (0u64, 0u32)
+        for _ in 0..200 {
+            let parts: Vec<(u32, u32)> = []
+            for _ in 0..170 { number += 1u32; for p in [(SEND_UNRELIABLE, 1u32), (0u32, 1u32), (9u32 + number / 60000u32, 2u32), (number % 60000u32 + 1u32, 2u32), (0u32, 2u32)] { parts.push(p) } }
+            f.say(raw(parts))
+            for _ in 0..20 { let _ = heard(host) }
+            most = std.num.max(most, held(host).0)
+        }
+        assert most > 16000u64 && most <= 20000u64 && host.stats().peers == 0u32
+        f.close()
+    }
+}
+
+/// How many of ten packets of an honest peer a host hears in one go, as a tick does, when `noise` comes `times` before each.
+priv fn heard_through(host: Endpoint, noise: [u8], times: u32) -> u32 needs { Raw, std.sys.Net } fails { std.sys.IoError, core.Diagnostic } {
+    let port = host.stats().port.to_u16()
+    let friend = Endpoint.connect("127.0.0.1", port, 2u32)?
+    defer friend.close()
+    let joined = false
+    for _ in 0..200000 { if heard(host).kind == .Connected { joined = true }; if heard(friend).kind == .Connected && joined { break } }
+    let f = foe(port)?
+    for n in 0u32..10u32 {
+        for _ in 0u32..times { f.datagram(noise) }
+        provide { Live(friend.handle) } { platform.Net.send_unordered(0u32, 0u8, [n.to_u8()]) }
+    }
+    f.close()
+    let n = 0u32
+    loop { let e = heard(host); if e.kind == .None { break }; if e.kind == .Packet { n += 1u32 } }
+    n
+}
+
+test "a datagram that is empty or too long, from anybody, does not end the tick for all" {
+    provide { Raw, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        assert heard_through(host, [1u8], 1u32)? == 10u32
+        // For a player that says 60 things a second these are 2000 datagrams a second, and 300 long ones.
+        assert heard_through(host, [], 33u32)? == 10u32
+        assert heard_through(host, Vec.filled<u8>(5000u64, 1u8), 5u32)? == 10u32
+    }
+}
+
+test "an answer that a port is closed ends the tick for nobody" {
+    provide { Raw, Inside, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 8u32, 2u32)?
+        defer host.close()
+        let friend = friend_of(host)?
+        defer friend.close()
+        // Windows tells a socket that something it sent found nobody: WSAECONNRESET, at a later call. Linux does so when asked.
+        Inside.hear_closed_ports(host.handle)
+        // Peers that are gone without a word, and to whom the host goes on talking.
+        for _ in 0..3 { let f = intruder(host)?; f.close() }
+        assert host.stats().peers == 4u32
+        let (came, me) = (0u32, host.peers()[0].peer_id)
+        // Linux keeps each such answer in the socket's buffer, so not too many of them.
+        for n in 0u32..100u32 {
+            provide { Live(host.handle) } { for p in host.peers() { platform.Net.send_unordered(p.peer_id, 0u8, [1u8]) } }
+            provide { Live(friend.handle) } { platform.Net.send_unordered(0u32, 0u8, [n.to_u8()]) }
+            let _ = heard(friend)
+            // As a tick does, which takes what there is and no more.
+            loop { let e = heard(host); if e.kind == .None { break }; if e.kind == .Packet && e.peer_id == me { came += 1u32 } }
+        }
+        assert came == 100u32
+    }
+}
+
+test "knocks that nobody finishes do not keep a player out" {
+    provide { Raw, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 2u32, 2u32)?
+        defer host.close()
+        let port = host.stats().port.to_u16()
+        let f = foe(port)?
+        for id in 1u32..200u32 { f.knock(id); let _ = heard(host) }
+        f.close()
+        let friend = Endpoint.connect("127.0.0.1", port, 2u32)?
+        let joined = false
+        for _ in 0..20000 { let _ = heard(friend); if heard(host).kind == .Connected { joined = true; break } }
+        assert joined
+        friend.close()
+    }
+}
+
+/// A friend that has joined. Close it.
+priv fn friend_of(host: Endpoint) -> Endpoint needs { Raw } fails { core.Diagnostic } {
+    let friend = Endpoint.connect("127.0.0.1", host.stats().port.to_u16(), 2u32)?
+    let (here, there) = (false, false)
+    for _ in 0..200000 {
+        if heard(host).kind == .Connected { here = true }
+        if heard(friend).kind == .Connected { there = true }
+        if here && there { break }
+    }
+    friend
+}
+
+test "a packet whose pieces leave a gap does not show what the host had in its memory" {
+    provide { Raw, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let friend = friend_of(host)?
+        defer friend.close()
+        let f = intruder(host)?
+        // What an honest player said was in the same place just before.
+        let (asked, shown) = (0u32, 0u32)
+        for n in 1u32..9u32 {
+            provide { Live(friend.handle) } { platform.Net.send_reliable(0u32, 0u8, Vec.filled<u8>(3000u64, 171u8)) }
+            for _ in 0..20000 { let _ = heard(friend); if heard(host).kind == .Packet { break } }
+            // Two pieces of one byte each: the first and the last of 3000.
+            let first = 2u32 * n - 1u32
+            f.say(raw([(SEND_FRAGMENT | RELIABLE_BIT, 1u32), (0u32, 1u32), (first, 2u32), (first, 2u32), (1u32, 2u32), (2u32, 4u32), (0u32, 4u32), (3000u32, 4u32), (0u32, 4u32), (1u32, 1u32),
+                (SEND_FRAGMENT | RELIABLE_BIT, 1u32), (0u32, 1u32), (first + 1u32, 2u32), (first, 2u32), (1u32, 2u32), (2u32, 4u32), (1u32, 4u32), (3000u32, 4u32), (2999u32, 4u32), (1u32, 1u32)]))
+            for _ in 0..20000 {
+                let e = heard(host)
+                if e.kind != .Packet { continue }
+                asked += 1u32
+                assert e.data.len() == 3000u64
+                for k in 1u64..2999u64 { if e.data[k] != 0u8 { shown += 1u32 } }
+                break
+            }
+        }
+        assert asked == 8u32 && shown == 0u32
+        f.close()
+    }
+}
+
+test "what a peer does not acknowledge is not kept for it without end" {
+    provide { Raw, Inside } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let friend = friend_of(host)?
+        defer friend.close()
+        let other = friend_of(host)?
+        defer other.close()
+        Inside.limits(host.handle, 1000u32, 100_000u64, 1_000_000u64)
+        let slow = host.peers()[0].peer_id
+        provide { Live(host.handle) } {
+            for _ in 0..93 { platform.Net.send_reliable(slow, 0u8, [1u8; 1000]) }
+            assert platform.Net.peer_count() == 2u32
+            for _ in 0..200 { platform.Net.send_reliable(slow, 0u8, [1u8; 1000]) }
+            assert platform.Net.peer_count() == 1u32
+        }
+        let gone = heard(host)
+        assert gone.kind == .Disconnected && gone.peer_id == slow && host.stats().failed_sends == 199u32
+        // One that answers may be sent any amount.
+        let left = host.peers()[0].peer_id
+        for _ in 0..500 {
+            provide { Live(host.handle) } { platform.Net.send_reliable(left, 0u8, [1u8; 1000]) }
+            for _ in 0..200 { let _ = heard(other); let _ = heard(host); if other.stats().packets_received % 2u32 == 0u32 { break } }
+        }
+        assert host.stats().peers == 1u32
+    }
+}
+
+test "three who finish their knock at once do not make a host take more than it said" {
+    provide { Raw, Inside, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 2u32, 2u32)?
+        defer host.close()
+        let friend = friend_of(host)?
+        defer friend.close()
+        // They knock while there is one place.
+        let port = host.stats().port.to_u16()
+        let one = foe(port)?
+        defer one.close()
+        let two = foe(port)?
+        defer two.close()
+        let three = foe(port)?
+        defer three.close()
+        one.knock(1u32)
+        two.knock(2u32)
+        three.knock(3u32)
+        let (a, b, c) = (false, false, false)
+        for _ in 0..2000 {
+            Inside.service(host.handle)
+            if !a { a = one.enter() }
+            if !b { b = two.enter() }
+            if !c { c = three.enter() }
+        }
+        assert a && b && c
+        let joined = 0u32
+        for _ in 0..2000 { if heard(host).kind == .Connected { joined += 1u32 } }
+        assert joined == 1u32 && host.stats().peers == 2u32 && host.stats().max_peers == 2u32
+    }
+}
+
+test "one socket has one place, and its newest connection is the one that counts" {
+    provide { Raw, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 3u32, 2u32)?
+        defer host.close()
+        let friend = friend_of(host)?
+        defer friend.close()
+        let other = friend_of(host)?
+        defer other.close()
+        // It takes the last place, and keeps it for its next connection though the host is full.
+        let f = foe(host.stats().port.to_u16())?
+        let (last, wrong) = (0u32, 0u32)
+        for id in 1u32..9u32 {
+            f.head = 0xFFFu32
+            f.knock(id)
+            let entered = false
+            // The game hears of the new one, and that the one before is gone.
+            let (new, old) = (0u32, 0u32)
+            for _ in 0..20000 {
+                if !entered { entered = f.enter() }
+                let e = heard(host)
+                if e.kind == .Connected { new = e.peer_id }
+                if e.kind == .Disconnected { old = e.peer_id }
+                if new != 0u32 && old == last { break }
+            }
+            if new == 0u32 || old != last || host.stats().peers != 3u32 { wrong += 1u32 }
+            last = new
+        }
+        // No goodbye for an older one, which would end the newest.
+        let goodbyes = 0u32
+        for _ in 0..2000 {
+            let _ = heard(host)
+            if first_command(f.hear()) == DISCONNECT { goodbyes += 1u32 }
+        }
+        f.say(raw([(SEND_RELIABLE | RELIABLE_BIT, 1u32), (0u32, 1u32), (1u32, 2u32), (1u32, 2u32), (77u32, 1u32)]))
+        let said = 0u32
+        for _ in 0..2000 { let e = heard(host); if e.kind == .Packet && e.peer_id == last && e.data == [77u8].to_vec() { said += 1u32 } }
+        f.close()
+        assert wrong == 0u32 && goodbyes == 0u32 && said == 1u32
+    }
+}
+
+test "a peer that asks for longer datagrams than ours does not get them" {
+    provide { Raw, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let f = intruder(host, 4096u32)?
+        provide { Live(host.handle) } { platform.Net.send_reliable(0u32, 0u8, [5u8; 6000]) }
+        let (most, all) = (0u64, 0u64)
+        for _ in 0..2000 {
+            let _ = heard(host)
+            let n = f.hear().len()
+            most = std.num.max(most, n)
+            all += n
+        }
+        f.close()
+        // The head of a datagram has 4 bytes and that of a piece 24, and a full piece is as long as the longest unordered packet.
+        assert all > 6000u64 && most == platform.MAX_UNORDERED + 28u64
+    }
+}
+
+test "an endpoint that called takes no calls when its host is gone" {
+    provide { Raw, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 2u32, 2u32)?
+        defer host.close()
+        let friend = friend_of(host)?
+        defer friend.close()
+        provide { Live(host.handle) } { platform.Net.drop_peer(host.peers()[0].peer_id) }
+        let ended = false
+        for _ in 0..200000 { let _ = heard(host); if heard(friend).kind == .Disconnected { ended = true; break } }
+        assert ended
+        // Somebody else calls the player, who would tell him its code and its ticket.
+        let f = foe(friend.stats().port.to_u16())?
+        f.knock(4u32)
+        let taken = false
+        for _ in 0..2000 { if heard(friend).kind != .None { taken = true }; if f.enter() { taken = true } }
+        f.close()
+        assert !taken
+    }
+}
+
+test "packets that come backwards do not keep the host busy, and a large transfer is none of that" {
+    provide { Raw, Inside, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let f = intruder(host)?
+        // Each has to go in front of all that wait: 170 to a datagram, far fewer than are kept.
+        let sent = 0u32
+        for batch in 0u32..60u32 {
+            let parts: Vec<(u32, u32)> = []
+            for k in 0u32..170u32 { for p in [(SEND_UNRELIABLE, 1u32), (0u32, 1u32), (9u32, 2u32), (60000u32 - batch * 170u32 - k, 2u32), (0u32, 2u32)] { parts.push(p) } }
+            f.say(raw(parts))
+            for _ in 0..20 { let _ = heard(host) }
+            if host.stats().peers == 0u32 { break }
+            sent += 1u32
+        }
+        f.close()
+        assert sent > 10u32 && sent < 40u32
+
+        // 15 MiB from a player, in pieces, in less than a second or two.
+        let friend = friend_of(host)?
+        defer friend.close()
+        provide { Live(friend.handle) } { for _ in 0..30 { platform.Net.send_reliable(0u32, 0u8, Vec.filled<u8>(524288u64, 9u8)) } }
+        let came = 0u32
+        for _ in 0..3000000 {
+            let e = heard(host)
+            if e.kind == .Packet { assert e.data.len() == 524288u64; came += 1u32 }
+            if came == 30u32 || e.kind == .Disconnected { break }
+            let _ = heard(friend)
+        }
+        assert came == 30u32 && host.stats().peers == 1u32 && friend.stats().failed_sends == 0u32
+        // The longest there is, and one byte more.
+        provide { Live(friend.handle) } { platform.Net.send_reliable(0u32, 0u8, Vec.filled<u8>(524289u64, 9u8)) }
+        assert friend.stats().failed_sends == 1u32
+    }
+}
+
+test "noise from outside and from a peer ends neither the host nor its other players" (seed: u64) {
+    provide { Raw, Inside, std.sys.Net.Live } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let friend = friend_of(host)?
+        defer friend.close()
+        let me = host.peers()[0].peer_id
+        let dice = core.Rng.from_seed(seed)
+        let f = intruder(host)?
+        for n in 0u32..3000u32 {
+            let parts: Vec<(u32, u32)> = []
+            for _ in 0u32..1u32 + dice.next_u32() % 12u32 {
+                // Any command, near where the channel is or anywhere, with lengths that are right, near or far.
+                let kind = dice.next_u32() % 16u32
+                let near = if dice.chance(0.7f32) { dice.next_u32() % 40u32 } else { dice.next_u32() & 0xFFFFu32 }
+                parts.push((kind | if dice.chance(0.5f32) { RELIABLE_BIT } else { 0u32 }, 1u32))
+                parts.push((if dice.chance(0.9f32) { dice.next_u32() % 2u32 } else { dice.next_u32() & 255u32 }, 1u32))
+                parts.push((near, 2u32))
+                for _ in 0u32..dice.next_u32() % 12u32 { parts.push((if dice.chance(0.6f32) { dice.next_u32() % 50u32 } else { dice.next_u32() & 0xFFFFu32 }, 2u32)) }
+            }
+            let data = raw(parts)
+            match n % 4u32 {
+                0u32 => f.datagram(data),
+                1u32 => { let any = f.head; f.head = dice.next_u32() & 0xFFFFu32; f.say(data); f.head = any },
+                _ => f.say(data),
+            }
+            let e = heard(host)
+            // Whoever is thrown out, or says goodbye by chance, comes back.
+            if e.kind == .Disconnected { assert e.peer_id != me; f.head = 0xFFFu32 }
+            if (f.head & 0xFFFu32) == 0xFFFu32 { f.knock(1000u32 + n); for _ in 0..50 { let _ = heard(host); if f.enter() { break } } }
+            let _ = heard(friend)
+        }
+        for _ in 0..200 { let _ = heard(host) }
+        let (packets, bytes) = held(host)
+        assert packets < 20000u64 && bytes < 20u64 << 20u64
+        provide { Live(friend.handle) } { platform.Net.send_reliable(0u32, 1u8, [42u8, 43u8]) }
+        let through = false
+        for _ in 0..200000 { let _ = heard(friend); let e = heard(host); if e.kind == .Packet && e.peer_id == me && e.data == [42u8, 43u8].to_vec() { through = true; break } }
+        assert through
+        f.close()
+    }
+}

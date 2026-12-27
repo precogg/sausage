@@ -1,0 +1,324 @@
+/// What is asked about a scene, and what comes back, as JSON (ADR 0093).
+///
+///     {"op": "query", "text": "lamp"}
+///     {"op": "query", "near": [4.0, 0.0, 1.0], "radius": 2.5}
+///     {"op": "inspect", "path": "west.crate_1.lid"}
+///     {"op": "pick", "xy": [640, 360], "view": [1280, 720], "cam": [0, 4, 8, 0, 0, 0]}
+///
+/// `decode_envelope` reads that. It takes what can mean only one thing, such as a place as a list, an object or a text, and refuses
+/// a field that it does not know: a filter with a typo would otherwise find everything.
+namespace edit
+
+/// A camera that looks from one place at another, in degrees. Without a roll its up is the world's.
+@derive(Copy, Eq, std.Json)
+pub struct CamSpec {
+    pub eye: core.V3 = core.V3 { y: 4.0f32, z: 8.0f32 }
+    pub target: core.V3 = core.V3 {}
+    /// From the bottom of the picture to its top.
+    pub fov_deg: f32 = 45.0f32
+    pub roll_deg: f32 = 0.0f32
+}
+pub fn CamSpec.camera(c: CamSpec) -> platform.Camera {
+    platform.Camera { eye_x: c.eye.x, eye_y: c.eye.y, eye_z: c.eye.z, target_x: c.target.x, target_y: c.target.y, target_z: c.target.z, fov_deg: c.fov_deg, roll_deg: c.roll_deg }
+}
+
+@derive(Eq, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Op {
+    /// What there is to build with.
+    Discover
+    /// All about one thing. The end of its path will do when no other thing's path ends so.
+    Inspect { path: str = "" }
+    /// The things that are all of this. What is empty asks for nothing.
+    Query {
+        /// Words that are all somewhere in its path, tags, kinds or names of assets, in any capitals.
+        text: str = ""
+        tag: str = ""
+        facet: str = ""
+        data_kind: str = ""
+        /// Its box touches this one.
+        within: Option<core.Aabb> = .None
+        /// The nearest come first. How far a thing is counts from the nearest point of its box, and is 0 inside.
+        near: Option<core.V3> = .None
+        /// How far from `near` at most. 0 is no limit.
+        radius: f32 = 0.0f32
+        offset: u64 = 0u64
+        limit: u64 = 200u64
+    }
+    /// What is under a pixel, from the top left of the picture.
+    Pick { sx: f32 = 0.0f32, sy: f32 = 0.0f32, view_w: f32 = 1280.0f32, view_h: f32 = 720.0f32, cam: CamSpec = CamSpec {} }
+    /// One change. On the wire its own name will do: `{"op": "move", ...}`.
+    Mutate { op: Mutation = .Move {} }
+    /// All of them or none, in one file.
+    Batch { label: str = "", ops: Vec<Mutation> = [] }
+    /// Takes one change back. Without `tx_id` it is the last one of `Envelope.author`.
+    Undo { tx_id: str = "" }
+    /// Makes the change again that was taken back last.
+    Redo
+}
+/// Whether it writes a file.
+pub fn Op.is_change(op: Op) -> bool { op is .Mutate | .Batch | .Undo | .Redo }
+@derive(Eq, std.Json)
+pub struct Envelope {
+    /// The caller's own name for this request. When it is sent again, nothing is done twice.
+    pub id: str = ""
+    /// Who asks, so that an undo can be about their own changes.
+    pub author: str = ""
+    /// The `doc_rev` that a change goes by. When somebody has changed the scene since, it is refused.
+    pub base_rev: str = ""
+    pub target: EditTarget = .LevelOverride
+    /// Tells what would happen, and writes nothing.
+    pub dry_run: bool = false
+    pub op: Op = .Discover
+}
+
+@derive(std.Json)
+pub struct Reply {
+    /// Whether it was done. When not, the first of `remaining` says why.
+    pub ok: bool = true
+    /// Whether the scene has no mistake. With one, all that is right in it is still there to look at.
+    pub scene_ok: bool = true
+    /// Which state of the files this is about: another text when any of them is another one. It means nothing else.
+    pub doc_rev: str = ""
+    /// Of a change: its name for an undo, and the files that were written.
+    @std.Json(omit_empty: true) pub tx_id: str = ""
+    @std.Json(omit_empty: true) pub touched_files: Vec<str> = []
+    /// The paths of what was placed or copied, in the order of the request.
+    @std.Json(omit_empty: true) pub placed_keys: Vec<str> = []
+    /// What is another thing or somewhere else now, and what is gone.
+    @std.Json(omit_empty: true) pub affected: Vec<MovedEntry> = []
+    @std.Json(omit_empty: true) pub removed: Vec<str> = []
+    pub warnings: Vec<core.Diagnostic> = []
+    /// What is wrong with the scene.
+    pub remaining: Vec<core.Diagnostic> = []
+    @std.Json(omit_empty: true) pub receipt: Option<ApplyReceipt> = .None
+    /// `DiscoverData`, `ThingData`, `QueryData` or `PickData`, as was asked, and `LookData` for a picture, also for that of a change.
+    pub data: std.json.Value = .Null
+}
+pub fn Reply.refused(d: core.Diagnostic) -> Reply { Reply { ok: false, remaining: [d.clone()] } }
+
+// -------- reading a request --------
+
+/// No scene is larger, and a number of a file is never so large by intent.
+priv const FARTHEST: f64 = 1.0e9f64
+priv const OPS: [str; 14] = ["discover", "inspect", "query", "pick", "place", "move", "set", "clear", "duplicate", "delete", "reparent", "batch", "undo", "redo"]
+
+priv fn wrong(code: str, field: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "edit.${code}", field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: fix.clone() }
+}
+priv fn bad_value(field: str, message: str, expected: str, v: std.json.Value) -> core.Diagnostic { wrong("bad_value", field, message, expected, shortened(v.encode()), "write ${expected}") }
+priv fn shortened(s: str) -> str { if s.len() <= 80 { s.clone() } else { "${std.text.from_utf8_lossy(std.bytes.of_str(s)[0..77])}..." } }
+priv fn below(at: str, field: str) -> str { if at.is_empty() { field.clone() } else { "${at}.${field}" } }
+/// `dataKind`, `data-kind` and `DATA_KIND` can only be `data_kind`.
+priv fn plain(name: str) -> str { std.text.ascii_lower_str(name).replace("-", "").replace("_", "") }
+
+/// What is in an object. None of what is no object, and of null it is nothing.
+priv struct Body { keys: Vec<str>, values: Vec<std.json.Value> }
+priv fn body_of(v: std.json.Value) -> Option<Body> {
+    match v { .Object { keys, values } => .Some(Body { keys: [keys[i].clone() for i in 0..keys.len()], values: [values[i].clone() for i in 0..values.len()] }), .Null => .Some(Body { keys: [], values: [] }), _ => .None }
+}
+/// A member of an object: the name that the engine has for it, and its value.
+priv struct Member { name: str, value: std.json.Value }
+/// Those that say something, each at most once. `also` are short names for some of `names`.
+priv fn members(b: Body, at: str, names: [str], also: [(str, str)]) -> Vec<Member> fails { core.Diagnostic } {
+    let out: Vec<Member> = []
+    for i in 0..b.keys.len() {
+        let (key, said) = (plain(b.keys[i]), b.keys[i].clone())
+        let name = ""
+        for n in names { if plain(n) == key { name = n.clone() } }
+        for (short, n) in also { if plain(short) == key { name = n.clone() } }
+        if name.is_empty() {
+            let d = core.unknown_field("", said, names)
+            fail core.Diagnostic { code: "edit.unknown_field", field: below(at, said), expected: std.text.join(names.to_vec(), ", "), ..d }
+        }
+        if out.any({ m => m.name == name }) { fail wrong("said_twice", below(at, name), "this is there twice", "one value", said, "take one of them away") }
+        out.push(Member { name, value: b.values[i].clone() })
+    }
+    out.retain({ m => !(m.value is .Null) })
+    out
+}
+/// Two ways to say one thing in one request.
+priv fn not_both(all: [Member], one: str, others: [str]) fails { core.Diagnostic } {
+    if !all.any({ m => m.name == one }) { return }
+    for o in others { if all.any({ m => m.name == o }) { fail wrong("said_twice", o, "'${one}' has this in it already", "one of them", "both", "take '${o}' away") } }
+}
+
+priv fn number(v: std.json.Value, at: str) -> f64 fails { core.Diagnostic } {
+    let x: Option<f64> = match v { .Number => v.as_f64(), .Str { value } => try { .Some(std.num.parse_f64(value.trim())?) } catch { std.Malformed { .. } => .None }, _ => .None }
+    let .Some(n) = x else { fail bad_value(at, "this is no number", "a number", v) }
+    // The first is wrong for what is no number too.
+    if !(std.f64.abs(n) <= FARTHEST) { fail bad_value(at, "this number is too large", "a number from -${FARTHEST} to ${FARTHEST}", v) }
+    n
+}
+priv fn count(v: std.json.Value, at: str) -> u64 fails { core.Diagnostic } {
+    let n = number(v, at)?
+    if n < 0.0f64 || std.f64.floor(n) != n { fail bad_value(at, "this is no count", "a whole number, 0 or more", v) }
+    n.to_u64()
+}
+priv fn text(v: std.json.Value, at: str) -> str fails { core.Diagnostic } { if v is .Str { value } { value.trim().clone() } else { fail bad_value(at, "this is no text", "a text", v) } }
+/// `[1, 2, 3]`, `"1, 2, 3"`, or an object with `names`, where one that is not there is 0.
+priv fn numbers(v: std.json.Value, at: str, names: [str]) -> Vec<f32> fails { core.Diagnostic } {
+    let expected = "${names.len()} numbers: ${std.text.join(names.to_vec(), ", ")}"
+    let out: Vec<f32> = []
+    match v {
+        .List { items } => { if items.len() == names.len() { for i in 0..items.len() { out.push(number(items[i], "${at}[${i}]")?.to_f32()) } } },
+        .Str { value } => {
+            let parts = [p.trim().clone() for p in (if value.contains(",") { value.split(",") } else { value.split(" ") }) if value.contains(",") || !p.is_empty()]
+            if parts.len() == names.len() { for i in 0..parts.len() { out.push(number(.Str { value: parts[i].clone() }, "${at}[${i}]")?.to_f32()) } }
+        },
+        .Object => if body_of(v) is .Some(b) {
+            let all = members(b, at, names, [])?
+            if !all.is_empty() {
+                out = [0.0f32 for _ in names]
+                for m in all { out[names.find_index({ n => n == m.name }) ?? 0] = number(m.value, below(at, m.name))?.to_f32() }
+            }
+        },
+        _ => {},
+    }
+    if out.is_empty() { fail bad_value(at, "these are not ${names.len()} numbers", expected, v) }
+    out
+}
+priv fn place(v: std.json.Value, at: str) -> core.V3 fails { core.Diagnostic } { let n = numbers(v, at, ["x", "y", "z"])?; core.V3.new(n[0], n[1], n[2]) }
+/// Two corners, as `{"min": .., "max": ..}` or six numbers. Which corner comes first makes no difference.
+priv fn box_of(v: std.json.Value, at: str) -> core.Aabb fails { core.Diagnostic } {
+    if v is .Object && body_of(v) is .Some(b) {
+        let (lo, hi): (Option<core.V3>, Option<core.V3>) = (.None, .None)
+        for m in members(b, at, ["min", "max"], [])? { let p = place(m.value, below(at, m.name))?; if m.name == "min" { lo = .Some(p) } else { hi = .Some(p) } }
+        if lo is .Some(a) && hi is .Some(b) { return core.Aabb.new(a, b) }
+        fail bad_value(at, "a box has two corners", "{\"min\": [x, y, z], \"max\": [x, y, z]}", v)
+    }
+    let n = numbers(v, at, ["min x", "min y", "min z", "max x", "max y", "max z"])?
+    core.Aabb.new(core.V3.new(n[0], n[1], n[2]), core.V3.new(n[3], n[4], n[5]))
+}
+/// `{"eye": .., "target": .., "fov_deg": 45, "roll_deg": 0}`, or six numbers: from where, and at what.
+priv fn cam_of(v: std.json.Value, at: str) -> CamSpec fails { core.Diagnostic } {
+    if !(v is .Object) {
+        let n = numbers(v, at, ["eye x", "eye y", "eye z", "target x", "target y", "target z"])?
+        return CamSpec { eye: core.V3.new(n[0], n[1], n[2]), target: core.V3.new(n[3], n[4], n[5]) }
+    }
+    let .Some(b) = body_of(v) else { return CamSpec {} }
+    let out = CamSpec {}
+    let all = members(b, at, ["eye", "target", "fov_deg", "roll_deg"], [("fov", "fov_deg"), ("roll", "roll_deg")])?
+    for m in all {
+        let here = below(at, m.name)
+        match m.name { "eye" => out.eye = place(m.value, here)?, "target" => out.target = place(m.value, here)?, "fov_deg" => out.fov_deg = number(m.value, here)?.to_f32(), _ => out.roll_deg = number(m.value, here)?.to_f32() }
+    }
+    if !all.any({ m => m.name == "eye" }) || !all.any({ m => m.name == "target" }) { fail bad_value(at, "a camera is at a place and looks at one", "{\"eye\": [x, y, z], \"target\": [x, y, z]}", v) }
+    out
+}
+
+/// A request as JSON. Either the fields are beside `op`, `{"op": "query", "tag": "lamp"}`, or in it, `{"op": {"query": {"tag": "lamp"}}}`,
+/// which is what `std.json.encode` makes of an `Envelope`.
+///
+/// | Code | What |
+/// |---|---|
+/// | `edit.no_op` | nothing says what to do |
+/// | `edit.unknown_op`, `edit.unknown_field`, `edit.unknown_facet` | a name that is none; `did_you_mean` has the nearest |
+/// | `edit.missing_field` | this cannot be done without it |
+/// | `edit.said_twice` | two values for one thing |
+/// | `edit.bad_value` | no number, no place, or one that cannot be |
+/// | `edit.bad_camera` | it looks nowhere |
+/// | `edit.outside_view` | the pixel is not in the picture |
+pub fn decode_envelope(v: std.json.Value) -> Envelope fails { core.Diagnostic } {
+    let all: Option<Body> = if v is .Null { .None } else { body_of(v) }
+    let .Some(b) = all else { fail wrong("no_op", "", "a request is an object", "{\"op\": \"query\", \"text\": \"lamp\"}", shortened(v.encode()), "write an object with the field op") }
+    decode_fields(b.keys, b.values)?
+}
+/// The same for the members of that object, for who has them apart, as a command line does.
+pub fn decode_fields(keys: [str], values: [std.json.Value]) -> Envelope fails { core.Diagnostic } {
+    let rest = Body { keys: [], values: [] }
+    let about = Body { keys: [], values: [] }
+    let op: Option<std.json.Value> = .None
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        if ABOUT.any({ a => plain(a) == plain(keys[i]) }) { about.keys.push(keys[i].clone()); about.values.push(values[i].clone()); continue }
+        if plain(keys[i]) != "op" { rest.keys.push(keys[i].clone()); rest.values.push(values[i].clone()); continue }
+        if op is .Some(_) { fail wrong("said_twice", "op", "this is there twice", "one op", keys[i], "take one of them away") }
+        op = .Some(values[i].clone())
+    }
+    let said = op ?? fail wrong("no_op", "op", "nothing says what to do", std.text.join(OPS.to_vec(), ", "), "nothing", "add \"op\": \"query\"")
+    if said is .Str { value } { return about_of(about, op_of(value, rest)?)? }
+    if said is .Object && body_of(said) is .Some(only) && only.keys.len() == 1 {
+        if !rest.keys.is_empty() { fail core.Diagnostic { code: "edit.unknown_field", expected: "op", ..core.unknown_field("", rest.keys[0], ["op"]) } }
+        let name = only.keys[0].clone()
+        let fields = body_of(only.values[0]) ?? fail bad_value("op.${name}", "this is no object", "an object with the fields of ${name}", only.values[0])
+        return about_of(about, op_of(name, fields)?)?
+    }
+    fail bad_value("op", "an op is one name", std.text.join(OPS.to_vec(), ", "), said)
+}
+
+priv fn op_of(name: str, b: Body) -> Op fails { core.Diagnostic } {
+    match std.text.ascii_lower_str(name.trim()) {
+        "discover" => { let _ = members(b, "", [], [])?; .Discover },
+        "inspect" => {
+            let all = members(b, "", ["path"], [])?
+            let path = if all.is_empty() { "" } else { text(all[0].value, "path")? }
+            if path.is_empty() { fail missing_field("path", "which thing", "the path of a thing, such as west.crate_1") }
+            .Inspect { path }
+        },
+        "query" => query_of(b)?,
+        "pick" => pick_of(b)?,
+        other => {
+            if change_of(name, b, "")? is .Some(op) { return op }
+            let near = core.suggest_closest(other, OPS) ?? ""
+            fail core.Diagnostic { did_you_mean: near.clone(), ..wrong("unknown_op", "op", "there is no op '${shortened(name)}'", std.text.join(OPS.to_vec(), ", "), shortened(name), if near.is_empty() { "use one of these" } else { "write ${near}" }) }
+        },
+    }
+}
+priv fn missing_field(field: str, message: str, expected: str) -> core.Diagnostic { wrong("missing_field", field, "nothing says ${message}", expected, "nothing", "add ${field}") }
+
+priv fn query_of(b: Body) -> Op fails { core.Diagnostic } {
+    let (words, tag, facet, data_kind) = ("", "", "", "")
+    let (within, near): (Option<core.Aabb>, Option<core.V3>) = (.None, .None)
+    let (radius, offset, limit) = (0.0f32, 0u64, 200u64)
+    for m in members(b, "", ["text", "tag", "facet", "data_kind", "within", "near", "radius", "offset", "limit"], [("kind", "data_kind")])? {
+        match m.name {
+            "text" => words = text(m.value, m.name)?, "tag" => tag = text(m.value, m.name)?, "facet" => facet = facet_of(text(m.value, m.name)?)?, "data_kind" => data_kind = text(m.value, m.name)?,
+            "within" => within = .Some(box_of(m.value, m.name)?), "near" => near = .Some(place(m.value, m.name)?),
+            "radius" => { let r = number(m.value, m.name)?; if r < 0.0f64 { fail bad_value(m.name, "nothing is closer than that", "0 or more metres", m.value) }; radius = r.to_f32() },
+            "offset" => offset = count(m.value, m.name)?, _ => limit = count(m.value, m.name)?,
+        }
+    }
+    if radius > 0.0f32 && near is .None { fail missing_field("near", "where the radius is", "a place: [x, y, z]") }
+    .Query { text: words, tag, facet, data_kind, within, near, radius, offset, limit }
+}
+priv fn facet_of(name: str) -> str fails { core.Diagnostic } {
+    let low = std.text.ascii_lower_str(name)
+    if name.is_empty() || scene.FACETS.any({ f => f == low }) { return low }
+    let near = core.suggest_closest(low, scene.FACETS) ?? ""
+    fail core.Diagnostic { did_you_mean: near.clone(), ..wrong("unknown_facet", "facet", "no thing has a facet '${shortened(name)}'", std.text.join(scene.FACETS.to_vec(), ", "), shortened(name), if near.is_empty() { "use one of these" } else { "write ${near}" }) }
+}
+
+priv fn pick_of(b: Body) -> Op fails { core.Diagnostic } {
+    let all = members(b, "", ["xy", "sx", "sy", "view", "view_w", "view_h", "cam", "fov_deg", "roll_deg"], [("x", "sx"), ("y", "sy"), ("fov", "fov_deg"), ("roll", "roll_deg")])?
+    not_both(all, "xy", ["sx", "sy"])?
+    not_both(all, "view", ["view_w", "view_h"])?
+    let (sx, sy): (Option<f32>, Option<f32>) = (.None, .None)
+    let (view_w, view_h) = (1280.0f32, 720.0f32)
+    let cam: Option<CamSpec> = .None
+    for m in all {
+        match m.name {
+            "xy" => { let n = numbers(m.value, m.name, ["x", "y"])?; sx = .Some(n[0]); sy = .Some(n[1]) },
+            "view" => { let n = numbers(m.value, m.name, ["w", "h"])?; view_w = n[0]; view_h = n[1] },
+            "sx" => sx = .Some(number(m.value, m.name)?.to_f32()), "sy" => sy = .Some(number(m.value, m.name)?.to_f32()),
+            "view_w" => view_w = number(m.value, m.name)?.to_f32(), "view_h" => view_h = number(m.value, m.name)?.to_f32(),
+            "cam" => {
+                if m.value is .Object { for o in all { if o.name is "fov_deg" | "roll_deg" { fail wrong("said_twice", o.name, "'cam' is an object, which has this in it", "one of them", "both", "write ${o.name} into cam") } } }
+                cam = .Some(cam_of(m.value, m.name)?)
+            },
+            _ => {},
+        }
+    }
+    let from = cam ?? fail missing_field("cam", "from where", "six numbers: where the camera is and what it looks at")
+    for m in all { if m.name == "fov_deg" { from.fov_deg = number(m.value, m.name)?.to_f32() } else if m.name == "roll_deg" { from.roll_deg = number(m.value, m.name)?.to_f32() } }
+    let x = sx ?? fail missing_field("xy", "which pixel", "two numbers from the top left of the picture")
+    let y = sy ?? fail missing_field("xy", "which pixel", "two numbers from the top left of the picture")
+    if !(view_w >= 1.0f32 && view_h >= 1.0f32) { fail wrong("bad_value", "view", "this is no size of a picture", "a width and a height in pixels", "${view_w} x ${view_h}", "write the size of the picture that the pixel is in") }
+    if !(x >= 0.0f32 && y >= 0.0f32 && x <= view_w && y <= view_h) { fail wrong("outside_view", "xy", "this pixel is not in the picture", "0 to ${view_w} and 0 to ${view_h}", "${x}, ${y}", "give the size of the picture with view, or a pixel in it") }
+    check_cam(from)?
+    .Pick { sx: x, sy: y, view_w, view_h, cam: from }
+}
+/// Refuses a camera that shows nothing.
+priv fn check_cam(from: CamSpec) fails { core.Diagnostic } {
+    if !(from.fov_deg > 0.0f32 && from.fov_deg < 180.0f32) { fail wrong("bad_camera", "cam.fov_deg", "a camera cannot see so far to its sides", "more than 0 and less than 180 degrees", "${from.fov_deg}", "write 45, or what the picture was made with") }
+    if from.camera().axes() is .None { fail wrong("bad_camera", "cam", "the camera is where it looks, or too far from it", "two places that are 0.1 mm to 1,000 km apart", "${told(from.eye)} and ${told(from.target)}", "move one of them") }
+}
+priv fn told(p: core.V3) -> str { "${p.x}, ${p.y}, ${p.z}" }

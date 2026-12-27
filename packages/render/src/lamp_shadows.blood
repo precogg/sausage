@@ -1,0 +1,633 @@
+/// The shadows of lamps (ADR 0098): which lamps have one, where their maps lie in the one texture, and which maps are drawn anew.
+///
+/// What a frame shows depends on that frame alone, as with the lamps themselves. The maps are kept from frame to frame, but only
+/// as long as drawing them again would give the same.
+namespace render
+
+/// These two and the faces are as in shaders/lamp.part.saus.wgsl. Nothing nearer to a lamp is in its map.
+priv const LAMP_NEAR: f32 = 0.05f32
+/// The part of a map that a face or a cone takes. The rest is for the filter.
+priv const LAMP_ROOM: f32 = 0.9609375f32
+/// A spotlight has one map up to this angle from its middle to its edge. A wider one has the faces that its cone reaches.
+priv const WIDEST_MAP_DEG: f32 = 60.0f32
+/// The most that any quality has.
+pub const MOST_LAMP_SHADOWS: u64 = 8
+/// The texture goes after this many frames without a shadow.
+priv const LAMP_IDLE_FRAMES: u32 = 120u32
+
+/// How many lamps have a shadow at once, and how many texels the maps of one that shines all around are wide. The map of a
+/// spotlight is twice as wide.
+pub fn lamp_shadow_budget(l: platform.Level) -> (u64, u32) {
+    match l { .Off => (0u64, 0u32), .Low => (2u64, 256u32), .Medium => (4u64, 512u32), .High => (MOST_LAMP_SHADOWS, 512u32) }
+}
+
+/// Why a lamp has a shadow or none.
+@derive(Copy, Eq, std.Json)
+pub enum LampShadowState {
+    /// `PointLight.shadow` is 0.
+    NotAsked
+    /// `RenderQuality.shadows` is `Off`.
+    QualityOff
+    /// It lights nothing that any pane shows, or is not among the lamps that a pane has room for.
+    Unseen
+    /// Others that ask light a larger part of the view, and there is no room for it.
+    Crowded
+    /// It has one, but others are close to taking its place, so it is fainter.
+    Fading
+    Whole
+}
+
+/// What was found about one lamp of the frame.
+@derive(Copy)
+priv struct LampNote {
+    lamp: platform.PointLight
+    /// How large a part of the view it lights in the pane where that is most, times its priority.
+    worth: f32 = 0.0f32
+    /// How strong its shadow is, 0 to 1, beside `PointLight.shadow`.
+    share: f32 = 0.0f32
+    /// `shape.z` of the shader.
+    place: f32 = 0.0f32
+}
+
+/// What a place in the texture holds.
+@derive(Copy)
+priv struct LampMap {
+    /// A bit for each face that is drawn, from `prints` of what was in it.
+    drawn: u8 = 0u8
+    prints: [u64; 6] = [0u64; 6]
+    at: core.V3 = core.V3 {}
+    way: core.V3 = core.V3 {}
+    /// The tangent of half the cone, or 0 for six faces.
+    wide: f32 = 0.0f32
+    near: f32 = 0.0f32
+    /// How far what throws shadows was looked for.
+    reach: f32 = 0.0f32
+    /// Its place in the game's list, and the frame that last had it.
+    lamp: u64 = 0
+    used: u32 = 0u32
+}
+
+pub struct LampShadows {
+    pub texture: platform.TextureId = platform.TextureId {}
+    /// The quality it was made for.
+    pub level: platform.Level = .Off
+    pub idle: u32 = 0u32
+    pub maps: [LampMap; 8] = [LampMap {}; 8]
+    /// A frame that draws maps has begun, and has not come through.
+    pub unsure: bool = false
+    /// Of the frame: the lamps with a shadow, most worth first, and the place of each.
+    pub count: u64 = 0
+    pub lamps: [u64; 8] = [0u64; 8]
+    pub places: [u64; 8] = [0u64; 8]
+    /// For each of them, how many maps were drawn and how many things are in them.
+    pub fresh: [u32; 8] = [0u32; 8]
+    pub things: [u32; 8] = [0u32; 8]
+    /// Of each pane, in their order.
+    pub picks: Vec<LampPick> = []
+    /// One for each lamp of the frame, or none when no lamp asks.
+    pub notes: Vec<LampNote> = []
+}
+
+/// Something that maps show may be another thing now, under the same id.
+pub fn LampShadows.forget(mut s: LampShadows) { for i in 0..MOST_LAMP_SHADOWS { s.maps[i].drawn = 0u8 } }
+
+/// A pane as it lies in the scene, whose pixels may be fewer or more than those of the screen.
+priv fn in_scene(v: platform.Viewport, s: Sizes) -> platform.Viewport {
+    if s.scene_w == s.w && s.scene_h == s.h { return v }
+    platform.Viewport { rect: scaled_rect(v.rect, s.scene_w.to_f32() / s.w.to_f32(), s.scene_h.to_f32() / s.h.to_f32()), ..v }
+}
+
+/// Finds the lamps of each pane, and those that have a shadow in this frame.
+pub fn Renderer.choose_lamps(mut r: Renderer, viewports: [platform.Viewport], s: Sizes) needs { platform.Gpu } fails { core.Diagnostic } {
+    if r.lamp_shadows.unsure { r.lamp_shadows.forget() }
+    r.lamp_shadows.unsure = false
+    r.lamp_shadows.picks.clear()
+    r.lamp_shadows.notes.clear()
+    r.lamp_shadows.count = 0
+    for l in r.looks.lamps { if l.shadow > 0.0f32 { r.stats.lamp_shadows_asked += 1u32 } }
+    if r.stats.lamp_shadows_asked > 0u32 { for l in r.looks.lamps { r.lamp_shadows.notes.push(LampNote { lamp: l }) } }
+    for all in viewports {
+        if !usable(all, s.w, s.h) { continue }
+        let v = in_scene(all, s)
+        let axes = v.camera.axes() ?? platform.ViewAxes {}
+        let aspect = v.rect.w / v.rect.h
+        let pick = pick_lamps(v.camera, axes, aspect, r.looks.lamps)
+        r.lamp_shadows.picks.push(pick)
+        if r.lamp_shadows.notes.is_empty() { continue }
+        let sides = view_sides(v.camera, axes, aspect)
+        for k in 0..pick.count {
+            let i = pick.at[k]
+            let l = r.lamp_shadows.notes[i].lamp
+            if l.shadow > 0.0f32 { r.lamp_shadows.notes[i].worth = std.num.max(r.lamp_shadows.notes[i].worth, shadow_worth(l, v.camera.eye(), sides) * std.num.min(1.0f32, pick.strength[k] * 4.0f32)) }
+        }
+    }
+    let (room, tile) = lamp_shadow_budget(r.quality.shadows)
+    r.lamp_shadows.share_out(room)
+    if !r.fit_lamp_maps(tile, room)? { return }
+    r.stats.lamp_shadows = r.lamp_shadows.count.to_u32()
+    r.lamp_shadows.place(r.stats.frames)
+}
+
+/// The brightness of a lamp does not count, but for one that is nearly out, or nearly left out of the pane: a flame that flickers
+/// must not make shadows come and go.
+priv fn shadow_worth(l: platform.PointLight, eye: core.V3, sides: ViewSides) -> f32 {
+    lamp_size(l, eye, sides) * l.shadow_priority * std.num.min(1.0f32, lamp_brightness(l) * 20.0f32)
+}
+
+/// The lamps with a shadow, and how strong it is. The first half of them have it whole. The others are fainter the nearer they
+/// are to the best of those that have none, so that none of them appears or goes at once.
+priv fn LampShadows.share_out(mut s: LampShadows, room: u64) {
+    if room == 0 { return }
+    let at = [0u64; 9]
+    let worth = [0.0f32; 9]
+    let n = 0u64
+    for i in 0..s.notes.len() {
+        let w = s.notes[i].worth
+        if w <= 0.0f32 || (n > room && w <= worth[room]) { continue }
+        let k = if n > room { room } else { n }
+        while k > 0 && worth[k - 1] < w {
+            worth[k] = worth[k - 1]
+            at[k] = at[k - 1]
+            k -= 1
+        }
+        worth[k] = w
+        at[k] = i
+        if n <= room { n += 1 }
+    }
+    let (sure, none) = (worth[room / 2 - 1], worth[room])
+    for k in 0..std.num.min(n, room) {
+        let share = if k < room / 2 || none == 0.0f32 || sure <= none { 1.0f32 } else { (worth[k] - none) / (sure - none) }
+        if share <= 0.0f32 { break }
+        s.notes[at[k]].share = share
+        s.lamps[k] = at[k]
+        s.count += 1
+    }
+}
+
+/// Makes the texture when a lamp has a shadow, and lets go of it some time after the last one. Whether there is one to use.
+priv fn Renderer.fit_lamp_maps(mut r: Renderer, tile: u32, room: u64) -> bool needs { platform.Gpu } fails { core.Diagnostic } {
+    let wanted = r.lamp_shadows.count > 0
+    r.lamp_shadows.idle = if wanted { 0u32 } else { r.lamp_shadows.idle + 1u32 }
+    if r.lamp_shadows.texture.valid() && (r.lamp_shadows.level != r.quality.shadows || r.lamp_shadows.idle > LAMP_IDLE_FRAMES) {
+        r.device.release_texture(r.lamp_shadows.texture)
+        r.lamp_shadows.texture = platform.TextureId {}
+    }
+    if wanted && !r.lamp_shadows.texture.valid() {
+        r.lamp_shadows.forget()
+        r.lamp_shadows.texture = r.device.texture(lamp_texture(tile, room), [])?
+        r.lamp_shadows.level = r.quality.shadows
+    }
+    wanted
+}
+
+/// Two places side by side, each of 3x2 tiles.
+priv fn lamp_texture(tile: u32, room: u64) -> platform.TextureDesc {
+    platform.TextureDesc { width: tile * 6u32, height: tile * room.to_u32(), format: DEPTH, usage: platform.TEX_TARGET | platform.TEX_SAMPLED }
+}
+
+/// Gives each lamp the place that already has its maps. One that moved keeps its own, and others take the one unused longest, so
+/// that a lamp that comes back into view may find its maps still there.
+priv fn LampShadows.place(mut s: LampShadows, frame: u32) {
+    let taken = [false; 8]
+    let has = [false; 8]
+    let room = lamp_shadow_budget(s.level).0
+    for turn in 0..3 {
+        for k in 0..s.count {
+            if has[k] { continue }
+            let l = s.notes[s.lamps[k]].lamp
+            let found = room
+            for i in 0..room {
+                if taken[i] { continue }
+                let m = s.maps[i]
+                let fits = match turn { 0 => m.drawn != 0u8 && m.shows(l), 1 => m.used != 0u32 && m.lamp == s.lamps[k], _ => found == room || m.used < s.maps[found].used }
+                if fits { found = i; if turn < 2 { break } }
+            }
+            if found == room { continue }
+            if turn > 0 { s.maps[found] = LampMap.of(l) }
+            s.maps[found].lamp = s.lamps[k]
+            s.maps[found].used = frame
+            taken[found] = true
+            has[k] = true
+            s.places[k] = found
+            let number = (found + 1).to_f32()
+            s.notes[s.lamps[k]].place = if s.maps[found].wide > 0.0f32 { -number } else { number }
+        }
+    }
+}
+
+priv fn cone_width(l: platform.PointLight) -> f32 { if lamp_way(l).len_sq() > 0.0f32 && l.cone_deg <= WIDEST_MAP_DEG { std.f32.tan(l.cone_deg * PI / 180.0f32) } else { 0.0f32 } }
+
+priv fn LampMap.of(l: platform.PointLight) -> LampMap { LampMap { at: core.V3.new(l.x, l.y, l.z), way: lamp_way(l), wide: cone_width(l), near: l.shadow_near, reach: l.radius } }
+
+/// Whether the maps are those of the lamp as it is now. One that reaches less far than it did shows the same shadows; when it is
+/// only half of that, its maps are made anew, as things that it cannot reach would keep changing them.
+priv fn LampMap.shows(m: LampMap, l: platform.PointLight) -> bool {
+    let now = LampMap.of(l)
+    m.at == now.at && m.way == now.way && m.wide == now.wide && m.near == now.near && now.reach <= m.reach && now.reach * 2.0f32 >= m.reach
+}
+
+// -------- the faces --------
+
+/// Right, up and ahead of a map. The first two and the way back are a right-handed set, so that front faces stay front faces.
+@derive(Copy)
+priv struct LampFace { right: core.V3, up: core.V3, ahead: core.V3 }
+
+priv fn LampMap.face(m: LampMap, i: u64) -> LampFace {
+    let (x, y, z) = (core.V3.new(1.0f32, 0.0f32, 0.0f32), core.V3.new(0.0f32, 1.0f32, 0.0f32), core.V3.new(0.0f32, 0.0f32, 1.0f32))
+    if m.wide > 0.0f32 {
+        // Without a square root or a case that has none (Duff and others, 2017), so that the shader finds the same numbers.
+        let d = m.way
+        let turn = if d.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let k = -1.0f32 / (turn + d.z)
+        return LampFace { right: core.V3.new(-1.0f32 - turn * d.x * d.x * k, -turn * d.x * d.y * k, turn * d.x), up: core.V3.new(d.x * d.y * k, turn + d.y * d.y * k, -d.y), ahead: d }
+    }
+    match i {
+        0 => LampFace { right: z, up: y, ahead: x },
+        1 => LampFace { right: z.scale(-1.0f32), up: y, ahead: x.scale(-1.0f32) },
+        2 => LampFace { right: x, up: z, ahead: y },
+        3 => LampFace { right: x.scale(-1.0f32), up: z, ahead: y.scale(-1.0f32) },
+        4 => LampFace { right: x.scale(-1.0f32), up: y, ahead: z },
+        _ => LampFace { right: x, up: y, ahead: z.scale(-1.0f32) },
+    }
+}
+
+/// How many maps it may have.
+priv fn LampMap.faces(m: LampMap) -> u64 { if m.wide > 0.0f32 { 1 } else { 6 } }
+
+/// Whether any of the lamp's light goes that way. A cone that is too wide for one map leaves some faces dark.
+priv fn LampMap.lights(m: LampMap, cone_deg: f32, i: u64) -> bool {
+    if m.wide > 0.0f32 || m.way.len_sq() == 0.0f32 { return true }
+    // From the middle of a face to its corner it is 54.8 degrees, and the filter reads a little past that.
+    m.face(i).ahead.dot(m.way) > std.f32.cos(std.num.min(180.0f32, cone_deg + 57.0f32) * PI / 180.0f32)
+}
+
+/// The tangent from the middle of a map to its edge, with the room for the filter.
+priv fn LampMap.spread(m: LampMap) -> f32 { (if m.wide > 0.0f32 { m.wide } else { 1.0f32 }) / LAMP_ROOM }
+
+/// From the world to the clip space of a map. Its depth is 0 at `LAMP_NEAR` and goes up to 1 without ever reaching it, so that it
+/// does not depend on how far the lamp reaches.
+priv fn LampMap.view_proj(m: LampMap, i: u64) -> [f32; 16] {
+    let f = m.face(i)
+    let back = f.ahead.scale(-1.0f32)
+    let view = [
+        f.right.x, f.up.x, back.x, 0.0f32,
+        f.right.y, f.up.y, back.y, 0.0f32,
+        f.right.z, f.up.z, back.z, 0.0f32,
+        -f.right.dot(m.at), -f.up.dot(m.at), -back.dot(m.at), 1.0f32,
+    ]
+    let proj = [0.0f32; 16]
+    proj[0] = 1.0f32 / m.spread()
+    proj[5] = 1.0f32 / m.spread()
+    proj[10] = -1.0f32
+    proj[11] = -1.0f32
+    proj[14] = -LAMP_NEAR
+    mat_mul(proj, view)
+}
+
+/// x, y, width and height of a map in the texture.
+priv fn lamp_tile(place: u64, face: u64, one: bool, tile: u32) -> [f32; 4] {
+    let t = tile.to_f32()
+    let (x, y) = ((place % 2 * 3).to_f32() * t, (place / 2 * 2).to_f32() * t)
+    if one { [x, y, 2.0f32 * t, 2.0f32 * t] } else { [x + (face % 3).to_f32() * t, y + (face / 3).to_f32() * t, t, t] }
+}
+
+/// What a ball is to a lamp.
+@derive(Copy, Eq)
+priv enum Falls {
+    /// It throws a shadow in the lamp's light.
+    Yes
+    /// It is out of reach, and drawing it would change nothing.
+    Away
+    /// It must not be drawn: it is the lamp's own bulb or shade.
+    Never
+}
+
+priv fn LampMap.falls(m: LampMap, ball: core.V4, texels: f32) -> Falls {
+    let far = core.V3.new(ball.x, ball.y, ball.z).sub(m.at).len()
+    if far + ball.w <= m.near { return .Never }
+    // What is no number counts as yes. Smaller than half a texel it shows nothing.
+    if far - ball.w > m.reach || ball.w * texels < 0.5f32 * m.spread() * (far - ball.w) { .Away } else { .Yes }
+}
+
+/// Whether a ball reaches into the view of a map.
+priv fn LampMap.sees(m: LampMap, face: LampFace, ball: core.V4) -> bool {
+    let to = core.V3.new(ball.x, ball.y, ball.z).sub(m.at)
+    let (ahead, spread) = (to.dot(face.ahead), m.spread())
+    let room = ball.w * std.f32.sqrt(1.0f32 + spread * spread)
+    !(ahead + ball.w < LAMP_NEAR || std.f32.abs(to.dot(face.right)) - ahead * spread > room || std.f32.abs(to.dot(face.up)) - ahead * spread > room)
+}
+
+// -------- in a frame --------
+
+priv fn stir(h: u64, x: u32) -> u64 {
+    let y = (h ^ x.to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    y ^ (y >> 29u64)
+}
+
+/// Prints of what is in the maps of the lamps that have a shadow. The things in a map are summed up, so their order does not
+/// matter, as it does not for the picture.
+@derive(Copy)
+priv struct LampPrints {
+    all: [[u64; 6]; 8] = [[1u64; 6]; 8]
+    /// The box around all that these lamps reach, for leaving out most things at once.
+    low: core.V3
+    high: core.V3
+    /// Of the frame, for vertex shaders of the game's own, which may read all of it. 0 until one asks.
+    frame: u64 = 0u64
+}
+
+priv fn LampPrints.reaches(p: LampPrints, b: core.V4) -> bool {
+    !(b.x + b.w < p.low.x || b.x - b.w > p.high.x || b.y + b.w < p.low.y || b.y - b.w > p.high.y || b.z + b.w < p.low.z || b.z - b.w > p.high.z)
+}
+
+/// Draws what has changed in the maps, and gives the texture for the surfaces.
+pub fn Renderer.draw_lamp_maps(mut r: Renderer, joints: [platform.JointMatrix], skinned: [platform.Words; 2]) -> platform.TextureId {
+    if r.lamp_shadows.count == 0 { return r.white }
+    let tile = lamp_shadow_budget(r.lamp_shadows.level).1
+    let p = r.lamp_prints(joints, tile)
+    r.lamp_shadows.unsure = true
+    for k in 0..r.lamp_shadows.count {
+        let place = r.lamp_shadows.places[k]
+        let m = r.lamp_shadows.maps[place]
+        let cone = r.lamp_shadows.notes[r.lamp_shadows.lamps[k]].lamp.cone_deg
+        r.lamp_shadows.fresh[k] = 0u32
+        for f in 0..m.faces() {
+            let bit = 1u8 << f.to_u8()
+            if !m.lights(cone, f) || m.drawn & bit != 0u8 && m.prints[f] == p.all[k][f] { continue }
+            r.draw_lamp_map(m, f, lamp_tile(place, f, m.wide > 0.0f32, tile), skinned)
+            m.prints[f] = p.all[k][f]
+            m.drawn |= bit
+            r.lamp_shadows.fresh[k] += 1u32
+        }
+        r.lamp_shadows.maps[place] = m
+        r.stats.lamp_maps_drawn += r.lamp_shadows.fresh[k]
+    }
+    r.lamp_shadows.texture
+}
+
+priv fn Renderer.lamp_prints(mut r: Renderer, joints: [platform.JointMatrix], tile: u32) -> LampPrints {
+    let p = LampPrints { low: core.V3.new(3.0e38f32, 3.0e38f32, 3.0e38f32), high: core.V3.new(-3.0e38f32, -3.0e38f32, -3.0e38f32) }
+    for k in 0..r.lamp_shadows.count {
+        let m = r.lamp_shadows.maps[r.lamp_shadows.places[k]]
+        let reach = core.V3.new(m.reach, m.reach, m.reach)
+        p.low = p.low.min(m.at.sub(reach))
+        p.high = p.high.max(m.at.add(reach))
+        r.lamp_shadows.things[k] = 0u32
+    }
+    for i in 0..r.casters.boxes.len() {
+        let ball = r.casters.boxes[i]
+        if !p.reaches(ball) { continue }
+        let h = 2u64
+        // The place, the turn and the size, and not the color.
+        for j in 0..10u64 { h = stir(h, r.graph.data[r.casters.box_words + i * BOX_WORDS.to_u64() + j]) }
+        r.print_thing(mut p, ball, h, tile)
+    }
+    for run in r.runs {
+        if !casts_shadow(r, run.material) { continue }
+        let (.Some(mesh), .Some(material)) = (r.meshes[run.mesh], r.materials[run.material]) else { continue }
+        let custom = if r.surfaces[material.surface.to_u64()] is .Some(s) { s.vertex.valid() } else { false }
+        for i in run.first.to_u64()..(run.first + run.count).to_u64() {
+            let ball = r.casters.meshes[i]
+            if !p.reaches(ball) { continue }
+            let h = r.print_of(mut p, run, material, custom)
+            let at = r.casters.words + i * MESH_WORDS.to_u64()
+            for j in 2..13u64 { h = stir(h, r.graph.data[at + j]) }
+            if mesh.joints > 0u32 {
+                let first = r.graph.data[at + 13].to_u64()
+                for j in first..first + mesh.joints.to_u64() {
+                    let x = joints[j]
+                    for v in [x.xx, x.xy, x.xz, x.xo, x.yx, x.yy, x.yz, x.yo, x.zx, x.zy, x.zz, x.zo] { h = stir(h, std.f32.to_bits(v)) }
+                }
+            }
+            if mesh.shapes > 0u32 && r.graph.data[at] != r.shape_zeros {
+                let first = r.graph.data[at].to_u64() - r.shape_zeros.to_u64() - MOST_SHAPES.to_u64()
+                for j in first..first + mesh.shapes.to_u64() { h = stir(h, std.f32.to_bits(r.shapes[j])) }
+            }
+            if custom { for j in 14..MESH_WORDS.to_u64() { h = stir(h, r.graph.data[at + j]) } }
+            r.print_thing(mut p, ball, h, tile)
+        }
+    }
+    for i in 0..r.kept_draws.parts.len() {
+        let .Some((run, ball)) = r.kept_caster(i) else { continue }
+        if !p.reaches(ball) { continue }
+        let .Some(material) = r.materials[run.material] else { continue }
+        let custom = if r.surfaces[material.surface.to_u64()] is .Some(s) { s.vertex.valid() } else { false }
+        let h = r.print_of_kept(mut p, i, run, material, custom)
+        r.print_thing(mut p, ball, h, tile)
+    }
+    p
+}
+
+/// What a mesh is drawn with. For one whose vertex shader is the game's, also all that such a shader may read: the frame, and
+/// textures, which may have changed without a trace.
+priv fn Renderer.print_of(r: Renderer, mut p: LampPrints, run: Run, material: platform.MaterialDesc, custom: bool) -> u64 {
+    let h = stir(stir(3u64, run.mesh.to_u32()), material.flags & platform.MAT_DOUBLE_SIDED)
+    if !custom { return h }
+    if p.frame == 0u64 {
+        let view = r.panes[0].camera
+        p.frame = 5u64
+        for j in 16u32..r.panes[0].head { p.frame = stir(p.frame, r.graph.data[(view.at + j).to_u64()]) }
+    }
+    h = stir(h ^ p.frame, run.material.to_u32())
+    if r.surfaces[material.surface.to_u64()] is .Some(s) && s.samplers > 0u8 { stir(h, r.stats.frames) } else { h }
+}
+
+/// A part of a kept set never changes, but for its poses and the values that it is given for the frame.
+priv fn Renderer.print_of_kept(r: Renderer, mut p: LampPrints, i: u64, run: Run, material: platform.MaterialDesc, custom: bool) -> u64 {
+    let n = r.kept_draws.parts[i]
+    let d = r.kept_draws.draws[n.draw.to_u64()]
+    let h = stir(stir(r.print_of(mut p, run, material, custom), d.kept), n.part)
+    let posed = if r.meshes[run.mesh] is .Some(m) { m.joints > 0u32 } else { false }
+    let words = r.kept_draws.words[n.draw.to_u64()][if posed { 1 } else { 0 }]
+    if posed || custom { for j in 0u32..words.count { if custom || j < 4u32 || j > 7u32 { h = stir(h, r.graph.data[(words.at + j).to_u64()]) } } }
+    if r.kept_draws.live[n.draw.to_u64()] > 0u32 {
+        let first = d.live.to_u64() - 1 + run.first.to_u64()
+        for j in first..first + run.count.to_u64() {
+            let v = r.kept_live[j]
+            for x in [v.move_x, v.move_y, v.move_z] { h = stir(h, std.f32.to_bits(x)) }
+            if custom { for x in [v.param_0, v.param_1, v.param_2, v.param_3] { h = stir(h, std.f32.to_bits(x)) } }
+        }
+    }
+    h
+}
+
+/// What of the kept meshes a map may show: a part that some pane has at the right distance, once.
+priv fn Renderer.kept_caster(r: Renderer, i: u64) -> Option<(Run, core.V4)> {
+    let n = r.kept_draws.parts[i]
+    let d = r.kept_draws.draws[n.draw.to_u64()]
+    let q = r.kept[d.kept.to_u64() - 1].parts[n.part.to_u64()]
+    let material = (if d.material != 0u32 { d.material } else { q.material }).to_u64() - 1
+    if d.no_shadow != 0u32 || q.count == 0u32 || !casts_shadow(r, material) { return .None }
+    let pane = 0u64
+    while r.kept_draws.panes[pane + 1] <= i { pane += 1 }
+    // Each pane has its parts in the same order, so that a part of an earlier one is found by halves.
+    for before in 0..pane {
+        let (low, high) = (r.kept_draws.panes[before], r.kept_draws.panes[before + 1])
+        while low < high {
+            let half = (low + high) / 2
+            let m = r.kept_draws.parts[half]
+            if m.draw < n.draw || m.draw == n.draw && m.part < n.part { low = half + 1 } else { high = half }
+        }
+        if low < r.kept_draws.panes[before + 1] && r.kept_draws.parts[low].draw == n.draw && r.kept_draws.parts[low].part == n.part { return .None }
+    }
+    .Some((Run { mesh: q.mesh.to_u64() - 1, material, first: q.first, count: q.count }, core.V4 { w: n.reach, ..q.ball }))
+}
+
+/// Adds a thing to every map that shows it.
+priv fn Renderer.print_thing(mut r: Renderer, mut p: LampPrints, ball: core.V4, print: u64, tile: u32) {
+    for k in 0..r.lamp_shadows.count {
+        let m = r.lamp_shadows.maps[r.lamp_shadows.places[k]]
+        if m.falls(ball, m.texels(tile)) != .Yes { continue }
+        r.lamp_shadows.things[k] += 1u32
+        // Once more, so that a sum of two is not that of two others.
+        let h = stir(print, 7u32)
+        for f in 0..m.faces() { if m.sees(m.face(f), ball) { p.all[k][f] = p.all[k][f].wrapping_add(h) } }
+    }
+}
+
+/// How many texels a map is wide.
+priv fn LampMap.texels(m: LampMap, tile: u32) -> f32 { if m.wide > 0.0f32 { (tile * 2u32).to_f32() } else { tile.to_f32() } }
+
+/// The next instances from `from` on, before `end`, that a map needs: the first, and how many.
+priv fn LampMap.next_of(m: LampMap, face: LampFace, texels: f32, balls: [core.V4], from: u32, end: u32, gap: u32) -> (u32, u32) {
+    let first = from
+    while first < end && !(m.falls(balls[first.to_u64()], texels) == .Yes && m.sees(face, balls[first.to_u64()])) { first += 1u32 }
+    let last = first
+    let i = first
+    while i < end && i <= last + gap {
+        let falls = m.falls(balls[i.to_u64()], texels)
+        if falls == .Never { break }
+        if falls == .Yes && m.sees(face, balls[i.to_u64()]) { last = i + 1u32 }
+        i += 1u32
+    }
+    (first, last - first)
+}
+
+priv fn Renderer.draw_lamp_map(mut r: Renderer, m: LampMap, f: u64, area: [f32; 4], skinned: [platform.Words; 2]) {
+    let face = m.face(f)
+    // As for the sun, only the projection is another one. There are no lamps in it.
+    let pane = r.panes[0]
+    let at = r.graph.data.len()
+    for x in m.view_proj(f) { r.graph.push(x) }
+    for j in 16u32..pane.head {
+        let word = r.graph.data[(pane.camera.at + j).to_u64()]
+        r.graph.data.push(word)
+    }
+    for _ in 0..4 { r.graph.data.push(0u32) }
+    let view = r.graph.since(at)
+    let maps = Maps { shadow: r.white, occlusion: r.white, sky: r.white, lamps: r.white }
+    let texels = area[2]
+    r.graph.pass(gpu.Pass { name: "lamp shadow", depth: r.lamp_shadows.texture, view: area, depth_load: .Load })
+    r.graph.draw(platform.DrawCall { pipeline: r.pipelines.lamp_clear, count: 3u32 })
+    let i = 0u32
+    while i < r.stats.boxes {
+        let (first, count) = m.next_of(face, texels, r.casters.boxes, i, r.stats.boxes, WASTE / 36u32)
+        if count == 0u32 { break }
+        r.graph.draw(platform.DrawCall { pipeline: r.pipelines.box_shadow, vertex_data: [view, platform.Words {}, platform.Words {}], first_instance: first, instances: count, ..r.boxes_call() })
+        i = first + count
+    }
+    for run in r.runs {
+        if !casts_shadow(r, run.material) { continue }
+        let gap = if r.meshes[run.mesh] is .Some(mesh) { WASTE / std.num.max(mesh.outlined, 1u32) } else { 0u32 }
+        i = run.first
+        while i < run.first + run.count {
+            let (first, count) = m.next_of(face, texels, r.casters.meshes, i, run.first + run.count, gap)
+            if count == 0u32 { break }
+            r.draw_run(.Shadow, Run { first, count, ..run }, r.this_frame(MESHES, skinned), view, maps)
+            i = first + count
+        }
+    }
+    for n in 0..r.kept_draws.parts.len() {
+        let .Some((run, ball)) = r.kept_caster(n) else { continue }
+        if m.falls(ball, texels) == .Yes && m.sees(face, ball) { r.draw_kept_run(.Shadow, run, r.kept_draws.parts[n].draw, view, maps) }
+    }
+}
+
+// -------- for tools --------
+
+/// One lamp of the last frame.
+@derive(std.Json)
+pub struct LampShadowView {
+    /// Its place in the list given to `set_frame_lights`.
+    pub lamp: u32 = 0u32
+    pub state: LampShadowState = .NotAsked
+    /// In words, with what to do about it.
+    pub why: str = ""
+    /// How strong the shadow is, 0 to 1: `PointLight.shadow`, less when the lamp is `Fading`.
+    pub strength: f32 = 0.0f32
+    /// How large a part of the view it lights, times its priority. The largest come first.
+    pub worth: f32 = 0.0f32
+    /// How many maps it has, how many of them the last frame drew, and how many things are in its reach.
+    pub maps: u32 = 0u32
+    pub maps_drawn: u32 = 0u32
+    pub things: u32 = 0u32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub radius: f32 = 0.0f32
+}
+
+@derive(std.Json)
+pub struct LampShadowsView {
+    pub quality: platform.Level = .Off
+    /// How many lamps can have a shadow at once.
+    pub room: u32 = 0u32
+    pub asked: u32 = 0u32
+    pub have: u32 = 0u32
+    /// What the maps take on the GPU: 0 while no lamp has a shadow.
+    pub bytes: u64 = 0
+    /// All lamps of the frame, or none when none of them asks.
+    pub lamps: Vec<LampShadowView> = []
+}
+
+pub fn Renderer.lamp_shadows_view(r: Renderer) -> LampShadowsView {
+    let (room, _) = lamp_shadow_budget(r.quality.shadows)
+    let out = LampShadowsView { quality: r.quality.shadows, room: room.to_u32(), asked: r.stats.lamp_shadows_asked, have: r.stats.lamp_shadows }
+    if r.device.texture_desc(r.lamp_shadows.texture) is .Some(d) { out.bytes = d.width.to_u64() * d.height.to_u64() * 4 }
+    for i in 0..r.lamp_shadows.notes.len() {
+        let n = r.lamp_shadows.notes[i]
+        let l = n.lamp
+        let v = LampShadowView { lamp: i.to_u32(), worth: n.worth, strength: n.share * l.shadow, x: l.x, y: l.y, z: l.z, radius: l.radius }
+        v.state = if l.shadow <= 0.0f32 { .NotAsked } else if room == 0 { .QualityOff } else if n.worth <= 0.0f32 { .Unseen } else if n.share <= 0.0f32 { .Crowded } else if n.share < 1.0f32 { .Fading } else { .Whole }
+        for k in 0..r.lamp_shadows.count {
+            if r.lamp_shadows.lamps[k] != i { continue }
+            let m = r.lamp_shadows.maps[r.lamp_shadows.places[k]]
+            for f in 0..m.faces() { if m.lights(l.cone_deg, f) { v.maps += 1u32 } }
+            v.maps_drawn = r.lamp_shadows.fresh[k]
+            v.things = r.lamp_shadows.things[k]
+        }
+        v.why = match v.state {
+            .NotAsked => "it does not ask: set shadow above 0",
+            .QualityOff => "RenderQuality.shadows is Off",
+            .Unseen => "no pane shows what it lights, it gives no light, or a pane has ${platform.MAX_PANE_LIGHTS} others that matter more",
+            .Crowded => "${room} others that ask light a larger part of the view: raise its shadow_priority, or let fewer ask",
+            .Fading => "it is among the last of ${room}, and fades so that it does not pop when another takes its place",
+            .Whole => if v.maps_drawn > 0u32 { "it, or something in its reach, is new or has moved" } else { "nothing in its reach has moved, so its maps are kept" },
+        }
+        out.lamps.push(move v)
+    }
+    out
+}
+
+/// Tells once that lamps go without a shadow they asked for, for whoever wonders where it is.
+pub fn Renderer.lamp_shadow_warning(r: Renderer) -> Option<core.Diagnostic> {
+    let room = lamp_shadow_budget(r.quality.shadows).0
+    if room == 0 || r.stats.lamp_shadows_asked.to_u64() <= room { return .None }
+    let seen = 0u64
+    for n in r.lamp_shadows.notes { if n.worth > 0.0f32 { seen += 1 } }
+    if seen <= room { return .None }
+    .Some(core.Diagnostic {
+        code: "render.lamp_shadows_crowded", severity: "warning", field: "lights", message: "more lamps in view ask for a shadow than there is room for",
+        expected: "${room} at most, as RenderQuality.shadows is ${std.json.encode(r.quality.shadows)}", actual: "${seen}",
+        fix: "let only the lamps ask that matter, or set shadow_priority: those that light the largest part of the view come first, and the last of them fade",
+    })
+}
+
+/// For a debug overlay: a ball as large as the lamp reaches. Green has a shadow, yellow a fading one, and red asks in vain.
+pub fn LampShadowView.lines(v: LampShadowView, mut lines: Vec<platform.DebugLine>) {
+    let color = match v.state {
+        .Whole => core.Color.rgb(0.2f32, 1.0f32, 0.3f32), .Fading => core.Color.rgb(1.0f32, 0.85f32, 0.1f32), .Crowded => core.Color.rgb(1.0f32, 0.2f32, 0.15f32),
+        .QualityOff => core.Color.rgb(1.0f32, 0.2f32, 0.15f32), _ => core.Color.rgb(0.5f32, 0.5f32, 0.5f32),
+    }
+    ball_lines(mut lines, core.V3.new(v.x, v.y, v.z), v.radius, color)
+}

@@ -1,0 +1,113 @@
+namespace observe
+
+@budget(max_heap_allocs: 0)
+priv fn fly(mut f: FlightRecorder, from: u64, n: u64) {
+    for i in from..from + n {
+        f.tick = i
+        f.log(platform.LogEntry.make(i, .Info, 0u16, i.to_u32(), [104u8, 105u8]))
+        f.frame(platform.FrameSummary { tick: i, frame_ms: if i == 1000u64 { 40.0f32 } else { 16.0f32 } })
+    }
+}
+
+test "a ring keeps the newest, in order" {
+    let r = Ring.new<u64>(3u64)
+    assert r.is_empty()
+    for i in 0u64..5u64 { r.push(i) }
+    assert r.to_vec() == [2u64, 3u64, 4u64] && r.lost == 2u64 && r.at(0u64) == 2u64
+    r.keep_oldest(2u64)
+    assert r.to_vec() == [2u64, 3u64]
+    r.push(9u64)
+    r.push(10u64)
+    assert r.to_vec() == [3u64, 9u64, 10u64]
+}
+
+test "the flight recorder keeps the last seconds without the heap, and writes them down" {
+    let f = FlightRecorder.new()
+    fly(mut f, 0u64, 1200u64)
+    let v = f.view()
+    assert v.logs == FLIGHT_LOGS && v.frames == FLIGHT_FRAMES && v.lost_logs == 688u64 && v.lost_frames == 900u64 && v.worst_tick == 1000u64
+    assert f.logs.at(0).tick == 688u64 && f.logs.at(511).tick == 1199u64
+    provide { std.sys.MemFs } {
+        f.dump("logs/crash", core.Diagnostic { code: "app.trap", message: "boom" })?
+        let logs = from_lines<LogLine>(std.sys.Fs.read_text("logs/crash/logs.jsonl")?, "logs")?
+        assert logs.len() == 512 && logs[0].tick == 688u64 && logs[0].msg == "hi" && logs[0].channel == "frame"
+        let perf = from_lines<PerfLine>(std.sys.Fs.read_text("logs/crash/perf.jsonl")?, "perf")?
+        assert perf.len() == 300 && perf[0].tick == 900u64 && perf[100].ms("frame.frame_total") == 40.0f32
+        let crash: CrashReport = std.json.decode(std.sys.Fs.read_text("logs/crash/crash.json")?)?
+        assert crash.tick == 1199u64 && crash.why.code == "app.trap" && crash.flight.worst_frame_ms == 40.0f32
+    }
+}
+
+test "channels are named in any way that is clear" {
+    let c = read_channels("Frame, sim 32=ai")?
+    assert c.enabled() == ["frame", "sim", "ai"] && c.span_name(32u16, 4u16) == "ai.s4" && c.span_name(2u16, 0u16) == "physics.jolt_step" && c.metric_name(6u16, 0u16) == "allocs.tick_heap_allocs"
+    assert c.find("AI")? == 32u16 && c.find("33")? == 33u16
+    c.set(0u16, false)
+    c.set(99u16, true)
+    assert c.enabled() == ["sim", "ai"] && read_channels("all")? == Channels {} && read_channels("none")?.mask == 0u64
+    c.switch("none", true)?
+    assert c.enabled() == ["sim", "ai"]
+    c.switch("all", false)?
+    assert c.enabled().is_empty() && c.known().contains(32u16)
+    c.switch("all", true)?
+    assert c.mask == Channels {}.mask
+    for (word, guess) in [("phisics", "physics"), ("31", ""), ("7x", ""), ("5=vfx", ""), ("64", "")] {
+        let d = try { let _ = read_channels(word)?; core.Diagnostic {} } catch { d => d }
+        assert d.code == "perf.unknown_channel" && !d.fix.is_empty()
+        if !guess.is_empty() { assert d.did_you_mean == guess }
+    }
+}
+
+test "the channel net is one of the engine's, and its counters have names" {
+    let c = read_channels("Net")?
+    // The numbers are netcode's METRIC_ constants, which this package cannot see.
+    assert c.enabled() == ["net"] && c.is_on(platform.CHAN_NET) && Channels {}.is_on(platform.CHAN_NET) && c.known().contains(7u16)
+    assert std.text.join([c.metric_name(7u16, m) for m in 0u16..13u16], " ") == "net.state_bytes net.input_bytes net.lost_pct net.baseline_age net.rows_whole net.rows_delta net.starved net.late net.repeated net.reached net.held net.correction_mm net.m12"
+}
+
+test "the channel jobs is one of the engine's, and its spans and counters have names" {
+    let c = read_channels("jobs")?
+    // The numbers are the SPAN_ and METRIC_ constants of packages/effort, which this package cannot see.
+    assert c.enabled() == ["jobs"] && c.is_on(platform.CHAN_JOBS) && Channels {}.is_on(platform.CHAN_JOBS) && !Channels {}.is_on(9u16) && c.known().contains(8u16)
+    assert read_channels("all")?.is_on(platform.CHAN_JOBS) && !read_channels("none")?.is_on(platform.CHAN_JOBS)
+    assert std.text.join([c.span_name(8u16, m) for m in 0u16..7u16], " ") == "jobs.commit_total jobs.assets jobs.nav jobs.scene jobs.transfer jobs.custom jobs.s6"
+    assert std.text.join([c.metric_name(8u16, m) for m in 0u16..9u16], " ") == "jobs.budget_ms jobs.spent_ms jobs.overrun_ms jobs.upload_kib jobs.deferred_stages jobs.starved_grants jobs.queued_jobs jobs.stale_drops jobs.m8"
+    assert c.metric_name(platform.CHAN_ALLOCS, 3u16) == "allocs.commit_heap_allocs"
+}
+
+priv fn line(tick: u64, frame: u32, tick_us: u32, step: u32, allocs: f32) -> PerfLine {
+    PerfLine { tick, spans: [
+        PerfSpan { name: "frame.frame_total", us: frame }, PerfSpan { name: "sim.game_tick", us: tick_us }, PerfSpan { name: "physics.jolt_step", us: step, depth: 1u16 },
+    ], counters: [PerfCounter { name: "allocs.tick_heap_allocs", value: allocs }] }
+}
+
+test "a summary finds the slow ticks, what took the time and what happened then" {
+    let perf: Vec<PerfLine> = []
+    for t in 1u64..101u64 { perf.push(line(t, 10_000u32, 2000u32, 500u32, 0.0f32)) }
+    perf[49] = line(50u64, 42_000u32, 30_000u32, 28_000u32, 7.0f32)
+    perf[79] = line(80u64, 25_000u32, 20_000u32, 1000u32, 0.0f32)
+    let timeline = [read_record(50u64, 0u32, "cue:explosion"), read_record(51u64, 0u32, "cue:later")]
+    let logs = [LogLine { tick: 50u64, level: .Warn, channel: "sim", msg: "500 bodies" }]
+    let s = summarize(perf, timeline, logs, ["frame", "sim"])
+    assert s.from == 1u64 && s.to == 100u64 && s.ticks == 100u64 && s.hitches.len() == 5
+    assert s.hitches[0].tick == 50u64 && s.hitches[0].span == "physics.jolt_step" && s.hitches[0].events == ["cue:explosion"] && s.hitches[0].logs == ["warn: 500 bodies"]
+    assert s.hitches[1].tick == 80u64 && s.hitches[1].span == "sim.game_tick" && s.hitches[1].over_budget && !s.hitches[2].over_budget && s.hitches[2].tick == 1u64
+    assert s.violations.late_ticks == [50u64, 80u64] && s.violations.ticks_with_allocs == 1u64 && s.violations.alloc_ticks == [50u64]
+    assert s.spans[0].p50 == 10.0f32 && s.spans[0].p99 == 25.0f32 && s.spans[0].max == 42.0f32 && s.spans[0].p95 == 10.0f32
+    // It crosses its file, and stays small.
+    let text = std.json.encode(s)
+    let back: PerfSummary = std.json.decode(text)?
+    assert std.json.encode(back) == text && text.len() < 4000
+    let said = s.format()
+    assert said.contains("50  42.0 ms, too long; physics.jolt_step took 28.0") && said.contains("warn: 500 bodies") && said.contains("2 frames longer than 16.7 ms, 1 ticks that used the heap")
+    assert summarize([], [], [], []).format().contains("nothing was measured")
+
+    let lines = from_lines<PerfLine>(to_lines<PerfLine>(perf.view_of()), "perf.jsonl")?
+    let .Some(tick) = look_at_tick(50u64, lines, timeline, logs) else { assert false; return }
+    assert tick.format().contains("    physics.jolt_step") && tick.format().contains("cue:explosion") && !tick.format().contains("later")
+    assert look_at_tick(500u64, lines, timeline, logs) is .None
+}
+
+test "numbers are short" {
+    for (x, want) in [(16.06f32, "16.1"), (0.0f32, "0.0"), (-0.01f32, "0.0"), (-2.5f32, "-2.5"), (999.96f32, "1000.0")] { assert tenths(x) == want }
+}

@@ -1,0 +1,113 @@
+namespace netcode
+
+// What a peer can send that no `Guest` and no `Host` would. Each of these ended a process, or let one machine take what is
+// there for all, before the fix that came with it.
+
+test "a guest that counts its input packets to the end of 32 bits does not end the host" {
+    let plan = pad_plan()?
+    let inbox = CommandInbox.open(plan, 2u32)
+    // The most that a packet can go ahead, over and over: two seconds of a fast line.
+    let sequence = 0u32
+    for _ in 0u32..132_000u32 {
+        sequence = (sequence + 32767u32) & 0xFFFFu32
+        let _ = inbox.read(1u32, 1000u32, 0u32, 0u32, forged(plan, sequence, 1000u32, [], 0u32, 0i32))
+        if (inbox.flows[1].came.newest ?? 0u32) > 0xFFFFF000u32 { break }
+    }
+    assert (inbox.flows[1].came.newest ?? 0u32) > 0xFFFFF000u32
+    // The host asks for this at every message of a member.
+    let from = inbox.later(1u32)
+    assert from == 0xFFFFFFFFu32
+    inbox.reconnect(1u32, from)
+    assert inbox.read(1u32, 1000u32, 0u32, 0u32, forged(plan, 5u32, 1000u32, [], 0u32, 0i32)) is .Copy | .Fresh
+}
+
+/// A state packet with one row of kind 0, whole.
+priv fn forged_state(sequence: u32, tick: u32, value: u32) -> Vec<u8> {
+    let w = BitWriter.sized(PACKET_BYTES.to_u64())
+    for (v, bits) in [(TAG_STATE, 8u32), (sequence & 0xFFFFu32, 16u32), (tick & 0xFFFFu32, 16u32), (0u32, 16u32), (0u32, 8u32)] { w.put(v, bits) }
+    w.put_flag(true)
+    for (v, bits) in [(0u32, 4u32), (0u32, 8u32), (0u32, 5u32), (0u32, 2u32)] { w.put(v, bits) }
+    w.put_flag(false)
+    w.put(value, 5u32)
+    w.put_flag(false)
+    w.bytes().to_vec()
+}
+
+test "a host whose ticks are near the end of 32 bits does not end a guest" {
+    let plan = Plan.open(Schema { kinds: [Kind { name: "a", fields: [.Uint { bits: 5u32 }] }], send_every: 1u32 })?
+    let first = 0xFFFFFFCFu32
+    let state = StateReceiver.open(plan, first)
+    assert rows_taken(state.take(forged_state(0u32, first, 3u32))) == .Some(1u32)
+    assert rows_taken(state.take(forged_state(1u32, first + 32u32, 4u32))) == .Some(1u32)
+    // The one from before the silence is still there to draw from.
+    let kept: Vec<TimedRow> = []
+    assert timed_rows(state, 0u32, 0u32, mut kept) && kept.len() == 2u64 && state.steps(0u32, 0u32, first + 32u32) == [4u32]
+}
+
+/// A host with two guests that joined: the first plays as it should, and the second sends `each` more packets in each tick, or
+/// `at_once` in the 60th. Whether the second is still a member after five seconds, and what it was told.
+priv fn after_a_flood(each: u32, at_once: u32) -> (bool, str) needs { std.sys.Random, std.test.Asserts } fails { core.Diagnostic } {
+    let lab = netlab.Lab.open(2u32, 1u64, netlab.Faults {})?
+    defer lab.close()
+    let host = Host.open(desk_schema(), HostOptions { seats: 8u32 })?
+    let (net, seats) = (host.tick_input(), Seats.new(8u32))
+    let guests = [Guest.open(desk_schema(), GuestOptions {})?, Guest.open(desk_schema(), GuestOptions {})?]
+    let (plan, sequence) = (Plan.open(desk_schema())?, 0u32)
+    for tick in 0u32..300u32 {
+        provide { netlab.Chaos(lab.net, 0u32), platform.TelemetryNoop, platform.NoKeeper } { host.hear(tick, seats, mut net); host.send(seats) }
+        for i in 0u64..2u64 {
+            provide { netlab.Chaos(lab.net, i.to_u32() + 1u32), platform.TelemetryNoop, platform.NoKeeper } {
+                guests[i].hear()
+                guests[i].send()
+                if i == 1u64 && guests[i].member().is_some() && guests[i].problem().is_none() {
+                    for _ in 0u32..each + if tick == 60u32 { at_once } else { 0u32 } {
+                        // Nothing is wrong with any of them.
+                        sequence += 1u32
+                        platform.Net.send_unordered(guests[i].host ?? 0u32, CHANNEL_FLOW, forged(plan, sequence & 0xFFFFu32, tick, [], 0u32, 0i32))
+                    }
+                }
+            }
+        }
+        lab.advance()
+    }
+    assert guests[0].problem().is_none() && host.members.all.any({ m => m.peer.is_some() })
+    (guests[1].problem().is_none(), if guests[1].problem() is .Some(d) { d.message.clone() } else { "" })
+}
+
+test "a member that sends far more than its share of a tick is removed, and one that catches up is not" {
+    let box_id = std.hot.box_new(core.Rng.from_seed(8u64))
+    defer std.hot.box_drop<core.Rng>(box_id)
+    provide { DiceRandom(box_id) } {
+        assert after_a_flood(400u32, 0u32)? == (false, "it sent far more packets than a guest does")
+        // Half a minute without a connection, and all of it at once.
+        assert after_a_flood(0u32, 1800u32)? == (true, "")
+    }
+}
+
+test "one connection cannot be several members, whatever it says in one tick" {
+    let d = desk(1u64, HostOptions { max_members: 8u32, ..ours() })?
+    d.run(5u32)
+    assert d.host.view().members.members.len() == 1u64
+    // It is sent away for its other version, and says hello again before the transport ended it. A member that is away keeps its place
+    // for a minute, so this took all of them.
+    let hello = write_hello(Hello { schema: d.host.plan.hash, content: 7u64, kinds: d.host.members.edition.kinds.clone(), code: "ABCD" })
+    let other = [83u8, 78u8, 69u8, 84u8, 99u8, 0u8]
+    provide { Wire(d.wire, 1u64) } {
+        for _ in 0..10 { platform.Net.send_reliable(1u32, CHANNEL_TALK, other); platform.Net.send_reliable(1u32, CHANNEL_TALK, hello) }
+    }
+    d.host_tick()
+    let v = d.host.view().members
+    assert v.members.len() == 1u64 && v.members[0].state == .Gone && v.refused == 1u32
+    d.close()
+
+    // The same after too many broken packets.
+    let d = desk(1u64, ours())?
+    d.run(5u32)
+    provide { Wire(d.wire, 1u64) } {
+        for _ in 0..33 { platform.Net.send_reliable(1u32, CHANNEL_TALK, [200u8]) }
+        for _ in 0..3 { platform.Net.send_reliable(1u32, CHANNEL_TALK, hello) }
+    }
+    d.host_tick()
+    assert d.host.view().members.members.is_empty()
+    d.close()
+}
