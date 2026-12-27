@@ -1,0 +1,137 @@
+/// The order in which everything happens. What this game is about is in sim/, show.blood and assets/.
+namespace game
+
+pub const HZ: u32 = 60u32
+pub const DT: time.SimTime = time.SimTime { subticks: time.SUBTICKS_PER_SEC / 60i64 }
+
+/// Runs at the start, after every reload and after an edit of most files in assets/, always with a new show.
+pub fn on_reload(mut s: GameState, mut show: GameShow) needs { platform.Render, platform.Assets, platform.Audio } {
+    // A state that was carried over has no spare room.
+    s.events.reserve(EVENTS)
+    // The show that started these is gone.
+    platform.Audio.stop_all(0.05f32)
+    show.load_set()
+    show.paused = try { show.stage.sfx.add_mix("paused", sfx.read_snapshot("sfx/paused.mix.toml", text_of("sfx/paused.mix.toml"), HZ)?)? } catch { d => { show.problems.push(move d); sfx.MixId {} } }
+    try {
+        let v = camera.VirtualCamera.from_toml(text_of("cam/play.cam.toml"), "cam/play.cam.toml", HZ)?
+        // The same camera with its new numbers, so that the picture does not jump.
+        if s.rig.vcams.contains(s.view) { s.rig.set(s.view, v)? } else { s.view = s.rig.add(v)? }
+    } catch { d => show.problems.push(move d) }
+    show.follow(s)
+    for d in show.player.problems() { show.problems.push(d.clone()) }
+}
+pub fn text_of(name: str) -> str needs { platform.Assets } { std.text.from_utf8_lossy(platform.Assets.read(name).view_of()) }
+
+/// Who sits where. It runs before each tick, and its frame is the tick's.
+pub fn seat(mut s: GameState, pads: [platform.RawPadState; 8], keys: platform.InputFrame) -> platform.Seated {
+    let frame = s.seats.step(pads, keys, DT).frame
+    // Whoever presses something plays from then on, and is missed when their pad comes unplugged.
+    for i in 0u32..4u32 {
+        let x = frame.seats[i.to_u64()]
+        if x.buttons | x.ui_buttons != 0u32 { s.seats.set_joined(i, true) }
+    }
+    platform.Seated { frame, rumble_pads: s.seats.rumble_pads() }
+}
+
+/// Runs 60 times a second, with the frame that `seat` made.
+pub fn tick(mut s: GameState, mut show: GameShow, input: platform.InputFrame) needs { platform.Audio, platform.Haptics, platform.Telemetry } {
+    s.tick += 1u64
+    s.events.begin_tick()
+
+    // Time. A lost pad stops the world as the pause does, and `seats` minds both.
+    s.seats.set_world_paused(mut s.clocks, s.phase.current == .Pause)
+    s.seats.apply_to_clocks(mut s.clocks)
+    s.clocks.step(DT)
+    s.phase.tick(s.clocks.step_of(.REAL))
+
+    // What was pressed, which may turn the page.
+    s.press(mut show, input)
+
+    // The rules. A hitstop or a pause gives them no time.
+    if s.phase.current == .Play {
+        s.round.step(s.wishes(input), s.clocks.step_of(.WORLD).dt, mut s.events)
+        if s.round.over() { s.end_round() }
+    }
+
+    // The camera, after what it looks at.
+    if input.view_h > 0u32 { s.rig.aspect = input.view_w.to_f32() / input.view_h.to_f32() }
+    aim(mut s)
+    s.rig.step(s.clocks, show.shake())
+
+    show.tell(mut s)
+    trace(s)
+}
+
+priv fn GameState.end_round(mut s: GameState) {
+    s.record.rounds += 1u32
+    s.record.best = std.num.max(s.record.best, s.round.score())
+    let _ = s.phase.go(.Results)
+}
+
+/// What each seat wants of the round.
+priv fn GameState.wishes(mut s: GameState, input: platform.InputFrame) -> [sim.Wish; 4] {
+    let out = [sim.Wish {}; 4]
+    for i in 0..4u64 {
+        let seat = input.seats[i]
+        s.menu.spent[i] = s.menu.spent[i] & seat.buttons
+        seat.buttons = seat.buttons & (s.menu.spent[i] ^ 0xFFFF_FFFFu32)
+        out[i] = wish_of(seat)
+    }
+    out
+}
+
+// -------- the show --------
+
+/// Everything that is seen, heard and felt of this tick.
+priv fn GameShow.tell(mut show: GameShow, mut s: GameState) needs { platform.Audio, platform.Haptics } {
+    show.follow(s)
+    if s.phase.current == .Pause { show.stage.sfx.enter(show.paused) } else { show.stage.sfx.leave(show.paused) }
+    let eye = s.rig.sample(1.0f32)
+    platform.Audio.set_listeners([eye.ears(core.V3.new(eye.target_x, eye.target_y, eye.target_z))])
+    // First what goes on, then what begins now.
+    show.player.step(mut show.stage, mut s.clocks)
+    let news = s.events.read(mut s.told)
+    for i in news.from..news.to { hear(show.set, s.events.at(i), mut show.player, mut show.stage, mut s.clocks) }
+    // The camera is the state's, so what shook goes there.
+    let _ = s.rig.add_trauma(show.stage.trauma[0].level)
+    show.stage.trauma[0].level = 0.0f32
+}
+
+/// Whoever has the state's options reads them here, so a rewind or a reload that brings other ones needs no word about it.
+priv fn GameShow.follow(mut show: GameShow, s: GameState) {
+    if show.options_of != s.options {
+        show.options = options.Session.new<Options>(options.Layers { user_toml: s.options.clone() })
+        show.options_of = s.options.clone()
+        for d in show.options.problems { show.problems.push(d.clone()) }
+    }
+    show.options.category = s.menu.category
+    show.options.first_row = s.menu.first_row
+    let o = show.options.live.game
+    try {
+        show.player.set_settings(fx.FxSettings { rumble_strength: part(o.rumble), vfx_density: part(o.effects), reduce_flashes: o.fewer_flashes, screen_shake: 1.0f32 }, mut show.stage)?
+    } catch { d => show.problems.push(move d) }
+    for bus in [platform.AudioBus.Master, platform.AudioBus.Sfx, platform.AudioBus.Ambience, platform.AudioBus.Music, platform.AudioBus.Voice] { show.stage.sfx.set_volume(bus, show.options.live.audio.gain(bus)) }
+}
+priv fn GameShow.shake(show: GameShow) -> f32 { part(show.options.live.access.screen_shake) }
+priv fn part(percent: u32) -> f32 { percent.to_f32() / 100.0f32 }
+
+/// After the state went to another moment: a rewind, or a loop that begins again. What is under way belongs to a time that
+/// is no more. `GameState.told` went back with the state, so what happens again is told again, once.
+pub fn on_rewind(s: GameState, mut show: GameShow) needs { platform.Audio, platform.Haptics } {
+    show.player.clear(mut show.stage)
+    show.follow(s)
+}
+
+/// Runs once for each frame on the screen, and changes nothing that a tick reads. `view` is the window, in pixels.
+pub fn draw(s: GameState, mut show: GameShow, view: core.Rect) needs { platform.Render } {
+    let eye = s.rig.sample(1.0f32)
+    show.stage.vfx.emit(core.V3.new(eye.eye_x, eye.eye_y, eye.eye_z), mut show.batch)
+    let b = show.batch
+    platform.Render.set_frame_extras(b.particles.view_of(), b.ribbons.view_of(), b.ribbon_spans.view_of(), b.decals.view_of(), [])
+    show.view.begin(view.w, view.h, ui.Insets.zero())
+    hud(s, mut show.view)
+    lay_menu(mut show.view, s, mut show.options)
+    show.light(s)
+    show.view.ctx.draws.submit()
+    paint(s, show.set, platform.Viewport { rect: view, camera: eye }, b.meshes.view_of())
+}

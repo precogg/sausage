@@ -1,0 +1,252 @@
+/// The last seconds of play, always there: a checkpoint every so often, and the input of every tick. From them the game can
+/// be put back at any tick in between. What happened in those ticks is in telemetry.blood.
+///
+/// A tick is known by the number that `host.Session.tick_count` has after it.
+namespace runner
+
+pub const DVR_SECONDS: u64 = 30u64
+/// Ticks from one checkpoint to the next. Going back repeats fewer than this many.
+pub const DVR_KEYFRAME: u64 = 60u64
+
+/// A request that changed the game after the tick `tick`: see request.blood. A checkpoint of that tick has it behind it,
+/// and going through that tick does it again.
+pub struct Asked { pub tick: u64 = 0u64, pub body: str = "" }
+
+/// The game after the tick `at.tick`. `build` is the one whose `on_reload` the checkpoint has behind it.
+/// `loads` is how much
+/// the game had loaded when it was made (`loads_of`): what is loaded after that, going back to it leaves behind (ADR 0071).
+pub struct Keyframe { pub build: u64 = 0u64, pub at: host.Checkpoint = host.Checkpoint {}, pub loads: u64 = 0u64 }
+
+/// The bytes from outside that the kept ticks may have together (ADR 0086). With more of them, fewer ticks are kept.
+pub const DVR_BYTES: u64 = 16_777_216u64
+
+/// Where the bytes of a tick are, counted from the first that ever came.
+@derive(Copy)
+priv struct Span { from: u64 = 0u64, len: u64 = 0u64 }
+
+pub struct Dvr {
+    /// The input of tick n is at n modulo the length. Without room, nothing is kept.
+    priv inputs: Vec<platform.InputFrame> = []
+    /// The pads of tick n beside its input, and what the game's seating made of them. Only for a game that seats its pads:
+    /// they are there from its first tick on.
+    priv pads: Vec<Pads> = []
+    priv seated: Vec<platform.Seated> = []
+    /// What the ticks were given from outside, one after the other, and where that of tick n is, beside its input. Only for a game
+    /// that keeps some. `gone` bytes were before the first that is here, and `room` is the most that the ticks may have.
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv spans: Vec<Span> = []
+    priv gone: u64 = 0u64
+    priv room: u64 = DVR_BYTES
+    priv every: u64 = DVR_KEYFRAME
+    /// The oldest tick whose input is kept, and the newest that ran.
+    priv first: u64 = 1u64
+    priv head: u64 = 0u64
+    priv keys: Vec<Keyframe> = []
+    /// In the order they came.
+    priv asked: Vec<Asked> = []
+    /// Counts the builds, and the times that `on_reload` ran again for new assets.
+    pub build: u64 = 0u64
+    /// Counts the times that what is kept became another past: a tick has the same state as long as this and `build` are the same.
+    pub turns: u64 = 0u64
+}
+
+@derive(Copy, std.Json)
+pub struct DvrView {
+    /// The ticks one can go to.
+    pub oldest: u64 = 0u64
+    pub newest: u64 = 0u64
+    pub keyframes: u64 = 0u64
+    pub keyframe_bytes: u64 = 0u64
+    /// Requests that changed the game in what is kept.
+    pub requests: u64 = 0u64
+    /// Whether the game stands still at `at`.
+    pub paused: bool = false
+    pub at: u64 = 0u64
+    /// The part that was picked, if any.
+    pub in_tick: Option<u64> = .None
+    pub out_tick: Option<u64> = .None
+}
+
+/// Keeps `ticks`, and some more, so that this many are left when a checkpoint is dropped. 0 keeps nothing.
+pub fn Dvr.new(ticks: u64, every: u64) -> Dvr {
+    let e = std.num.max(1u64, every)
+    let n = if ticks == 0u64 { 0u64 } else { ticks + e }
+    Dvr { inputs: Vec.filled<platform.InputFrame>(n, platform.InputFrame {}), every: e }
+}
+
+pub fn Dvr.is_on(d: Dvr) -> bool { !d.inputs.is_empty() }
+pub fn Dvr.newest(d: Dvr) -> u64 { d.head }
+/// The oldest tick one can go back to. None while there is none.
+pub fn Dvr.oldest(d: Dvr) -> Option<u64> { if d.keys.is_empty() { .None } else { .Some(d.keys[0].at.tick) } }
+
+/// Forgets everything. The next tick is `tick + 1`.
+pub fn Dvr.start(mut d: Dvr, tick: u64) {
+    d.turns += 1u64
+    d.first = tick + 1u64
+    d.head = tick
+    d.keys = []
+    d.asked = []
+    d.bytes.clear()
+    d.gone = 0u64
+}
+
+/// The next tick ran, with this input and these pads, and the game seated them so.
+pub fn Dvr.push(mut d: Dvr, input: platform.InputFrame, pads: Pads = Pads {}, seated: platform.Seated = platform.Seated {}) {
+    d.head += 1u64
+    if d.inputs.is_empty() { return }
+    d.inputs[d.head % d.inputs.len()] = input
+    if pads.raw && d.pads.is_empty() {
+        d.pads = Vec.filled<Pads>(d.inputs.len(), Pads {})
+        d.seated = Vec.filled<platform.Seated>(d.inputs.len(), platform.Seated {})
+    }
+    if !d.pads.is_empty() {
+        d.pads[d.head % d.pads.len()] = pads
+        d.seated[d.head % d.seated.len()] = seated
+    }
+    if d.head - d.first < d.inputs.len() { return }
+    d.first = d.head + 1u64 - d.inputs.len()
+    d.drop_old()
+}
+
+/// Forgets the checkpoints and requests that are of no use without the ticks before `first`.
+priv fn Dvr.drop_old(mut d: Dvr) {
+    // A checkpoint is of use as long as every input after it is here.
+    if !d.keys.is_empty() && d.keys[0].at.tick + 1u64 < d.first { let first = d.first; d.keys.retain({ k => k.at.tick + 1u64 >= first }) }
+    // Those behind the oldest checkpoint are in it.
+    if !d.asked.is_empty() && !d.keys.is_empty() && d.asked[0].tick <= d.keys[0].at.tick { let oldest = d.keys[0].at.tick; d.asked.retain({ a => a.tick > oldest }) }
+}
+
+/// The newest tick was given these bytes from outside. False when the oldest ticks had to go to make room for them.
+pub fn Dvr.store(mut d: Dvr, bytes: [u8]) -> bool {
+    if d.inputs.is_empty() || (d.spans.is_empty() && bytes.is_empty()) { return true }
+    if d.spans.is_empty() { d.spans = Vec.filled<Span>(d.inputs.len(), Span {}) }
+    let end = d.gone + d.bytes.len()
+    d.spans[d.head % d.spans.len()] = Span { from: end, len: bytes.len() }
+    let was = d.first
+    while d.first < d.head && end + bytes.len() - d.bytes_from() > d.room { d.first += 1u64 }
+    if d.first != was { d.turns += 1u64; d.drop_old() }
+    // Moving the ticks that count to the front costs their size. It is done when at least as much is gone, so a tick pays
+    // for it once, and a buffer that has grown to twice of what is kept grows no more.
+    let dead = d.bytes_from() - d.gone
+    if d.bytes.len() + bytes.len() > d.bytes.cap() && dead * 2u64 >= d.bytes.len() {
+        d.bytes.consume(dead)
+        d.gone += dead
+    }
+    d.bytes.push_bytes(bytes)
+    d.first == was
+}
+/// Where the bytes of the oldest tick begin. One from before the game kept any has none.
+priv fn Dvr.bytes_from(d: Dvr) -> u64 { if d.first > d.head { d.gone + d.bytes.len() } else { std.num.max(d.gone, d.spans[d.first % d.spans.len()].from) } }
+
+/// All that the kept ticks were given from outside.
+pub fn Dvr.bytes_kept(d: Dvr) -> u64 { if d.spans.is_empty() { 0u64 } else { d.gone + d.bytes.len() - d.bytes_from() } }
+pub fn Dvr.has_bytes(d: Dvr) -> bool { d.bytes_kept() > 0u64 }
+
+/// The bytes of a tick, as `input` has its input.
+pub fn Dvr.bytes_into(d: Dvr, tick: u64, mut into: std.bytes.Bytes) {
+    into.clear()
+    if !d.has(tick) || d.spans.is_empty() { return }
+    let s = d.spans[tick % d.spans.len()]
+    if s.len > 0u64 { into.push_bytes(d.bytes.view_range(s.from - d.gone, s.from - d.gone + s.len)) }
+}
+
+/// The first tick from `from` to `to` that heard something over a link that the game did not keep, and the link.
+pub fn Dvr.not_kept(d: Dvr, from: u64, to: u64) -> Option<(u64, u32)> {
+    if d.spans.is_empty() { return .None }
+    for tick in from..=to {
+        if !d.has(tick) { continue }
+        let s = d.spans[tick % d.spans.len()]
+        if s.len == 0u64 { continue }
+        if observe.empty_piece(d.bytes.view_range(s.from - d.gone, s.from - d.gone + s.len)) is .Some(link) { return .Some((tick, link)) }
+    }
+    .None
+}
+
+/// A request changed the game after the newest tick. Keep its checkpoint next, so that none of that tick is without it.
+pub fn Dvr.note(mut d: Dvr, body: str) { d.turns += 1u64; if d.is_on() { d.asked.push(Asked { tick: d.head, body: body.clone() }) } }
+
+/// Forgets the last `n` requests after `tick`, which are about to be made again: a loop that starts over makes those of its
+/// start. Those before them were made before the recording began, which has them in its checkpoint, and an export from
+/// earlier needs them.
+pub fn Dvr.forget_redone_at(mut d: Dvr, tick: u64, n: u64) {
+    let left = n
+    let i = d.asked.len()
+    while left > 0u64 && i > 0u64 {
+        i -= 1u64
+        if d.asked[i].tick != tick { continue }
+        let _ = d.asked.remove(i) ?? Asked {}
+        left -= 1u64
+    }
+}
+
+/// The requests to do again after `tick`, in their order.
+pub fn Dvr.asked_at(d: Dvr, tick: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in d.asked { if a.tick == tick { out.push(a.body.clone()) } }
+    out
+}
+
+/// Whether it is time for another checkpoint. One of a new build is always due: going back to it is quicker.
+pub fn Dvr.wants_key(d: Dvr) -> bool { d.is_on() && (d.keys.is_empty() || d.keys[d.keys.len() - 1u64].build != d.build || d.head >= d.keys[d.keys.len() - 1u64].at.tick + d.every) }
+
+/// Takes the checkpoint of the newest tick, made after `loads` loads (`loads_of`).
+pub fn Dvr.keep(mut d: Dvr, move at: host.Checkpoint, loads: u64) {
+    if !d.is_on() || at.tick != d.head { return }
+    let n = d.keys.len()
+    if n > 0u64 && d.keys[n - 1u64].at.tick == at.tick { d.keys.truncate(n - 1u64) }
+    d.keys.push(Keyframe { build: d.build, at, loads })
+}
+
+/// Forgets what came after `tick`: from there it goes on another way.
+pub fn Dvr.cut(mut d: Dvr, tick: u64) {
+    if tick >= d.head { return }
+    if tick + 1u64 < d.first { d.start(tick); return }
+    d.turns += 1u64
+    if !d.spans.is_empty() {
+        let next = d.spans[(tick + 1u64) % d.spans.len()].from
+        d.bytes.truncate(std.num.max(next, d.gone) - d.gone)
+    }
+    d.head = tick
+    d.keys.retain({ k => k.at.tick <= tick })
+    d.asked.retain({ a => a.tick <= tick })
+}
+
+/// The game is at `tick` now, which it went to by itself: a loop started over, or a build took over from a checkpoint.
+/// False when that tick was not known, and everything before it is forgotten.
+pub fn Dvr.follow(mut d: Dvr, tick: u64) -> bool {
+    let known = tick <= d.head && tick + 1u64 >= d.first && (d.oldest() ?? 0xFFFF_FFFF_FFFFu64) <= tick
+    if known { d.cut(tick) } else { d.start(tick) }
+    known
+}
+
+/// Where the newest checkpoint that is not after `tick` is.
+pub fn Dvr.nearest(d: Dvr, tick: u64) -> Option<u64> {
+    if tick > d.head { return .None }
+    let i = d.keys.len()
+    while i > 0u64 { i -= 1u64; if d.keys[i].at.tick <= tick { return .Some(i) } }
+    .None
+}
+
+/// The input of a tick between the oldest checkpoint and the newest tick.
+pub fn Dvr.input(d: Dvr, tick: u64) -> platform.InputFrame {
+    if tick < d.first || tick > d.head || d.inputs.is_empty() { return platform.InputFrame {} }
+    d.inputs[tick % d.inputs.len()]
+}
+
+/// Whether the input of a tick is kept.
+pub fn Dvr.has(d: Dvr, tick: u64) -> bool { tick >= d.first && tick <= d.head && !d.inputs.is_empty() }
+
+/// What the game's seating made of a tick's pads. None for a tick that the window seated.
+pub fn Dvr.seated(d: Dvr, tick: u64) -> Option<platform.Seated> { if d.pads(tick).raw { .Some(d.seated[tick % d.seated.len()]) } else { .None } }
+
+/// The pads of a tick, as `input` has its input.
+pub fn Dvr.pads(d: Dvr, tick: u64) -> Pads {
+    if tick < d.first || tick > d.head || d.pads.is_empty() { return Pads {} }
+    d.pads[tick % d.pads.len()]
+}
+
+pub fn Dvr.view(d: Dvr) -> DvrView {
+    let v = DvrView { oldest: d.oldest() ?? d.head, newest: d.head, at: d.head, keyframes: d.keys.len(), requests: d.asked.len() }
+    for k in d.keys { v.keyframe_bytes += k.at.packed.len() + k.at.text.len() + k.at.outside.len() }
+    v
+}

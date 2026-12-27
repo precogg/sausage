@@ -1,0 +1,753 @@
+namespace netcode
+
+/// Figures of 15 bones, doors that seldom change, a clock, and a ring of cues that is mostly empty.
+priv fn stage_schema() -> Schema {
+    Schema { kinds: [
+        Kind { name: "figure", slots: 22u32, fields: figure_fields(14u32) },
+        Kind { name: "door", slots: 12u32, fields: [.Flag, .Uint { bits: 12u32 }, .Angle { bits: 10u32 }], on_change: true },
+        Kind { name: "clock", fields: [.Uint { bits: 14u32 }, .Flag], on_change: true },
+        Kind { name: "spark", slots: 9u32, fields: [.Place { reach: 100.0f32, step: 0.01f32 }, .Uint { bits: 3u32 }] },
+    ] }
+}
+
+/// What the host's rows truly are, kept apart from the sender: packed here, with the life counted here, for every send.
+priv struct Stage {
+    plan: Plan
+    spots: RowSpots
+    dice: core.Rng
+    rows: Vec<Row>
+    now: Vec<u32>
+    use: Vec<RowUse>
+    life: Vec<u32>
+    /// By send, all steps; and by send and row, its life, 8 for gone, or 16 for never put.
+    steps: Vec<u32>
+    marks: Vec<u32>
+    sends: u64
+}
+
+priv fn stage_of(seed: u64) -> Stage fails { core.Diagnostic } {
+    let plan = Plan.open(stage_schema())?
+    let spots = spots_of(plan)
+    let (n, steps) = (spots.rows.len(), spots.steps)
+    let rows = [p.row() for p in plan.kinds]
+    Stage { plan, spots, rows, dice: core.Rng.from_seed(seed), now: Vec.filled<u32>(steps, 0u32), use: Vec.filled<RowUse>(n, .Never), life: Vec.filled<u32>(n, 0u32), steps: [], marks: [], sends: 0u64 }
+}
+
+/// Where a figure is at a time: it runs in a curve and swings its limbs.
+priv fn pose_figure(slot: u32, t: f32, mut row: Row) {
+    let (n, phase) = (slot.to_f32(), slot.to_f32() * 0.7f32)
+    let at = core.V3.new(n * 4.0f32 - 40.0f32 + 6.0f32 * std.f32.sin(t * 0.9f32 + phase), 1.0f32 + 0.05f32 * std.f32.sin(t * 9.0f32 + phase), 6.0f32 * std.f32.cos(t * 0.7f32 + phase))
+    row.clear()
+    row.put_v3(at)
+    row.put_quat(core.Quat.from_axis_angle(core.V3.new(0.0f32, 1.0f32, 0.0f32), t * 0.8f32 + phase))
+    for b in 0..14 {
+        let swing = std.f32.sin(t * 8.0f32 + phase + b.to_f32())
+        row.put_v3(at.add(core.V3.new(0.3f32 * swing, b.to_f32() * 0.1f32 - 0.7f32, 0.2f32 * std.f32.cos(t * 8.0f32 + b.to_f32()))))
+        row.put_quat(core.Quat.from_axis_angle(core.V3.new(1.0f32, 0.2f32, 0.0f32), swing))
+    }
+}
+
+/// Gives one row to the sender, and to the truth.
+priv fn stage_put(mut g: Stage, mut out: StateSender, kind: u32, slot: u32) fails { core.Diagnostic } {
+    let k = kind.to_u64()
+    out.put(kind, slot, g.rows[k])?
+    let i = find_row(g.spots, kind, slot) ?? 0u64
+    let (at, size) = (g.spots.rows[i].at, g.plan.kinds[k].size.to_u64())
+    let _ = g.plan.kinds[k].pack(g.rows[k], mut g.now[at..at + size])
+    if g.use[i] == .Gone { g.life[i] = (g.life[i] + 1u32) % 4u32 }
+    g.use[i] = .There
+}
+priv fn stage_remove(mut g: Stage, mut out: StateSender, kind: u32, slot: u32) fails { core.Diagnostic } {
+    out.remove(kind, slot)?
+    let i = find_row(g.spots, kind, slot) ?? 0u64
+    if g.use[i] == .There { g.use[i] = .Gone }
+}
+
+/// One tick of a made-up game. `lively` is false at the end, when all comes to rest.
+priv fn stage_tick(mut g: Stage, mut out: StateSender, tick: u32, lively: bool) fails { core.Diagnostic } {
+    if !lively { return }
+    let t = tick.to_f32() / 60.0f32
+    for slot in 0u32..22u32 {
+        let i = slot.to_u64()
+        if g.use[i] == .There && g.dice.chance(0.001f32) { stage_remove(mut g, mut out, 0u32, slot)?; continue }
+        if g.use[i] == .Gone && !g.dice.chance(0.02f32) { continue }
+        pose_figure(slot, t, mut g.rows[0])
+        stage_put(mut g, mut out, 0u32, slot)?
+        if g.dice.chance(0.002f32) {
+            out.cut(0u32, slot)?
+            g.life[i] = (g.life[i] + 1u32) % 4u32
+        }
+    }
+    for slot in 0u32..12u32 {
+        if tick > 0u32 && !g.dice.chance(0.01f32) { continue }
+        g.rows[1].clear()
+        g.rows[1].put_flag(g.dice.chance(0.5f32))
+        g.rows[1].put_uint(g.dice.next_u32() % 4096u32)
+        g.rows[1].put_f32(g.dice.range_f32(-3.0f32, 3.0f32))
+        stage_put(mut g, mut out, 1u32, slot)?
+    }
+    g.rows[2].clear()
+    g.rows[2].put_uint(tick / 60u32)
+    g.rows[2].put_flag(tick % 600u32 < 300u32)
+    stage_put(mut g, mut out, 2u32, 0u32)?
+    for slot in 0u32..9u32 {
+        if !g.dice.chance(0.03f32) { continue }
+        if g.dice.chance(0.4f32) { stage_remove(mut g, mut out, 3u32, slot)?; continue }
+        g.rows[3].clear()
+        g.rows[3].put_v3(some_v3(mut g.dice, 90.0f32))
+        g.rows[3].put_uint(g.dice.next_u32() % 8u32)
+        stage_put(mut g, mut out, 3u32, slot)?
+    }
+}
+
+priv fn stage_record(mut g: Stage) {
+    for n in g.now { g.steps.push(n) }
+    for i in 0u64..g.use.len() { g.marks.push(match g.use[i] { .Never => 16u32, .There | .Noted => g.life[i], .Gone => 8u32 + g.life[i] }) }
+    g.sends += 1u64
+}
+
+/// Whether what the guest has of that row at that tick is what the host had then, to the bit.
+priv fn stage_agrees(g: Stage, state: StateReceiver, kind: u32, slot: u32, x: RowSample) -> bool {
+    let i = find_row(g.spots, kind, slot) ?? 0u64
+    let send = (x.tick / g.plan.schema.send_every).to_u64()
+    if send >= g.sends || g.marks[send * g.use.len() + i] != x.life + if x.gone { 8u32 } else { 0u32 } { return false }
+    let got = state.steps(kind, slot, x.tick)
+    if x.gone { return got.is_empty() }
+    let from = send * g.spots.steps + g.spots.rows[i].at
+    got == g.steps[from..from + g.plan.kinds[kind.to_u64()].size.to_u64()]
+}
+
+/// All samples that the guest keeps. Gives how many they are, or `.None` when one is wrong or they are out of order.
+priv fn stage_compare(g: Stage, state: StateReceiver, mut samples: Vec<RowSample>) -> Option<u64> {
+    let count = 0u64
+    for spot in g.spots.rows {
+        state.samples(spot.kind, spot.slot, mut samples)
+        for n in 0u64..samples.len() {
+            if !stage_agrees(g, state, spot.kind, spot.slot, samples[n]) || (n > 0u64 && samples[n].tick >= samples[n - 1u64].tick) { return .None }
+            count += 1u64
+        }
+        if samples.is_empty() != state.newest(spot.kind, spot.slot).is_none() { return .None }
+    }
+    .Some(count)
+}
+
+/// Whether the guest has everything as the host has it now.
+priv fn stage_arrived(g: Stage, state: StateReceiver) -> bool {
+    for i in 0u64..g.spots.rows.len() {
+        let spot = g.spots.rows[i]
+        match state.newest(spot.kind, spot.slot) {
+            // One that was gone before the guest ever had it is nothing to it.
+            .None => if g.use[i] == .There { return false },
+            .Some(x) => {
+                let size = g.plan.kinds[spot.kind.to_u64()].size.to_u64()
+                if x.gone != (g.use[i] == .Gone) || x.life != g.life[i] { return false }
+                if !x.gone && state.steps(spot.kind, spot.slot, x.tick) != g.now[spot.at..spot.at + size] { return false }
+            },
+        }
+    }
+    true
+}
+
+priv fn write_test_ack(a: Ack, mut w: BitWriter) {
+    w.clear()
+    w.put(TAG_INPUT, 8u32)
+    w.put_flag(a.newest.is_some())
+    w.put(a.newest ?? 0u32, 16u32)
+    w.put(a.before, 32u32)
+}
+priv fn read_test_ack(near: u32, data: [u8]) -> Ack {
+    let r = BitReader.new()
+    let _ = r.get(data, 8u32)
+    let any = r.get_flag(data)
+    let newest = widen(near, r.get(data, 16u32))
+    Ack { newest: if any { .Some(newest) } else { .None }, before: r.get(data, 32u32) }
+}
+
+priv struct Played {
+    sent: StateSent
+    got: StateGot
+    /// Rows compared as they came, and samples compared later.
+    rows: u64
+    samples: u64
+    same: bool
+    arrived: bool
+    /// The most bytes in any 30 sends one after the other, and the most sends that a figure was due and did not go.
+    second: u64
+    gap: u32
+    figures: KindFlow
+    /// How often the connection timed out and the guest came back, as it may at 20 % loss.
+    back: u32
+}
+
+/// Adds what was counted for a connection that is over.
+priv fn sum_up(mut p: Played, sent: StateSent, got: StateGot) {
+    p.sent = StateSent {
+        packets: p.sent.packets + sent.packets, bytes: p.sent.bytes + sent.bytes, rows_whole: p.sent.rows_whole + sent.rows_whole, rows_delta: p.sent.rows_delta + sent.rows_delta, rows_gone: p.sent.rows_gone + sent.rows_gone,
+        starved: p.sent.starved + sent.starved, false_acks: p.sent.false_acks + sent.false_acks, longest_wait: std.num.max(p.sent.longest_wait, sent.longest_wait), came: p.sent.came + sent.came, lost: p.sent.lost + sent.lost,
+        ..sent
+    }
+    p.got = StateGot {
+        packets: p.got.packets + got.packets, bytes: p.got.bytes + got.bytes, rows_whole: p.got.rows_whole + got.rows_whole, rows_delta: p.got.rows_delta + got.rows_delta, rows_gone: p.got.rows_gone + got.rows_gone,
+        again: p.got.again + got.again, malformed: p.got.malformed + got.malformed, no_baseline: p.got.no_baseline + got.no_baseline,
+    }
+}
+
+/// Those far away are due half as often and weigh half as much.
+priv fn want_figures(mut out: StateSender) fails { core.Diagnostic } {
+    for slot in 0u32..22u32 { out.want(0u32, 0u32, slot, if slot < 14u32 { 1u32 } else { 2u32 }, if slot < 14u32 { 2.0f32 } else { 1.0f32 })? }
+}
+
+/// A sender and a receiver over a bad link, 100 ms there and back, for a minute, and a second more in which nothing changes
+/// and nothing is lost.
+priv fn play(seed: u64, drop: f32, budget: u32) -> Played fails { core.Diagnostic } {
+    let faults = netlab.Faults { rtt_ms: 100.0f32, jitter_ms: 20.0f32, drop_pct: drop, duplicate_pct: 2.0f32 }
+    let net = netlab.Network.new(2u32, seed)?
+    net.connect(1u32, 0u32)?
+    net.advance(1_000_000u64)
+    net.set_all(faults)?
+    let box_id = std.hot.box_new(move net)
+    defer std.hot.box_drop<netlab.Network>(box_id)
+    let g = stage_of(seed)?
+    let out = StateSender.open(g.plan, 1u32, budget)?
+    let state = StateReceiver.open(g.plan, 0u32)
+    let (w, into, samples) = (BitWriter.sized(PACKET_BYTES.to_u64()), [0u8; 1400], Vec.with_capacity<RowSample>(32u64))
+    let played = Played { sent: StateSent {}, got: StateGot {}, rows: 0u64, samples: 0u64, same: true, arrived: false, second: 0u64, gap: 0u32, figures: KindFlow {}, back: 0u32 }
+    let bytes: Vec<u64> = []
+    let since = Vec.filled<u32>(22u64, 0u32)
+    let peer = 0u32
+    for tick in 0u32..3660u32 {
+        if tick == 3600u32 { std.hot.with_box_mut<netlab.Network, ()>(box_id) { mut n => let _ = try { n.set_all(netlab.Faults.link(100.0f32, 0.0f32))?; true } catch { core.Diagnostic { .. } => false } } }
+        provide { netlab.Chaos(box_id, 0u32) } {
+            loop {
+                let a = platform.Net.receive(mut into)
+                if a.kind == .None { break }
+                if a.kind == .Disconnected { out.leave(0u32) }
+                if a.kind == .Connected {
+                    if peer != 0u32 {
+                        played.back += 1u32
+                        sum_up(mut played, out.sent(0u32), StateGot {})
+                    }
+                    peer = a.peer_id
+                    out.join(0u32)
+                    want_figures(mut out)?
+                    for n in mut since { n = 0u32 }
+                }
+                if a.kind == .Packet { out.heard(0u32, read_test_ack(out.last_sequence(0u32), into[0u64..a.length.to_u64()])) }
+            }
+            stage_tick(mut g, mut out, tick, tick < 3600u32)?
+            if out.begin(tick) {
+                stage_record(mut g)
+                let sum = 0u64
+                while out.next(0u32, tick, (tick % 200u32).to_u8(), mut w) {
+                    platform.Net.send_unordered(peer, CHANNEL_FLOW, w.bytes())
+                    sum += w.bytes().len()
+                }
+                bytes.push(sum)
+                let last = 0u64
+                for back in 0u64..std.num.min(30u64, bytes.len()) { last += bytes[bytes.len() - 1u64 - back] }
+                played.second = std.num.max(played.second, last)
+                for slot in 0u64..22u64 {
+                    since[slot] = if out.turns[slot].went == out.send || g.use[slot] != .There || !out.guests[0].here { 0u32 } else { since[slot] + 1u32 }
+                    // One that is due every second send stays away for one send without waiting.
+                    if since[slot] > 0u32 { played.gap = std.num.max(played.gap, since[slot] - if slot < 14u64 { 0u32 } else { 1u32 }) }
+                }
+            }
+        }
+        std.hot.with_box_mut<netlab.Network, ()>(box_id) { mut n => n.advance(16_667u64) }
+        let dial = false
+        provide { netlab.Chaos(box_id, 1u32) } {
+            loop {
+                let a = platform.Net.receive(mut into)
+                if a.kind == .None { break }
+                if a.kind == .Disconnected { dial = true }
+                if a.kind == .Connected {
+                    sum_up(mut played, StateSent {}, state.got())
+                    state.start(tick)
+                }
+                if a.kind != .Packet { continue }
+                if state.take(into[0u64..a.length.to_u64()]) is .Rows(head) {
+                    if head.command_tick != head.tick || head.early.to_u32() != head.tick % 200u32 { played.same = false }
+                    for n in 0u32..head.rows {
+                        let (kind, slot) = state.came(n)
+                        state.samples(kind, slot, mut samples)
+                        let found = false
+                        for x in samples { if x.tick == head.tick { found = stage_agrees(g, state, kind, slot, x) } }
+                        // One that came later than 32 newer sends has no sample; no link here is that slow.
+                        if !found { played.same = false }
+                        played.rows += 1u64
+                    }
+                }
+            }
+            write_test_ack(state.ack, mut w)
+            platform.Net.send_unordered(0u32, CHANNEL_FLOW, w.bytes())
+        }
+        if dial { std.hot.with_box_mut<netlab.Network, ()>(box_id) { mut n => let _ = try { n.connect(1u32, 0u32)?; true } catch { core.Diagnostic { .. } => false } } }
+        if tick % 50u32 == 0u32 { if stage_compare(g, state, mut samples) is .Some(n) { played.samples += n } else { played.same = false } }
+    }
+    played.arrived = stage_arrived(g, state)
+    sum_up(mut played, out.sent(0u32), state.got())
+    played.figures = out.flow(0u32)
+    played
+}
+
+/// The first proof of slice 2.
+priv fn every_row_is_the_hosts(seed: u64, drop: f32) needs { std.test.Asserts } fails { core.Diagnostic } {
+    let p = play(seed, drop, 1_000_000u32)?
+    let _ = dbg("seed ${seed} loss ${drop} %, back ${p.back} times: sent ${p.sent.show()} | got ${p.got.show()} | figures ${p.figures.show()} | compared ${p.rows} rows, ${p.samples} samples")
+    assert p.same && p.arrived
+    assert p.got.no_baseline == 0u64 && p.got.malformed == 0u64 && p.got.again > 20u64
+    assert p.rows > 25_000u64 && p.samples > 30_000u64 && p.got.rows_delta > 10_000u64 && p.got.rows_whole > 10_000u64 && p.got.rows_gone > 20u64
+    assert p.sent.starved == 0u64 && p.sent.longest_wait == 0u32 && p.sent.false_acks == 0u64
+}
+test "5 % loss, seed 1: every row a guest has is the host's of that tick to the bit" { every_row_is_the_hosts(1u64, 5.0f32)? }
+test "5 % loss, seed 2: every row a guest has is the host's of that tick to the bit" { every_row_is_the_hosts(2u64, 5.0f32)? }
+test "5 % loss, seed 3: every row a guest has is the host's of that tick to the bit" { every_row_is_the_hosts(3u64, 5.0f32)? }
+test "20 % loss, seed 1: every row a guest has is the host's of that tick to the bit" { every_row_is_the_hosts(1u64, 20.0f32)? }
+test "20 % loss, seed 2: every row a guest has is the host's of that tick to the bit" { every_row_is_the_hosts(2u64, 20.0f32)? }
+test "20 % loss, seed 3: every row a guest has is the host's of that tick to the bit" { every_row_is_the_hosts(3u64, 20.0f32)? }
+
+/// The second.
+priv fn a_third_is_enough(seed: u64, drop: f32) needs { std.test.Asserts } fails { core.Diagnostic } {
+    let need = play(seed, drop, 1_000_000u32)?.sent.bytes / 61u64
+    let budget = (need / 3u64).to_u32()
+    let p = play(seed, drop, budget)?
+    let _ = dbg("seed ${seed} loss ${drop} %, back ${p.back} times: need ${need} bytes/s, budget ${budget}, the fullest second ${p.second}, longest wait ${p.sent.longest_wait} | ${p.sent.show()}")
+    assert p.same && p.arrived && p.got.no_baseline == 0u64
+    assert p.second <= budget.to_u64() && p.second > budget.to_u64() * 9u64 / 10u64
+    assert p.sent.longest_wait > 1u32 && p.sent.longest_wait <= PATIENT_SENDS && p.gap <= PATIENT_SENDS && p.sent.starved == 0u64
+}
+test "a third of the bytes it needs, 5 % loss, seed 1: no row waits for more than 8 sends, and no second is over the budget" { a_third_is_enough(1u64, 5.0f32)? }
+test "a third of the bytes it needs, 5 % loss, seed 2: no row waits for more than 8 sends, and no second is over the budget" { a_third_is_enough(2u64, 5.0f32)? }
+test "a third of the bytes it needs, 5 % loss, seed 3: no row waits for more than 8 sends, and no second is over the budget" { a_third_is_enough(3u64, 5.0f32)? }
+test "a third of the bytes it needs, 20 % loss, seed 1: no row waits for more than 8 sends, and no second is over the budget" { a_third_is_enough(1u64, 20.0f32)? }
+test "a third of the bytes it needs, 20 % loss, seed 2: no row waits for more than 8 sends, and no second is over the budget" { a_third_is_enough(2u64, 20.0f32)? }
+test "a third of the bytes it needs, 20 % loss, seed 3: no row waits for more than 8 sends, and no second is over the budget" { a_third_is_enough(3u64, 20.0f32)? }
+
+// -------- by hand, without a link --------
+
+/// A plan of three things, each with a field of every sort, and a score that is sent on change.
+priv fn small_plan() -> Plan fails { core.Diagnostic } {
+    let schema = mixed()
+    schema.kinds[1].on_change = true
+    schema.kinds[1].slots = 2u32
+    Plan.open(move schema)?
+}
+
+/// Makes the send of that tick, and gives its packets.
+priv fn packets_of(mut out: StateSender, guest: u32, tick: u32, mut w: BitWriter) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    if out.begin(tick) { while out.next(guest, tick, 0u8, mut w) { all.push(w.bytes().to_vec()) } }
+    all
+}
+priv fn put_some(plan: Plan, mut out: StateSender, kind: u32, slot: u32, mut dice: core.Rng) fails { core.Diagnostic } {
+    let row = plan.kinds[kind.to_u64()].row()
+    put_any(plan.kinds[kind.to_u64()], mut dice, core.V3 {}, mut row)
+    out.put(kind, slot, row)?
+}
+priv fn rows_taken(t: StateTaken) -> Option<u32> { if t is .Rows(head) { .Some(head.rows) } else { .None } }
+
+/// Everything of a receiver but its counters and scratch space.
+priv struct Kept { ack: Ack, tick: u32, ring: Vec<u32>, cells: Vec<GuestCell>, newest: Vec<u32> }
+priv fn kept_of(s: StateReceiver) -> Kept { Kept { ack: s.ack, tick: s.tick, ring: s.ring.clone(), cells: s.cells.clone(), newest: s.newest.clone() } }
+priv fn is_kept(s: StateReceiver, k: Kept) -> bool { s.ack == k.ack && s.tick == k.tick && s.ring == k.ring && s.cells == k.cells && s.newest == k.newest }
+
+test "random, cut and altered packets cause no trap, and one that is refused changes nothing" {
+    let plan = small_plan()?
+    let (out, state, w, dice) = (StateSender.open(plan, 1u32, 1_000_000u32)?, StateReceiver.open(plan, 0u32), BitWriter.sized(PACKET_BYTES.to_u64()), core.Rng.from_seed(4u64))
+    out.join(0u32)
+    let row = plan.kinds[0].row()
+    let (refused, altered_in, random_in, cut_in, lacking) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    for send in 0u32..600u32 {
+        for slot in 0u32..3u32 { put_some(plan, mut out, 0u32, slot, mut dice)? }
+        if dice.chance(0.2f32) { put_some(plan, mut out, 1u32, send % 2u32, mut dice)? }
+        if dice.chance(0.1f32) { out.remove(0u32, send % 3u32)? }
+        for good in packets_of(mut out, 0u32, send * 2u32, mut w) {
+            let before = kept_of(state)
+            for i in 0u32..200u32 {
+                let bad = good.clone()
+                match i % 4u32 {
+                    0u32 => bad.truncate(dice.next_u32().to_u64() % good.len()),
+                    1u32 => { for _ in 0u32..1u32 + dice.next_u32() % 3u32 { let at = dice.next_u32().to_u64() % (good.len() * 8u64); bad[at / 8u64] = bad[at / 8u64] ^ (1u32 << (at % 8u64).to_u32()).to_u8() } },
+                    2u32 => { for b in mut bad { b = (dice.next_u32() & 255u32).to_u8() } },
+                    // All but the head is noise, so that rows are read.
+                    _ => { for n in 8u64..bad.len() { bad[n] = (dice.next_u32() & 255u32).to_u8() } },
+                }
+                match state.take(bad) {
+                    .Rows(head) => {
+                        // Nothing tells such a packet from a good one. All of it is in range at least.
+                        for n in 0u32..head.rows {
+                            let (kind, slot) = state.came(n)
+                            let steps = state.steps(kind, slot, head.tick)
+                            assert steps.is_empty() || in_range(plan.kinds[kind.to_u64()], steps, mut row)
+                        }
+                        if i % 4u32 == 0u32 { cut_in += 1u64 } else if i % 4u32 == 1u32 { altered_in += 1u64 } else { random_in += 1u64 }
+                        state.ack = before.ack
+                        state.tick = before.tick
+                        state.ring = before.ring.clone()
+                        state.cells = before.cells.clone()
+                        state.newest = before.newest.clone()
+                    },
+                    t => {
+                        refused += 1u64
+                        if t == .NoBaseline { lacking += 1u64 }
+                        if !is_kept(state, before) { assert false }
+                    },
+                }
+            }
+            // After all that, the good one still counts.
+            assert rows_taken(state.take(good)) is .Some(_)
+            if dice.chance(0.7f32) { out.heard(0u32, state.ack) }
+        }
+    }
+    let got = state.got()
+    let _ = dbg("refused ${refused}, let in: altered ${altered_in}, noise ${random_in}, cut ${cut_in}, without a baseline ${lacking}")
+    assert refused > 50_000u64 && altered_in > 1000u64 && cut_in == 0u64 && lacking > 100u64 && got.no_baseline == lacking && got.malformed > 40_000u64
+}
+
+test "an acknowledgement of what was never sent changes nothing, and one of what never came spoils a second at most" {
+    let plan = small_plan()?
+    let (out, state, w, dice) = (StateSender.open(plan, 2u32, 1_000_000u32)?, StateReceiver.open(plan, 0u32), BitWriter.sized(PACKET_BYTES.to_u64()), core.Rng.from_seed(5u64))
+    out.join(0u32)
+    // Before anything was sent, of a guest that is not here, and of one that there is not.
+    out.heard(0u32, Ack { newest: .Some(0u32), before: 0xFFFFFFFFu32 })
+    out.heard(1u32, Ack { newest: .Some(0u32) })
+    out.heard(9u32, Ack { newest: .Some(0u32) })
+    assert out.sent(0u32).false_acks == 1u64 && out.sent(1u32) == StateSent {} && out.sent(9u32) == StateSent {}
+    for slot in 0u32..3u32 { put_some(plan, mut out, 0u32, slot, mut dice)? }
+    for send in 0u32..10u32 { assert packets_of(mut out, 0u32, send * 2u32, mut w).len() == 1u64 }
+    for _ in 0..20_000 {
+        let newest = if dice.chance(0.5f32) { 10u32 + dice.next_u32() % 100u32 } else { dice.next_u32() | 1024u32 }
+        out.heard(0u32, Ack { newest: .Some(newest), before: dice.next_u32() })
+    }
+    for t in out.turns { assert t.base == 0u32 }
+    assert out.sent(0u32).false_acks == 20_001u64 && out.sent(0u32).came == 0u64
+    // Now a lie: the guest had none of them.
+    out.heard(0u32, Ack { newest: .Some(9u32), before: 0xFFFFFFFFu32 })
+    assert out.sent(0u32).came == 10u64
+    let refused = 0u32
+    for send in 10u32..40u32 {
+        for slot in 0u32..3u32 { put_some(plan, mut out, 0u32, slot, mut dice)? }
+        for p in packets_of(mut out, 0u32, send * 2u32, mut w) { if state.take(p) == .NoBaseline { refused += 1u32 } }
+        out.heard(0u32, state.ack)
+    }
+    // The rows were random, so most went whole anyway. It has them all now.
+    assert refused == state.got().no_baseline.to_u32() && refused <= MAX_BASE_AGE && state.got().packets >= 30u64 - MAX_BASE_AGE.to_u64()
+    assert state.newest(0u32, 1u32) is .Some(x) && x.tick == 78u32
+}
+
+test "a row on change goes until it has come, and then only when it changes" {
+    let plan = small_plan()?
+    let (out, state, w, dice) = (StateSender.open(plan, 1u32, 1_000_000u32)?, StateReceiver.open(plan, 0u32), BitWriter.sized(PACKET_BYTES.to_u64()), core.Rng.from_seed(6u64))
+    out.join(0u32)
+    // Even with no rows a packet goes, so that the guest knows the tick.
+    let empty = packets_of(mut out, 0u32, 2u32, mut w)
+    assert empty.len() == 1u64 && empty[0].len() == 9u64 && rows_taken(state.take(empty[0])) == .Some(0u32) && state.tick == 2u32
+    put_some(plan, mut out, 1u32, 0u32, mut dice)?
+    let row = plan.kinds[1].row()
+    plan.kinds[1].unpack(out.now[out.spots.rows[3].at..out.spots.rows[3].at + 7u64], mut row)
+    // Three are lost.
+    for tick in [4u32, 6u32, 8u32] { assert packets_of(mut out, 0u32, tick, mut w)[0].len() > 9u64 }
+    let fourth = packets_of(mut out, 0u32, 10u32, mut w)
+    assert rows_taken(state.take(fourth[0])) == .Some(1u32) && state.came(0u32) == (1u32, 0u32)
+    out.heard(0u32, state.ack)
+    for tick in 11u32..200u32 {
+        // The same values again are no change.
+        out.put(1u32, 0u32, row)?
+        for p in packets_of(mut out, 0u32, tick, mut w) { assert p.len() == 9u64 }
+    }
+    assert state.newest(1u32, 0u32) == .Some(RowSample { tick: 10u32 })
+    // A new one after so long has no baseline.
+    put_some(plan, mut out, 1u32, 0u32, mut dice)?
+    assert rows_taken(state.take(packets_of(mut out, 0u32, 200u32, mut w)[0])) == .Some(1u32)
+    assert out.sent(0u32).rows_delta == 0u64 && state.newest(1u32, 0u32) is .Some(x) && x.tick == 200u32
+}
+
+test "a slot that is emptied says so until that has come, and each owner has a life of its own" {
+    let plan = small_plan()?
+    let (out, state, w, dice) = (StateSender.open(plan, 2u32, 1_000_000u32)?, StateReceiver.open(plan, 0u32), BitWriter.sized(PACKET_BYTES.to_u64()), core.Rng.from_seed(7u64))
+    out.join(0u32)
+    // Nothing is there to be emptied or cut.
+    out.remove(0u32, 1u32)?
+    out.cut(0u32, 1u32)?
+    assert rows_taken(state.take(packets_of(mut out, 0u32, 0u32, mut w)[0])) == .Some(0u32) && state.newest(0u32, 1u32) == .None
+    put_some(plan, mut out, 0u32, 1u32, mut dice)?
+    assert rows_taken(state.take(packets_of(mut out, 0u32, 2u32, mut w)[0])) == .Some(1u32)
+    out.heard(0u32, state.ack)
+    out.remove(0u32, 1u32)?
+    let lost = packets_of(mut out, 0u32, 4u32, mut w)
+    // 64 bits, 21 for the row, and 1.
+    assert lost[0].len() == 11u64
+    assert rows_taken(state.take(packets_of(mut out, 0u32, 6u32, mut w)[0])) == .Some(1u32)
+    assert state.newest(0u32, 1u32) == .Some(RowSample { tick: 6u32, gone: true }) && state.steps(0u32, 1u32, 6u32).is_empty() && !state.steps(0u32, 1u32, 2u32).is_empty()
+    out.heard(0u32, state.ack)
+    assert packets_of(mut out, 0u32, 8u32, mut w)[0].len() == 9u64
+    // One that comes now never had the row, so it is told nothing.
+    out.join(1u32)
+    assert packets_of(mut out, 1u32, 10u32, mut w)[0].len() == 9u64
+    // The next owner cannot stand on a row that is gone.
+    put_some(plan, mut out, 0u32, 1u32, mut dice)?
+    assert rows_taken(state.take(packets_of(mut out, 0u32, 12u32, mut w)[0])) == .Some(1u32)
+    assert state.newest(0u32, 1u32) == .Some(RowSample { tick: 12u32, life: 1u32 }) && out.sent(0u32).rows_delta == 0u64
+    for n in 0u32..4u32 {
+        out.cut(0u32, 1u32)?
+        assert rows_taken(state.take(packets_of(mut out, 0u32, 14u32 + n * 2u32, mut w)[0])) == .Some(1u32)
+        assert state.newest(0u32, 1u32) is .Some(x) && x.life == (n + 2u32) % 4u32
+    }
+    let samples = Vec.with_capacity<RowSample>(32u64)
+    state.samples(0u32, 1u32, mut samples)
+    assert [x.tick for x in samples] == [20u32, 18u32, 16u32, 14u32, 12u32, 6u32, 2u32].to_vec()
+    // What there is not.
+    state.samples(0u32, 9u32, mut samples)
+    assert samples.is_empty() && state.newest(7u32, 0u32) == .None && state.steps(9u32, 0u32, 2u32).is_empty() && state.steps(0u32, 1u32, 3u32).is_empty() && state.steps(0u32, 1u32, 0xFFFFFFFFu32).is_empty()
+}
+
+test "a packet that seven later sends overtake still finds its baseline, and no older one is used" {
+    let plan = small_plan()?
+    let (out, state, w, dice) = (StateSender.open(plan, 1u32, 1_000_000u32)?, StateReceiver.open(plan, 0u32), BitWriter.sized(PACKET_BYTES.to_u64()), core.Rng.from_seed(8u64))
+    out.join(0u32)
+    // It stands still, so a delta is shorter whenever there is a baseline.
+    put_some(plan, mut out, 0u32, 0u32, mut dice)?
+    let sends: Vec<Vec<u8>> = []
+    for n in 0u32..33u32 {
+        sends.push(packets_of(mut out, 0u32, n * 2u32, mut w)[0].clone())
+        if n == 0u32 {
+            assert state.take(sends[0]) is .Rows(_)
+            out.heard(0u32, state.ack)
+        }
+    }
+    assert out.sent(0u32).rows_delta == 24u64 && sends[24].len() < sends[25].len()
+    for n in 25u64..32u64 { assert state.take(sends[n]) is .Rows(_) }
+    assert state.take(sends[24]) is .Rows(_)
+    assert state.take(sends[32]) is .Rows(_)
+    let before = kept_of(state)
+    assert state.take(sends[23]) == .NoBaseline && is_kept(state, before)
+    // A copy, and one older than the 32 before the newest.
+    assert state.take(sends[24]) == .Again && state.got().again == 1u64
+}
+
+test "numbers of 16 bits come round, and a guest that comes back starts anew" {
+    let schema = Schema { kinds: [Kind { name: "a", fields: [.Uint { bits: 20u32 }] }], send_every: 1u32 }
+    let plan = Plan.open(move schema)?
+    let (out, state, w) = (StateSender.open(plan, 1u32, 1_000_000u32)?, StateReceiver.open(plan, 200_000u32), BitWriter.sized(PACKET_BYTES.to_u64()))
+    let row = plan.kinds[0].row()
+    out.join(0u32)
+    for n in 0u32..70_000u32 {
+        let tick = 200_100u32 + n
+        row.clear()
+        row.put_uint(n)
+        out.put(0u32, 0u32, row)?
+        if !out.begin(tick) || !out.next(0u32, tick - 3u32, 7u8, mut w) || !(state.take(w.bytes()) is .Rows(head) && head == StateHead { sequence: n, tick, command_tick: tick - 3u32, early: 7u8, rows: 1u32 }) || state.steps(0u32, 0u32, tick) != [n] { assert false }
+        out.heard(0u32, state.ack)
+    }
+    assert out.last_sequence(0u32) == 69_999u32 && out.sent(0u32).false_acks == 0u64 && !out.begin(270_099u32) && !out.begin(5u32)
+    out.leave(0u32)
+    assert out.begin(270_200u32) && !out.next(0u32, 0u32, 0u8, mut w)
+    out.join(0u32)
+    state.start(270_200u32)
+    assert state.ack == Ack {} && state.newest(0u32, 0u32) == .None && out.last_sequence(0u32) == 0u32
+    assert out.next(0u32, 0u32, 0u8, mut w) && state.take(w.bytes()) is .Rows(head) && head.sequence == 0u32 && head.rows == 1u32 && state.steps(0u32, 0u32, 270_200u32) == [69_999u32]
+}
+
+test "a packet with a row twice, a row that there is not, or a tick without a send is malformed" {
+    let plan = Plan.open(Schema { kinds: [Kind { name: "a", slots: 3u32, fields: [.Uint { bits: 5u32 }] }] })?
+    let state = StateReceiver.open(plan, 100u32)
+    let w = BitWriter.sized(2000u64)
+    // Each: tag, tick, and rows of (kind, slot, age, gone).
+    let cases: [(u32, u32, Vec<(u32, u32, u32, bool)>, bool); 10] = [
+        (TAG_STATE, 100u32, [(0u32, 2u32, 0u32, false), (0u32, 1u32, 0u32, false)], true), (TAG_STATE, 102u32, [(0u32, 2u32, 1u32, false)], true),
+        (TAG_INPUT, 104u32, [], false), (TAG_STATE, 105u32, [], false), (TAG_STATE, 104u32, [(0u32, 1u32, 0u32, false), (0u32, 1u32, 0u32, false)], false),
+        (TAG_STATE, 104u32, [(0u32, 3u32, 0u32, false)], false), (TAG_STATE, 104u32, [(1u32, 0u32, 0u32, false)], false), (TAG_STATE, 104u32, [(15u32, 255u32, 0u32, true)], false),
+        (TAG_STATE, 104u32, [(0u32, 1u32, 2u32, true)], false), (TAG_STATE, 104u32, [(0u32, 0u32, 0u32, true)], true),
+    ]
+    let sequence = 0u32
+    for (tag, tick, rows, fine) in cases {
+        w.clear()
+        for (value, bits) in [(tag, 8u32), (sequence, 16u32), (tick, 16u32), (0u32, 16u32), (0u32, 8u32)] { w.put(value, bits) }
+        for (kind, slot, age, gone) in rows {
+            w.put_flag(true)
+            for (value, bits) in [(kind, 4u32), (slot, 8u32), (age, 5u32), (0u32, 2u32)] { w.put(value, bits) }
+            w.put_flag(gone)
+            if !gone { if age > 0u32 { w.put(0u32, 2u32) } else { w.put(9u32, 5u32) } }
+        }
+        w.put_flag(false)
+        let taken = state.take(w.bytes())
+        assert (taken is .Rows(_)) == fine && (fine || taken == .Malformed)
+        sequence += 1u32
+    }
+    assert state.steps(0u32, 2u32, 102u32) == [9u32] && state.newest(0u32, 0u32) == .Some(RowSample { tick: 104u32, gone: true })
+    // One of the largest size is read, and one byte more is not.
+    let long = Vec.filled<u8>(1181u64, 0u8)
+    long[0] = 1u8
+    assert state.take(long) == .Malformed && state.take([]) == .Malformed && state.take([1u8]) == .Malformed
+    // A plan without kinds has packets without rows.
+    let bare = StateReceiver.open(Plan.open(Schema {})?, 0u32)
+    assert bare.take([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]) == .Malformed && rows_taken(bare.take([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) == .Some(0u32)
+}
+
+/// The code and path of what a call fails with. The call is a number, as a closure cannot fail.
+priv fn sender_refuses(mut out: StateSender, plan: Plan, which: u32) -> (str, str) {
+    let row = plan.kinds[1].row()
+    let dice = core.Rng.from_seed(1u64)
+    put_any(plan.kinds[1], mut dice, core.V3 {}, mut row)
+    if which == 1u32 { row.values[1] = .Real(0.0f32 / 0.0f32) }
+    if which == 2u32 { row.values[0] = .Flag(true) }
+    try {
+        match which {
+            0u32 => out.put(1u32, 2u32, row)?,
+            1u32 | 2u32 => out.put(1u32, 1u32, row)?,
+            3u32 => out.put(2u32, 0u32, row)?,
+            4u32 => out.remove(0u32, 99u32)?,
+            5u32 => out.cut(0u32, 3u32)?,
+            6u32 => out.want(1u32, 0u32, 0u32, 1u32, 1.0f32)?,
+            7u32 => out.want(0u32, 0u32, 0u32, 1u32, 0.0f32 / 0.0f32)?,
+            8u32 => out.want(0u32, 0u32, 0u32, 1u32, -1.0f32)?,
+            _ => { let _ = StateSender.open(plan, 1u32, 300u32)? },
+        }
+        ("", "")
+    } catch { core.Diagnostic { code, path, expected, actual, fix, .. } => { if expected.is_empty() || actual.is_empty() || fix.is_empty() { ("no help", code) } else { (code, path) } } }
+}
+
+test "what cannot be used is refused with a diagnostic, and changes nothing" {
+    let plan = small_plan()?
+    let out = StateSender.open(plan, 1u32, 1_000_000u32)?
+    let dice = core.Rng.from_seed(9u64)
+    put_some(plan, mut out, 1u32, 1u32, mut dice)?
+    let before = out.now.clone()
+    let right = [
+        ("netcode.no_such_row", "score[2]"), ("netcode.not_finite", "score[1]"), ("netcode.wrong_value", "score[1]"), ("netcode.no_such_row", "kinds[2]"), ("netcode.no_such_row", "thing[99]"),
+        ("netcode.no_such_row", "thing[3]"), ("netcode.no_such_guest", "guests[1]"), ("netcode.bad_weight", "thing[0]"), ("netcode.bad_weight", "thing[0]"), ("netcode.low_budget", "budget_bytes"),
+    ]
+    for i in 0u64..right.len() { assert sender_refuses(mut out, plan, i.to_u32()) == (right[i].0.clone(), right[i].1.clone()) }
+    assert out.now == before && out.flow(1u32) == KindFlow { not_finite: 2u64 } && out.flow(9u32) == KindFlow {}
+    // The least budget it asks for is enough.
+    let least = try { let _ = StateSender.open(plan, 1u32, 300u32)?; "" } catch { core.Diagnostic { did_you_mean, .. } => did_you_mean.clone() }
+    let least = std.num.parse_u64(least)?.to_u32()
+    let tight = StateSender.open(plan, 1u32, least)?
+    assert sender_refuses(mut tight, plan, 9u32).0 == "netcode.low_budget"
+    for slot in 0u32..3u32 { put_some(plan, mut tight, 0u32, slot, mut dice)? }
+    tight.join(0u32)
+    let w = BitWriter.sized(PACKET_BYTES.to_u64())
+    for tick in 0u32..60u32 { let _ = packets_of(mut tight, 0u32, tick, mut w) }
+    assert tight.sent(0u32).rows_whole >= 3u64
+}
+
+test "the counters are plain data, and a line each" {
+    let plan = small_plan()?
+    let (out, state, w, dice) = (StateSender.open(plan, 1u32, 1_000_000u32)?, StateReceiver.open(plan, 0u32), BitWriter.sized(PACKET_BYTES.to_u64()), core.Rng.from_seed(2u64))
+    out.join(0u32)
+    put_some(plan, mut out, 0u32, 0u32, mut dice)?
+    for tick in 0u32..200u32 {
+        for p in packets_of(mut out, 0u32, tick, mut w) {
+            // One in four is lost.
+            if tick % 8u32 == 0u32 { continue }
+            assert state.take(p) is .Rows(_)
+            out.heard(0u32, state.ack)
+        }
+    }
+    let (sent, got) = (out.sent(0u32), state.got())
+    assert sent.packets == 100u64 && got.packets == 75u64 && sent.came == 75u64 && sent.lost == 9u64 && sent.packets_a_second == 30u32 && sent.oldest_base <= 2u32 && sent.mean_base >= 1.0f32
+    assert sent.lost_pct > 22.0f32 && sent.lost_pct < 28.0f32
+    assert out.flow(0u32).rows == 100u64 && state.flow(0u32).rows == 75u64 && state.flow(3u32) == KindFlow {}
+    assert std.json.decode<StateSent>(std.json.encode(sent))? == sent && std.json.decode<StateGot>(std.json.encode(got))? == got && std.json.decode<KindFlow>(std.json.encode(out.flow(0u32)))? == out.flow(0u32)
+    assert sent.show().contains("100 packets") && got.show().contains("75 packets") && out.flow(0u32).show().contains("100 rows")
+}
+
+// -------- no heap, and how long it takes --------
+
+/// A tick of a host with seven guests and of one of those, a send each time.
+@budget(max_heap_allocs: 0)
+priv fn quiet_send(plan: Plan, mut out: StateSender, mut state: StateReceiver, tick: u32, mut row: Row, mut samples: Vec<RowSample>, mut w: BitWriter) -> bool fails { core.Diagnostic } {
+    for slot in 0u32..22u32 {
+        pose_figure(slot, tick.to_f32() / 60.0f32, mut row)
+        out.put(0u32, slot, row)?
+        for guest in 0u32..7u32 { out.want(guest, 0u32, slot, 1u32 + (tick / 7u32 + slot) % 3u32, 1.0f32)? }
+    }
+    if tick % 5u32 == 0u32 { out.remove(0u32, tick % 22u32)? } else { out.cut(0u32, tick % 22u32)? }
+    if !out.begin(tick) { return false }
+    for guest in 0u32..7u32 {
+        while out.next(guest, tick, 0u8, mut w) {
+            if guest == 0u32 && !(state.take(w.bytes()) is .Rows(_)) { return false }
+        }
+        out.heard(guest, state.ack)
+    }
+    for slot in 0u32..22u32 {
+        state.samples(0u32, slot, mut samples)
+        for x in samples { if !x.gone { plan.kinds[0].unpack(state.steps(0u32, slot, x.tick), mut row) } }
+    }
+    out.sent(0u32).packets == state.got().packets && out.flow(0u32).rows > 0u64
+}
+
+test "a send to seven guests, and all that one of them does with it, use no heap" {
+    let plan = Plan.open(stage_schema())?
+    let (out, state, row, samples, w) = (StateSender.open(plan, 7u32, 40_000u32)?, StateReceiver.open(plan, 0u32), plan.kinds[0].row(), Vec.with_capacity<RowSample>(32u64), BitWriter.sized(PACKET_BYTES.to_u64()))
+    for guest in 0u32..7u32 { out.join(guest) }
+    for n in 0u32..200u32 { assert quiet_send(plan, mut out, mut state, n * 2u32, mut row, mut samples, mut w)? }
+}
+
+/// 22 figures that move, 64 poses of each, as rows that are ready to put.
+priv struct Crowd { plan: Plan, out: StateSender, poses: Vec<Vec<Row>>, w: BitWriter, tick: u32 }
+priv fn crowd() -> Crowd fails { core.Diagnostic } {
+    let plan = Plan.open(Schema { kinds: [Kind { name: "figure", slots: 22u32, fields: figure_fields(14u32) }] })?
+    let out = StateSender.open(plan, 7u32, 1_000_000u32)?
+    for guest in 0u32..7u32 { out.join(guest) }
+    let poses: Vec<Vec<Row>> = []
+    for n in 0u32..64u32 {
+        let all: Vec<Row> = []
+        for slot in 0u32..22u32 {
+            let row = plan.kinds[0].row()
+            pose_figure(slot, n.to_f32() / 30.0f32, mut row)
+            all.push(row)
+        }
+        poses.push(all)
+    }
+    Crowd { plan, out, poses, w: BitWriter.sized(PACKET_BYTES.to_u64()), tick: 0u32 }
+}
+priv fn crowd_put(mut c: Crowd) fails { core.Diagnostic } {
+    let pose = (c.tick / 2u32 % 64u32).to_u64()
+    for slot in 0u32..22u32 { c.out.put(0u32, slot, c.poses[pose][slot.to_u64()])? }
+}
+/// Baselines are 4 sends old, as at a round trip of 100 ms and a little more.
+priv fn crowd_send(mut c: Crowd) -> u64 {
+    let sum = 0u64
+    let _ = c.out.begin(c.tick)
+    for guest in 0u32..7u32 {
+        while c.out.next(guest, c.tick, 0u8, mut c.w) { sum += c.w.bytes().len() }
+        let last = c.out.last_sequence(guest)
+        if last >= 12u32 { c.out.heard(guest, Ack { newest: .Some(last - 9u32), before: 0xFFFFFFFFu32 }) }
+    }
+    c.tick += 2u32
+    sum
+}
+/// The rows given, and sent to 7 guests: 154 rows in 21 packets.
+pub fn bench_netcode_put_and_send(mut b: std.perf.Bencher) -> u64 {
+    let c = try { crowd()? } catch { core.Diagnostic { .. } => return 0u64 }
+    let sum = 0u64
+    while b.step() { sum = sum.wrapping_add(try { crowd_put(mut c)?; crowd_send(mut c) } catch { core.Diagnostic { .. } => 0u64 }) }
+    sum
+}
+/// The rows given alone.
+pub fn bench_netcode_put(mut b: std.perf.Bencher) -> u64 {
+    let c = try { crowd()? } catch { core.Diagnostic { .. } => return 0u64 }
+    let sum = 0u64
+    while b.step() {
+        let _ = try { crowd_put(mut c)?; true } catch { core.Diagnostic { .. } => false }
+        c.tick += 2u32
+        sum = sum.wrapping_add(c.out.now[5].to_u64())
+    }
+    sum
+}
+/// One guest that takes the 3 packets of a send.
+pub fn bench_netcode_take(mut b: std.perf.Bencher) -> u64 {
+    let c = try { crowd()? } catch { core.Diagnostic { .. } => return 0u64 }
+    let state = StateReceiver.open(c.plan, 0u32)
+    let packets: Vec<Vec<u8>> = []
+    let _ = try { crowd_put(mut c)?; true } catch { core.Diagnostic { .. } => false }
+    let _ = c.out.begin(0u32)
+    while c.out.next(0u32, 0u32, 0u8, mut c.w) { packets.push(c.w.bytes().to_vec()) }
+    let sum = 0u64
+    while b.step() {
+        state.start(0u32)
+        for p in packets { if state.take(p) is .Rows(head) { sum = sum.wrapping_add(head.rows.to_u64()) } }
+    }
+    sum
+}

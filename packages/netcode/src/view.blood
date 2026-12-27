@@ -1,0 +1,210 @@
+/// What a person or an agent sees of a `Host` and a `Guest` (ADR 0079, section 13): their views, the counters of channel 7
+/// `net`, the logs on it, and how a mistake that comes back each tick is told only now and then.
+///
+///     print(host.view().show())
+///     write("net.json", std.json.encode(guest.view()))
+///
+/// No view, log or counter has a ticket or the code of the session in it.
+namespace netcode
+
+// Counters on `platform.CHAN_NET`, once a tick. `observe` has their names. Those of a guest count what it got and sent.
+/// Bytes of state packets, and of input packets.
+pub const METRIC_STATE_BYTES: u16 = 0u16
+pub const METRIC_INPUT_BYTES: u16 = 1u16
+/// Of the last state packets. On a host that of its worst guest.
+pub const METRIC_LOST_PCT: u16 = 2u16
+/// In sends, the mean of the guest whose baselines are oldest. Only a host's.
+pub const METRIC_BASELINE_AGE: u16 = 3u16
+pub const METRIC_ROWS_WHOLE: u16 = 4u16
+pub const METRIC_ROWS_DELTA: u16 = 5u16
+/// Only a host's.
+pub const METRIC_STARVED: u16 = 6u16
+/// Commands that came after their tick, and seats that used an old one again. Only a host's.
+pub const METRIC_LATE: u16 = 7u16
+pub const METRIC_REPEATED: u16 = 8u16
+/// How often `Guest.sample` gave these since the last tick. Only a guest's.
+pub const METRIC_REACHED: u16 = 9u16
+pub const METRIC_HELD: u16 = 10u16
+pub const METRIC_CORRECTION_MM: u16 = 11u16
+
+// The `code` of a log on `platform.CHAN_NET`.
+/// Host: a machine is a member now; it is back; it is away, with its seats kept; it will not come back.
+pub const LOG_JOINED: u32 = 1u32
+pub const LOG_BACK: u32 = 2u32
+pub const LOG_ABSENT: u32 = 3u32
+pub const LOG_LEFT: u32 = 4u32
+/// Host: a machine was not let in, or a member was removed.
+pub const LOG_REFUSED: u32 = 5u32
+pub const LOG_REMOVED: u32 = 6u32
+pub const LOG_CLOSED: u32 = 7u32
+/// Guest: the host let it in; no state comes; it comes again; it is over.
+pub const LOG_WELCOMED: u32 = 8u32
+pub const LOG_STALLED: u32 = 9u32
+pub const LOG_MOVING: u32 = 10u32
+pub const LOG_OVER: u32 = 11u32
+/// Either: something of the game's could not be used.
+pub const LOG_MISTAKE: u32 = 12u32
+/// Either: it went on after a reload, or could not.
+pub const LOG_NOTE: u32 = 13u32
+/// Either: what a tick was given could not be kept, or not be read when it ran again.
+pub const LOG_TAPE: u32 = 14u32
+/// Either: the files that count for the rules changed while it was online, or nobody was told which ones there are.
+pub const LOG_FILES: u32 = 15u32
+
+priv fn log_net(level: platform.LogLevel, code: u32, text: str) needs { platform.Telemetry } {
+    if platform.Telemetry.channel_enabled(platform.CHAN_NET) { platform.Telemetry.log(level, platform.CHAN_NET, code, text) }
+}
+priv fn count_net(metric: u16, value: f32) needs { platform.Telemetry } { platform.Telemetry.counter(platform.CHAN_NET, metric, value) }
+
+/// Seconds until the same sort of mistake is told again.
+priv const TOLD_EVERY_S: u64 = 10u64
+/// Sorts of mistake: one for each kind of the schema, and these.
+priv const ABOUT_COMMAND: u64 = MAX_KINDS.to_u64()
+priv const ABOUT_ROW: u64 = ABOUT_COMMAND + 1u64
+priv const ABOUT_JOINING: u64 = ABOUT_COMMAND + 2u64
+priv const ABOUT_TALK: u64 = ABOUT_COMMAND + 3u64
+priv const ABOUTS: u64 = ABOUT_COMMAND + 4u64
+
+/// A `NaN` in a row comes again each tick, and strangers can knock as often as they like. So the first of a sort is told, and
+/// then how many more there were.
+priv struct Mistakes {
+    quiet_until: Vec<u64>
+    left_out: Vec<u32>
+    waiting: Vec<(u32, str)> = []
+}
+priv fn mistakes() -> Mistakes { Mistakes { quiet_until: Vec.filled<u64>(ABOUTS, 0u64), left_out: Vec.filled<u32>(ABOUTS, 0u32) } }
+/// `now` in calls of `hear`, `hz` a second. True when it is one to tell: then `tell_mistake`.
+priv fn mistake_due(mut m: Mistakes, about: u64, now: u64, hz: u32) -> bool {
+    let i = std.num.min(about, ABOUTS - 1u64)
+    if now < m.quiet_until[i] { m.left_out[i] = one_more(m.left_out[i]); return false }
+    m.quiet_until[i] = now + TOLD_EVERY_S * hz.to_u64()
+    true
+}
+priv fn tell_mistake(mut m: Mistakes, about: u64, code: u32, text: str) {
+    let i = std.num.min(about, ABOUTS - 1u64)
+    m.waiting.push((code, if m.left_out[i] == 0u32 { text.clone() } else { "${text} (and ${m.left_out[i]} more like it before)" }))
+    m.left_out[i] = 0u32
+}
+priv fn log_mistakes(mut m: Mistakes) needs { platform.Telemetry } {
+    if m.waiting.is_empty() { return }
+    for (code, text) in m.waiting { log_net(.Warn, code, text) }
+    m.waiting.clear()
+}
+
+/// One line, as a log has room for 256 bytes.
+priv fn brief(d: core.Diagnostic) -> str {
+    let at = "${d.path}${if d.field.is_empty() || d.field == d.path { "" } else if d.path.is_empty() { d.field.clone() } else { ".${d.field}" }}"
+    let out = "${d.code}${if at.is_empty() { "" } else { " ${at}" }}: ${d.message}"
+    if !d.expected.is_empty() { out.push("; expected ${d.expected}") }
+    if !d.actual.is_empty() { out.push(", got ${d.actual}") }
+    out
+}
+
+/// Bytes and packets, and how many there were in the last whole second.
+@derive(Copy)
+priv struct PerSecond { bytes: u64 = 0u64, packets: u32 = 0u32, last_bytes: u64 = 0u64, last_packets: u32 = 0u32 }
+priv fn add_packet(mut p: PerSecond, bytes: u64) { p.bytes += bytes; p.packets += 1u32 }
+priv fn turn_second(mut p: PerSecond) { p = PerSecond { last_bytes: p.bytes, last_packets: p.packets } }
+
+/// What a machine's own players do in the tick to come, until it is used.
+priv struct OwnCommands { rows: Vec<Row>, given: [bool; 4] = [false; 4] }
+priv fn own_commands(plan: Plan) -> OwnCommands { OwnCommands { rows: [plan.command.row() for _ in 0u32..MAX_LOCALS] } }
+priv fn give_command(mut o: OwnCommands, local: u32, row: Row) {
+    if local >= MAX_LOCALS { return }
+    let i = local.to_u64()
+    o.given[i] = true
+    o.rows[i].clear()
+    for v in row.values { o.rows[i].put(v) }
+}
+
+/// The rows of one kind.
+@derive(Eq, std.Json)
+pub struct KindLine { pub name: str = "", pub flow: KindFlow = KindFlow {} }
+
+/// A machine as the host sees it.
+@derive(Eq, std.Json)
+pub struct HostGuestView {
+    pub member: u32 = 0u32
+    /// What it was sent since it joined or came back: bytes and packets a second, the share lost, the age of baselines, rows
+    /// whole and as deltas, and rows that starved.
+    pub state: StateSent = StateSent {}
+    /// Its commands since it joined: late, too early, repeated, malformed. `member` is its number.
+    pub input: InputView = InputView {}
+    /// In the last whole second.
+    pub input_bytes_a_second: u64 = 0u64
+    pub input_packets_a_second: u32 = 0u32
+    /// Input packets that were not read, as there were more than 8 in one tick.
+    pub over_limit: u64 = 0u64
+}
+
+@derive(Eq, std.Json)
+pub struct HostView {
+    /// The session's count of ticks, which guests see.
+    pub tick: u32 = 0u32
+    pub closed: bool = false
+    /// What it plays with, and why it ended the session by itself.
+    pub files: FilesView = FilesView {}
+    pub problem: Option<core.Diagnostic> = .None
+    /// Who is there, their names and seats, and who is away.
+    pub members: MembersView = MembersView {}
+    pub guests: Vec<HostGuestView> = []
+    /// To all guests since the host opened.
+    pub kinds: Vec<KindLine> = []
+    /// Messages of guests that the game did not take in time.
+    pub unheard: u64 = 0u64
+    pub note: NoteView = NoteView {}
+}
+
+pub fn HostView.show(v: HostView) -> str {
+    let out = "host at tick ${v.tick}${if v.closed { ", closed" } else { "" }}: ${v.members.show()}"
+    if !v.files.digest.is_empty() { out.push("  ${v.files.show()}\n") }
+    if v.problem is .Some(d) { out.push("${d.format_human()}\n") }
+    for g in v.guests {
+        out.push("  to member ${g.member}: ${g.state.show()}\n")
+        out.push("  ${g.input.show()}")
+        out.push("    ${g.input_packets_a_second} packets and ${g.input_bytes_a_second} bytes in the last second, ${g.over_limit} over the limit\n")
+    }
+    for k in v.kinds { out.push("  ${k.name}: ${k.flow.show()}\n") }
+    if v.unheard > 0u64 { out.push("  ${v.unheard} messages of guests were never taken with `heard`\n") }
+    if v.note.kept { out.push("  ${v.note.show()}\n") }
+    out
+}
+
+/// How `Guest.sample` got its rows.
+@derive(Copy, Eq, std.Json)
+pub struct ShownCounts { pub nothing: u64 = 0u64, pub between: u64 = 0u64, pub reached: u64 = 0u64, pub held: u64 = 0u64 }
+priv fn count_shown(mut c: ShownCounts, how: Shown) {
+    match how { .Nothing => { c.nothing += 1u64 }, .Between => { c.between += 1u64 }, .Reached => { c.reached += 1u64 }, .Held => { c.held += 1u64 } }
+}
+
+@derive(std.Json)
+pub struct GuestView {
+    pub state: GuestState = .Joining
+    /// Its number, its seats, and why it is over.
+    pub talk: GuestTalkView = GuestTalkView {}
+    pub files: FilesView = FilesView {}
+    /// The host's tick as it is estimated, the tick that is drawn, and how far ahead the commands are.
+    pub clock: ClockView = ClockView {}
+    pub got: StateGot = StateGot {}
+    /// Of the last 32 state packets.
+    pub lost_pct: f32 = 0.0f32
+    pub shown: ShownCounts = ShownCounts {}
+    pub kinds: Vec<KindLine> = []
+    /// Of the last `Guest.corrected`, in metres.
+    pub correction: f32 = 0.0f32
+    /// Packets that could not be read, and messages that the game did not take in time.
+    pub broken: u64 = 0u64
+    pub unheard: u64 = 0u64
+    pub note: NoteView = NoteView {}
+}
+
+pub fn GuestView.show(v: GuestView) -> str {
+    let state = match v.state { .Joining => "joining", .Watching => "watching", .Playing => "playing", .Stalled => "stalled", .Over => "over" }
+    let out = "guest ${state}: ${v.talk.show()}\n  ${v.clock.show()}  state: ${v.got.show()}, lost ${v.lost_pct} %, ${v.broken} broken\n"
+    out.push("  drawn: ${v.shown.between} between, ${v.shown.reached} reached, ${v.shown.held} held, ${v.shown.nothing} nothing; last correction ${v.correction} m\n")
+    if !v.files.digest.is_empty() { out.push("  ${v.files.show()}\n") }
+    for k in v.kinds { out.push("  ${k.name}: ${k.flow.rows} rows, ${k.flow.bits} bits\n") }
+    if v.unheard > 0u64 { out.push("  ${v.unheard} messages of the host were never taken with `heard`\n") }
+    if v.note.kept { out.push("  ${v.note.show()}\n") }
+    out
+}

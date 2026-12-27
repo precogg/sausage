@@ -1,0 +1,556 @@
+namespace cook
+
+priv fn count(dir: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(dir) ?? []).len() }
+priv fn codes(r: Report) -> Vec<str> { [d.code.clone() for d in r.diagnostics] }
+priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// A sound PNG that differs with `shade`.
+priv fn png(shade: u8) -> Vec<u8> {
+    let b = assets.stand_in(.Texture)
+    // Its header has room for nothing else, so the difference is a comment before the end.
+    let at = b.len() - 12
+    let out = b.view_of()[0..at].to_vec()
+    let body = [116u8, 69u8, 88u8, 116u8, 97u8, 0u8, shade]
+    let sum = std.hash.crc32(body[0..7])
+    for x in [0u8, 0u8, 0u8, 3u8] { out.push(x) }
+    for x in body { out.push(x) }
+    for s in [24u32, 16u32, 8u32, 0u32] { out.push(((sum >> s) & 255u32).to_u8()) }
+    for x in b.view_of()[at..b.len()] { out.push(x) }
+    out
+}
+
+test "only what changed is cooked, and what nobody names any more goes" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        save("assets/a.png", png(1u8))?
+        save("assets/props/b.mesh", assets.stand_in(.Mesh))?
+        save("assets/notes.txt", [1u8].to_vec())?
+        save("assets/.hidden.png", [1u8].to_vec())?
+        let first = cook(Setup {})?
+        assert first.ok && first.cooked == 2 && first.skipped == ["notes.txt"].to_vec() && first.assets.len() == 2
+        let l = assets.Library.open_folder(assets.FOLDER)?
+        assert l.read("a.png") == png(1u8) && l.read("props/b.mesh") == assets.stand_in(.Mesh)
+        let again = cook(Setup {})?
+        assert again.ok && again.cooked == 0 && again.unchanged == 2 && again.removed == 0
+
+        for n in 2u8..10u8 {
+            save("assets/a.png", png(n))?
+            assert cook(Setup {})?.cooked == 1
+        }
+        // The mesh, two versions of the texture, the index and the lock.
+        assert count(assets.FOLDER) <= 5
+        l = assets.Library.open_folder(assets.FOLDER)?
+        assert l.read("a.png") == png(9u8)
+        std.sys.Fs.remove("assets/a.png")?
+        assert cook(Setup {})?.removed == 1 && !assets.Library.open_folder(assets.FOLDER)?.has("a.png")
+    }
+}
+
+test "another cooker makes everything again, though no file was touched" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        save("assets/a.png", png(1u8))?
+        // What is older than a moment is known by its stamp alone.
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        assert cook(Setup {})?.ok
+        let index = "${assets.FOLDER}/${assets.INDEX}"
+        let right = std.sys.Fs.read_text(index)?
+        for (cooker, again) in [(COOK_VERSION, false), (COOK_VERSION - 1, true), (0u64, true)] {
+            let was = std.json.decode<Record>(right)?
+            was.cooker = cooker
+            for e in mut was.files { e.key ^= 1u64 }
+            save(index, std.bytes.of_str(std.json.encode(was)))?
+            assert cook(Setup {})?.ok
+            // The key is only worked out for what is not known by its stamp.
+            assert (std.sys.Fs.read_text(index)? == right) == again
+        }
+    }
+}
+
+test "a broken file is reported each time, and its last good version stays" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        save("assets/a.png", png(1u8))?
+        save("assets/b.mesh", assets.stand_in(.Mesh))?
+        assert cook(Setup {})?.ok
+        let half = png(2u8)
+        half.truncate(half.len() - 20)
+        save("assets/a.png", half)?
+        save("assets/b.mesh", [1u8, 2u8].to_vec())?
+        save("assets/new.png", [1u8, 2u8].to_vec())?
+        for _ in 0..2 {
+            let r = cook(Setup {})?
+            assert !r.ok && codes(r) == ["texture.bad_png", "mesh.bad_format", "texture.bad_png"].to_vec() && r.diagnostics[1].path == "assets/b.mesh"
+        }
+        let l = assets.Library.open_folder(assets.FOLDER)?
+        assert l.read("a.png") == png(1u8) && l.read("b.mesh") == assets.stand_in(.Mesh) && !l.has("new.png")
+        save("assets/a.png", png(1u8))?
+        save("assets/b.mesh", assets.stand_in(.Mesh))?
+        std.sys.Fs.remove("assets/new.png")?
+        let r = cook(Setup {})?
+        assert r.ok && r.cooked == 0
+    }
+}
+
+priv fn fault(b: [u8]) -> str { try { assets.check_png(b)?; "" } catch { d => d.message } }
+
+test "a PNG is looked at to its last pixel" {
+    let good = png(1u8)
+    assert fault(good.view_of()) == ""
+    assert fault([1u8, 2u8]) == "this is not a PNG file"
+    for cut in 1..good.len() { assert fault(good.view_of()[0..cut]) != "" }
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 1u8
+        assert fault(bad.view_of()) != ""
+    }
+}
+
+priv fn unit_of(text: str) -> Script fails { core.Diagnostic } { let u = Script {}; u.add("a.saus.wgsl", text)?; u }
+
+test "a shader names its parts and slots, and comments name nothing" {
+    let u = unit_of("// #include \"c\"\n #include \"a\"\n#  include \"b.part.saus.wgsl\" // why\n/* /* @slot(9) */\n#include \"d\"\n*/ @slot( 3 ) var x: sampler; // @slot(4)\n@slot(0) var y: sampler;")?
+    assert u.includes == ["a", "b"].to_vec() && u.slots == [3u32, 0u32].to_vec()
+    assert u.text == "// #include \"c\"\n \n\n/* /* @slot(9) */\n#include \"d\"\n*/ @group(0) @binding(0) var x: sampler; // @slot(4)\n@group(0) @binding(1) var y: sampler;\n"
+}
+
+priv fn refused(text: str) -> core.Diagnostic {
+    try { let _ = cook_shader([Source { path: "a.saus.wgsl", bytes: std.bytes.of_str(text) }])?; core.Diagnostic {} } catch { d => d }
+}
+
+test "a shader that is wrong is told where and what to do" {
+    let body = "@fragment fn main() -> @location(0) vec4f { return textureSample(t, s, vec2f(0.0)); }\n"
+    let cases = [
+        ("#ifdef X\n", "shader.unknown_directive", ":1:1: "),
+        ("\n#inclde \"surface\"\n", "shader.unknown_directive", ":2:1: "),
+        ("#include surface\n", "shader.bad_include", ":1:1: "),
+        ("#include \"../surface\"\n", "shader.part_place", ":1:1: "),
+        ("#include \"common/../../surface\"\n", "shader.part_place", ":1:1: "),
+        ("#include \"C:/surface\"\n", "shader.part_place", ":1:1: "),
+        ("@slot(x) var s: sampler;\n", "shader.bad_slot", ":1:1: "),
+        ("@slot var s: sampler;\n", "shader.bad_slot", ":1:1: "),
+        // A number that no count of slots can hold is no slot, for Vulkan too.
+        ("@slot(4294967295) var<uniform> u: vec4f;\n@fragment fn main() -> @location(0) vec4f { return u; }\n", "shader.bad_slot", ":1:1: "),
+        ("@slot(65536) var<uniform> u: vec4f;\n@fragment fn main() -> @location(0) vec4f { return u; }\n", "shader.bad_slot", ":1:1: "),
+        ("  @group(0) @binding(1) var s: sampler;\n", "shader.raw_binding", ":1:3: "),
+        ("@slot(1) var s: sampler;\n@slot(1) var t: texture_2d<f32>;\n@slot(1) var t2: texture_2d<f32>;\n@fragment fn main() -> @location(0) vec4f { return textureSample(t, s, vec2f(0.0)) + textureSample(t2, s, vec2f(0.0)); }\n", "shader.slot_taken", ":3:"),
+        ("@slot(0) var<storage, read> t: array<vec4f>;\n@fragment fn main() -> @location(0) vec4f { return t[0]; }\n", "shader.unsupported", ":1:"),
+        ("@slot(0) var<storage, read_write> t: array<vec4f>;\n@vertex fn main() -> @builtin(position) vec4f { return t[0]; }\n", "shader.", ""),
+        ("@slot(0) var s: sampler; @slot(0) var t: texture_2d<f32>; ${body}${body.replace("main", "two")}", "shader.entry_point", ""),
+        ("fn helper() {}\n", "shader.entry_point", ""),
+        // The columns are the author's, though `@slot` grew.
+        ("@slot(0) var s: sampler; @slot(0) var t: texture_2d<oops>;\n${body}", "shader.does_not_compile", ":1:53: "),
+    ]
+    for (text, code, place) in cases {
+        let d = refused(text)
+        assert d.code.starts_with(code) && d.path == "a.saus.wgsl" && !d.fix.is_empty()
+        assert place.is_empty() || d.message.starts_with("a.saus.wgsl${place}")
+    }
+    assert refused("#inclde \"surface\"\n").did_you_mean == "include"
+    assert refused("@fragment fn main() -> @location(0) vec4f { return vec4f(mix(80.0, 10.0, 0.5)); }").code == "shader.does_not_compile"
+}
+
+test "a shader is cooked with its parts, and an edit of either is an edit of it" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = Setup { shaders: "engine" }
+        let path = "assets/glow.saus.wgsl"
+        let good = "#include \"surface\"\n#include \"mine\"\n@fragment fn any_name(@location(2) uv: vec2f) -> @location(0) vec4f { return vec4f(tint(textureSample(tex_3, smp_3, uv).rgb), 1.0); }\n"
+        save("engine/surface.part.saus.wgsl", std.bytes.of_str("@slot(4) var tex_3: texture_2d<f32>;\n@slot(4) var smp_3: sampler;\n@slot(7) var unused: sampler;\n"))?
+        save(path, std.bytes.of_str(good))?
+        save("assets/mine.part.saus.wgsl", std.bytes.of_str("fn tint(c: vec3f) -> vec3f { return c * 2.0; }\n"))?
+        let r = cook(s)?
+        let l = assets.Library.open_folder(assets.FOLDER)?
+        let cooked = l.read("glow.saus.wgsl")
+        let counts = gpu.shader_desc(cooked.view_of())?
+        assert r.ok && r.cooked == 1 && r.assets.len() == 1 && r.skipped.is_empty()
+        assert counts.stage == .Fragment && counts.samplers == 5u32 && counts.uniform_buffers == 0u32 && cook(s)?.cooked == 0
+
+        save(path, std.bytes.of_str(good.replace("return", "retrun")))?
+        let own = cook(s)?
+        assert codes(own) == ["shader.does_not_compile"].to_vec() && own.diagnostics[0].message.starts_with("${path}:3:")
+        // The last good one stays.
+        l = assets.Library.open_folder(assets.FOLDER)?
+        assert l.read("glow.saus.wgsl") == cooked
+        save(path, std.bytes.of_str(good))?
+
+        save("assets/mine.part.saus.wgsl", std.bytes.of_str("\n\nfn tint(c: vec3f) -> vec3f { return c * oops; }\n"))?
+        assert cook(s)?.diagnostics[0].message.starts_with("assets/mine.part.saus.wgsl:3:41: error: ")
+        save("assets/mine.part.saus.wgsl", std.bytes.of_str("@slot(9) var more: texture_2d<f32>;\nfn tint(c: vec3f) -> vec3f { return c * textureLoad(more, vec2i(0), 0).rgb; }\n"))?
+        let greedy = cook(s)?
+        assert codes(greedy) == ["shader.interface"].to_vec() && greedy.diagnostics[0].path == path
+        save("assets/mine.part.saus.wgsl", std.bytes.of_str("fn tint(c: vec3f) -> vec3f { return c * 3.0; }\n"))?
+        assert cook(s)?.cooked == 1
+
+        save("assets/surface.part.saus.wgsl", [10u8].to_vec())?
+        save(path, std.bytes.of_str("${good}\n"))?
+        assert codes(cook(s)?) == ["shader.part_name"].to_vec()
+        std.sys.Fs.remove("assets/surface.part.saus.wgsl")?
+        save(path, std.bytes.of_str(good.replace("surface", "surfase")))?
+        let lost = cook(s)?
+        assert codes(lost) == ["shader.no_part"].to_vec() && lost.diagnostics[0].did_you_mean == "surface"
+    }
+}
+
+test "a part may come from another folder of assets/, and an edit of it cooks every shader that has it" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = Setup { shaders: "engine" }
+        let shader = "#include \"surface\"\n#include \"INCLUDE\"\n@fragment fn main() -> @location(0) vec4f { return vec4f(tint(vec3f(0.5)), 1.0); }\n"
+        save("engine/surface.part.saus.wgsl", std.bytes.of_str("fn engine_part() {}\n"))?
+        save("assets/common/noise.part.saus.wgsl", std.bytes.of_str("#include \"hash\"\nfn tint(c: vec3f) -> vec3f { return c * hash(); }\n"))?
+        // A name alone is next to the part that names it.
+        save("assets/common/hash.part.saus.wgsl", std.bytes.of_str("fn hash() -> f32 { return 2.0; }\n"))?
+        // Each spelling of one place.
+        save("assets/rootpart.part.saus.wgsl", std.bytes.of_str("fn root_part() {}\n"))?
+        save("assets/fx/rooted.saus.wgsl", std.bytes.of_str("#include \"assets/rootpart\"\n#include \"common/noise\"\n@fragment fn main() -> @location(0) vec4f { return vec4f(tint(vec3f(0.5)), 1.0); }\n"))?
+        for (name, include) in [("fx/glow.saus.wgsl", "common/noise"), ("fx/deep/foil.saus.wgsl", "assets/common/noise.part.saus.wgsl"), ("top.saus.wgsl", "/common/noise"), ("common/near.saus.wgsl", "./noise")] {
+            save("assets/${name}", std.bytes.of_str(shader.replace("INCLUDE", include)))?
+        }
+        let r = cook(s)?
+        assert r.ok && r.cooked == 5 && r.skipped.is_empty() && cook(s)?.cooked == 0
+        let l = assets.Library.open_folder(assets.FOLDER)?
+        let cooked = l.read("fx/glow.saus.wgsl")
+
+        save("assets/common/hash.part.saus.wgsl", std.bytes.of_str("fn hash() -> f32 { return 3.0; }\n"))?
+        let again = cook(s)?
+        l = assets.Library.open_folder(assets.FOLDER)?
+        assert again.ok && again.cooked == 5 && l.read("fx/glow.saus.wgsl") != cooked
+
+        // A mistake in it is told in its own lines.
+        save("assets/common/hash.part.saus.wgsl", std.bytes.of_str("\nfn hash() -> f32 { return oops; }\n"))?
+        assert cook(s)?.diagnostics[0].message.starts_with("assets/common/hash.part.saus.wgsl:2:")
+        save("assets/common/hash.part.saus.wgsl", std.bytes.of_str("fn hash() -> f32 { return 3.0; }\n"))?
+        assert cook(s)?.ok
+        for name in ["fx/deep/foil.saus.wgsl", "top.saus.wgsl", "common/near.saus.wgsl", "fx/rooted.saus.wgsl"] { std.sys.Fs.remove("assets/${name}")? }
+
+        let glow = "assets/fx/glow.saus.wgsl"
+        save(glow, std.bytes.of_str(shader.replace("INCLUDE", "common/nois")))?
+        let lost = cook(s)?
+        assert codes(lost) == ["shader.no_part"].to_vec() && lost.diagnostics[0].path == glow && lost.diagnostics[0].did_you_mean == "common/noise"
+        save(glow, std.bytes.of_str(shader.replace("INCLUDE", "elsewhere/noise")))?
+        assert cook(s)?.diagnostics[0].expected == "a part in assets/elsewhere, which has none"
+        // Not the engine's name, which says what a shader is.
+        save("assets/common/surface.part.saus.wgsl", [10u8].to_vec())?
+        save(glow, std.bytes.of_str(shader.replace("INCLUDE", "common/surface")))?
+        assert codes(cook(s)?) == ["shader.part_name"].to_vec()
+
+        // Parts in a circle, and one that includes itself.
+        save("assets/common/hash.part.saus.wgsl", std.bytes.of_str("#include \"common/noise\"\nfn hash() -> f32 { return 3.0; }\n"))?
+        save(glow, std.bytes.of_str(shader.replace("INCLUDE", "common/noise")))?
+        let ring = cook(s)?
+        assert codes(ring) == ["shader.part_cycle"].to_vec() && ring.diagnostics[0].actual == "assets/common/noise.part.saus.wgsl -> assets/common/hash.part.saus.wgsl -> assets/common/noise.part.saus.wgsl"
+        assert !ring.diagnostics[0].fix.is_empty()
+        save("assets/common/hash.part.saus.wgsl", std.bytes.of_str("#include \"hash\"\nfn hash() -> f32 { return 3.0; }\n"))?
+        assert cook(s)?.diagnostics[0].actual == "assets/common/hash.part.saus.wgsl -> assets/common/hash.part.saus.wgsl"
+        save("assets/common/hash.part.saus.wgsl", std.bytes.of_str("fn hash() -> f32 { return 3.0; }\n"))?
+        assert cook(s)?.ok
+
+        // A shader that is no asset has no assets/ to name.
+        save("lone.saus.wgsl", std.bytes.of_str(shader.replace("INCLUDE", "common/noise")))?
+        assert (try { let _ = cook_shader_file(s, "lone.saus.wgsl")?; "" } catch { std.sys.IoError { .. } => "io", d => d.code }) == "shader.part_place"
+    }
+}
+
+test "a part from another folder may not be a link out of assets/" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let s = Setup { source: "${dir}/assets", out: "${dir}/out", shaders: "${dir}/engine" }
+        save("${dir}/engine/surface.part.saus.wgsl", std.bytes.of_str("fn engine_part() {}\n"))?
+        save("${dir}/secret.part.saus.wgsl", std.bytes.of_str("fn tint(c: vec3f) -> vec3f { return c; }\n"))?
+        std.sys.Fs.make_dir_all("${dir}/assets/common")?
+        link("../../secret.part.saus.wgsl", "${dir}/assets/common/noise.part.saus.wgsl")?
+        save("${dir}/assets/glow.saus.wgsl", std.bytes.of_str("#include \"common/noise\"\n@fragment fn main() -> @location(0) vec4f { return vec4f(tint(vec3f(0.5)), 1.0); }\n"))?
+        let r = cook(s)?
+        assert codes(r).contains("shader.part_place") && !r.ok
+        // Nor one that a part next to it includes by its name alone. Hidden files are not looked at, but are read.
+        std.sys.Fs.remove("${dir}/assets/common/noise.part.saus.wgsl")?
+        save("${dir}/assets/common/noise.part.saus.wgsl", std.bytes.of_str("#include \".secret\"\n"))?
+        link("../../secret.part.saus.wgsl", "${dir}/assets/common/.secret.part.saus.wgsl")?
+        let hidden = cook(s)?
+        assert codes(hidden) == ["shader.part_place"].to_vec() && hidden.diagnostics[0].path.ends_with(".secret.part.saus.wgsl")
+    }
+}
+
+test "a part that appears and takes the name of an engine part is told, though nothing else was touched" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = Setup { shaders: "engine" }
+        save("engine/surface.part.saus.wgsl", std.bytes.of_str("fn engine_part() {}\n"))?
+        save("assets/common/helper.part.saus.wgsl", std.bytes.of_str("#include \"surface\"\nfn tint(c: vec3f) -> vec3f { return c; }\n"))?
+        save("assets/fx/glow.saus.wgsl", std.bytes.of_str("#include \"common/helper\"\n@fragment fn main() -> @location(0) vec4f { return vec4f(tint(vec3f(0.5)), 1.0); }\n"))?
+        // Old enough to be known by their stamps.
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        assert cook(s)?.ok && cook(s)?.cooked == 0
+        save("assets/common/surface.part.saus.wgsl", [10u8].to_vec())?
+        assert codes(cook(s)?) == ["shader.part_name"].to_vec()
+        std.sys.Fs.remove("assets/common/surface.part.saus.wgsl")?
+        std.sys.Clock.sleep(std.time.millis(150i64))
+        assert cook(s)?.ok && cook(s)?.cooked == 0
+        // Next to the shader, too.
+        save("assets/fx/surface.part.saus.wgsl", [10u8].to_vec())?
+        save("assets/fx/glow.saus.wgsl", std.bytes.of_str("#include \"surface\"\n#include \"common/helper\"\n@fragment fn main() -> @location(0) vec4f { return vec4f(tint(vec3f(0.5)), 1.0); }\n"))?
+        assert codes(cook(s)?) == ["shader.part_name"].to_vec()
+    }
+}
+
+/// Needs a real folder, as links do.
+test "what is below a folder is told on every system" {
+    for windows in [false, true] {
+        assert is_below("/game/assets", "/game/assets/a/b.bin", windows) && !is_below("/game/assets", "/game/assets2/b.bin", windows)
+    }
+    assert is_below("C:\\game\\assets", "C:\\game\\assets\\a\\b.bin", true) && !is_below("C:\\game\\assets", "C:\\game\\b.bin", true)
+    // Elsewhere a backslash is a letter like any other.
+    assert !is_below("/game/assets", "/game/assets\\b.bin", false)
+}
+
+/// A symbolic link. Blood cannot make one on Windows, where it also takes the developer mode or an administrator.
+priv fn link(target: str, at: str, folder: bool = false) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if !ON_WINDOWS { return std.sys.Fs.symlink(target, at)? }
+    let cmd = std.sys.command("cmd")
+    cmd.args = ["/c", "mklink"].to_vec()
+    if folder { cmd.args.push("/D") }
+    cmd.args.push(at.replace("/", "\\"))
+    cmd.args.push(target.replace("/", "\\"))
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "a link may not lead out of the folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let s = Setup { source: "${dir}/assets", out: "${dir}/out" }
+        save("${dir}/assets/a.png", png(1u8))?
+        save("${dir}/secret.png", png(2u8))?
+        link("${dir}/assets/a.png", "${dir}/assets/same.png")?
+        link("../secret.png", "${dir}/assets/out.png")?
+        link("..", "${dir}/assets/up", true)?
+        link("gone.png", "${dir}/assets/gone.png")?
+        let r = cook(s)?
+        let l = assets.Library.open_folder(s.out)?
+        let found = [f.name.clone() for f in l.now.files]
+        assert found == ["a.png", "same.png"].to_vec() && codes(r) == ["cook.link_out", "cook.link_out", "cook.link_out"].to_vec()
+    }
+}
+
+priv fn wav(rate: u32) -> Vec<u8> {
+    let b = assets.stand_in(.Sound)
+    for k in 0..4u64 { b[24 + k] = ((rate >> (k * 8).to_u32()) & 255u32).to_u8() }
+    b
+}
+
+/// One OGG page with a Vorbis header, as the first of a file and its last.
+priv fn ogg(name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("OggS")
+    for x in [0u8, 6u8] { out.push_byte(x) }
+    for _ in 0..20 { out.push_byte(0u8) }
+    for x in [1u8, 30u8] { out.push_byte(x) }
+    out.push_str(name)
+    out.push_u32_le(0u32)
+    out.push_byte(2u8)
+    out.push_u32_le(48_000u32)
+    while out.len() < 58 { out.push_byte(0u8) }
+    let page = out.into_vec()
+    let sum = ogg_sum(ogg_table().view_of(), page.view_of())
+    for k in 0..4u64 { page[22 + k] = ((sum >> (k * 8).to_u32()) & 255u32).to_u8() }
+    page
+}
+
+priv fn sound_fault(b: [u8]) -> (str, str) { try { check_sound(b)?; ("", "") } catch { d => (d.code, d.actual) } }
+
+test "a sound is looked at from end to end" {
+    // Computed elsewhere.
+    assert ogg_sum(ogg_table().view_of(), b"OggS") == 0x5FB0_A94Fu32
+    let (good, page) = (wav(8000u32), ogg("\x01vorbis"))
+    assert sound_fault(good.view_of()) == ("", "") && sound_fault(page.view_of()) == ("", "")
+    for n in 0..good.len() { assert sound_fault(good.view_of()[0..n]).0 != "" }
+    for n in 0..page.len() { assert sound_fault(page.view_of()[0..n]).0 != "" }
+    for i in 0..page.len() {
+        let bad = page.clone()
+        bad[i] = bad[i] ^ 1u8
+        assert sound_fault(bad.view_of()).0 != ""
+    }
+    assert sound_fault(wav(7u32).view_of()) == ("sound.bad_format", "7 Hz")
+    assert sound_fault(b"ID3 and so on") == ("sound.bad_format", "MP3")
+    assert sound_fault(ogg("OpusHed").view_of()).0 == "sound.bad_format"
+}
+
+test "text and UI effects are assets like a surface, told apart by the part they are written over" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = Setup { shaders: "engine" }
+        let body = "@fragment fn main() -> @location(0) vec4f { return textureSample(atlas, atlas_smp, vec2f(0.0)); }\n"
+        // The part alone decides what a shader may use: slot 1 is a surface's, and no text effect's.
+        save("engine/text_fx.part.saus.wgsl", std.bytes.of_str("@slot(0) var atlas: texture_2d<f32>;\n@slot(0) var atlas_smp: sampler;\n"))?
+        save("engine/surface.part.saus.wgsl", std.bytes.of_str("@slot(1) var tex_0: texture_2d<f32>;\n"))?
+        save("assets/foil.saus.wgsl", std.bytes.of_str("#include \"text_fx\"\n${body}"))?
+        let r = cook(s)?
+        assert r.ok && r.skipped.is_empty() && r.assets.len() == 1 && r.assets[0].name == "foil.saus.wgsl"
+        let l = assets.Library.open_folder(assets.FOLDER)?
+        let good = l.read("foil.saus.wgsl")
+
+        save("assets/foil.saus.wgsl", std.bytes.of_str("#include \"text_fx\"\n@slot(1) var more: texture_2d<f32>;\n${body.replace("return ", "return textureLoad(more, vec2i(0), 0) + ")}"))?
+        assert codes(cook(s)?) == ["shader.interface"].to_vec()
+        save("assets/foil.saus.wgsl", std.bytes.of_str("#include \"text_fx\"\n#include \"surface\"\n${body}"))?
+        assert codes(cook(s)?) == ["shader.two_kinds"].to_vec()
+        // The last good one is still there.
+        l = assets.Library.open_folder(assets.FOLDER)?
+        assert l.read("foil.saus.wgsl") == good
+
+        // A UI effect has two textures, which is one too many for text, and a third is too many for it.
+        std.sys.Fs.remove("assets/foil.saus.wgsl")?
+        save("engine/ui_fx.part.saus.wgsl", std.bytes.of_str("@slot(0) var tex_0: texture_2d<f32>;\n@slot(0) var smp_0: sampler;\n@slot(1) var tex_1: texture_2d<f32>;\n@slot(1) var smp_1: sampler;\n"))?
+        let two = "@fragment fn main() -> @location(0) vec4f { return textureSample(tex_0, smp_0, vec2f(0.0)) + textureSample(tex_1, smp_1, vec2f(0.0)); }\n"
+        save("assets/glow.saus.wgsl", std.bytes.of_str("#include \"ui_fx\"\n${two}"))?
+        r = cook(s)?
+        assert r.ok && r.assets.len() == 1 && r.assets[0].name == "glow.saus.wgsl"
+        save("assets/glow.saus.wgsl", std.bytes.of_str("#include \"ui_fx\"\n@slot(2) var more: texture_2d<f32>;\n${two.replace("return ", "return textureLoad(more, vec2i(0), 0) + ")}"))?
+        assert codes(cook(s)?) == ["shader.interface"].to_vec()
+        for other in ["surface", "text_fx"] {
+            save("assets/glow.saus.wgsl", std.bytes.of_str("#include \"ui_fx\"\n#include \"${other}\"\n${two}"))?
+            r = cook(s)?
+            assert codes(r) == ["shader.two_kinds"].to_vec()
+        }
+    }
+}
+
+test "the text files of effects are cooked as they are, and their mistakes are told" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // For each: a good file, and one with a mistake.
+        let files = [
+            ("hit.vfx.toml", "kind = \"particles\"\nburst = 10\nlifetime = \"200ms\" # short\n", "kind = \"particles\"\nbrust = 10\n", "burst"),
+            ("hit.fx.toml", "[[entries]]\nkind = \"sfx\"\nasset = \"gone.sfx.toml\"\n", "[[entries]]\nkind = \"sxf\"\nasset = \"gone.sfx.toml\"\n", "sfx"),
+            ("sound/hit.sfx.toml", "clip = \"gone.ogg\"\ncooldown = \"9f\"\n", "clip = \"gone.ogg\"\ncoldown = \"9f\"\n", "cooldown"),
+            ("blip.synth.toml", "duration = \"180ms\"\n[[layers]]\nwave = \"square\"\n", "duration = \"180ms\"\n[[layers]]\nwave = \"sqare\"\n", "square"),
+            ("room.buses.toml", "[buses.room]\nparent = \"master\"\n", "[buses.room]\nparnt = \"master\"\n", "parent"),
+            ("pause.mix.toml", "music = 0.4\n", "musik = 0.4\n", "music"),
+            ("near.cam.toml", "priority = 3\n", "prioritty = 3\n", "priority"),
+            ("dusk.look.toml", "[camera]\nbloom = 0.5\n", "[camera]\nblom = 0.5\n", "bloom"),
+            ("dusk.theme.toml", "[colors]\naccent = \"#fc3\"\n", "[colors]\nacent = \"#fc3\"\n", "accent"),
+        ]
+        for (name, good, _, _) in files { save("assets/${name}", std.bytes.of_str(good))? }
+        let r = cook(Setup {})?
+        assert r.ok && r.cooked == files.len() && r.skipped.is_empty() && !r.assets.any({ a => a.kind != .Data })
+        for (name, good, bad, meant) in files {
+            save("assets/${name}", std.bytes.of_str(bad))?
+            let r = cook(Setup {})?
+            assert !r.ok && r.diagnostics.len() == 1 && r.diagnostics[0].path == "assets/${name}" && r.diagnostics[0].did_you_mean == meant
+            // The last good one stays.
+            let l = assets.Library.open_folder(assets.FOLDER)?
+            assert std.text.from_utf8_lossy(l.read(name).view_of()) == good
+            save("assets/${name}", std.bytes.of_str(good))?
+        }
+        save("assets/title.face.json", std.bytes.of_str(std.json.encode(text.Face { cell: 0.6f32 })))?
+        let r = cook(Setup {})?
+        assert r.ok && r.assets.any({ a => a.name == "title.face.json" })
+        save("assets/title.face.json", std.bytes.of_str("{\"glyphs\": 3}"))?
+        assert codes(cook(Setup {})?) == ["face.not_read"].to_vec()
+        save("assets/title.face.json", std.bytes.of_str(std.json.encode(text.Face { cell: 0.6f32 })))?
+        save("assets/pause.mix.toml", [255u8, 254u8].to_vec())?
+        assert codes(cook(Setup {})?) == ["data.not_text"].to_vec()
+    }
+}
+
+test "a font is cooked with its measures, again when either file changes, and is no file without a use" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        save("assets/ui/tiny.ttf", tiny_font())?
+        save("assets/other.ttf", tiny_font())?
+        save("assets/ui/title.font.toml", std.bytes.of_str("font = \"tiny.ttf\"\nchars = \"AB\"\npx_per_em = 20").view_of().to_vec())?
+        let r = cook(Setup {})?
+        assert r.ok && r.cooked == 1u64 && r.skipped == ["other.ttf"].to_vec() && r.assets[0].kind == .Font
+        assert r.assets[0].font == .Some(FontView { glyphs: 2u64, kerning: 1u64, width: 64u32, height: 20u32 })
+        let l = assets.Library.open_folder(assets.FOLDER)?
+        let f = text.read_font(l.read("ui/title.font.toml"))?
+        assert f.face.name == "title" && f.face.glyphs.len() == 2 && f.face.ascent == 0.8f32 && f.face.cap_height > 0.5f32 && observe.decode_png(f.png)?.width >= 64u32
+        assert cook(Setup {})?.cooked == 0u64
+        let os2 = Vec.filled<u32>(48, 0u32)
+        os2[0] = 2u32
+        os2[44] = 690u32
+        save("assets/ui/tiny.ttf", tiny_font_of([("OS/2", words(os2))]))?
+        assert cook(Setup {})?.cooked == 1u64
+        l = assets.Library.open_folder(assets.FOLDER)?
+        assert text.read_font(l.read("ui/title.font.toml"))?.face.cap_height == 0.69f32
+    }
+}
+
+test "a font file with a mistake says which, and the stand-in is a font" {
+    for (source, code, field, near) in [
+        ("font = 3", "font.bad_value", "font", ""), ("", "font.bad_value", "font", ""), ("fnt = \"a\"", "schema.unknown_field", "fnt", "font"), ("font = \"tiny.ttf\"\nkind = \"msfd\"", "font.bad_value", "kind", "msdf"),
+        ("font = \"tiny.ttf\"\ncharset = \"latn\"", "font.bad_value", "charset", "latin"), ("font = \"tiny.ttf\"\ncharset = \"latin\"\nchars = \"A\"", "font.bad_value", "chars", ""),
+        ("font = \"tiny.ttf\"\npx_per_em = \"big\"", "font.bad_value", "px_per_em", ""), ("font = \"tiny.ttf\"\npx_per_em = 2", "atlas.bad_spec", "px_per_em", ""),
+        ("font = \"tny.ttf\"", "font.no_file", "font", "tiny.ttf"), ("font = \"tiny.ttf\"\nextra_chars = \"★\"", "atlas.missing_glyph", "extra_chars", ""), ("font = ", "font.bad_toml", "", ""),
+    ] {
+        provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+            save("assets/tiny.ttf", tiny_font())?
+            save("assets/t.font.toml", std.bytes.of_str(source).view_of().to_vec())?
+            let r = cook(Setup {})?
+            assert !r.ok && r.diagnostics[0].code == code && r.diagnostics[0].path.ends_with("t.font.toml") && !r.diagnostics[0].fix.is_empty()
+            assert (field.is_empty() || r.diagnostics[0].field == field) && r.diagnostics[0].did_you_mean == near
+        }
+    }
+    // A charset of which the font has only a part is fine.
+    let tiny = [Source { path: "t.font.toml", bytes: std.bytes.of_str("font = \"t.ttf\"\ncharset = \"ASCII\"").view_of().to_vec() }, Source { path: "t.ttf", bytes: tiny_font() }]
+    assert make_font(tiny)?.face.glyphs.len() == 3
+    let missing = text.read_font(assets.stand_in(.Font))?
+    assert text.FontMetrics.new([missing.face])?.glyph(0x4E00u32) is .Some(_)
+    assets.check_png(missing.png)?
+}
+
+test "a surface with a material block of its own is told to use the engine's" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = Setup { shaders: "engine" }
+        save("engine/surface.part.saus.wgsl", std.bytes.of_str("struct Material { p: vec4f, q: vec4f, r: vec4f, flags: u32, }\n@slot(1) var<uniform> material: Material;\n"))?
+        let old = "struct Material { p: vec4f, flags: u32, }\n"
+        let cases = [
+            // The struct of before, with the part and without it, and under other names.
+            "#include \"surface\"\n${old}@fragment fn main() -> @location(0) vec4f { return material.p; }\n",
+            "${old}@slot(1) var<uniform> material: Material;\n@fragment fn main() -> @location(0) vec4f { return material.p; }\n",
+            "#include \"surface\"\nstruct Mine { p: vec4f, flags: u32, }\n@slot(1) var<uniform> mine: Mine;\n@fragment fn main() -> @location(0) vec4f { return mine.p; }\n",
+            "#include \"surface\"\n@slot(1) var<uniform> material: vec4f;\n@fragment fn main() -> @location(0) vec4f { return material; }\n",
+        ]
+        for text in cases {
+            save("assets/old.saus.wgsl", std.bytes.of_str(text))?
+            let r = cook(s)?
+            assert codes(r) == ["shader.own_material"].to_vec() && r.diagnostics[0].path == "assets/old.saus.wgsl" && r.diagnostics[0].fix.contains("material.q")
+        }
+        save("assets/old.saus.wgsl", std.bytes.of_str("#include \"surface\"\n@fragment fn main() -> @location(0) vec4f { return material.p + material.q + material.r; }\n"))?
+        assert cook(s)?.ok
+    }
+}
+
+test "vertex storage follows the reflected sampler range even for a single sparse texture" {
+    for count in [0u32, 1u32, 4u32] {
+        let slot = if count == 0u32 { 0u32 } else { count - 1u32 }
+        let add = if count == 0u32 { "" } else { " + textureSampleLevel(t, s, vec2f(0.0), 0.0)" }
+        let text = "@slot(0) var<storage, read> rows: array<vec4f>;\n@slot(${slot}) var t: texture_2d<f32>;\n@slot(${slot}) var s: sampler;\n@vertex fn main() -> @builtin(position) vec4f { return rows[0]${add}; }"
+        let bytes = cook_shader([Source { path: "test.saus.wgsl", bytes: std.bytes.of_str(text) }])?
+        let desc = gpu.shader_desc(bytes.view_of())?
+        assert desc.samplers == count && desc.storage_buffers == 1u32 && desc.uniform_buffers == 0u32
+        // Skip the cooked and SPIR-V headers. OpDecorate Binding on the storage variable is the highest binding.
+        let at = 40u64
+        let high = 0u32
+        let found = false
+        while at < bytes.len() {
+            let op = std.bytes.load_u32_le(bytes.view_of(), at)
+            assert op >> 16u32 > 0u32
+            if op & 65535u32 == 71u32 && std.bytes.load_u32_le(bytes.view_of(), at + 8) == 33u32 {
+                found = true
+                high = std.num.max(high, std.bytes.load_u32_le(bytes.view_of(), at + 12))
+            }
+            at += (op >> 16u32).to_u64() * 4
+        }
+        assert found && high == count
+    }
+}
+
+test "vertex contract refuses another surface contract and private uniform blocks" {
+    let part = Source { path: "surface_vert.part.saus.wgsl" }
+    let other = Source { path: "surface.part.saus.wgsl" }
+    let both = try { let _ = use_of([Source {}, part.clone(), other])?; "" } catch { d => d.code }
+    assert both == "shader.two_kinds"
+    for slot in 0..3 {
+        let text = "@slot(${slot}) var<uniform> mine: vec4f;\n@vertex fn main() -> @builtin(position) vec4f { return mine; }"
+        let code = try { let _ = cook_shader([Source { path: "test.saus.wgsl", bytes: std.bytes.of_str(text) }, part.clone()])?; "" } catch { d => d.code }
+        assert code == "shader.slot_taken"
+    }
+}

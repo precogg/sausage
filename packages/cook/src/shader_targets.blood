@@ -1,0 +1,446 @@
+/// Code for Direct3D 12 and Metal beside SPIR-V (ADR 0069). `bnaga` writes HLSL and Metal's language from the module the
+/// SPIR-V comes from, numbered as SDL_GPU wants them; DXC, a program that has to be there, makes DXIL of the HLSL.
+///
+///     Vulkan     SPIR-V   set 0 or 2: textures, then storage buffers; set 1 or 3: uniform buffers
+///     Direct3D   DXIL     t[n] and s[n] in space 0 or 2: textures, then storage buffers; b[n] in space 1 or 3: uniforms
+///     Metal      MSL      [[texture(n)]] and [[sampler(n)]]; [[buffer(n)]]: uniform buffers, then storage buffers
+///
+/// The first space or set of each pair is a vertex shader's, the second a fragment shader's.
+namespace cook
+
+/// The code a cooked shader carries besides SPIR-V, which it always has.
+@derive(Copy, Eq, std.Json)
+pub struct Formats {
+    /// Metal's language as text, which Metal compiles when the shader is made.
+    pub msl: bool = false
+    /// Direct3D 12's, made by DXC at cooking.
+    pub dxil: bool = false
+}
+
+pub fn Formats.only_spirv(f: Formats) -> bool { !f.msl && !f.dxil }
+
+/// As `[shaders] formats` and `--formats` name them.
+pub fn Formats.names(f: Formats) -> Vec<str> {
+    let out = ["spirv"].to_vec()
+    if f.msl { out.push("msl") }
+    if f.dxil { out.push("dxil") }
+    out
+}
+
+priv const FORMAT_NAMES: [str; 3] = ["spirv", "msl", "dxil"]
+
+/// `["spirv", "msl", "dxil"]`, or the drivers they are for. SPIR-V is always there, named or not.
+pub fn parse_formats(given: [str], path: str, field: str) -> Formats fails { core.Diagnostic } {
+    let out = Formats {}
+    for raw in given {
+        let name = std.text.ascii_lower_str(raw.trim())
+        match name {
+            "spirv" | "spir-v" | "spv" | "vulkan" => (),
+            "msl" | "metal" => { out.msl = true },
+            "dxil" | "d3d12" | "direct3d12" | "direct3d" | "dx12" => { out.dxil = true },
+            _ => fail core.Diagnostic {
+                code: "shader.unknown_format", path: path.clone(), field: field.clone(), message: "there is no shader format '${raw}'",
+                expected: "some of spirv, msl and dxil", actual: raw.clone(), did_you_mean: if name == "hlsl" { "dxil" } else { core.suggest_closest(name, FORMAT_NAMES) ?? "" },
+                fix: if name == "hlsl" { "write dxil: HLSL is only on the way there, and no driver takes it" } else { "name the format, or the driver it is for: vulkan, metal or direct3d12" },
+            },
+        }
+    }
+    out
+}
+
+/// The DXC that makes DXIL, and what it says its version is. Empty: there is none.
+@derive(Eq, std.Json)
+pub struct Dxc {
+    pub path: str = ""
+    pub version: str = ""
+    /// A hash of the program, so that another build of the same version counts as another DXC.
+    pub id: u64 = 0u64
+    /// A folder for the files it reads and writes.
+    pub scratch: str = ""
+}
+
+/// From 1.8.2505 on, DXC signs DXIL itself, without the dxil library that is licensed for Windows alone.
+priv const DXC_ADVICE: str = "run `bun tools/get_dxc.ts`, or set SAUSAGE_DXC to a dxc of 1.8.2505 or later; or leave dxil out of the formats"
+
+/// Asks `path` for its version. A program that does not answer is no DXC.
+pub fn find_dxc(path: str, scratch: str) -> Dxc needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    if path.is_empty() { return Dxc {} }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail core.Diagnostic { code: "shader.no_dxc", path: path.clone(), message: "there is no DXC here", expected: "the dxc program", fix: DXC_ADVICE }
+    }
+    let cmd = std.sys.command(path)
+    cmd.args = ["--version"].to_vec()
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail core.Diagnostic {
+        code: "shader.no_dxc", path: path.clone(), message: "DXC did not start: ${kind}", fix: DXC_ADVICE,
+    } }
+    let text = "${out.stdout}${out.stderr}".trim().clone()
+    if !text.contains("dxcompiler") {
+        fail core.Diagnostic { code: "shader.no_dxc", path: path.clone(), message: "this does not answer as DXC does", expected: "libdxcompiler.so: 1.10(…)", actual: text, fix: DXC_ADVICE }
+    }
+    let id = std.hash.wyhash((std.sys.Fs.read(path) ?? []).view_of(), 0u64)
+    Dxc { path: path.clone(), version: text.split("\n")[0].trim().clone(), id, scratch: scratch.clone() }
+}
+
+/// Changes when what is made of a shader for Direct3D 12 or Metal does, other than by `bnaga` or DXC.
+priv const TARGETS_VERSION: u64 = 1u64
+
+/// All that the code of other drivers is made with: the formats, how they are written, and which DXC makes DXIL. 0 for
+/// SPIR-V alone, so that a shader for Vulkan alone keeps its cooking key. A cooked file made another way is made again.
+pub fn shader_print(f: Formats, dxc: Dxc) -> u64 {
+    if f.only_spirv() { return 0u64 }
+    let how = "${TARGETS_VERSION} ${std.text.join(f.names(), ",")} msl ${gpu.MSL_MAJOR}.${gpu.MSL_MINOR} sizes ${SIZES_BUFFER} heap ${HEAP_SPACE}"
+    let dxil = if f.dxil { " ${std.text.join(dxc_args(0u32, "", ""), " ")} ${dxc.version} ${dxc.id}" } else { "" }
+    std.num.max(1u64, std.hash.wyhash(std.bytes.of_str("${how}${dxil}").view_of(), 0u64))
+}
+
+/// Where SDL_GPU wants it, by kind and stage. A storage buffer comes after all textures, and in Metal after all uniform
+/// buffers, holes included: the counts are those of the file's header.
+priv fn hlsl_place(u: Used, c: ShaderCode) -> bnaga.hlsl.BindTarget {
+    let vertex = c.stage == 0u32
+    match u.kind {
+        .Uniform => bnaga.hlsl.BindTarget { space: if vertex { 1u8 } else { 3u8 }, register: u.slot },
+        .Storage => bnaga.hlsl.BindTarget { space: if vertex { 0u8 } else { 2u8 }, register: c.samplers + u.slot },
+        .Texture | .Sampler => bnaga.hlsl.BindTarget { space: if vertex { 0u8 } else { 2u8 }, register: u.slot },
+    }
+}
+
+priv fn msl_place(u: Used, c: ShaderCode) -> bnaga.msl.BindTarget {
+    match u.kind {
+        .Uniform => bnaga.msl.BindTarget { buffer: .Some(u.slot.to_u8()) },
+        .Storage => bnaga.msl.BindTarget { buffer: .Some((c.uniforms + u.slot).to_u8()) },
+        .Texture => bnaga.msl.BindTarget { texture: .Some(u.slot.to_u8()) },
+        .Sampler => bnaga.msl.BindTarget { sampler: .Some(.Resource(u.slot.to_u8())) },
+    }
+}
+
+/// What SDL_GPU takes of each kind in one stage (`MAX_TEXTURE_SAMPLERS_PER_STAGE` and the others in SDL_sysgpu.h). Metal's
+/// numbers are bytes, and its buffers must stay below `SIZES_BUFFER`: with these, they do.
+pub const MAX_SAMPLERS: u32 = 16u32
+pub const MAX_STORAGE_BUFFERS: u32 = 8u32
+pub const MAX_UNIFORM_BUFFERS: u32 = 4u32
+
+/// Each count of `c`, holes included, within what SDL_GPU takes, before a slot is made a number of Direct3D or Metal.
+pub fn within_limits(c: ShaderCode, path: str) fails { core.Diagnostic } {
+    for (what, count, most) in [("textures and samplers", c.samplers, MAX_SAMPLERS), ("storage buffers", c.buffers, MAX_STORAGE_BUFFERS), ("uniform buffers", c.uniforms, MAX_UNIFORM_BUFFERS)] {
+        if count > most {
+            fail core.Diagnostic {
+                code: "shader.too_many_slots", path: path.clone(), message: "its slots of ${what} go up to ${count - 1u32}, and SDL_GPU takes ${most} of them in a stage",
+                expected: "slots 0 to ${most - 1u32}", actual: "${count} slots", fix: "number the ${what} from 0, without holes it does not need",
+            }
+        }
+    }
+}
+
+/// Below the first vertex buffer, which SDL_GPU binds at 14, and above any uniform or storage buffer.
+priv const SIZES_BUFFER: u8 = 13u8
+
+/// Where the samplers of `bnaga`'s heap would be. Nothing is left there: see `own_samplers`.
+priv const HEAP_SPACE: u8 = 200u8
+
+/// The shader model DXC compiles for: SDL_GPU's DXIL is 6.0.
+priv const SHADER_MODEL: bnaga.hlsl.ShaderModel = .V6_0
+
+priv fn hlsl_of(m: bnaga.Module, info: bnaga.ModuleInfo, used: [Used], c: ShaderCode, path: str) -> str fails { core.Diagnostic } {
+    let o = bnaga.hlsl.Options { shader_model: SHADER_MODEL, fake_missing_bindings: false }
+    for u in used { o.binding_map.push(bnaga.hlsl.Bound { resource: u.from, target: hlsl_place(u, c) }) }
+    o.sampler_heap_target = bnaga.hlsl.SamplerHeapBindTargets {
+        standard_samplers: bnaga.hlsl.BindTarget { space: HEAP_SPACE, register: 0u32 }, comparison_samplers: bnaga.hlsl.BindTarget { space: HEAP_SPACE + 1u8, register: 0u32 },
+    }
+    o.sampler_buffer_binding_map.push(bnaga.hlsl.BoundSamplers { group: 0u32, target: bnaga.hlsl.BindTarget { space: HEAP_SPACE + 2u8, register: 0u32 } })
+    let entry = bnaga.EntryPointName { stage: m.entry_points[0].stage, name: "main" }
+    let out = try { bnaga.hlsl.write(m, info, o, bnaga.hlsl.PipelineOptions { entry_point: .Some(entry) }, .None)? } catch {
+        e => fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: "HLSL cannot say this: ${e.text()}", fix: "write it another way, or leave dxil out of the formats" }
+    }
+    let name = match out.entry_points[0] { .Ok(n) => n.clone(), .Err(e) => fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: "HLSL: ${e.text()}" } }
+    if name != gpu.HLSL_ENTRY { fail unexpected_entry(path, "HLSL", gpu.HLSL_ENTRY, name) }
+    own_samplers(out.text, used, c, path)?
+}
+
+priv fn msl_of(m: bnaga.Module, info: bnaga.ModuleInfo, used: [Used], c: ShaderCode, path: str) -> str fails { core.Diagnostic } {
+    let o = bnaga.msl.Options { lang_version: bnaga.msl.Version { major: gpu.MSL_MAJOR, minor: gpu.MSL_MINOR }, fake_missing_bindings: false }
+    // `bnaga` declares a buffer of the lengths of storage buffers that end in an array of no fixed length, which only
+    // `arrayLength` reads. SDL_GPU has no such buffer: it is put where SDL binds nothing, and a shader that reads it refused.
+    let r = bnaga.msl.EntryPointResources { sizes_buffer: .Some(SIZES_BUFFER) }
+    for u in used { r.resources.push(bnaga.msl.BoundResource { binding: u.from, target: msl_place(u, c) }) }
+    let _ = o.per_entry_point.insert("main", r)
+    let p = bnaga.msl.PipelineOptions { entry_point: .Some(bnaga.msl.EntryPointKey { stage: m.entry_points[0].stage, name: "main" }) }
+    let out = try { bnaga.msl.write(m, info, o, p)? } catch {
+        e => fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: "Metal's language cannot say this: ${e.text()}", fix: "write it another way, or leave msl out of the formats" }
+    }
+    let name = match out.info.entry_point_names[0] {
+        .Ok(n) => n.clone(),
+        // Such as a buffer that ends in an array of no fixed length, whose length Metal would need in a buffer of its own.
+        .Err(e) => fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: "Metal's language: ${e.text()}", fix: "give the array a length" },
+    }
+    if name != gpu.MSL_ENTRY { fail unexpected_entry(path, "Metal's language", gpu.MSL_ENTRY, name) }
+    if reads_member(out.text, "_buffer_sizes") {
+        fail core.Diagnostic {
+            code: "shader.unsupported", path: path.clone(), message: "Metal cannot tell the length of a storage buffer under SDL_GPU", expected: "no arrayLength", actual: "arrayLength",
+            fix: "pass the length in a uniform",
+        }
+    }
+    out.text.clone()
+}
+
+/// The driver is told the name, and `bnaga` chooses it; a new version could choose another.
+priv fn unexpected_entry(path: str, language: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "shader.entry_point", path: path.clone(), message: "${language} calls the shader's function another name than the driver will ask for", expected: expected.clone(), actual: actual.clone(),
+        fix: "a new bnaga renames it: change HLSL_ENTRY or MSL_ENTRY in packages/gpu/src/device.blood, and the same in packages/sdl3/csrc/gpu.c",
+    }
+}
+
+/// `bnaga`, as naga from version 25, reads each sampler out of a heap of them, at an index a buffer has:
+///
+///     SamplerState nagaSamplerHeap[2048]: register(s0, space200);
+///     SamplerComparisonState nagaComparisonSamplerHeap[2048]: register(s0, space201);
+///     StructuredBuffer<uint> nagaGroup0SamplerIndexArray : register(t0, space202);
+///     static const SamplerState s = nagaSamplerHeap[nagaGroup0SamplerIndexArray[3]];
+///
+/// SDL_GPU binds each sampler to a register of its own, the one of its texture. Those four lines become
+///
+///     SamplerState s : register(s3, space2);
+///
+/// and anything else of the heap that is left refuses the shader.
+priv fn own_samplers(text: str, used: [Used], c: ShaderCode, path: str) -> str fails { core.Diagnostic } {
+    let space = if c.stage == 0u32 { 0u32 } else { 2u32 }
+    let out = std.text.with_capacity(text.len())
+    for line in text.split("\n") {
+        if line.starts_with("SamplerState nagaSamplerHeap[") || line.starts_with("SamplerComparisonState nagaComparisonSamplerHeap[") { continue }
+        if line.starts_with("StructuredBuffer<uint> nagaGroup0SamplerIndexArray ") { continue }
+        if heap_sampler(line, used) is .Some((kind, name, register)) {
+            out.push("${kind} ${name} : register(s${register}, space${space});\n")
+            continue
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    let made = out[0..out.len() - 1].clone()
+    if names_one(made, "nagaSamplerHeap") || names_one(made, "nagaComparisonSamplerHeap") || has_index_array(made) {
+        fail core.Diagnostic {
+            code: "shader.unsupported", path: path.clone(), message: "HLSL from this shader reads samplers out of a heap, which SDL_GPU does not bind",
+            expected: "each sampler as a variable of its own", actual: "an array of samplers, or a sampler reached another way", fix: "use one sampler per texture, each in its own variable",
+        }
+    }
+    made
+}
+
+priv fn name_byte(c: u8) -> bool { c == 95u8 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+
+/// Each name in `text`, as a C-like language writes them, with the byte that follows it (0 at the end).
+priv fn names_of(text: str) -> Vec<(str, u8)> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<(str, u8)> = []
+    let i = 0u64
+    while i < b.len() {
+        if !name_byte(b[i]) { i += 1u64; continue }
+        let start = i
+        while i < b.len() && name_byte(b[i]) { i += 1u64 }
+        out.push((text[start..i].clone(), if i < b.len() { b[i] } else { 0u8 }))
+    }
+    out
+}
+
+/// Whether `text` has `name` as a whole name: a shader's own `nagaSamplerHeapCounter` is not `nagaSamplerHeap`.
+priv fn names_one(text: str, name: str) -> bool { names_of(text).any({ n => n.0 == name }) }
+
+/// Whether `text` reads a member of `name`, as `_buffer_sizes.size0`; the shader's own `my_buffer_sizes.x` is not one.
+priv fn reads_member(text: str, name: str) -> bool { names_of(text).any({ n => n.0 == name && n.1 == 46u8 }) }
+
+/// Whether `text` names a buffer of sampler indices as `bnaga` does: `nagaGroup`, the group, `SamplerIndexArray`, as a
+/// whole name. A name of the shader's own is not one.
+priv fn has_index_array(text: str) -> bool {
+    for (n, _) in names_of(text) {
+        if !n.starts_with("nagaGroup") || !n.ends_with("SamplerIndexArray") || n.len() <= 26u64 { continue }
+        if std.bytes.of_str(n[9u64..n.len() - 17u64]).all({ c => c >= 48u8 && c <= 57u8 }) { return true }
+    }
+    false
+}
+
+/// `static const SamplerState NAME = nagaSamplerHeap[nagaGroup0SamplerIndexArray[R]];` as its type, its name and R, when R
+/// is the slot of one of the shader's samplers.
+priv fn heap_sampler(line: str, used: [Used]) -> Option<(str, str, u32)> {
+    let words = line.split(" ")
+    if words.len() != 6 || words[0] != "static" || words[1] != "const" || words[4] != "=" { return .None }
+    let heap = if words[2] == "SamplerState" { "nagaSamplerHeap" } else if words[2] == "SamplerComparisonState" { "nagaComparisonSamplerHeap" } else { return .None }
+    let start = "${heap}[nagaGroup0SamplerIndexArray["
+    if !words[5].starts_with(start) || !words[5].ends_with("]];") { return .None }
+    let number = words[5][start.len()..words[5].len() - 3].clone()
+    let register = try { std.num.parse_u32(number)? } catch { std.Overflow { .. } | std.Malformed { .. } => return .None }
+    if !used.any({ u => u.kind == .Sampler && u.slot == register }) { return .None }
+    .Some((words[2].clone(), words[3].clone(), register))
+}
+
+/// Each varying of `struct name` in `bnaga`'s HLSL, as its type and semantic, in the order written: `bnaga` puts locations
+/// first, in their order, and DXC gives each the next register.
+priv fn varyings(hlsl: str, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inside = false
+    for raw in hlsl.split("\n") {
+        let line = raw.trim().clone()
+        if !inside { if line == "struct ${name} {" { inside = true }; continue }
+        if line == "};" { break }
+        let words = [w.clone() for w in line.replace(";", "").split(" ") if !w.is_empty() && !(w is "nointerpolation" | "linear" | "centroid" | "noperspective" | "sample")]
+        if words.len() == 4u64 && words[2] == ":" { out.push((words[0].clone(), words[3].clone())) }
+    }
+    out
+}
+
+/// The scalar of an HLSL type and its number of components: `float3` is ("float", 3), `uint` is ("uint", 1).
+priv fn scalar_of(t: str) -> (str, u64) {
+    let b = std.bytes.of_str(t)
+    let last = if b.is_empty() { 0u8 } else { b[b.len() - 1u64] }
+    if last >= 49u8 && last <= 52u8 { (std.text.from_utf8_lossy(b[0..b.len() - 1u64]), (last - 48u8).to_u64()) } else { (t.clone(), 1u64) }
+}
+
+/// Whether what a pixel shader reads as `read` fits in what was written as `given`: the same scalar, no more components.
+priv fn fits(given: str, read: str) -> bool {
+    let (a, ac) = scalar_of(given)
+    let (b, bc) = scalar_of(read)
+    a == b && bc <= ac
+}
+
+/// Varyings as `type semantic, …`, for a diagnostic.
+priv fn written(v: [(str, str)]) -> str {
+    std.text.join([("${t} ${n}") for (t, n) in v], ", ")
+}
+
+/// What mesh.vert gives a surface, from the engine's shaders in `folder`.
+priv fn mesh_outputs(folder: str, path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { core.Diagnostic } {
+    let file = "${folder}/mesh.vert.saus.wgsl"
+    let missing = core.Diagnostic {
+        code: "shader.no_part", path: path.clone(), message: "a surface for Direct3D 12 is checked against mesh.vert, and ${file} is not there",
+        expected: file.clone(), fix: "cook with the engine's shaders folder, or leave dxil out of the formats",
+    }
+    let sources = try { with_parts(Source { path: file.clone(), bytes: std.sys.Fs.read(file)? }, folder)? } catch { std.sys.IoError { .. } => fail missing, d => fail d }
+    varyings(translate(sources.view_of(), false, Formats { dxil: true })?.hlsl, "VertexOutput_main")
+}
+
+/// What a shader is for, where Direct3D 12 links it to mesh.vert: an asset is a surface unless its part says otherwise, and
+/// a shader outside of assets/ is one only by its part. None for the rest.
+priv fn linked_use(sources: [Source], asset: bool) -> Option<ShaderUse> fails { core.Diagnostic } {
+    if asset { return match use_of(sources)? { .Surface => .Some(ShaderUse.Surface), .SurfaceVert => .Some(ShaderUse.SurfaceVert), _ => .None } }
+    if includes_part(sources, "surface_vert") { .Some(.SurfaceVert) } else if includes_part(sources, "surface") { .Some(.Surface) } else { .None }
+}
+
+/// Direct3D 12 finds a pixel shader's inputs by register. A surface's fragment shader comes after mesh.vert and after a
+/// game's vertex hook, which must give just what mesh.vert gives; so its inputs are what mesh.vert gives, in that order, as
+/// far as it reads them, and all of them if it reads the position too (ADR 0069). Vulkan and Metal match by location.
+pub fn check_d3d12_links(c: ShaderCode, sources: [Source], asset: bool, engine: str, path: str) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let use = linked_use(sources, asset)? ?? return
+    let given = mesh_outputs(engine, path)?
+    if use == .SurfaceVert {
+        let made = varyings(c.hlsl, "VertexOutput_main")
+        if made != given {
+            fail core.Diagnostic {
+                code: "shader.d3d12_outputs", path: path.clone(), message: "Direct3D 12 links a vertex hook to the engine's fragment shaders by register, and this one does not give what mesh.vert gives",
+                expected: written(given.view_of()), actual: written(made.view_of()), fix: "return the VertOut that mesh_vertex or project_vertex makes, as surface_vert has them; or leave dxil out of the formats",
+            }
+        }
+        return
+    }
+    if c.stage != 1u32 { return }
+    let read = varyings(c.hlsl, "FragmentInput_main")
+    let locs = [r.clone() for r in read if r.1.starts_with("LOC")]
+    let there = [g.clone() for g in given if g.1.starts_with("LOC")]
+    let wrong = locs.len() > there.len() || (read.any({ r => r.1 == "SV_Position" }) && locs.len() != there.len())
+    for i in 0u64..std.num.min(locs.len(), there.len()) { if locs[i].1 != there[i].1 || !fits(there[i].0, locs[i].0) { wrong = true } }
+    if wrong {
+        fail core.Diagnostic {
+            code: "shader.d3d12_inputs", path: path.clone(), message: "Direct3D 12 finds a pixel shader's inputs by register, in the order they come, and this one reads what mesh.vert gives in other registers",
+            expected: written(given.view_of()), actual: std.text.join([("${n}") for (_, n) in read], ", "), fix: "#include \"surface\" and take all of a Surface: `@fragment fn main(s: Surface)`; or leave dxil out of the formats",
+        }
+    }
+}
+
+/// DXC's DXIL of the shader's HLSL. The files it reads and writes are next to each other in a folder of their own.
+priv fn dxil_of(c: ShaderCode, path: str, dxc: Dxc) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    if dxc.path.is_empty() {
+        fail core.Diagnostic { code: "shader.no_dxc", path: path.clone(), message: "DXIL was asked for, and there is no DXC to make it", expected: "a dxc program", fix: DXC_ADVICE }
+    }
+    try {
+        std.sys.Fs.make_dir_all(dxc.scratch)?
+        let base = claim(dxc.scratch, std.hash.wyhash(std.bytes.of_str(c.hlsl), 0u64), std.bytes.of_str(c.hlsl).view_of())?
+        let (hlsl, dxil) = ("${base}.hlsl", "${base}.dxil")
+        defer { std.sys.Fs.remove(hlsl) ?? (); std.sys.Fs.remove(dxil) ?? () }
+        let cmd = std.sys.command(dxc.path)
+        cmd.args = dxc_args(c.stage, hlsl.clone(), dxil.clone())
+        let out = std.sys.Process.run_status(cmd)?
+        let ok = out.status is .Code { code } && code == 0u8
+        if !ok || !(std.sys.Fs.exists(dxil) ?? false) {
+            fail core.Diagnostic {
+                code: "shader.does_not_compile", path: path.clone(), message: "DXC refused the HLSL made of it: ${"${out.stderr}${out.stdout}".trim()}",
+                fix: "this is a fault of the translation: `sausage cook --shader IN.saus.wgsl OUT.hlsl --formats hlsl` writes the HLSL to look at",
+            }
+        }
+        let made = std.sys.Fs.read(dxil)?
+        let wrong = dxil_problem(made.view_of())
+        if !wrong.is_empty() {
+            fail core.Diagnostic {
+                code: "shader.bad_dxil", path: path.clone(), message: "DXC said it made DXIL, and what it wrote is none: ${wrong}", expected: "a signed DXIL container",
+                actual: wrong, fix: "use the DXC that `bun tools/get_dxc.ts` fetches, or set SAUSAGE_DXC to a dxc of 1.8.2505 or later",
+            }
+        }
+        made
+    } catch {
+        std.sys.IoError { path: where, kind } => fail core.Diagnostic { code: "shader.no_dxc", path: where, message: "DXC could not be run: ${kind}", fix: DXC_ADVICE },
+        d => fail d,
+    }
+}
+
+/// A name in `folder` that no other cook has, with `text` written as its `.hlsl`: cooks may run side by side, and may make
+/// the same shader. The file is made only where there is none.
+priv fn claim(folder: str, hash: u64, text: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = 0u32
+    loop {
+        let base = "${folder}/${hash}-${n}"
+        try {
+            let f = std.sys.Fs.open("${base}.hlsl", .CreateNew)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.write_all(f, text)?
+            return base
+        } catch {
+            std.sys.IoError { path, kind } => { if n == 63u32 { fail std.sys.IoError { path, kind } }; n += 1u32 },
+        }
+    }
+}
+
+/// What is wrong with what DXC wrote, or "" for a DXIL container: signed, as long as it says, and with a DXIL part.
+pub fn dxil_problem(b: [u8]) -> str {
+    if b.len() < 32u64 { return "it is ${b.len()} bytes, less than the header of a container" }
+    if b[0..4] != std.bytes.of_str("DXBC").view_of() { return "it does not start with DXBC" }
+    if !b[4..20].any({ x => x != 0u8 }) { return "it is not signed: its hash is zero" }
+    let size = std.bytes.load_u32_le(b, 24).to_u64()
+    if size != b.len() { return "its header says ${size} bytes, and there are ${b.len()}" }
+    let parts = std.bytes.load_u32_le(b, 28).to_u64()
+    if parts == 0u64 || 32u64 + 4u64 * parts > b.len() { return "its table of ${parts} parts does not fit in it" }
+    let found = false
+    for i in 0u64..parts {
+        let at = std.bytes.load_u32_le(b, 32u64 + 4u64 * i).to_u64()
+        if at < 32u64 + 4u64 * parts || at + 8u64 > b.len() || at + 8u64 + std.bytes.load_u32_le(b, at + 4u64).to_u64() > b.len() { return "its part ${i} is not inside it" }
+        if b[at..at + 4u64] == std.bytes.of_str("DXIL").view_of() { found = true }
+    }
+    if !found { return "it has no DXIL part" }
+    ""
+}
+
+/// A cooked shader with each format `f` asks for, or why not: no file is written or kept without one of them.
+pub fn with_formats(c: ShaderCode, f: Formats, dxil: [u8], path: str) -> Vec<u8> fails { core.Diagnostic } {
+    let missing: Vec<str> = []
+    if f.msl && c.msl.is_empty() { missing.push("msl") }
+    if f.dxil && dxil.is_empty() { missing.push("dxil") }
+    if !missing.is_empty() {
+        fail core.Diagnostic {
+            code: "shader.missing_format", path: path.clone(), message: "it was asked for in ${std.text.join(missing, " and ")}, and nothing came of it",
+            expected: std.text.join(f.names(), ", "), actual: std.text.join(missing, ", "), fix: "this is a fault of the cooker: report it with the shader",
+        }
+    }
+    c.encode(dxil)
+}
+
+/// What DXC is told: the profile, the function, and to leave out what only tools read. `bnaga` writes `c ? a : b` with a
+/// vector `c`, as HLSL 2018 has it; 2021, DXC's own choice since 1.7, refuses that.
+pub fn dxc_args(stage: u32, move hlsl: str, move dxil: str) -> Vec<str> {
+    let profile = "${if stage == 0u32 { "vs" } else { "ps" }}_${SHADER_MODEL.text()}"
+    ["-HV", "2018", "-T", profile, "-E", gpu.HLSL_ENTRY, "-Qstrip_debug", "-Qstrip_reflect", "-Wno-parentheses-equality", "-Fo", dxil, hlsl].to_vec()
+}

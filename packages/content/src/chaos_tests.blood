@@ -1,0 +1,327 @@
+/// The same on a bad day: files that are cut, damaged or swapped, a disk that is full, a second copy of the game, and a power cut
+/// after each step. Whatever happens, a game only ever reads the pack that it was built with.
+namespace content
+
+/// `bytes` with something wrong with it.
+priv fn spoil(bytes: Vec<u8>, how: str, other: Vec<u8>) -> Vec<u8> {
+    let b = bytes.clone()
+    match how {
+        "cut" => b.truncate(b.len() - 1),
+        "half" => b.truncate(b.len() / 2),
+        "empty" => b.clear(),
+        "longer" => b.push(0u8),
+        "a byte of a file" => { let at = std.bytes.find(b, 0u64, b.len(), "light"); assert at < b.len(); b[at] = 'n' },
+        "a byte of the table" => { let at = b.len() - 3; b[at] = b[at] ^ 1u8 },
+        "a byte of the header" => { b[9] = b[9] ^ 1u8 },
+        "zeros" => { for i in 0..b.len() { b[i] = 0u8 } },
+        "another pack" => { b = other.clone() },
+        _ => { assert false },
+    }
+    b
+}
+priv const SPOILED: [str; 9] = ["cut", "half", "empty", "longer", "a byte of a file", "a byte of the table", "a byte of the header", "zeros", "another pack"]
+
+test "chaos: what is wrong at its source is never taken, and the right file there is, without asking again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        let (good, other) = (std.sys.Fs.read("from/glow.patty")?, std.sys.Fs.read("from/storm.patty")?)
+        for how in SPOILED {
+            std.sys.Fs.write_atomic("from/glow.patty", spoil(good, how, other))?
+            let files = g.open()?
+            defer files.close()
+            let d = LocalDelivery.open(files, g.from, g.to)?
+            defer d.close()
+            let worker = d.worker()
+            defer worker.close()
+            provide { assets.Live(files.handle), Local(d.handle) } {
+                let _ = work(d, mut worker, files)
+                // The table shows most of it. What is in the files shows once they are here.
+                assert (Delivery.pack_state("glow") is .Available) == (how == "a byte of a file")
+                Delivery.request_pack("glow", SOON)?
+                let _ = work(d, mut worker, files)
+                let p = status("glow")
+                assert p.state is .Corrupt && in_folder(g) == "packs.lock" && !take(files)? && text("fx/glow.data.txt") == "-"
+                if p.problem is .Some(e) { assert e.code == (if how == "a byte of a file" { "content.damaged_on_the_way" } else { "content.wrong_source" }) && !e.fix.is_empty() && e.path == "from/glow.patty" } else { assert false }
+                // It rests, however long.
+                wait(1_000i64)
+                assert work(d, mut worker, files) == "" && !(worker.step())
+
+                put_bytes("from/glow.patty", good)?
+                wait(3i64)
+                let _ = work(d, mut worker, files)
+                assert Delivery.pack_state("glow") is .Arrived && take(files)? && text("fx/glow.data.txt") == "light"
+            }
+            assert assets.remove_later(g.place("glow"))
+        }
+    }
+}
+
+test "chaos: a wrong file under the right name is thrown away and fetched, and a right one needs no source" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        let (good, other) = (std.sys.Fs.read("from/glow.patty")?, std.sys.Fs.read("from/storm.patty")?)
+        for how in SPOILED {
+            let files = g.open()?
+            defer files.close()
+            let d = LocalDelivery.open(files, g.from, g.to)?
+            defer d.close()
+            let worker = d.worker()
+            defer worker.close()
+            provide { assets.Live(files.handle), Local(d.handle) } {
+                // Somebody put it there while the game ran, and nobody asked for the pack.
+                std.sys.Fs.make_dir_all(g.to)?
+                std.sys.Fs.write_atomic(g.place("glow"), spoil(good, how, other))?
+                assert !take(files)?
+                let _ = work(d, mut worker, files)
+                assert Delivery.pack_state("glow") is .Available && in_folder(g) == "packs.lock" && !take(files)?
+                std.sys.Fs.write_atomic(g.place("glow"), spoil(good, how, other))?
+                Delivery.request_pack("glow", SOON)?
+                let _ = work(d, mut worker, files)
+                assert Delivery.pack_state("glow") is .Arrived && take(files)? && text("fx/glow.data.txt") == "light"
+            }
+            assert assets.remove_later(g.place("glow"))
+        }
+        // A player may put it there by hand.
+        std.sys.Fs.remove("from/glow.patty")?
+        let files = g.open()?
+        defer files.close()
+        let d = LocalDelivery.open(files, g.from, g.to)?
+        defer d.close()
+        let worker = d.worker()
+        defer worker.close()
+        provide { assets.Live(files.handle), Local(d.handle) } {
+            let _ = work(d, mut worker, files)
+            assert Delivery.pack_state("glow") is .NotOwned
+            put_bytes(g.place("glow"), good)?
+            wait(3i64)
+            let _ = work(d, mut worker, files)
+            assert Delivery.pack_state("glow") is .Arrived && take(files)? && text("fx/glow.data.txt") == "light"
+        }
+        // Links lead anywhere, and a folder is no pack. Neither is followed.
+        assert assets.remove_later(g.place("glow"))
+        std.sys.Fs.symlink("../from/storm.patty", g.place("glow"))?
+        wait(3i64)
+        while worker.step() {}
+        assert std.sys.Fs.exists("from/storm.patty")? && !d.tend(files)
+    }
+}
+
+/// What a fault does to the state of the pack until it is over.
+priv struct Bad { fault: content_dev.Fault, state: str }
+
+test "chaos: when the disk is full, or the source is gone, it waits, says why, and goes on by itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        let all = [
+            Bad { fault: content_dev.Fault { on: .Write, file: ".part", after: 1u64, what: .Full }, state: "stalled(NoSpace)" },
+            Bad { fault: content_dev.Fault { on: .Sync, file: ".part", what: .Full }, state: "stalled(NoSpace)" },
+            Bad { fault: content_dev.Fault { on: .Write, file: ".seen", what: .Full }, state: "stalled(NoSpace)" },
+            Bad { fault: content_dev.Fault { on: .Open, file: "packs.lock", what: .Denied }, state: "stalled(NoPermission)" },
+            Bad { fault: content_dev.Fault { on: .Open, file: ".part", what: .Denied }, state: "stalled(NoPermission)" },
+            Bad { fault: content_dev.Fault { on: .Rename, file: ".part", what: .Denied }, state: "stalled(NoPermission)" },
+            Bad { fault: content_dev.Fault { on: .Lock, what: .Held }, state: "stalled(OtherCopy)" },
+            Bad { fault: content_dev.Fault { on: .Read, file: "from/", after: 9u64, what: .Gone }, state: "stalled(SourceGone)" },
+            Bad { fault: content_dev.Fault { on: .Read, file: "from/", after: 9u64, what: .Broken }, state: "stalled(SourceGone)" },
+            Bad { fault: content_dev.Fault { on: .Read, file: ".part", what: .Broken }, state: "stalled(Disk)" },
+        ]
+        for b in all {
+            let files = g.open()?
+            defer files.close()
+            let d = LocalDelivery.open(files, g.from, g.to)?
+            defer d.close()
+            let worker = d.worker()
+            defer worker.close()
+            let trouble = std.hot.box_new<content_dev.Chaos>(content_dev.Chaos.of([b.fault.clone()]))
+            provide { assets.Live(files.handle), Local(d.handle) } {
+                let _ = work(d, mut worker, files)
+                Delivery.request_pack("glow", SOON)?
+                let first = provide { content_dev.ContentChaos(trouble) } { work(d, mut worker, files, 64u64) }
+                assert std.hot.with_box<content_dev.Chaos, bool>(trouble) { c => c.log.len() == 1 && c.format().contains("1 things went wrong") }
+                assert first.ends_with("glow ${b.state}") && !(first.contains("arrived"))
+                let p = status("glow")
+                if p.problem is .Some(e) { assert e.code == "content.stalled" && !e.fix.is_empty() && !e.path.is_empty() } else { assert false }
+                // Room that a player may need is free again, and nothing is read from what is there.
+                assert !(in_folder(g).contains(".part")) && !take(files)? && !(worker.step(64u64))
+                // It has a rest, and then it goes on.
+                wait(5i64)
+                let _ = work(d, mut worker, files, 64u64)
+                assert Delivery.pack_state("glow") is .Arrived && take(files)? && text("fx/glow.data.txt") == "light" && Delivery.packs().all({ p => p.problem is .None })
+            }
+            std.hot.box_drop<content_dev.Chaos>(trouble)
+            assert assets.remove_later(g.place("glow"))
+        }
+    }
+}
+
+test "chaos: a byte that changes on the way makes it come again, and after three times it is corrupt until somebody asks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        for (times, comes) in [(1u64, true), (2u64, true), (3u64, false)] {
+            let files = g.open()?
+            defer files.close()
+            let d = LocalDelivery.open(files, g.from, g.to)?
+            defer d.close()
+            let worker = d.worker()
+            defer worker.close()
+            let trouble = std.hot.box_new<content_dev.Chaos>(content_dev.Chaos.of([content_dev.Fault { on: .Write, file: ".part", times, what: .Changed }]))
+            provide { assets.Live(files.handle), Local(d.handle) } {
+                Delivery.request_pack("glow", SOON)?
+                provide { content_dev.ContentChaos(trouble) } {
+                    let _ = work(d, mut worker, files)
+                    assert Delivery.pack_state("glow") == (if comes { PackState.Arrived } else { .Corrupt })
+                    if !comes { Delivery.request_pack("glow", SOON)?; let _ = work(d, mut worker, files) }
+                }
+                assert Delivery.pack_state("glow") is .Arrived && take(files)? && text("fx/glow.data.txt") == "light"
+            }
+            std.hot.box_drop<content_dev.Chaos>(trouble)
+            assert assets.remove_later(g.place("glow"))
+        }
+    }
+}
+
+test "chaos: whatever goes wrong by chance, all packs come in the end, and never a wrong byte before" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        let (faults, corrupt) = (0u64, 0u64)
+        for seed in 0u64..300u64 {
+            let files = g.open()?
+            defer files.close()
+            let d = LocalDelivery.open(files, g.from, g.to)?
+            defer d.close()
+            let worker = d.worker()
+            defer worker.close()
+            let trouble = std.hot.box_new<content_dev.Chaos>(content_dev.Chaos.by_chance(seed, 30u32 + (seed % 5u64).to_u32() * 40u32, 12u64))
+            provide { assets.Live(files.handle), Local(d.handle) } {
+                Delivery.request_pack("storm", SOON)?
+                Delivery.request_pack("glow", LATER)?
+                let there = false
+                for _ in 0u64..400u64 {
+                    provide { content_dev.ContentChaos(trouble) } { for _ in 0u64..200u64 { if !worker.step(100u64) { break } } }
+                    if d.tend(files) { let _ = take(files)?; let _ = d.tend(files) }
+                    assert text("fx/glow.data.txt") is "-" | "light" && text("rules/winter.data.txt") is "-" | "thin ice" && text("storm/a.data.txt") is "-" | "wind"
+                    let packs = Delivery.packs()
+                    // Three times damaged is enough, until somebody asks.
+                    for p in packs { if p.state is .Corrupt | .NotOwned { corrupt += 1; Delivery.request_pack(p.id, SOON)? } }
+                    if packs.all({ p => p.state is .Resident }) { there = true; break }
+                    wait(3i64)
+                }
+                assert there && files.last_error() is .None && files.pack_problems().is_empty()
+            }
+            faults += std.hot.with_box<content_dev.Chaos, u64>(trouble) { c => c.log.len() }
+            std.hot.box_drop<content_dev.Chaos>(trouble)
+            for p in g.packs { assert assets.remove_later(g.place(p.id)) }
+        }
+        assert faults > 2_000 && corrupt > 0
+    }
+}
+
+test "chaos: a pack that goes bad while the game reads it is fetched again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        let files = g.open()?
+        defer files.close()
+        let d = LocalDelivery.open(files, g.from, g.to)?
+        defer d.close()
+        let worker = d.worker()
+        defer worker.close()
+        provide { assets.Live(files.handle), Local(d.handle) } {
+            Delivery.request_pack("glow", SOON)?
+            let _ = work(d, mut worker, files)
+            assert take(files)? && text("fx/more.data.txt") == "more light" && news(d, files) == "glow resident"
+            // Written into the very file that is open.
+            {
+                let good = std.sys.Fs.read(g.place("glow"))?
+                let f = std.sys.Fs.open(g.place("glow"), .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move f)
+                let _ = std.sys.Fs.write_at(f, std.bytes.find(good, 0u64, good.len(), "light"), b"n")?
+            }
+            assert text("fx/glow.data.txt") == "-" && d.tend(files) && !d.tend(files) && Delivery.pack_state("glow") is .Queued
+            assert take(files)? && !files.has_pack("glow")
+            let _ = work(d, mut worker, files)
+            assert Delivery.pack_state("glow") is .Arrived && take(files)? && text("fx/glow.data.txt") == "light" && news(d, files).contains("glow resident")
+        }
+    }
+}
+
+test "chaos: of two copies of the game one brings a pack and both get it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        let (one, two) = (g.open()?, g.open()?)
+        defer one.close()
+        defer two.close()
+        let a = LocalDelivery.open(one, g.from, g.to)?
+        defer a.close()
+        let first = a.worker()
+        defer first.close()
+        let b = LocalDelivery.open(two, g.from, g.to)?
+        defer b.close()
+        let second = b.worker()
+        defer second.close()
+        provide { assets.Live(one.handle), Local(a.handle) } { Delivery.request_pack("glow", SOON)? }
+        provide { assets.Live(two.handle), Local(b.handle) } { Delivery.request_pack("glow", SOON)? }
+        assert first.step(64u64) && first.step(64u64) && in_folder(g) == "glow.part packs.lock"
+        // The second one touches nothing of the first.
+        assert !(second.step(64u64)) && in_folder(g) == "glow.part packs.lock"
+        provide { assets.Live(two.handle), Local(b.handle) } { let _ = b.tend(two); assert Delivery.pack_state("glow") == .Stalled(.OtherCopy) }
+        while first.step(64u64) {}
+        wait(3i64)
+        while second.step(64u64) {}
+        for (files, d) in [(one.handle, a.handle), (two.handle, b.handle)] { provide { assets.Live(files), Local(d) } { assert Delivery.packs().len() == 4 } }
+        assert a.tend(one) && take(one)? && one.has_pack("glow") && b.tend(two) && take(two)? && two.has_pack("glow")
+    }
+}
+
+priv fn put_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, bytes.clone())? }
+
+// --- a power cut after each step ---
+
+priv fn as_io(d: core.Diagnostic) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: d.format_human() } }
+/// Fetches `glow` as far as the disk lets it.
+priv fn fetch_glow() -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let g = as_shipped()
+    try {
+        let files = g.open()?
+        defer files.close()
+        let good = std.sys.Fs.read("from/glow.patty")?
+        // What a start reads is right, whatever was left there.
+        let place = [e.name.clone() for e in std.sys.Fs.list(g.to) ?? [] if is_build_of(e.name, "glow")]
+        if files.has_pack("glow") && (place.len() != 1 || std.sys.Fs.read("later/${place[0]}")? != good) { return false }
+        let d = LocalDelivery.open(files, g.from, g.to)?
+        defer d.close()
+        let worker = d.worker()
+        defer worker.close()
+        let _ = ask_for(d.handle, "glow", SOON)
+        while worker.step(2_000u64) {}
+        let _ = take(files)?
+        files.has_pack("glow") && std.sys.Fs.read("later/${(files.later_packs().find({ p => p.id == "glow" }) ?? assets.LaterPack {}).file}")? == good
+    } catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, d => fail as_io(d) }
+}
+/// The game of `small_game`, whose files are there already.
+priv fn as_shipped() -> content_dev.SmallGame { content_dev.SmallGame {} }
+
+priv layer Bringing: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        try { let _ = small_game()? } catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, d => fail as_io(d) }
+        sync_all("game/game.packs")?
+        sync_all("from")?
+    }
+    fn run() fails { std.sys.IoError } { let _ = fetch_glow()? }
+    // The next start finds nothing that is wrong, and brings the pack.
+    fn verify() -> bool fails { std.sys.IoError } { fetch_glow()? && !(std.sys.Fs.list("later")?.any({ e => e.name.ends_with(".part") })) }
+}
+/// What was installed is on the disk for good.
+priv fn sync_all(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(folder)? {
+        let f = std.sys.Fs.open("${folder}/${e.name}", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move f)
+        std.sys.Fs.sync(f, .Stable)?
+    }
+    for at in [folder.clone(), "game", "."] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(at))? }
+}
+
+test "chaos: whenever the power goes, the next start reads nothing wrong and brings the pack" {
+    provide { std.sys.Clock.Fixed } {
+        let r = provide { std.sim.SimDisk, std.sys.SimFs, Bringing } { std.sim.sim_fs_cut_sweep()? }
+        assert "${r.baseline()} ${r.passed()} ${r.first_bad()}" == "true true (0, false)" && r.edges() > 8 && r.checks() > 50
+    }
+}

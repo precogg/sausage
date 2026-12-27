@@ -1,0 +1,244 @@
+/// What a frame gives to whom, with clocks and works that the tests make up.
+namespace effort
+
+const TARGET: u64 = 16_666u64
+
+/// A stage that has `left` things to do, each of `size` bytes and `ns` long.
+priv struct Work { stage: Stage, left: u64 = 1_000u64, size: u64 = 1u64, ns: u64 = 1_000u64, granted: u32 = 0u32, done: u64 = 0u64 }
+
+/// As a store does it: until something is used up, at least one, and nothing that is too large.
+priv fn Work.run(mut w: Work, mut f: EffortFrame, mut now: u64) {
+    let .Some(e) = enter_at(mut f, w.stage, w.left > 0u64, EffortCap {}, now) else { return }
+    w.granted += 1u32
+    let (n, bytes, began) = (0u64, 0u64, now)
+    while w.left > 0u64 && n < e.items.left(0u64) && (n == 0u64 || now - began < e.time_ns.left(0u64)) {
+        if !e.bytes.fits(bytes, w.size) && !(e.allow_oversized_first && n == 0u64) { break }
+        n += 1u64
+        bytes += w.size
+        w.left -= 1u64
+        now += w.ns
+    }
+    w.done += n
+    count(mut f, n, bytes, bytes, n > 0u64, now)
+}
+
+/// One frame of all of them, in this order.
+priv fn frame(mut g: EffortGovernor, clock: EffortClock, active_us: u64, mut works: Vec<Work>) -> EffortTotals {
+    let f = EffortFrame { profile: g.profile, total: EffortTotals {}, timed: false }
+    provide { platform.TelemetryNoop } { f = g.begin_frame(clock, active_us) }
+    let now = 1_000_000u64
+    for w in mut works { w.run(mut f, mut now) }
+    close(mut g, move f, now)
+}
+priv fn tight(p: EffortProfile) -> EffortGovernor { let g = EffortGovernor.new(); g.profile = p; g }
+
+test "the budget shrinks as the game takes more of the frame, and never to nothing" {
+    let p = EffortProfile {}
+    let (start, full) = (TARGET / 2u64, TARGET * 80u64 / 100u64)
+    assert p.time_for(0u64) == .AtMost(1_500_000u64) && p.time_for(start) == .AtMost(1_500_000u64)
+    assert p.time_for(full) == .AtMost(250_000u64) && p.time_for(std.u64.MAX) == .AtMost(250_000u64)
+    let last = 1_500_000u64
+    for us in start..full + 1u64 {
+        let now = p.time_for(us).left(0u64)
+        assert now <= last && now >= 250_000u64
+        last = now
+    }
+    assert p.time_for((start + full) / 2u64).left(0u64) / 10_000u64 == 87u64
+    // Paused is paused, without the smallest budget, and no limit is none.
+    assert EffortProfile { commit_us: .Zero, ..p }.time_for(0u64) == .Zero && EffortProfile { commit_us: .AtMost(0u64), ..p }.time_for(0u64) == .Zero
+    assert EffortProfile { commit_us: .Unlimited, ..p }.time_for(std.u64.MAX) == .Unlimited
+    // The largest numbers that `check` lets through.
+    let large = EffortProfile { target_hz: 1u32, commit_us: .AtMost(1_000_000u64), floor_us: 0u64, hot_start_pct: 0u8, hot_full_pct: 100u8, ..p }
+    large.check()?
+    assert large.time_for(999_999u64) == .AtMost(1_000u64) && large.time_for(1_000_000u64) == .Zero
+    for m in [EffortMode.Gameplay, EffortMode.Menu, EffortMode.Loading, EffortMode.Background] { for cores in [0u32, 1u32, 8u32, 64u32] { EffortProfile.for_mode(m, cores).check()? } }
+    assert EffortProfile.for_mode(.Gameplay, 16u32).compute_workers == 4u32 && EffortProfile.for_mode(.Loading, 16u32).compute_workers == 15u32 && EffortProfile.for_mode(.Menu, 1u32).compute_workers == 1u32
+}
+
+test "a frame that had four ticks to catch up with has one budget, and a small one" {
+    let g = EffortGovernor.new()
+    let one = frame(mut g, .Wall, 2_000u64, mut [Work { stage: ASSETS, ns: 100_000u64 }].to_vec())
+    assert one.budget_ns == .AtMost(1_500_000u64) && one.items == 4u64
+    let four = frame(mut g, .Wall, 4u64 * 2_800u64, mut [Work { stage: ASSETS, ns: 100_000u64 }].to_vec())
+    assert four.budget_ns.left(0u64) < 800_000u64 && four.budget_ns.left(0u64) > 250_000u64 && four.items <= 4u64
+    // Counting alone, the time says nothing.
+    let same = frame(mut g, .CountOnly, 4u64 * 2_800u64, mut [Work { stage: ASSETS, ns: 100_000u64 }].to_vec())
+    assert same.budget_ns == .Unlimited && same.items == 4u64 && g.view().frames == 3u64
+}
+
+test "stages share time, items and bytes, in the order in which they enter" {
+    let g = tight(EffortProfile { commit_us: .AtMost(1_000u64), commit_items: .AtMost(10u64), upload_bytes: .AtMost(100u64), starve_after: 1_000u32 })
+    let works = [Work { stage: ASSETS, left: 3u64 }, Work { stage: NAV, left: 5u64 }, Work { stage: SCENE }, Work { stage: TRANSFER }].to_vec()
+    let t = frame(mut g, .Wall, 0u64, mut works)
+    assert [w.done for w in works] == [3u64, 5u64, 2u64, 0u64].to_vec() && t.items == 10u64 && t.deferred == 1u32 && t.spent_ns == 10_000u64
+    // Time: the first item of the second stage goes over it, and the third has none.
+    works = [Work { stage: ASSETS, left: 1u64, ns: 900_000u64 }, Work { stage: NAV, ns: 300_000u64 }, Work { stage: SCENE }].to_vec()
+    t = frame(mut g, .Wall, 0u64, mut works)
+    assert [w.done for w in works] == [1u64, 1u64, 0u64].to_vec() && t.spent_ns == 1_200_000u64 && t.deferred == 1u32
+    works = [Work { stage: ASSETS, size: 30u64 }, Work { stage: NAV, size: 10u64 }, Work { stage: SCENE }].to_vec()
+    t = frame(mut g, .Wall, 0u64, mut works)
+    assert [w.done for w in works] == [3u64, 1u64, 0u64].to_vec() && t.uploaded_bytes == 100u64
+    // A stage may say that it wants less, and may enter again.
+    let f = EffortFrame { profile: g.profile, total: EffortTotals { budget_ns: .AtMost(1_000_000u64) }, timed: false }
+    let .Some(e) = enter_at(mut f, ASSETS, true, EffortCap { time_ns: .AtMost(9u64), items: .AtMost(2u64), bytes: .AtMost(500u64) }, 0u64) else { assert false; return }
+    assert e == EffortSlice { stage: ASSETS, time_ns: .AtMost(9u64), items: .AtMost(2u64), bytes: .AtMost(100u64) }
+    count(mut f, 2u64, 60u64, 10u64, true, 5u64)
+    let .Some(again) = enter_at(mut f, ASSETS, true, EffortCap {}, 5u64) else { assert false; return }
+    // What was copied counts when it is more than what was uploaded.
+    assert again == EffortSlice { stage: ASSETS, time_ns: .AtMost(999_995u64), items: .AtMost(8u64), bytes: .AtMost(40u64) }
+    for none in [core.Limit.Zero, core.Limit.AtMost(0u64)] {
+        assert enter_at(mut f, NAV, true, EffortCap { time_ns: none }, 5u64) is .None && enter_at(mut f, NAV, true, EffortCap { items: none }, 5u64) is .None && enter_at(mut f, NAV, true, EffortCap { bytes: none }, 5u64) is .None
+    }
+    let _ = close(mut g, move f, 5u64)
+    assert g.stages[0].skipped == 0u32 && g.stages[1].skipped == 0u32
+}
+
+test "a stage that waits too long has its turn, one in a frame, and all of them come round" {
+    let g = tight(EffortProfile { commit_items: .AtMost(1u64), starve_after: 3u32 })
+    let works = [Work { stage: ASSETS }, Work { stage: NAV }, Work { stage: SCENE }, Work { stage: TRANSFER }].to_vec()
+    for n in 0u32..3u32 {
+        let t = frame(mut g, .Wall, 0u64, mut works)
+        assert t.items == 1u64 && t.starved_grants == 0u32 && t.deferred == 3u32
+    }
+    let before = [w.done for w in works]
+    for n in 0u32..30u32 {
+        let t = frame(mut g, .Wall, 0u64, mut works)
+        // Its one thing, and the budget of the frame.
+        assert t.items <= 2u64 && t.starved_grants <= 1u32
+    }
+    // The first stage takes the whole budget in each frame, and every other one still gets on.
+    for i in 1..4 { assert works[i].done - before[i] >= 6u64 }
+    assert works[0].done == 33u64
+}
+
+test "what is too large for a frame goes alone once its stage has waited" {
+    let g = tight(EffortProfile { upload_bytes: .AtMost(100u64), starve_after: 3u32 })
+    let works = [Work { stage: ASSETS, left: 2u64, size: 5_000u64 }].to_vec()
+    for n in 0u64..4u64 {
+        let t = frame(mut g, .CountOnly, 0u64, mut works)
+        assert works[0].done == (if n == 3u64 { 1u64 } else { 0u64 }) && works[0].granted.to_u64() == n + 1u64 && t.deferred == (if n == 3u64 { 0u32 } else { 1u32 })
+    }
+    assert g.stages[0].skipped == 0u32 && g.view().stages[0].last.forced && g.view().last.starved_grants == 1u32
+    // Once in a frame, also when it comes twice.
+    let twice = [Work { stage: ASSETS, left: 1u64, size: 5_000u64 }, Work { stage: ASSETS, left: 1u64, size: 5_000u64 }].to_vec()
+    for _ in 0..4 { let _ = frame(mut g, .CountOnly, 0u64, mut twice) }
+    assert twice[0].done == 1u64 && twice[1].done == 0u64
+}
+
+test "a stage that is gone, or has nothing to do, does not hold up the others" {
+    let g = tight(EffortProfile { commit_items: .AtMost(1u64), starve_after: 2u32 })
+    let works = [Work { stage: ASSETS }, Work { stage: NAV }, Work { stage: SCENE }].to_vec()
+    for _ in 0..2 { let _ = frame(mut g, .CountOnly, 0u64, mut works) }
+    assert g.stages[1].skipped == 2u32 && g.stages[2].skipped == 2u32
+    // One leaves before its turn, and the other one has nothing to do any more.
+    works = [Work { stage: ASSETS }, Work { stage: SCENE, left: 0u64 }].to_vec()
+    let _ = frame(mut g, .CountOnly, 0u64, mut works)
+    assert g.stages[1].skipped == 0u32 && g.stages[2].skipped == 0u32 && g.last.starved_grants == 0u32
+    // Nor does one keep its claim over a jump in time.
+    works = [Work { stage: ASSETS }, Work { stage: NAV }].to_vec()
+    for _ in 0..2 { let _ = frame(mut g, .CountOnly, 0u64, mut works) }
+    g.restart()
+    let _ = frame(mut g, .CountOnly, 0u64, mut works)
+    assert works[1].done == 0u64 && g.stages[1].skipped == 1u32
+}
+
+test "a paused profile gives nothing, not even to who waited too long" {
+    for p in [EffortProfile { commit_us: .Zero, starve_after: 1u32 }, EffortProfile { commit_items: .AtMost(0u64), starve_after: 1u32 }, EffortProfile { upload_bytes: .Zero, starve_after: 1u32 }] {
+        for clock in [EffortClock.Wall, EffortClock.CountOnly] {
+            let g = tight(p)
+            let works = [Work { stage: ASSETS }].to_vec()
+            for _ in 0..5 { let _ = frame(mut g, clock, 0u64, mut works) }
+            assert works[0].granted == 0u32 && g.stages[0].skipped == 5u32
+        }
+    }
+    // The smallest budget may be nothing. Then only the turn of a stage gets it on.
+    let g = tight(EffortProfile { floor_us: 0u64, starve_after: 2u32 })
+    let works = [Work { stage: ASSETS }].to_vec()
+    for _ in 0..6 { let _ = frame(mut g, .Wall, 1_000_000u64, mut works) }
+    assert works[0].granted == 2u32 && works[0].done == 2u64
+}
+
+test "a slice that nobody gives back is over when the next one is asked for, and counts as nothing done" {
+    let g = EffortGovernor.new()
+    let f = EffortFrame { profile: g.profile, total: EffortTotals { budget_ns: .AtMost(1_000_000u64) }, timed: false }
+    let first = enter_at(mut f, ASSETS, true, EffortCap {}, 0u64)
+    let .Some(second) = enter_at(mut f, NAV, true, EffortCap {}, 400_000u64) else { assert false; return }
+    assert first is .Some(_) && second.time_ns == .AtMost(600_000u64)
+    provide { platform.TelemetryNoop } {
+        // The one before it comes too late.
+        if first is .Some(e) { f.leave(move e, 9u32, 9u64, 9u64, true) }
+        f.leave(move second, 1u32, 0u64, 0u64, true)
+        g.end_frame(move f)
+    }
+    assert g.stages[0].skipped == 1u32 && g.stages[1].skipped == 0u32 && g.last.items == 1u64
+}
+
+test "the game's own stages have names, and there are sixteen at most" {
+    let g = EffortGovernor.new()
+    let ground = g.stage(" Terrain ")?
+    assert g.stage("terrain")? == ground && g.stage("nav")? == NAV && g.view().stages.len() == 5
+    for i in 0..11 { let _ = g.stage("s${i}")? }
+    let d = try { let _ = g.stage("one more")?; core.Diagnostic {} } catch { d => d }
+    assert d.code == "effort.too_many_stages" && d.actual == "one more" && !d.fix.is_empty()
+    assert try { let _ = g.stage(" ")?; "" } catch { d => d.code } == "effort.no_name"
+    // The last one is a full one.
+    let works = [Work { stage: g.stage("s10")? }].to_vec()
+    assert frame(mut g, .CountOnly, 0u64, mut works).items == 4u64 && g.view().stages[15].last.items == 4u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn one_frame(mut g: EffortGovernor, clock: EffortClock) needs { platform.Telemetry } {
+    let f = g.begin_frame(clock, 9_000u64)
+    for s in [ASSETS, NAV, SCENE, TRANSFER] { if f.enter(s, true) is .Some(e) { f.leave(move e, 2u32, 3_000u64, 2_000u64, true) } }
+    f.note_queue(3u64, 1u64)
+    g.end_frame(move f)
+}
+
+test "a frame takes no memory, not after a reload either, and is told on the channel jobs" {
+    let g = EffortGovernor.for_mode(.Gameplay, 8u32)
+    let _ = g.stage("terrain")?
+    provide { platform.TelemetryNoop } { for clock in [EffortClock.Wall, EffortClock.CountOnly] { for _ in 0..20 { one_frame(mut g, clock) } } }
+    let w = core.HotWriter.new([])
+    g.save(mut w)
+    let r = core.HotReader.new(w.bytes)?
+    let back = EffortGovernor.load(w.bytes, mut r)?
+    assert back.inspect() == g.inspect()
+    provide { platform.TelemetryNoop } { for _ in 0..20 { one_frame(mut back, .CountOnly) } }
+
+    let seen = std.hot.box_new<platform.TelemetryProbeState>(platform.TelemetryProbeState {})
+    provide { platform.TelemetryProbe(seen) } {
+        let f = g.begin_frame(.CountOnly, 0u64)
+        if f.enter(ASSETS, true) is .Some(e) { f.leave(move e, 4u32, 2_048u64, 1_024u64, true) }
+        assert f.enter(NAV, true) is .None
+        f.note_queue(3u64, 1u64)
+        f.note_queue(4u64, 0u64)
+        g.end_frame(move f)
+    }
+    std.hot.with_box<platform.TelemetryProbeState, ()>(seen) { s =>
+        assert s.span_begins == 2u32 && s.span_ends == 2u32 && s.counters.len() == 8 && s.counters.all({ c => c.channel_id == platform.CHAN_JOBS })
+        assert s.counters[METRIC_UPLOAD_KIB.to_u64()].value == 1.0f32 && s.counters[METRIC_DEFERRED_STAGES.to_u64()].value == 1.0f32 && s.counters[METRIC_QUEUED_JOBS.to_u64()].value == 7.0f32 && s.counters[METRIC_STALE_DROPS.to_u64()].value == 1.0f32
+        assert s.counters[METRIC_BUDGET_MS.to_u64()].value == 0.0f32 && s.counters[METRIC_SPENT_MS.to_u64()].value >= 0.0f32 && s.counters[METRIC_STARVED_GRANTS.to_u64()].value == 0.0f32
+    }
+    std.hot.box_drop<platform.TelemetryProbeState>(seen)
+    let v = std.json.decode<EffortView>(g.inspect())?
+    assert v.mode == .Gameplay && v.last.items == 4u64 && v.stages[1].name == "nav" && v.stages[1].skipped == 1u32 && v.profile == g.profile()
+    let text = g.inspect_text()
+    assert text.contains("gameplay, frame 41") && text.contains("assets: granted, 4 items, 1 KiB") && text.contains("nav: nothing left") && text.contains("waits since 1 frames") && !text.contains("terrain")
+}
+
+/// As a game has it.
+priv struct Show { effort: EffortGovernor = EffortGovernor.new() }
+
+test "the mode brings its numbers, and the game's own last until the next one" {
+    assert (Show {}).effort.profile() == EffortProfile.for_mode(.Gameplay)
+    let g = EffortGovernor.for_mode(.Loading, 8u32)
+    assert g.profile() == EffortProfile.for_mode(.Loading, 8u32)
+    g.set_mode(.Gameplay)
+    let own = EffortProfile { commit_items: .AtMost(2u64), ..g.profile() }
+    g.set_profile(own)?
+    g.set_mode(.Gameplay)
+    assert g.profile() == own && g.mode() == .Gameplay
+    assert try { g.set_profile(EffortProfile { target_hz: 0u32, ..own })?; "" } catch { d => d.field } == "target_hz" && g.profile() == own
+    g.set_mode(.Menu)
+    assert g.profile() == EffortProfile.for_mode(.Menu, 8u32)
+}

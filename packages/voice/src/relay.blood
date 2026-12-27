@@ -1,0 +1,188 @@
+/// What the host makes of a frame, and what goes over the link on either side (ADR 0075, sections 2 and 3).
+namespace voice
+
+/// Bytes and packets of voice, without what the transport adds.
+@derive(Copy, Eq, std.Json)
+pub struct Traffic {
+    pub sent_packets: u64 = 0u64
+    pub sent_bytes: u64 = 0u64
+    pub came_packets: u64 = 0u64
+    pub came_bytes: u64 = 0u64
+    /// In the last whole second.
+    pub sent_a_second: u64 = 0u64
+    pub came_a_second: u64 = 0u64
+    /// Of peers that voice does not know, or too long to be read.
+    pub strange: u64 = 0u64
+    /// Of the host, that a guest could not read.
+    pub broken: u64 = 0u64
+    priv sent_now: u64 = 0u64
+    priv came_now: u64 = 0u64
+}
+pub fn Traffic.came(mut t: Traffic, bytes: u64) { t.came_packets += 1u64; t.came_bytes += bytes; t.came_now += bytes }
+pub fn Traffic.sent(mut t: Traffic, bytes: u64) { t.sent_packets += 1u64; t.sent_bytes += bytes; t.sent_now += bytes }
+pub fn Traffic.turn(mut t: Traffic) { t.sent_a_second = t.sent_now; t.came_a_second = t.came_now; t.sent_now = 0u64; t.came_now = 0u64 }
+
+/// Its connection is gone, and what it held is free.
+pub fn Session.lose(mut s: Session, i: u64) {
+    s.talkers[i].peer = 0u32
+    s.talkers[i].here = false
+    s.talkers[i].tuned = [0u32; 8]
+    s.talkers[i].refused = .None
+    s.talkers[i].behind = 5u32
+    for f in mut s.floors { f.forget(i.to_u32()) }
+}
+
+pub fn Session.put_control(mut s: Session, peer: u32, c: Control) needs { platform.Net } {
+    write_control(c, mut s.packet)
+    s.traffic.sent(s.packet.len())
+    platform.Net.send_reliable(peer, CHANNEL_CONTROL, s.packet)
+}
+
+/// Once a second each side says that it is there, and what the other has to know. So whoever was loaded anew, on either side,
+/// knows all again soon, and nothing has to be asked for.
+pub fn Session.beat(mut s: Session) needs { platform.Net } {
+    let due = s.now >= s.beat_at
+    if due { s.beat_at = s.now + BEAT_US }
+    if s.side == .Host {
+        if s.changed { s.talkers[0].tuned = s.tuned; s.changed = false }
+        if !due { return }
+        for i in 1u64..s.talkers.len() {
+            let t = s.talkers[i]
+            if t.used && t.peer != 0u32 { s.put_control(t.peer, .Hi { version: WIRE_VERSION, known: t.here, frame_bytes: s.o.frame_bytes, talker: t.number }) }
+        }
+        return
+    }
+    if s.host_takes == 0u32 || s.host_peer == 0u32 { return }
+    if s.now > s.host_at + HOST_LASTS_US { s.host_takes = 0u32; return }
+    if !due && !s.changed { return }
+    s.changed = false
+    let (count, tuned) = (0u32, [0u32; 8])
+    for c in s.tuned { if c != 0u32 { tuned[count.to_u64()] = c; count += 1u32 } }
+    let host = s.host_peer
+    s.put_control(host, .Here { version: WIRE_VERSION, count, tuned })
+}
+
+// -------- the host --------
+
+pub fn Session.host_reads(mut s: Session, peer: u32, channel: u8, data: [u8]) needs { platform.Net, Codec } {
+    let found: Option<u64> = .None
+    for i in 1u64..s.talkers.len() { if s.talkers[i].used && s.talkers[i].peer == peer { found = .Some(i) } }
+    let Option.Some(i) = found else { return }
+    if channel == CHANNEL_CONTROL {
+        if s.talkers[i].control_room < 1.0f32 { s.went_over(i); return }
+        s.talkers[i].control_room -= 1.0f32
+        let Option.Some(Control.Here { version, count, tuned }) = read_control(data, false) else { s.talkers[i].broken += 1u64; return }
+        // Another version of this package cannot be talked to: it is told ours each second, and hears no more.
+        if version != WIRE_VERSION { s.talkers[i].here = false; return }
+        s.talkers[i].here = true
+        s.talkers[i].tuned = [0u32; 8]
+        for k in 0u64..count.to_u64() { s.talkers[i].tuned[k] = tuned[k] }
+        return
+    }
+    if s.talkers[i].room < 1.0f32 { s.went_over(i); return }
+    s.talkers[i].room -= 1.0f32
+    let Option.Some((head, from)) = read_speech(data, false, s.o.frame_bytes) else { s.talkers[i].broken += 1u64; return }
+    s.talkers[i].frames += 1u64
+    s.relay(i, head, data[from..data.len()])
+}
+pub fn Session.went_over(mut s: Session, i: u64) { s.talkers[i].over += 1u64; s.talkers[i].over_now += 1u32 }
+
+/// A frame of the talker in slot `i`, which the host itself is in slot 0: to all that are to hear it.
+pub fn Session.relay(mut s: Session, i: u64, head: Speech, payload: [u8]) needs { platform.Net, Codec } {
+    if s.talkers[i].silenced || !s.goes_on(i, head) { return }
+    let out = Speech { talker: s.talkers[i].number, collision: false, ..head }
+    let floor: Option<u64> = .None
+    if head.channel != 0u32 {
+        if s.talkers[i].refused is .Some((press, channel)) { if press == head.press && channel == head.channel { return } }
+        let f = s.floor_of(head.channel)
+        let allowed = if f is .Some(k) { s.may_use(i, k) } else { false }
+        let Option.Some(k) = f else { s.refuse(i, head, .NotAllowed, 0u32); return }
+        if !allowed { s.refuse(i, head, .NotAllowed, 0u32); return }
+        if head.end {
+            // The second and third time it is let go already, and goes out all the same, as the first may have got lost.
+            let _ = s.floors[k].release(i.to_u32(), head.press, s.now, s.rules)
+        } else {
+            match s.floors[k].claim(i.to_u32(), head.press, s.now, s.rules) {
+                .No { why, holder } => { let who = s.talkers[holder.to_u64()].number; s.refuse(i, head, why, who); return },
+                .Yes { collision, first } => {
+                    out.collision = collision
+                    // It has one mouth: what it held elsewhere is free, or one guest could keep every channel for itself.
+                    if first { for o in 0u64..s.floors.len() { if o != k { s.floors[o].drop(i.to_u32(), s.now, s.rules) } } }
+                },
+            }
+        }
+        floor = f
+    }
+    let n = s.talkers.len()
+    write_speech(out, true, payload, mut s.packet)
+    for t in 0u64..n {
+        if t == i || !s.talkers[t].used { continue }
+        let hears = if floor is .Some(k) { s.may_use(t, k) && s.listens(t, head.channel) } else {
+            let l = s.talkers[t]
+            let yes = in_earshot(s.talkers[i].mouth, l.ears[0u64..l.ear_count], s.o.far_m, s.o.edge_m, s.near[i * n + t])
+            s.near[i * n + t] = yes
+            yes
+        }
+        if !hears { continue }
+        if t == 0u64 { s.hear(out, payload); continue }
+        if !s.talkers[t].here || s.talkers[t].peer == 0u32 { continue }
+        s.traffic.sent(s.packet.len())
+        platform.Net.send_unordered(s.talkers[t].peer, CHANNEL_SPEECH, s.packet)
+    }
+}
+/// Whether a frame belongs to what its talker says now. One of a press before that, which was overtaken on the way, would take its
+/// old channel again. After five in a row the talker did begin to count anew, as it does after a reload. An end always counts.
+pub fn Session.goes_on(mut s: Session, i: u64, head: Speech) -> bool {
+    let t = s.talkers[i]
+    let older = head.sequence.wrapping_sub(t.sequence) & 0xFFFFu32 >= 32768u32
+    if head.press != t.press && older {
+        if head.end { return true }
+        s.talkers[i].behind += 1u32
+        if s.talkers[i].behind < 5u32 { return false }
+    } else if older { return true }
+    s.talkers[i].press = head.press
+    s.talkers[i].sequence = head.sequence
+    s.talkers[i].behind = 0u32
+    true
+}
+pub fn Session.listens(s: Session, slot: u64, channel: u32) -> bool {
+    for c in s.talkers[slot].tuned { if c == channel { return true } }
+    false
+}
+
+/// Once for each press. The end of one that was refused has nobody to tell.
+pub fn Session.refuse(mut s: Session, i: u64, head: Speech, why: Refusal, holder: u32) needs { platform.Net } {
+    s.talkers[i].refused = .Some((head.press, head.channel))
+    if head.end { return }
+    if i == 0u64 { s.was_refused(head.press, head.channel, why, holder); return }
+    if s.talkers[i].here { s.put_control(s.talkers[i].peer, .Sorry { why, press: head.press, channel: head.channel, holder }) }
+}
+
+// -------- a guest --------
+
+pub fn Session.guest_reads(mut s: Session, channel: u8, data: [u8]) needs { platform.Net, Codec } {
+    if channel == CHANNEL_SPEECH {
+        // Before it is known that both sides mean the same by it, nothing is played.
+        if s.host_takes == 0u32 { return }
+        let Option.Some((head, from)) = read_speech(data, true, s.o.frame_bytes) else { s.traffic.broken += 1u64; return }
+        if head.talker != s.me { s.hear(head, data[from..data.len()]) }
+        return
+    }
+    let Option.Some(c) = read_control(data, true) else { s.traffic.broken += 1u64; return }
+    match c {
+        .Hi { version, known, frame_bytes, talker } => {
+            if version != WIRE_VERSION {
+                s.host_takes = 0u32
+                if s.problem.is_none() { s.problem = .Some(core.Diagnostic { code: "voice.version", message: "the host has another version of voice", expected: "${WIRE_VERSION}", actual: "${version}", fix: "play the same build as the host" }) }
+                return
+            }
+            s.problem = .None
+            s.host_at = s.now
+            s.host_takes = std.num.min(frame_bytes, s.o.frame_bytes)
+            s.me = talker
+            if !known { s.changed = true }
+        },
+        .Sorry { why, press, channel, holder } => s.was_refused(press, channel, why, holder),
+        .Here => {},
+    }
+}

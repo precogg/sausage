@@ -1,0 +1,210 @@
+namespace netcode
+
+// A host that stands still, as under `sausage dev` while a person looks at a trap (ADR 0086, part 1), and a game that goes to
+// another tick.
+
+/// `platform.Keeper` for tests: the last note of one session and what its last tick was given, in buffers that are made once, and
+/// a tape. A tick that is `Kept` gets `tape[at]`, and one that is `Takeover` what the last tick had.
+priv struct Shelf {
+    note: Vec<u8>
+    made: Vec<u8>
+    made_length: u64 = 0u64
+    records: bool = false
+    tape: Vec<Vec<u8>> = []
+    at: u64 = 0u64
+    /// Ticks for which something was kept, the longest, and those that ran again and were kept with other bytes than they had.
+    ticks: u64 = 0u64
+    longest_tick: u64 = 0u64
+    others: u64 = 0u64
+    length: u64 = 0u64
+    notes: u64 = 0u64
+    longest: u64 = 0u64
+    source: platform.TickSource = .Live
+}
+priv fn shelf() -> u64 { std.hot.box_new(Shelf { note: Vec.filled<u8>(16384u64, 0u8), made: Vec.filled<u8>(65600u64, 0u8) }) }
+priv layer Shelved(box_id: u64): platform.Keeper {
+    fn tick(_key: u32, mut into: [u8]) -> platform.TickRead {
+        let s: Shelf = std.hot.box_take(box_id)
+        let source = s.source
+        let length = match source {
+            .Live => 0u64,
+            .Kept => { if s.at < s.tape.len() { let n = s.tape[s.at].len(); if n <= into.len() { for i in 0u64..n { into[i] = s.tape[s.at][i] } }; n } else { 0u64 } },
+            .Takeover => { if s.made_length <= into.len() { for i in 0u64..s.made_length { into[i] = s.made[i] } }; s.made_length },
+        }
+        std.hot.box_put(box_id, move s)
+        platform.TickRead { source, length: length.to_u32() }
+    }
+    fn keep_tick(_key: u32, data: [u8]) {
+        std.hot.with_box_mut<Shelf, ()>(box_id) { mut s =>
+            if s.source == .Kept { if s.at >= s.tape.len() || s.tape[s.at].view_of() != data { s.others += 1u64 }; return }
+            s.made_length = data.len()
+            for i in 0u64..data.len() { s.made[i] = data[i] }
+            s.ticks += 1u64
+            s.longest_tick = std.num.max(s.longest_tick, data.len())
+            if s.records { s.tape.push(data.to_vec()) }
+        }
+    }
+    fn note(key: u32, data: [u8]) -> bool {
+        if key == 0u32 { return false }
+        std.hot.with_box_mut<Shelf, ()>(box_id) { mut s =>
+            for i in 0u64..data.len() { s.note[i] = data[i] }
+            s.length = data.len()
+            s.longest = std.num.max(s.longest, data.len())
+            s.notes += 1u64
+        }
+        true
+    }
+    fn noted(_key: u32, mut into: [u8]) -> u32 {
+        let had = std.hot.with_box<Shelf, Vec<u8>>(box_id) { s => s.note[0u64..s.length].to_vec() }
+        if had.len() <= into.len() { for i in 0u64..had.len() { into[i] = had[i] } }
+        had.len().to_u32()
+    }
+}
+
+/// What one guest was like after a pause: the ticks until it played, until its commands were its ticks' own again, and how many
+/// ticks repeated one.
+priv struct AfterPause { plays: u32 = 0u32, counts: u32 = 0u32, repeated: u32 = 0u32, over: str = "" }
+
+/// Three guests at 100 ms, 10 ms of jitter and 2 % loss, and a host that stands still for so many ticks. Gives the guests as
+/// they were at the end of the pause, and after 5 s more.
+priv fn a_pause(seed: u64, pause: u32, link: u32) -> (Vec<GuestState>, Vec<AfterPause>) fails { core.Diagnostic } {
+    let lab = netlab.Lab.open(3u32, seed, netlab.Faults { jitter_ms: 10.0f32, ..netlab.Faults.link(100.0f32, 2.0f32) })?
+    let (dice, keep) = (std.hot.box_new(core.Rng.from_seed(seed)), shelf())
+    let out = paused(mut lab, dice, keep, pause, link)
+    lab.close()
+    std.hot.box_drop<core.Rng>(dice)
+    std.hot.box_drop<Shelf>(keep)
+    match out { .Ok(x) => x, .Err(d) => fail d }
+}
+priv fn paused(mut lab: netlab.Lab, dice: u64, keep: u64, pause: u32, link: u32) -> Result<(Vec<GuestState>, Vec<AfterPause>), core.Diagnostic> { try { paused_in(mut lab, dice, keep, pause, link)? } }
+priv fn paused_in(mut lab: netlab.Lab, dice: u64, keep: u64, pause: u32, link: u32) -> (Vec<GuestState>, Vec<AfterPause>) fails { core.Diagnostic } {
+    let host = Host.open(desk_schema(), HostOptions { link: platform.LinkId { raw: link }, ..ours() })?
+    let (net, seats, row, tick) = (host.tick_input(), Seats.new(8u32), host.command_row(), 0u32)
+    let guests = [desk_guest()?, desk_guest()?, desk_guest()?]
+    for g in mut guests { g.ask(0u32, 1u32) }
+    let (then, after) = (Vec.new<GuestState>(), [AfterPause {} for _ in 0..3])
+    let (from, to) = (300u32, 300u32 + pause)
+    for t in 0u32..to + 300u32 {
+        if t < from || t >= to {
+            provide { netlab.Chaos(lab.net, 0u32), platform.TelemetryNoop, DiceRandom(dice), Shelved(keep) } {
+                host.hear(tick, seats, mut net)
+                seats.follow(net.news, tick)
+                let mine: [u32; 1] = [0u32]
+                for n in net.news { if n.change == .Asked { let _ = seats.sit(n.member, [n.local], tick, mut mine) } }
+                host.put(0u32, 0u32, row_at(tick.to_f32() * 0.01f32))
+                host.send(seats)
+            }
+            tick += 1u32
+        }
+        for i in 0u64..3u64 {
+            provide { netlab.Chaos(lab.net, i.to_u32() + 1u32), platform.TelemetryNoop, platform.NoKeeper } {
+                guests[i].hear()
+                guests[i].command(0u32, pressed(t))
+                guests[i].send()
+                guests[i].advance(1.0f32 / 60.0f32)
+            }
+            if t + 1u32 == to { then.push(guests[i].state()) }
+            if t < to { continue }
+            let since = t - to + 1u32
+            if after[i].plays == 0u32 && guests[i].state() == .Playing { after[i].plays = since }
+            let own = if guests[i].seat(0u32) is .Some(seat) { if net.command(seat, mut row) is .Some(info) { info.repeated == 0u32 } else { false } } else { false }
+            // Its last tick with an older command.
+            if !own { after[i].counts = since; after[i].repeated += 1u32 }
+        }
+        lab.advance()
+    }
+    for i in 0u64..3u64 { if guests[i].problem() is .Some(d) { after[i].over = d.code.clone() } }
+    (then, after)
+}
+
+priv fn comes_back(seed: u64, pause: u32) needs { std.test.Asserts } fails { core.Diagnostic } {
+    let (then, after) = a_pause(seed, pause, 1u32)?
+    for a in after {
+        let _ = dbg("seed ${seed}, ${pause / 60u32} s: plays after ${a.plays} ticks, the last older command after ${a.counts}, ${a.repeated} in all")
+        assert a.over.is_empty() && a.plays > 0u32 && a.plays <= 90u32 && a.counts <= 90u32
+    }
+    assert then == [GuestState.Stalled, .Stalled, .Stalled]
+}
+test "after 8 s in which the host stood still all guests play, seeds 1 to 3" { for seed in 1u64..=3u64 { comes_back(seed, 480u32)? } }
+test "after 12 s in which the host stood still all guests play, seeds 1 to 3" { for seed in 1u64..=3u64 { comes_back(seed, 720u32)? } }
+test "after 70 s in which the host stood still all guests play, seeds 1 to 3" { for seed in 1u64..=3u64 { comes_back(seed, 4200u32)? } }
+
+test "the guests of a host that nobody keeps give up after 10 s" {
+    for seed in 1u64..=3u64 {
+        // 10 s are counted from the last packet, which is on its way for some ticks more.
+        assert a_pause(seed, 590u32, 0u32)?.0 == [GuestState.Stalled, .Stalled, .Stalled]
+        let (then, after) = a_pause(seed, 620u32, 0u32)?
+        assert then == [GuestState.Over, .Over, .Over]
+        for a in after { assert a.over == "netcode.host_silent" }
+    }
+}
+
+test "a host that is kept removes nobody for being silent, or for what piled up, and keeps the seats of one that is gone" {
+    for link in [0u32, 1u32] {
+        let d = desk(2u64, HostOptions { hold_s: 2.0f32, link: platform.LinkId { raw: link }, ..ours() })?
+        d.shelf = shelf()
+        for g in mut d.guests { g.ask(0u32, 1u32) }
+        d.run(20u32)
+        // The first says 200 KB while the host stands still, and then nothing for 5 s more.
+        provide { Wire(d.wire, 1u64) } { for _ in 0..50 { platform.Net.send_reliable(1u32, CHANNEL_TALK, said(Vec.filled<u8>(4000u64, 1u8))) } }
+        d.host_tick()
+        assert d.host.view().members.members.len() == if link == 0u32 { 1u64 } else { 2u64 }
+        if link == 0u32 { d.close(); continue }
+        for _ in 0..600 { d.host_tick(); d.guest_tick(1u64) }
+        assert d.seats.seats[0].use == .Absent && d.host.view().members.members[0].state == .Silent && d.host.view().members.members[0].leaves_in == 0u64
+        // Its seat is kept for `hold_s` from the time when its connection ends, and not from when it was silent.
+        hang_up(d.wire, 1u64)
+        for _ in 0..115 { d.host_tick(); d.guest_tick(1u64) }
+        assert d.seats.seats[0].use == .Absent
+        for _ in 0..10 { d.host_tick(); d.guest_tick(1u64) }
+        assert d.seats.seats[0].use == .Open && d.seats.seats[1].use == .Held
+        d.close()
+    }
+}
+
+test "when the game's tick jumps, all rows are cut and the tick hears who is here, who has no seat, and who gave one up" {
+    let d = desk(3u64, ours())?
+    let before = d.seats.clone()
+    d.guests[0].ask(0u32, 11u32)
+    d.guests[1].ask(0u32, 12u32)
+    d.guests[1].ask(1u32, 13u32)
+    for n in 0u32..60u32 { d.host.put(0u32, 0u32, row_at(n.to_f32())); d.run(1u32) }
+    let seated = d.seats.clone()
+    d.guests[1].unask(1u32)
+    d.run(10u32)
+    assert d.seats.open() == 6u32
+    let life = d.guests[0].state.newest(0u32, 0u32) ?? RowSample {}
+    // The same tick again, as in a menu, is no jump, and neither is the one after it.
+    d.tick -= 1u32
+    d.run(2u32)
+    assert d.net.news.is_empty()
+    // To before anybody sat: all ask again, in the order Back, Asked. The game's own cut does not take the jump back.
+    d.seats = before
+    d.tick = 30u32
+    d.host.cut(0u32, 0u32)
+    d.host_tick()
+    let news = [(n.member, n.change, n.wish) for n in d.net.news]
+    assert news == [(1u32, MemberChange.Back, 0u32), (1u32, .Asked, 11u32), (2u32, .Back, 0u32), (2u32, .Asked, 12u32), (3u32, .Back, 0u32)]
+    assert d.seats.open() == 6u32
+    d.host_tick()
+    assert d.net.news.is_empty()
+    d.run(6u32)
+    assert (d.guests[0].state.newest(0u32, 0u32) ?? RowSample {}).life == (life.life + 1u32 & 3u32)
+    // To a time when a player sat there that has given its seat up since.
+    d.seats = seated
+    d.tick = 900u32
+    d.host_tick()
+    assert [n.local for n in d.net.news if n.change == .Left && !n.all] == [1u32] && d.seats.open() == 6u32
+    d.close()
+}
+
+test "a table from another session gives nobody the seat of a stranger" {
+    let d = desk(1u64, ours())?
+    let out: [u32; 1] = [0u32]
+    assert d.seats.sit(1u32, [0u32], 0u32, mut out) && d.seats.sit(4u32, [0u32], 0u32, mut out)
+    d.host_tick()
+    assert d.seats.open() == 8u32
+    d.run(3u32)
+    assert d.guests[0].member() == .Some(5u32)
+    d.close()
+}

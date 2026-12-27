@@ -1,0 +1,148 @@
+/// From one scene to the next: cover the screen, load and swap behind it, and uncover it. It is plain state and runs on real
+/// time, so a pause or a hitstop does not hold it up, and it goes on after a code reload.
+///
+///     idle -> fade out -> holding, until all is loaded and `min_hold` is over -> commit, `swap_now` -> fade in -> idle
+namespace assets
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum Phase { Idle, FadeOut, Holding, FadeIn }
+
+/// Where a wipe goes to.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum WipeDir { Left, Right, Up, Down }
+
+/// What covers the screen, for whoever draws it. `TransitionStep.alpha` says how much of it: 0 is nothing, 1 is all.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum Visual {
+    Fade { color: core.Color }
+    /// `softness` is the width of its edge, as a part of the screen.
+    Wipe { dir: WipeDir, softness: f32, color: core.Color }
+    /// A hole that closes around a place; 0 to 1 from the top left.
+    Iris { x: f32, y: f32, color: core.Color }
+    /// The old scene, drawn with `platform.Render.render_to` before the swap, dissolves into the new one.
+    Crossfade { captured: platform.TextureId }
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct TransitionSpec {
+    pub out_dur: time.SimTime = time.SimTime { subticks: 9_000i64 }
+    pub in_dur: time.SimTime = time.SimTime { subticks: 9_000i64 }
+    /// How long the screen stays covered at least, so that a loading screen never flashes by.
+    pub min_hold: time.SimTime = time.SimTime {}
+    pub ease: time.Ease = .Linear
+    pub visual: Visual = Visual.Fade { color: core.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 } }
+}
+
+pub fn TransitionSpec.check(t: TransitionSpec) fails { core.Diagnostic } {
+    for (field, d) in [("out_dur", t.out_dur), ("in_dur", t.in_dur), ("min_hold", t.min_hold)] {
+        if d.subticks < 0i64 {
+            fail core.Diagnostic {
+                code: "transition.bad_duration", field: field.clone(), message: "a transition cannot take less than no time", expected: "0 or more", actual: "${d.to_ms()} ms", fix: "use time.SimTime.ms(250)",
+            }
+        }
+    }
+    let (field, parts) = match t.visual {
+        .Fade | .Crossfade => return,
+        .Wipe { softness, .. } => ("softness", [softness, 0.0f32]),
+        .Iris { x, y, .. } => ("center", [x, y]),
+    }
+    for p in parts {
+        if !(p >= 0.0f32 && p <= 1.0f32) {
+            fail core.Diagnostic {
+                code: "transition.bad_visual", field: "visual.${field}", message: "this is a part of the screen", expected: "0 to 1", actual: "${p}", fix: "divide pixels by the size of the screen",
+            }
+        }
+    }
+}
+
+/// What to do in this frame.
+@derive(Copy, Eq, std.Json)
+pub struct TransitionStep {
+    pub phase: Phase = .Idle
+    /// How much of the screen is covered.
+    pub alpha: f32 = 0.0f32
+    /// Of the load, 0 to 1.
+    pub progress: f32 = 0.0f32
+    /// True once: the new scope is entered, and the old handles are dead. Change the scene before anything is drawn.
+    pub swap_now: bool = false
+    /// True once, in the last step.
+    pub finished: bool = false
+    /// The new scope could not be loaded or was cancelled, or part of it is in a pack that is not there. There is no swap, and the old
+    /// scene comes back. To wait for a pack, look at `AssetStore.state` and begin once it is usable: a screen that is covered until
+    /// something is downloaded looks like a game that hangs.
+    pub aborted: bool = false
+    pub visual: Visual = Visual.Fade { color: core.Color {} }
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Transition {
+    priv spec: TransitionSpec = TransitionSpec {}
+    priv phase: Phase = .Idle
+    /// In this phase.
+    priv elapsed: time.SimTime = time.SimTime {}
+    priv batch: BatchId = BatchId {}
+    priv aborted: bool = false
+}
+
+/// Idle, until `begin`.
+pub fn Transition.new() -> Transition { Transition {} }
+pub fn Transition.phase_of(t: Transition) -> Phase { t.phase }
+pub fn Transition.running(t: Transition) -> bool { t.phase != .Idle }
+
+/// Starts one that enters the scope of `batch`, which comes from `switch_scope` or `preload`.
+pub fn Transition.begin(mut t: Transition, spec: TransitionSpec, batch: BatchId) fails { core.Diagnostic } {
+    spec.check()?
+    if t.running() {
+        fail core.Diagnostic {
+            code: "transition.busy", message: "another transition is under way", expected: "Idle", actual: "${std.json.encode(t.phase)}", fix: "wait for `finished`, or see `running()` first",
+        }
+    }
+    t = Transition { spec, phase: .FadeOut, batch }
+}
+
+/// One frame, `real_dt` long. Take that from `Clock.REAL`, as `tick` does. `AssetStore.pump` is up to the caller.
+pub fn Transition.step(mut t: Transition, real_dt: time.SimTime, mut store: AssetStore) -> TransitionStep needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let out = TransitionStep { visual: t.spec.visual }
+    if t.phase == .Idle { return out }
+    t.elapsed = t.elapsed.add(real_dt.max(time.SimTime {}))
+    match t.phase {
+        .Idle => (),
+        .FadeOut => {
+            out.alpha = t.eased(t.spec.out_dur)
+            if t.elapsed.subticks >= t.spec.out_dur.subticks { t.enter(.Holding) }
+        },
+        .Holding => {
+            out.alpha = 1.0f32
+            let state = store.state(t.batch)
+            if state != .Loading && t.elapsed.subticks >= t.spec.min_hold.subticks {
+                out.swap_now = state.usable() && store.commit_batch(t.batch)
+                t.aborted = !out.swap_now
+                if t.aborted { let _ = store.cancel(t.batch) }
+                t.enter(.FadeIn)
+            }
+        },
+        .FadeIn => {
+            out.alpha = 1.0f32 - t.eased(t.spec.in_dur)
+            if t.elapsed.subticks >= t.spec.in_dur.subticks {
+                t.enter(.Idle)
+                out.finished = true
+            }
+        },
+    }
+    out.phase = t.phase
+    out.progress = store.progress(t.batch)
+    out.aborted = t.aborted
+    out
+}
+
+/// `step` with the time of `Clock.REAL`, after `clocks.step`.
+pub fn Transition.tick(mut t: Transition, clocks: time.ClockTree, mut store: AssetStore) -> TransitionStep needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    t.step(clocks.step_of(.REAL).dt, mut store)
+}
+
+priv fn Transition.enter(mut t: Transition, phase: Phase) {
+    t.phase = phase
+    t.elapsed = time.SimTime {}
+}
+/// An easing may overshoot, but no more than all of the screen can be covered.
+priv fn Transition.eased(t: Transition, whole: time.SimTime) -> f32 { std.num.clamp(t.spec.ease.apply(t.elapsed.fraction_of(whole)), 0.0f32, 1.0f32) }

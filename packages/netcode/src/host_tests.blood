@@ -1,0 +1,459 @@
+namespace netcode
+
+// A link that loses nothing and takes no time, for what does not depend on one, and that uses no heap itself.
+
+/// What waits for one node, in room that is made once.
+priv struct WireQueue { arrivals: Vec<platform.NetArrival>, bytes: Vec<Vec<u8>>, first: u64 = 0u64, count: u64 = 0u64 }
+/// Node 0 is the host.
+priv struct Wires {
+    queues: Vec<WireQueue>
+    /// What the host calls each guest now, 0 for one that is not connected. Each calls the host 1.
+    peers: Vec<u32>
+    next_peer: u32 = 1u32
+    /// Packets that each node sent, and nodes that nothing reaches or that reach nobody.
+    sent: Vec<u32>
+    /// What the transport vouches for, by node. 0 as over ENet.
+    accounts: Vec<u64>
+    deaf: Vec<bool>
+    mute: Vec<bool>
+    /// Of the packets on `CHANNEL_FLOW`, every how many-th is lost. 0 for none.
+    lose: u32 = 0u32
+    flow: u32 = 0u32
+}
+priv const WIRE_SLOTS: u64 = 64u64
+
+priv fn wires(nodes: u64) -> u64 {
+    let queues: Vec<WireQueue> = []
+    for _ in 0u64..nodes { queues.push(WireQueue { arrivals: Vec.filled<platform.NetArrival>(WIRE_SLOTS, platform.NetArrival {}), bytes: [Vec.with_capacity<u8>(PACKET_BYTES.to_u64()) for _ in 0u64..WIRE_SLOTS] }) }
+    std.hot.box_new(Wires { queues, peers: Vec.filled<u32>(nodes, 0u32), sent: Vec.filled<u32>(nodes, 0u32), accounts: Vec.filled<u64>(nodes, 0u64), deaf: Vec.filled<bool>(nodes, false), mute: Vec.filled<bool>(nodes, false) })
+}
+priv fn Wires.push(mut w: Wires, to: u64, kind: platform.NetKind, peer_id: u32, channel: u8, data: [u8]) {
+    if w.queues[to].count >= WIRE_SLOTS { return }
+    let slot = (w.queues[to].first + w.queues[to].count) % WIRE_SLOTS
+    w.queues[to].count += 1u64
+    w.queues[to].arrivals[slot] = platform.NetArrival { kind, peer_id, channel, length: data.len().to_u32() }
+    w.queues[to].bytes[slot].clear()
+    for b in data { w.queues[to].bytes[slot].push(b) }
+}
+/// The next packet with its bytes, which `Wires.back` puts back in their place, as nothing can be copied out of a box into a buffer.
+priv fn Wires.pop(mut w: Wires, node: u64) -> (platform.NetArrival, Vec<u8>, u64) {
+    if w.queues[node].count == 0u64 { return (platform.NetArrival {}, [], WIRE_SLOTS) }
+    let slot = w.queues[node].first
+    w.queues[node].first = (slot + 1u64) % WIRE_SLOTS
+    w.queues[node].count -= 1u64
+    (w.queues[node].arrivals[slot], std.mem.take(mut w.queues[node].bytes[slot]), slot)
+}
+priv fn Wires.back(mut w: Wires, node: u64, slot: u64, move bytes: Vec<u8>) { if slot < WIRE_SLOTS { w.queues[node].bytes[slot] = bytes } }
+priv fn Wires.send(mut w: Wires, node: u64, peer: u32, channel: u8, data: [u8]) {
+    w.sent[node] += 1u32
+    if w.mute[node] { return }
+    if channel == CHANNEL_FLOW { w.flow += 1u32; if w.lose != 0u32 && w.flow % w.lose == 0u32 { return } }
+    if node != 0u64 { if w.peers[node] != 0u32 && !w.deaf[0] { w.push(0u64, .Packet, w.peers[node], channel, data) }; return }
+    for k in 1u64..w.peers.len() { if w.peers[k] == peer && !w.deaf[k] { w.push(k, .Packet, 1u32, channel, data) } }
+}
+priv fn Wires.drop(mut w: Wires, node: u64) {
+    if w.peers[node] == 0u32 { return }
+    w.push(0u64, .Disconnected, w.peers[node], 0u8, [])
+    w.push(node, .Disconnected, 1u32, 0u8, [])
+    w.peers[node] = 0u32
+}
+priv fn dial(box_id: u64, node: u64) {
+    std.hot.with_box_mut<Wires, ()>(box_id) { mut w =>
+        w.drop(node)
+        w.peers[node] = w.next_peer
+        w.next_peer += 1u32
+        // What was still on its way there was of the last connection.
+        w.queues[node].count = 0u64
+        w.push(0u64, .Connected, w.peers[node], 0u8, [])
+        w.push(node, .Connected, 1u32, 0u8, [])
+    }
+}
+priv fn hang_up(box_id: u64, node: u64) { std.hot.with_box_mut<Wires, ()>(box_id) { mut w => w.drop(node) } }
+
+priv layer Wire(box_id: u64, node: u64): platform.Net {
+    fn poll() -> platform.NetEvent { platform.NetEvent {} }
+    fn receive(mut into: [u8]) -> platform.NetArrival {
+        let (a, bytes, slot) = std.hot.with_box_mut<Wires, (platform.NetArrival, Vec<u8>, u64)>(box_id) { mut w => w.pop(node) }
+        if bytes.len() <= into.len() { for i in 0u64..bytes.len() { into[i] = bytes[i] } }
+        std.hot.with_box_mut<Wires, ()>(box_id) { mut w => w.back(node, slot, bytes) }
+        a
+    }
+    fn send_reliable(peer_id: u32, channel: u8, data: [u8]) { std.hot.with_box_mut<Wires, ()>(box_id) { mut w => w.send(node, peer_id, channel, data) } }
+    fn send_unreliable(peer_id: u32, channel: u8, data: [u8]) { std.hot.with_box_mut<Wires, ()>(box_id) { mut w => w.send(node, peer_id, channel, data) } }
+    fn send_unordered(peer_id: u32, channel: u8, data: [u8]) { std.hot.with_box_mut<Wires, ()>(box_id) { mut w => w.send(node, peer_id, channel, data) } }
+    fn drop_peer(peer_id: u32) { std.hot.with_box_mut<Wires, ()>(box_id) { mut w => if node != 0u64 { w.drop(node); return }; for k in 1u64..w.peers.len() { if w.peers[k] == peer_id { w.drop(k) } } } }
+    fn peer_count() -> u32 { 0u32 }
+    fn account_of(peer_id: u32) -> u64 { std.hot.with_box<Wires, u64>(box_id) { w => for k in 1u64..w.peers.len() { if w.peers[k] == peer_id { return w.accounts[k] } }; 0u64 } }
+}
+
+/// The last value of each counter on channel 7, without the heap, and all logs.
+priv struct Meter { counters: [f32; 12] = [-1.0f32; 12], logs: Vec<(u32, str)> = [] }
+priv layer Metered(box_id: u64): platform.Telemetry {
+    fn channel_enabled(channel_id: u16) -> bool { channel_id == platform.CHAN_NET }
+    fn span_begin(_channel_id: u16, _span_id: u16) {}
+    fn span_end(_channel_id: u16, _span_id: u16) {}
+    fn counter(_channel_id: u16, metric_id: u16, value: f32) { std.hot.with_box_mut<Meter, ()>(box_id) { mut m => m.counters[metric_id.to_u64()] = value } }
+    fn log(_level: platform.LogLevel, _channel_id: u16, code: u32, msg: [u8]) { std.hot.with_box_mut<Meter, ()>(box_id) { mut m => m.logs.push((code, std.text.from_utf8_lossy(msg))) } }
+}
+priv fn meter() -> u64 { std.hot.box_new(Meter {}) }
+priv fn counted(box_id: u64, metric: u16) -> f32 { std.hot.with_box<Meter, f32>(box_id) { m => m.counters[metric.to_u64()] } }
+priv fn logged(box_id: u64, code: u32) -> Vec<str> { std.hot.with_box<Meter, Vec<str>>(box_id) { m => [x.1.clone() for x in m.logs if x.0 == code] } }
+
+/// A host and guests on one wire, and a table of seats that lets in all who ask.
+pub struct Desk {
+    pub wire: u64
+    pub meters: Vec<u64>
+    pub dice: u64
+    pub host: Host
+    pub guests: Vec<Guest>
+    pub seats: Seats
+    pub net: TickInput
+    pub tick: u32 = 0u32
+    /// Those who are not seated are not listened to.
+    pub let_in: bool = true
+    /// Its `Shelf`, 0 for none.
+    pub shelf: u64 = 0u64
+    pub trap: bool = false
+}
+
+priv fn desk_schema() -> Schema {
+    Schema {
+        kinds: [
+            Kind { name: "thing", slots: 4u32, fields: [.Place { reach: 100.0f32, step: 0.0078125f32 }] },
+            Kind { name: "score", slots: 2u32, fields: [.Scalar { min: 0.0f32, max: 1000.0f32, step: 0.5f32 }], on_change: true },
+            Kind { name: "door", fields: [.Place { reach: 100.0f32, step: 0.0078125f32 }], on_change: true },
+        ],
+        command: [.Int { bits: 8u32 }, .Uint { bits: 8u32 }],
+    }
+}
+priv fn desk_guest(ticket: Vec<u8> = []) -> Guest fails { core.Diagnostic } { Guest.open(desk_schema(), GuestOptions { content: 7u64, code: "ABCD", name: "Ana", ticket: ticket.clone() })? }
+priv fn desk(guests: u64, move options: HostOptions) -> Desk fails { core.Diagnostic } {
+    let host = Host.open(desk_schema(), move options)?
+    let net = host.tick_input()
+    let d = Desk { wire: wires(guests + 1u64), meters: [meter() for _ in 0u64..=guests], dice: std.hot.box_new(core.Rng.from_seed(5u64)), host, guests: [], seats: Seats.new(8u32), net }
+    for i in 0u64..guests { d.guests.push(desk_guest()?); dial(d.wire, i + 1u64) }
+    d
+}
+pub fn Desk.close(d: Desk) {
+    std.hot.box_drop<Wires>(d.wire)
+    std.hot.box_drop<core.Rng>(d.dice)
+    for m in d.meters { std.hot.box_drop<Meter>(m) }
+    if d.shelf != 0u64 { std.hot.box_drop<Shelf>(d.shelf) }
+}
+priv fn ours() -> HostOptions { HostOptions { content: 7u64, code: "ABCD", seats: 8u32 } }
+
+pub fn Desk.host_tick(mut d: Desk) {
+    provide { Wire(d.wire, 0u64), Metered(d.meters[0]), DiceRandom(d.dice) } {
+        if d.shelf == 0u64 { provide { platform.NoKeeper } { d.host.hear(d.tick, d.seats, mut d.net) } } else { provide { Shelved(d.shelf) } { d.host.hear(d.tick, d.seats, mut d.net) } }
+        // The game's rules trap here.
+        if d.trap { return }
+        d.seats.follow(d.net.news, d.tick)
+        let out: [u32; 1] = [0u32]
+        for n in d.net.news { if n.change == .Asked && d.let_in { let _ = d.seats.sit(n.member, [n.local], d.tick, mut out) } }
+        if d.shelf == 0u64 { provide { platform.NoKeeper } { d.host.send(d.seats) } } else { provide { Shelved(d.shelf) } { d.host.send(d.seats) } }
+    }
+    d.tick += 1u32
+}
+pub fn Desk.guest_tick(mut d: Desk, i: u64) {
+    provide { Wire(d.wire, i + 1u64), Metered(d.meters[i + 1u64]), platform.NoKeeper } {
+        d.guests[i].hear()
+        d.guests[i].send()
+        d.guests[i].advance(1.0f32 / 60.0f32)
+    }
+}
+pub fn Desk.run(mut d: Desk, ticks: u32) { for _ in 0u32..ticks { d.host_tick(); for i in 0u64..d.guests.len() { d.guest_tick(i) } } }
+priv fn row_at(x: f32) -> Row { let r = Row.new(); r.put_v3(core.V3.new(x, 0.0f32, 0.0f32)); r }
+priv fn row_of(x: f32) -> Row { let r = Row.new(); r.put_f32(x); r }
+priv fn pressed(n: u32) -> Row { let r = Row.new(); r.put_int(1i32); r.put_uint(n); r }
+/// The news of the last tick about whole machines.
+priv fn news_of(d: Desk, member: u32) -> Vec<MemberChange> { [n.change for n in d.net.news if n.member == member && n.all] }
+
+test "options that a host or a guest cannot use are refused, and so is a schema" {
+    let refused = [
+        try { let _ = Host.open(desk_schema(), HostOptions { max_members: 0u32 })?; "" } catch { d => "${d.code} ${d.path}" },
+        try { let _ = Host.open(desk_schema(), HostOptions { seats: 257u32 })?; "" } catch { d => "${d.code} ${d.path}" },
+        try { let _ = Host.open(desk_schema(), HostOptions { silence_s: std.f32.NAN })?; "" } catch { d => "${d.code} ${d.path}" },
+        try { let _ = Guest.open(desk_schema(), GuestOptions { delay_ticks: std.f32.NAN })?; "" } catch { d => "${d.code} ${d.path}" },
+        try { let _ = Guest.open(desk_schema(), GuestOptions { delay_ticks: 46.0f32 })?; "" } catch { d => "${d.code} ${d.path}" },
+        try { let _ = Guest.open(desk_schema(), GuestOptions { reach_ticks: -1.0f32 })?; "" } catch { d => "${d.code} ${d.path}" },
+        try { let _ = Guest.open(desk_schema(), GuestOptions { ticket: [1u8] })?; "" } catch { d => "${d.code} ${d.path}" },
+    ]
+    assert refused == ["netcode.bad_option max_members", "netcode.bad_option seats", "netcode.bad_option silence_s", "netcode.bad_option delay_ticks", "netcode.bad_option delay_ticks", "netcode.bad_option reach_ticks", "netcode.bad_option ticket"]
+    assert (try { let _ = Host.open(desk_schema(), HostOptions { budget_bytes: 10u32 })?; "" } catch { d => d.code.clone() }) == "netcode.low_budget"
+    assert (try { let _ = Guest.open(Schema { hz: 0u32 }, GuestOptions {})?; "" } catch { d => d.code.clone() }) == "netcode.bad_rate"
+    // A host alone is a host too.
+    let d = desk(0u64, HostOptions { max_members: 1u32 })?
+    d.run(5u32)
+    assert d.host.view().guests.is_empty()
+    d.close()
+}
+
+test "the commands of a tick are those of its seats, in their order, and an absent player's last one goes on" {
+    let d = desk(2u64, ours())?
+    let mine: [u32; 1] = [0u32]
+    assert d.seats.sit(0u32, [2u32], 0u32, mut mine)
+    d.guests[0].ask(0u32, 1u32)
+    d.guests[0].ask(3u32, 1u32)
+    d.run(3u32)
+    d.guests[1].ask(1u32, 1u32)
+    d.run(20u32)
+    assert [s.member for s in d.seats.seats if s.use == .Held] == [0u32, 1u32, 1u32, 2u32]
+    for n in 0u32..30u32 {
+        d.host.command(2u32, pressed(50u32))
+        // The last one given counts, a place that there is not is nobody's, and nobody plays for a player without a seat.
+        d.host.command(2u32, pressed(100u32 + n))
+        d.host.command(9u32, pressed(9u32))
+        d.guests[0].command(0u32, pressed(1u32))
+        d.guests[0].command(3u32, pressed(2u32))
+        d.guests[0].command(1u32, pressed(3u32))
+        d.guests[1].command(1u32, pressed(4u32))
+        d.run(1u32)
+    }
+    let row = d.host.command_row()
+    let presses: Vec<u32> = []
+    for c in d.net.commands {
+        assert c.tick == d.net.tick && c.repeated == 0u32 && d.net.command(c.seat, mut row).is_some()
+        let _ = row.int()
+        presses.push(row.uint())
+    }
+    assert [c.seat for c in d.net.commands] == [0u32, 1u32, 2u32, 3u32] && presses == [129u32, 1u32, 2u32, 4u32]
+
+    // The first is gone: its seats keep its last commands, older by a tick each time. The host's own player lets go.
+    hang_up(d.wire, 1u64)
+    d.host_tick()
+    assert news_of(d, 1u32) == [MemberChange.Absent]
+    for _ in 0..9 { d.host_tick() }
+    let gone = d.net.command(1u32, mut row) ?? CommandInfo {}
+    let _ = row.int()
+    assert row.uint() == 1u32 && gone.repeated >= 5u32 && gone.tick + gone.repeated == d.net.tick
+    assert (d.net.command(0u32, mut row) ?? CommandInfo {}).repeated == 10u32
+    // Whoever sits there next has none until it sends one.
+    d.seats.leave(1u32)
+    d.host_tick()
+    assert d.seats.sit(1u32, [0u32], d.tick, mut mine) && mine == [1u32]
+    d.host_tick()
+    assert d.net.command(1u32, mut row).is_none() && d.net.command(2u32, mut row).is_some()
+    d.close()
+}
+
+test "a table of seats from before some news hears it again" {
+    let d = desk(2u64, HostOptions { hold_s: 2.0f32, ..ours() })?
+    d.guests[0].ask(0u32, 1u32)
+    d.guests[1].ask(0u32, 1u32)
+    d.run(20u32)
+    let before = d.seats.clone()
+    hang_up(d.wire, 1u64)
+    for _ in 0..5 { d.host_tick() }
+    let away = d.seats.clone()
+    assert away.seats[0].use == .Absent
+    // Back to a time when it was still there, as a game does that rewinds.
+    d.seats = before.clone()
+    d.host_tick()
+    assert news_of(d, 1u32) == [MemberChange.Absent] && d.seats.seats[0].use == .Absent
+    d.host_tick()
+    assert d.net.news.is_empty()
+    // Now it is back, and then the game goes to a time when it was away.
+    d.guests[0] = desk_guest(d.guests[0].ticket())?
+    dial(d.wire, 1u64)
+    d.run(5u32)
+    assert d.seats.seats[0].use == .Held && d.guests[0].member() == .Some(1u32)
+    d.seats = away.clone()
+    d.host_tick()
+    assert news_of(d, 1u32) == [MemberChange.Back] && d.seats.seats[0].use == .Held
+    // It leaves for good, and nobody plays for a member that is gone.
+    hang_up(d.wire, 1u64)
+    for _ in 0..130 { d.host_tick(); d.guest_tick(1u64) }
+    assert d.seats.seats[0].use == .Open
+    d.seats = before.clone()
+    d.host_tick()
+    assert news_of(d, 1u32) == [MemberChange.Left] && ![c.seat for c in d.net.commands].contains(0u32) && d.seats.seats[0].use == .Open && d.seats.seats[1].use == .Held
+    d.close()
+}
+
+test "a tick that goes back does not stop the state, and the game has its own ticks" {
+    let d = desk(1u64, ours())?
+    d.guests[0].ask(0u32, 1u32)
+    d.tick = 1000u32
+    let row = d.host.command_row()
+    for n in 0u32..200u32 {
+        if n == 100u32 { d.tick = 400u32 }
+        d.host.put(0u32, 0u32, row_at(n.to_f32() * 0.1f32))
+        d.guests[0].command(0u32, pressed(n))
+        d.run(1u32)
+        if n < 40u32 { continue }
+        let info = d.net.command(0u32, mut row) ?? CommandInfo { repeated: 9u32 }
+        assert info.repeated == 0u32 && info.tick == d.net.tick && d.net.tick + 1u32 == d.tick
+    }
+    let got = d.guests[0].row(0u32)
+    // It goes up by itself: 200 ticks from 1000 on.
+    assert d.host.view().tick == 1199u32 && d.guests[0].newest(0u32, 0u32, mut got) == .Some(1198u32) && std.f32.abs(got.v3().x - 19.8f32) < 0.01f32
+    d.close()
+}
+
+test "a row that cannot be used is told now and then, and changes nothing" {
+    let d = desk(1u64, ours())?
+    d.host.put(0u32, 0u32, row_at(5.0f32))
+    for _ in 0u32..1300u32 {
+        d.host.put(0u32, 0u32, row_at(std.f32.NAN))
+        d.host.put(0u32, 1u32, row_at(std.f32.NAN))
+        d.host.command(0u32, row_at(1.0f32))
+        d.run(1u32)
+    }
+    let told = logged(d.meters[0], LOG_MISTAKE)
+    let things = [t.clone() for t in told if t.contains("netcode.not_finite thing[")]
+    assert things.len() == 3u64 && things[1].contains("1199 more like it") && told.len() == 6u64
+    let v = d.host.view()
+    assert v.kinds[0].flow.not_finite == 2600u64
+    let got = d.guests[0].row(0u32)
+    assert d.guests[0].newest(0u32, 0u32, mut got).is_some() && got.v3().x == 5.0f32
+    // Rows that there are not, and a weight that is none. A member that there is not is no mistake: it may just have left.
+    d.host.remove(0u32, 99u32)
+    d.host.cut(9u32, 0u32)
+    d.host.want(1u32, 1u32, 0u32, 1u32, std.f32.NAN)
+    d.host.want(77u32, 0u32, 0u32, 1u32, 1.0f32)
+    d.host.want(0u32, 0u32, 0u32, 1u32, 1.0f32)
+    d.run(600u32)
+    d.host.remove(0u32, 99u32)
+    d.run(1u32)
+    let told = logged(d.meters[0], LOG_MISTAKE)
+    let bad = [t.clone() for t in told if t.contains("netcode.no_such_row") || t.contains("netcode.bad_weight")]
+    assert bad.len() == 3u64
+    d.close()
+}
+
+test "the peer of a member is the connection that it has now" {
+    let d = desk(1u64, ours())?
+    d.run(3u32)
+    let peers: Vec<u32> = [std.hot.with_box<Wires, u32>(d.wire) { w => w.peers[1] }].to_vec()
+    assert d.host.peer_of(1u32) == .Some(peers[0]) && d.host.peer_of(0u32).is_none() && d.host.peer_of(9u32).is_none()
+    d.guests[0] = desk_guest(d.guests[0].ticket())?
+    dial(d.wire, 1u64)
+    d.run(10u32)
+    peers.push(std.hot.with_box<Wires, u32>(d.wire) { w => w.peers[1] })
+    assert d.guests[0].member() == .Some(1u32) && d.host.peer_of(1u32) == .Some(peers[1]) && peers[0] != peers[1]
+    hang_up(d.wire, 1u64)
+    d.run(1u32)
+    assert d.host.peer_of(1u32).is_none()
+    d.close()
+}
+
+test "what was wanted for a guest is kept over a new connection, and not for the next one" {
+    let d = desk(1u64, HostOptions { hold_s: 1.0f32, ..ours() })?
+    for slot in 0u32..4u32 { d.host.put(0u32, slot, row_at(1.0f32)) }
+    d.run(3u32)
+    let members: Vec<u32> = []
+    d.host.guests(mut members)
+    assert members == [1u32]
+    d.host.want(1u32, 0u32, 2u32, 0u32, 1.0f32)
+    let row = d.guests[0].row(0u32)
+    d.guests[0] = desk_guest(d.guests[0].ticket())?
+    dial(d.wire, 1u64)
+    d.run(10u32)
+    assert d.guests[0].member() == .Some(1u32) && d.guests[0].newest(0u32, 1u32, mut row).is_some() && d.guests[0].newest(0u32, 2u32, mut row).is_none()
+    hang_up(d.wire, 1u64)
+    for _ in 0..70 { d.host_tick() }
+    d.host.guests(mut members)
+    assert members.is_empty() && d.host.view().guests.is_empty()
+    d.guests[0] = desk_guest()?
+    dial(d.wire, 1u64)
+    d.run(10u32)
+    assert d.guests[0].member() == .Some(2u32) && d.guests[0].newest(0u32, 2u32, mut row).is_some()
+    d.close()
+}
+
+test "messages come whole and in order, one by one, within their limits, and are gone after a tick" {
+    let d = desk(2u64, ours())?
+    let (m, most) = (Message {}, Vec.filled<u8>(MAX_SAY_HOST, 9u8))
+    let early = provide { Wire(d.wire, 1u64) } { d.guests[0].say([1u8]) }
+    assert !early
+    d.run(5u32)
+    provide { Wire(d.wire, 0u64) } {
+        assert d.host.say(0u32, [1u8, 2u8]) && d.host.say(2u32, most) && d.host.say(1u32, [])
+        assert !d.host.say(3u32, [1u8]) && !d.host.say(1u32, Vec.filled<u8>(MAX_SAY_HOST + 1u64, 9u8))
+    }
+    d.guest_tick(0u64)
+    d.guest_tick(1u64)
+    assert d.guests[0].heard(mut m) && m.data == [1u8, 2u8] && d.guests[0].heard(mut m) && m.data.is_empty() && !d.guests[0].heard(mut m)
+    assert d.guests[1].heard(mut m) && m.data.len() == 2u64
+    d.guest_tick(1u64)
+    // The other was not taken in time.
+    assert !d.guests[1].heard(mut m) && d.guests[1].view().unheard == 1u64
+    provide { Wire(d.wire, 1u64) } {
+        assert !d.guests[0].say(Vec.filled<u8>(MAX_SAY_GUEST + 1u64, 1u8))
+        let said = 0u32
+        for _ in 0..20 { if d.guests[0].say(Vec.filled<u8>(MAX_SAY_GUEST, 1u8)) { said += 1u32 } }
+        assert said == 3u32
+    }
+    provide { Wire(d.wire, 2u64) } { assert d.guests[1].say([5u8]) }
+    d.host_tick()
+    let heard: Vec<(u32, u64)> = []
+    while d.host.heard(mut m) { heard.push((m.member, m.data.len())) }
+    assert heard == [(1u32, 4096u64), (1u32, 4096u64), (1u32, 4096u64), (2u32, 1u64)]
+    // After 4 seconds it may say as much again.
+    d.run(250u32)
+    provide { Wire(d.wire, 1u64) } { for _ in 0..3 { assert d.guests[0].say(Vec.filled<u8>(MAX_SAY_GUEST, 1u8)) } }
+    d.host_tick()
+    d.host_tick()
+    assert !d.host.heard(mut m) && d.host.view().unheard == 3u64
+    d.close()
+}
+
+test "a member that breaks the rules is removed and told why, and its place is another's without a trace" {
+    let d = desk(3u64, ours())?
+    for i in 0u64..3u64 { d.guests[i].ask(0u32, 1u32) }
+    d.run(10u32)
+    let sick = d.guests[1].member()
+    provide { Wire(d.wire, 2u64) } {
+        for _ in 0..33 { platform.Net.send_reliable(1u32, CHANNEL_TALK, [200u8, 1u8]) }
+    }
+    provide { Wire(d.wire, 3u64) } { for _ in 0..5 { platform.Net.send_reliable(1u32, CHANNEL_TALK, said(Vec.filled<u8>(30000u64, 0u8))) } }
+    d.run(5u32)
+    let why = [d.guests[i].problem() ?? core.Diagnostic {} for i in 0u64..3u64]
+    assert d.guests[0].problem().is_none() && why[1].code == "netcode.kicked" && why[1].message == "it sent too many broken packets" && why[2].message == "it said too much at once"
+    assert d.seats.seats[1].use == .Open && d.seats.seats[2].use == .Open && d.seats.seats[0].use == .Held && logged(d.meters[0], LOG_REMOVED).len() == 2u64
+    d.guests[1] = desk_guest()?
+    dial(d.wire, 2u64)
+    d.run(10u32)
+    let v = d.host.view()
+    assert sick != d.guests[1].member() && v.guests.len() == 2u64 && v.guests[1].input.malformed == 0u64 && v.members.members[1].broken == 0u32
+    // A long packet, one on no channel of ours, and a state packet are broken input.
+    provide { Wire(d.wire, 2u64) } {
+        platform.Net.send_unordered(1u32, CHANNEL_FLOW, Vec.filled<u8>(9000u64, 2u8))
+        platform.Net.send_unordered(1u32, 3u8, [2u8])
+        platform.Net.send_unordered(1u32, CHANNEL_FLOW, [1u8, 0u8])
+        for _ in 0..20 { platform.Net.send_unordered(1u32, CHANNEL_FLOW, [2u8]) }
+    }
+    d.run(1u32)
+    // Eight are read, of 23 and the guest's own.
+    let v = d.host.view()
+    assert v.members.members[1].broken == 7u32 && v.guests[1].over_limit == 16u64
+    provide { Wire(d.wire, 0u64), Metered(d.meters[0]) } {
+        d.host.refuse(1u32, "not\ntoday")
+        d.host.kick(d.guests[1].member() ?? 0u32, "")
+        d.host.kick(99u32, "nobody")
+    }
+    d.run(3u32)
+    let (one, two) = (d.guests[0].problem() ?? core.Diagnostic {}, d.guests[1].problem() ?? core.Diagnostic {})
+    assert one.code == "netcode.refused" && one.message == "nottoday" && d.guests[0].member() == .Some(1u32) && two.code == "netcode.kicked" && !two.message.is_empty() && d.seats.open() == 8u32
+    // After the end nobody comes in.
+    provide { Wire(d.wire, 0u64), Metered(d.meters[0]), platform.NoKeeper } { d.host.close("late") }
+    d.guests[2] = desk_guest()?
+    dial(d.wire, 3u64)
+    d.run(5u32)
+    let shut = provide { Wire(d.wire, 0u64) } { d.host.say(0u32, [1u8]) }
+    assert d.guests[2].state() == .Over && d.host.view().closed && d.host.view().members.members.is_empty() && !shut
+    d.close()
+}
+
+test "after too many wrong codes a guest waits for its turn, and is in with the right one" {
+    let d = desk(1u64, ours())?
+    // As if they had come just now.
+    d.host.members.owed = d.host.members.guess * FREE_GUESSES.to_u64()
+    d.run(10u32)
+    assert d.guests[0].state() == .Joining && d.guests[0].member().is_none() && d.host.view().members.waiting == 1u32
+    assert logged(d.meters[0], LOG_REFUSED).any({ l => l.contains("has to wait") })
+    d.guests[0].ask(0u32, 1u32)
+    d.run(40u32)
+    assert d.guests[0].state() == .Playing && d.host.view().members.waiting == 0u32 && d.host.view().members.wrong_codes == 0u32
+    d.close()
+}

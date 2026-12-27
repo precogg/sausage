@@ -1,0 +1,926 @@
+/// Keeps what the scopes need on the GPU and in the mixer, and nothing else. Loading goes in three stages: a
+/// `platform.AssetLoader` reads and decodes, `pump` uploads a few in each frame and has their pipelines made, and a batch tells
+/// how far that is.
+///
+///     let batch = store.switch_scope(menu, ScopeManifest.new(level).texture("arena/grass.png"))
+///     let _ = store.pump(PumpLimit { time_ns: .AtMost(2_000_000u64), items: .AtMost(8u64) })    // each frame
+///     if store.state(batch).usable() { let swept = store.commit_scope(level)? }
+///
+/// What is in an optional pack that is not there gets no stand-in. Its batch is `Waiting`, `waits_for` names the packs, and `pump` asks
+/// for those files again once the host has published another set of files. Until then the game cancels the batch, or says with
+/// `go_without` that stand-ins will do.
+namespace assets
+
+/// One request to load a manifest. Never reused.
+@derive(Copy, Eq, Hash, std.Json, core.HotState)
+pub struct BatchId { pub raw: u64 = 0u64 }
+
+@derive(Copy, Eq, std.Json)
+pub enum LoadState {
+    Loading
+    Ready
+    /// All of it has a handle, but something was wrong: the diagnostics say what.
+    ReadyWithStandIns
+    /// Something has no handle at all, not even its stand-in's.
+    Failed
+    Cancelled
+    /// The rest of it is in packs that are not there. It goes on by itself when they come: see `AssetStore.waits_for`.
+    Waiting
+}
+
+/// Whether the scope can be entered.
+pub fn LoadState.usable(s: LoadState) -> bool { s is .Ready | .ReadyWithStandIns }
+
+/// How far a batch is, at one moment.
+@derive(std.Json)
+pub struct LoadBatch {
+    pub id: BatchId = BatchId {}
+    pub scope: ScopeId = ScopeId {}
+    pub state: LoadState = .Loading
+    pub done: u64 = 0u64
+    pub total: u64 = 0u64
+    /// Of the manifest's uses: those whose pipelines are there, and all of them.
+    pub uses_done: u64 = 0u64
+    pub uses: u64 = 0u64
+    /// Bytes, as far as they are known; see `AssetStore.set_catalog`.
+    pub done_bytes: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    /// How many times `pump` ran before it was complete.
+    pub pumps: u64 = 0u64
+    pub diagnostics: Vec<core.Diagnostic> = []
+    /// The packs that have the assets it waits for, each once.
+    pub waits_for: Vec<str> = []
+}
+
+/// 0 to 1, by bytes. 1 only when everything is there.
+pub fn LoadBatch.progress(b: LoadBatch) -> f32 { part_of(b.done_bytes, b.total_bytes) }
+
+priv fn part_of(done: u64, total: u64) -> f32 {
+    if done >= total { return 1.0f32 }
+    // Near the end the nearest `f32` is 1.
+    std.num.min((done.to_f64() / total.to_f64()).to_f32(), 0.9999f32)
+}
+
+/// What `commit_scope` or `unload_scope` did.
+@derive(std.Json)
+pub struct Sweep {
+    /// Assets that no scope needs any longer. Their handles are dead.
+    pub released: Vec<AssetKey> = []
+    /// How many textures of `own_texture` went with their scope.
+    pub owned: u64 = 0u64
+    pub kept: u64 = 0u64
+    pub gpu_bytes: u64 = 0u64
+    pub audio_bytes: u64 = 0u64
+}
+
+/// An asset that at least one scope needs.
+pub struct Item {
+    pub key: AssetKey = AssetKey {}
+    pub scopes: Vec<ScopeId> = []
+    /// Waits for `token`. Then `raw` is 0.
+    pub pending: bool = true
+    pub token: platform.LoadToken = platform.LoadToken {}
+    /// For a surface with a vertex shader: the request for that, and whichever of the two files is there already.
+    pub vertex_token: platform.LoadToken = platform.LoadToken {}
+    pub half: Option<platform.LoadReady> = .None
+    /// The pack that has the file, when it is not there. It is still pending then, and nobody loads it.
+    pub away: str = ""
+    /// The handle, or 0 when even the stand-in was refused.
+    pub raw: u32 = 0u32
+    pub bytes: u64 = 0u64
+    pub stand_in: bool = false
+    pub problem: Option<core.Diagnostic> = .None
+    /// Of a stream, the whole OGG file. `raw` is a number of the store's own.
+    pub file: Vec<u8> = []
+}
+
+priv fn Item.drop_scope(mut x: Item, scope: ScopeId) { x.scopes.retain { y => y != scope } }
+
+pub struct Member {
+    pub key: AssetKey = AssetKey {}
+    /// Fixed when the batch starts, so that progress never goes back.
+    pub weight: u64 = 1u64
+    pub done: bool = false
+    /// The batch put the asset into its scope, and takes it out again when it is cancelled.
+    pub joined: bool = false
+    /// It is in a pack that is not there.
+    pub waits: bool = false
+}
+
+/// A use of the manifest. Its pipelines are made once its shader is there.
+pub struct Due {
+    pub of: DrawUse = DrawUse {}
+    pub done: bool = false
+    /// Nobody wrote it: it is what every shader starts with, and the batch only waits for that.
+    pub implied: bool = false
+}
+
+priv fn Due.weight(d: Due) -> u64 { if d.implied { 1u64 } else { USE_BYTES } }
+
+@derive(Copy, Eq)
+pub enum Outcome { Open, Committed, Cancelled }
+
+pub struct Batch {
+    pub id: BatchId = BatchId {}
+    pub scope: ScopeId = ScopeId {}
+    pub replaces: Option<ScopeId> = .None
+    pub outcome: Outcome = .Open
+    pub members: Vec<Member> = []
+    pub uses: Vec<Due> = []
+    /// All of `uses` that are not done. The other two are without the implied ones.
+    pub uses_open: u64 = 0u64
+    pub uses_done: u64 = 0u64
+    pub uses_told: u64 = 0u64
+    pub missing: u64 = 0u64
+    /// How many members wait for a pack.
+    pub waits: u64 = 0u64
+    pub done: u64 = 0u64
+    pub done_bytes: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub pumps: u64 = 0u64
+    pub diagnostics: Vec<core.Diagnostic> = []
+}
+
+/// A payload that waits for its upload.
+pub struct Arrived { pub key: AssetKey, pub vertex: bool, pub load: platform.LoadReady }
+
+/// How large an asset counts for progress when nobody knows its size.
+pub const UNKNOWN_BYTES: u64 = 262_144u64
+/// How large a use counts for progress: as much as an asset of unknown size, since the time it takes the driver is unknown too.
+/// From one machine to the next, and from the first launch to the second, it differs a hundredfold.
+pub const USE_BYTES: u64 = 262_144u64
+
+pub struct AssetStore {
+    /// What the game means to stay below, for `view`. 0 is no limit. Nothing is unloaded for it.
+    pub gpu_budget: u64 = 0u64
+    pub audio_budget: u64 = 0u64
+    priv items: Vec<Item> = []
+    priv owned: Vec<Owned> = []
+    /// Where each key is in `items`.
+    priv index: Map<AssetKey, u64> = Map.new()
+    /// Scopes that were committed and are not over. One may need nothing at all.
+    priv entered: Vec<ScopeId> = []
+    priv batches: Vec<Batch> = []
+    priv last_batch: u64 = 0u64
+    /// Requests that the loader has not answered.
+    priv flight: Map<platform.LoadToken, (AssetKey, bool)> = Map.new()
+    priv arrived: std.VecDeque<Arrived> = std.VecDeque.new()
+    /// What the project has, for sizes and for near names.
+    priv catalog: Vec<File> = []
+    /// The size of each file, from the catalog or from an earlier load.
+    priv sizes: Map<str, u64> = Map.new()
+    /// Handles taken from the host and given back. Two assets with one handle count once.
+    priv acquired: u64 = 0u64
+    priv returned: u64 = 0u64
+    /// Loads that came after the files had changed, and were asked for again.
+    pub late: u64 = 0u64
+    priv last_file: u32 = 0u32
+    /// How many items wait for a pack, and in which set of files it was not there.
+    pub waits: u64 = 0u64
+    priv waits_at: u64 = 0u64
+    /// Where `prepare` goes on, counted over all uses of the open batches.
+    priv next_use: u64 = 0u64
+}
+
+pub fn AssetStore.new() -> AssetStore { AssetStore {} }
+
+/// `Session.files()`, once, and again after another set of files was published. It makes progress count bytes from the first load
+/// on, and finds the name that was meant.
+pub fn AssetStore.set_catalog(mut s: AssetStore, files: Vec<File>) {
+    for f in files { s.sizes.insert(f.name.clone(), f.content.bytes) }
+    s.catalog = files.clone()
+}
+
+// -------- handles --------
+
+priv fn AssetStore.raw_of(s: AssetStore, key: AssetKey, kind: Kind, role: AssetRole = .Surface) -> u32 {
+    if key.kind != kind || key.role != role { return 0u32 }
+    if s.index.lookup(key) is .Some(i) { s.items[i].raw } else { 0u32 }
+}
+
+/// Invalid until it is loaded, and after its last scope is gone. Keep handles no longer than their scope.
+pub fn AssetStore.texture(s: AssetStore, key: AssetKey) -> platform.TextureId { platform.TextureId { raw: s.raw_of(key, .Texture) } }
+pub fn AssetStore.mesh(s: AssetStore, key: AssetKey) -> platform.MeshId { platform.MeshId { raw: s.raw_of(key, .Mesh) } }
+pub fn AssetStore.surface(s: AssetStore, key: AssetKey) -> platform.SurfaceId { platform.SurfaceId { raw: s.raw_of(key, .Surface) } }
+pub fn AssetStore.ui_effect(s: AssetStore, key: AssetKey) -> platform.UiFxId { platform.UiFxId { raw: s.raw_of(key, .Surface, .UiEffect) } }
+pub fn AssetStore.text_effect(s: AssetStore, key: AssetKey) -> platform.TextFxId { platform.TextFxId { raw: s.raw_of(key, .Surface, .TextEffect) } }
+pub fn AssetStore.sound(s: AssetStore, key: AssetKey) -> platform.SoundId { platform.SoundId { raw: s.raw_of(key, .Sound) } }
+
+/// Plays a stream of the manifest, which is loaded: `store.open_stream(AssetKey.stream("music/arena.ogg")?, platform.StreamDesc
+/// { bus: .Music }, platform.StreamPlayback { looping: 1u32 })`. Invalid when it is not loaded, or the mixer refuses.
+///
+/// The mixer keeps the file for as long as the stream plays, so the music goes on when its scope is over, until the game closes
+/// it. Nothing else ends a stream that repeats.
+pub fn AssetStore.open_stream(s: AssetStore, key: AssetKey, desc: platform.StreamDesc, playback: platform.StreamPlayback) -> platform.StreamId needs { platform.Audio } {
+    if s.raw_of(key, .Sound, .Stream) == 0u32 { return platform.StreamId {} }
+    let .Some(i) = s.index.lookup(key) else { return platform.StreamId {} }
+    platform.Audio.open_ogg_stream(s.items[i].file, desc, playback)
+}
+
+/// Whether it is loaded, be it as a stand-in.
+pub fn AssetStore.resident(s: AssetStore, key: AssetKey) -> bool { s.raw_of(key, key.kind, key.role) != 0u32 }
+
+// -------- batches --------
+
+/// Loads what `scope` will need next to all that is there. Nothing is unloaded. `commit_scope(scope)` makes the manifest the
+/// whole of the scope.
+pub fn AssetStore.preload(mut s: AssetStore, scope: ScopeId, manifest: ScopeManifest) -> BatchId needs { platform.AssetLoader } { s.start(.None, scope, manifest) }
+
+/// As `preload`, for the manifest's own scope, and `commit_scope` then ends `old`. What both need stays as it is.
+pub fn AssetStore.switch_scope(mut s: AssetStore, old: ScopeId, manifest: ScopeManifest) -> BatchId needs { platform.AssetLoader } { s.start(.Some(old), manifest.scope, manifest) }
+
+priv fn AssetStore.start(mut s: AssetStore, old: Option<ScopeId>, scope: ScopeId, manifest: ScopeManifest) -> BatchId needs { platform.AssetLoader } {
+    // The last ones that ended were kept for whoever still asks.
+    s.batches.retain { b => b.outcome == .Open }
+    s.last_batch += 1u64
+    let b = Batch { id: BatchId { raw: s.last_batch }, scope, replaces: old, diagnostics: manifest.problems.clone() }
+    if old is .Some(gone) && !s.active(gone) {
+        let near = [x.label() for x in s.scopes()]
+        b.diagnostics.push(core.Diagnostic {
+            code: "scope.not_active", severity: "warning", field: gone.label(), message: "the scope to leave is not active, so nothing ends with it", expected: "one of ${std.text.join(near, ", ")}",
+            actual: gone.label(), did_you_mean: core.suggest_closest(gone.label(), near) ?? "", fix: "name the scope that the game is in, or use preload for the first one",
+        })
+    }
+    for key in manifest.entries {
+        if b.members.any({ m => m.key == key }) { continue }
+        let i = s.want(key)
+        let m = Member { key: key.clone(), weight: s.weight_of(key), joined: !s.items[i].scopes.contains(scope) }
+        if m.joined { s.items[i].scopes.push(scope) }
+        b.total_bytes += m.weight
+        b.members.push(move m)
+        if !s.items[i].pending { b.finish(s.items[i]) } else if !s.items[i].away.is_empty() { b.mark(key, true) }
+    }
+    for u in manifest.uses { b.expect(Due { of: u.clone() }) }
+    // A vertex shader takes pipelines that a plain surface has already.
+    for key in manifest.entries {
+        if key.vertex.is_empty() || manifest.uses.any({ u => u.key == .Some(key.clone()) }) { continue }
+        b.expect(Due { of: DrawUse { key: .Some(key.clone()) } })
+    }
+    // Uploading a shader starts its first pipelines, and another thread makes them.
+    for key in manifest.entries {
+        if key.kind != .Surface { continue }
+        for draw in first_uses(key.role) {
+            let of = DrawUse { key: .Some(key.clone()), draw }
+            if !b.uses.any({ u => u.of == of }) { b.expect(Due { of, implied: true }) }
+        }
+    }
+    s.batches.push(move b)
+    BatchId { raw: s.last_batch }
+}
+
+/// What the renderer starts for a shader when it is added.
+priv fn first_uses(role: AssetRole) -> Vec<platform.PipelineUse> {
+    match role {
+        .Surface => [platform.PipelineUse.surface(platform.SurfaceId {})],
+        .UiEffect => [platform.PipelineUse.ui(), platform.PipelineUse.ui().to_target()],
+        .TextEffect => [platform.PipelineUse.text(), platform.PipelineUse.text().to_target()],
+        .Stream => [],
+    }
+}
+
+priv fn Batch.expect(mut b: Batch, move due: Due) {
+    b.total_bytes += due.weight()
+    b.uses_open += 1u64
+    if !due.implied { b.uses_told += 1u64 }
+    b.uses.push(move due)
+}
+
+/// Where the asset is in `items`. It is asked for if it is not there.
+priv fn AssetStore.want(mut s: AssetStore, key: AssetKey) -> u64 needs { platform.AssetLoader } {
+    if s.index.lookup(key) is .Some(i) { return i }
+    let token = s.ask(key, false)
+    let vertex_token = if key.vertex.is_empty() { platform.LoadToken {} } else { s.ask(key, true) }
+    let i = s.items.len()
+    s.index.insert(key.clone(), i)
+    s.items.push(Item { key: key.clone(), token, vertex_token })
+    i
+}
+
+/// Asks for the file of `key`, or for its vertex shader.
+priv fn AssetStore.ask(mut s: AssetStore, key: AssetKey, vertex: bool) -> platform.LoadToken needs { platform.AssetLoader } {
+    // The worker decodes sRGB pictures. Others keep the PNG path, as `load_rgba` takes only sRGB.
+    let how: platform.AssetLoadKind = match key.kind {
+        .Texture => if key.flags.srgb { .Rgba8FromPng } else { .Raw },
+        .Sound => if key.role == .Stream { .OggStream } else { .PcmFromAudio },
+        .Mesh | .Surface | .Rig | .Font | .Data | .Anim | .Sockets | .Blueprint | .Scene | .Scope | .Nav => .Raw,
+    }
+    let token = platform.AssetLoader.enqueue(if vertex { platform.LoadReq { name: key.vertex.clone(), kind: .Raw } } else { platform.LoadReq { name: key.name.clone(), kind: how, srgb: key.flags.srgb, mipmaps: key.flags.mipmaps } })
+    if token.valid() { s.flight.insert(token, (key.clone(), vertex)) } else {
+        s.arrived.push_back(Arrived { key: key.clone(), vertex, load: platform.LoadReady { error: "the asset loader does not take requests" } })
+    }
+    token
+}
+
+/// Whether the files changed since `load` was asked for, so that it may bring what one was before. It is asked for again then, and
+/// nothing late ever takes the place of something newer.
+priv fn AssetStore.is_late(mut s: AssetStore, i: u64, vertex: bool, load: platform.LoadReady) -> bool needs { platform.AssetLoader } {
+    let now = platform.AssetLoader.generation()
+    // 0: nothing that this loader gives is late, or it is a layer of a game around another one, which does not tell.
+    if !load.token.valid() || now == 0u64 || load.generation == now { return false }
+    s.late += 1u64
+    let key = s.items[i].key.clone()
+    let token = s.ask(key, vertex)
+    if vertex { s.items[i].vertex_token = token } else { s.items[i].token = token }
+    true
+}
+
+priv fn AssetStore.weight_of(s: AssetStore, key: AssetKey) -> u64 {
+    let own = std.num.max(s.sizes.lookup(key.name) ?? UNKNOWN_BYTES, 1u64)
+    if key.vertex.is_empty() { own } else { own + (s.sizes.lookup(key.vertex) ?? UNKNOWN_BYTES) }
+}
+
+/// Counts `item`, which is not pending, as done.
+priv fn Batch.finish(mut b: Batch, item: Item) {
+    let found = false
+    for m in mut b.members {
+        if m.done || m.key != item.key { continue }
+        m.done = true
+        found = true
+        b.done += 1u64
+        b.done_bytes += m.weight
+    }
+    if !found { return }
+    if item.raw == 0u32 { b.missing += 1u64 }
+    if item.problem is .Some(d) { b.diagnostics.push(d.clone()) }
+}
+
+/// `key` waits for a pack from here on, or no longer.
+priv fn Batch.mark(mut b: Batch, key: AssetKey, waits: bool) {
+    for m in mut b.members {
+        if m.key != key || m.waits == waits { continue }
+        m.waits = waits
+        if waits { b.waits += 1u64 } else { b.waits -= 1u64 }
+    }
+}
+
+priv fn Batch.unfinished(b: Batch) -> bool { b.done < b.members.len() || b.uses_open > 0 }
+
+priv fn Batch.state(b: Batch) -> LoadState {
+    if b.outcome == .Cancelled { return .Cancelled }
+    if b.missing > 0u64 { return .Failed }
+    // The uses that are left may be those of a shader that waits too.
+    if b.waits > 0u64 && b.done + b.waits == b.members.len() { return .Waiting }
+    if b.unfinished() { return .Loading }
+    if b.diagnostics.any({ d => d.severity != "warning" }) { .ReadyWithStandIns } else { .Ready }
+}
+
+priv fn AssetStore.at(s: AssetStore, id: BatchId) -> Option<u64> {
+    for i in 0..s.batches.len() { if s.batches[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Of a batch that is not there, `Cancelled`. A batch that ended is there until the next one starts.
+pub fn AssetStore.state(s: AssetStore, id: BatchId) -> LoadState { if s.at(id) is .Some(i) { s.batches[i].state() } else { .Cancelled } }
+/// As `LoadBatch.progress`, without making one.
+pub fn AssetStore.progress(s: AssetStore, id: BatchId) -> f32 { if s.at(id) is .Some(i) { part_of(s.batches[i].done_bytes, s.batches[i].total_bytes) } else { 0.0f32 } }
+
+/// The batch as it is now.
+pub fn AssetStore.batch(s: AssetStore, id: BatchId) -> LoadBatch {
+    let .Some(i) = s.at(id) else { return LoadBatch { id, state: .Cancelled, total_bytes: 1u64 } }
+    LoadBatch { waits_for: s.waits_for(id), ..s.batches[i].shown() }
+}
+
+/// The packs that a batch waits for, each once: what to ask `content.Delivery` for. Empty when it waits for none.
+pub fn AssetStore.waits_for(s: AssetStore, id: BatchId) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(i) = s.at(id) else { return out }
+    if s.batches[i].waits == 0u64 || s.batches[i].outcome != .Open { return out }
+    for m in s.batches[i].members {
+        if !m.waits { continue }
+        if s.index.lookup(m.key) is .Some(at) { if !out.contains(s.items[at].away) { out.push(s.items[at].away.clone()) } }
+    }
+    out
+}
+
+/// Does without what the batch waits for: stand-ins take its place, and the diagnostics name them as `assets.unavailable`. How many
+/// there were. They stay for as long as a scope needs them, also when the pack comes.
+pub fn AssetStore.go_without(mut s: AssetStore, id: BatchId) -> u64 needs { platform.Render, platform.Audio } {
+    let .Some(at) = s.at(id) else { return 0u64 }
+    if s.batches[at].outcome != .Open { return 0u64 }
+    let keys = [m.key.clone() for m in s.batches[at].members if m.waits]
+    for key in keys {
+        let .Some(i) = s.index.lookup(key) else { continue }
+        let none = platform.LoadReady { pack_id: s.items[i].away.clone() }
+        s.wait_no_more(i)
+        if key.role == .Stream { s.keep_file(i, move none) } else { s.settle(i, none, platform.LoadReady { pack_id: none.pack_id.clone() }) }
+    }
+    keys.len()
+}
+
+/// Item `i` is in a pack that is not there.
+priv fn AssetStore.wait_for(mut s: AssetStore, i: u64, load: platform.LoadReady) {
+    s.items[i].half = .None
+    if !s.items[i].away.is_empty() { return }
+    s.items[i].away = load.pack_id.clone()
+    s.waits += 1u64
+    s.waits_at = load.generation
+    let key = s.items[i].key.clone()
+    for b in mut s.batches { if b.outcome == .Open { b.mark(key, true) } }
+}
+priv fn AssetStore.wait_no_more(mut s: AssetStore, i: u64) {
+    if s.items[i].away.is_empty() { return }
+    s.items[i].away = ""
+    s.waits -= 1u64
+    let key = s.items[i].key.clone()
+    for b in mut s.batches { if b.outcome == .Open { b.mark(key, false) } }
+}
+
+/// Asks again for all that waits for a pack, when there are other files than when it was not there. Nothing else while they are the same.
+priv fn AssetStore.ask_again(mut s: AssetStore) needs { platform.AssetLoader } {
+    let now = platform.AssetLoader.generation()
+    if now == s.waits_at { return }
+    s.waits_at = now
+    for i in 0..s.items.len() {
+        if s.items[i].away.is_empty() { continue }
+        s.wait_no_more(i)
+        let key = s.items[i].key.clone()
+        s.items[i].token = s.ask(key, false)
+        if !key.vertex.is_empty() { s.items[i].vertex_token = s.ask(key, true) }
+    }
+}
+pub fn Batch.shown(b: Batch) -> LoadBatch {
+    LoadBatch {
+        id: b.id, scope: b.scope, state: b.state(), done: b.done, total: b.members.len(), uses_done: b.uses_done, uses: b.uses_told, done_bytes: b.done_bytes, total_bytes: b.total_bytes, pumps: b.pumps,
+        diagnostics: b.diagnostics.clone(),
+    }
+}
+
+/// Gives up a batch that is not committed. What only it wanted is not loaded, or unloaded again; the scope it would have
+/// replaced goes on. False when there is no such batch any longer.
+pub fn AssetStore.cancel(mut s: AssetStore, id: BatchId) -> bool needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let .Some(at) = s.at(id) else { return false }
+    if s.batches[at].outcome != .Open { return false }
+    s.batches[at].outcome = .Cancelled
+    let scope = s.batches[at].scope
+    for k in 0..s.batches[at].members.len() {
+        if !s.batches[at].members[k].joined { continue }
+        let key = s.batches[at].members[k].key.clone()
+        // Another batch for the same scope may count on it. That one answers for it from now on.
+        let heir = false
+        for b in mut s.batches {
+            if heir || b.outcome != .Open || b.scope != scope { continue }
+            for m in mut b.members { if m.key == key { m.joined = true; heir = true } }
+        }
+        if !heir && s.index.lookup(key) is .Some(i) { s.items[i].drop_scope(scope) }
+    }
+    let _ = s.sweep()
+    true
+}
+
+// -------- uploads --------
+
+/// Uploads what has arrived, and then has the pipelines made that the manifests name, as far as `limit` lets it. What does not fit waits
+/// for the next call. It never waits for a disk, for another thread or for the driver: `finish_loading` does. When nothing loads it does
+/// nothing.
+///
+///     let r = store.pump(assets.PumpLimit { time_ns: .AtMost(2_000_000u64), items: .AtMost(8u64) })
+pub fn AssetStore.pump(mut s: AssetStore, limit: PumpLimit) -> PumpReport needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let out = PumpReport {}
+    if limit.is_zero() { out.hit_limit = s.wants_pump() } else if s.begin_pump() { let _ = s.work_off(limit, mut out) }
+    out.in_flight = s.flight.len()
+    out
+}
+
+/// Uploads all that the loader has, and waits until the driver has made the pipelines: for a program that starts, for tests and tools. The
+/// game stands still meanwhile.
+///
+/// It does not wait for files that threads are still reading, nor for a pack that is not there, so look at `state` afterwards. A loader
+/// that reads when it is polled has answered everything by then.
+pub fn AssetStore.finish_loading(mut s: AssetStore) -> PumpReport needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let out = PumpReport {}
+    let all = PumpLimit { max_pipeline_probes: std.u32.MAX }
+    // Whoever gives a few at a time is asked again. A loader whose answers are always late would never end this.
+    let in_vain = 0u32
+    while in_vain < 4u32 && s.begin_pump() {
+        let before = out.uploaded_items
+        out.pipelines_pending = 0u32
+        if s.work_off(all, mut out) == 0u64 { break }
+        in_vain = if out.uploaded_items > before { 0u32 } else { in_vain + 1u32 }
+    }
+    if out.pipelines_pending > 0u32 {
+        out.pipelines_pending = 0u32
+        // What is refused is told by the use that wants it.
+        let _ = platform.Render.finish_pipelines()
+        s.prepare(Room { limit: all }, mut out)
+    }
+    out.in_flight = s.flight.len()
+    out
+}
+
+/// Whether `pump` has something to do, or to look for: something loads, or waits for a pack.
+pub fn AssetStore.wants_pump(s: AssetStore) -> bool { s.waits > 0u64 || s.is_busy() }
+priv fn AssetStore.is_busy(s: AssetStore) -> bool { s.flight.len() > 0 || s.arrived.len() > 0 || s.batches.any({ b => b.outcome == .Open && b.unfinished() }) }
+
+/// False when there is nothing to do.
+priv fn AssetStore.begin_pump(mut s: AssetStore) -> bool needs { platform.AssetLoader } {
+    if s.waits > 0 { s.ask_again() }
+    if !s.is_busy() { return false }
+    for b in mut s.batches { if b.outcome == .Open && b.unfinished() { b.pumps += 1u64 } }
+    true
+}
+
+/// What one call may still do.
+@derive(Copy)
+priv struct Room { limit: PumpLimit, start: u64 = 0u64 }
+
+/// Whether there is room for one more, whatever its size.
+priv fn Room.left(r: Room, done: PumpReport) -> bool {
+    if r.limit.items.left(done.used().to_u64()) == 0u64 { return false }
+    match r.limit.time_ns { .AtMost(n) => done.used() == 0u32 || std.perf.now_ns() - r.start < n, _ => true }
+}
+priv fn Room.takes(r: Room, done: PumpReport, bytes: u64) -> bool { r.limit.bytes.fits(done.uploaded_bytes, bytes) || (r.limit.allow_oversized_first && done.uploaded_items == 0u32) }
+
+/// How many the loader gave that somebody still wants.
+priv fn AssetStore.work_off(mut s: AssetStore, limit: PumpLimit, mut out: PumpReport) -> u64 needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let room = Room { limit, start: if limit.time_ns is .AtMost(_) { std.perf.now_ns() } else { 0u64 } }
+    let (asked, came) = (false, 0u64)
+    loop {
+        if s.arrived.len() == 0 {
+            // Once, and only when all before it is uploaded: copying a large picture out of the loader counts as well, and what waits
+            // here does not count in the loader's own bound.
+            if asked || s.flight.len() == 0 { break }
+            if !room.left(out) { out.hit_limit = true; break }
+            asked = true
+            came = s.fetch(room, mut out)
+            continue
+        }
+        // It is looked at before it is taken, and keeps its place when it does not fit.
+        if !room.left(out) || !room.takes(out, s.next_cost()) { out.hit_limit = true; break }
+        let .Some(a) = s.arrived.pop_front() else { break }
+        let .Some(i) = s.index.lookup(a.key) else { continue }
+        if !s.expects(i, a) { continue }
+        if s.is_late(i, a.vertex, a.load) { continue }
+        // Of a surface with a vertex shader both files are asked for again, whichever of them is not there.
+        if !s.items[i].away.is_empty() || !a.load.ok && !a.load.pack_id.is_empty() { s.wait_for(i, a.load); continue }
+        let bytes = upload_cost(a.key, a.load)
+        if a.key.role == .Stream { s.keep_file(i, move a.load) } else if a.key.vertex.is_empty() { s.settle(i, a.load, platform.LoadReady {}) } else {
+            // It takes both files, in whichever order they come.
+            let .Some(other) = std.mem.replace(mut s.items[i].half, .None) else {
+                s.items[i].half = .Some(move a.load)
+                continue
+            }
+            // The first of the two may have waited too long.
+            if s.is_late(i, !a.vertex, other) {
+                s.items[i].half = .Some(move a.load)
+                continue
+            }
+            bytes += upload_cost(a.key, other)
+            if a.vertex { s.settle(i, other, a.load) } else { s.settle(i, a.load, other) }
+        }
+        out.uploaded_items += 1u32
+        out.uploaded_bytes += bytes
+    }
+    s.prepare(room, mut out)
+    came
+}
+
+/// Whether item `i` still waits for `a`.
+priv fn AssetStore.expects(s: AssetStore, i: u64, a: Arrived) -> bool { s.items[i].pending && (if a.vertex { s.items[i].vertex_token } else { s.items[i].token }) == a.load.token }
+
+/// What uploading the first of `arrived` would take. 0 for one that nobody waits for any more, and for the first half of a pair.
+priv fn AssetStore.next_cost(s: AssetStore) -> u64 {
+    let .Some(a) = s.arrived.front() else { return 0u64 }
+    let .Some(i) = s.index.lookup(a.key) else { return 0u64 }
+    if !s.expects(i, a) { return 0u64 }
+    if a.key.vertex.is_empty() { return upload_cost(a.key, a.load) }
+    if s.items[i].half is .Some(other) { upload_cost(a.key, a.load) + upload_cost(a.key, other) } else { 0u64 }
+}
+
+/// The bytes that go to the GPU or the mixer. A stand-in is too small to count.
+priv fn upload_cost(key: AssetKey, load: platform.LoadReady) -> u64 {
+    if !load.ok || key.role == .Stream { return 0u64 }
+    if key.kind == .Texture && load.width == 0u32 { png_bytes(load.bytes, false) } else { load.cost() }
+}
+
+/// Takes from the loader what is ready, as far as there is room for it.
+priv fn AssetStore.fetch(mut s: AssetStore, room: Room, mut out: PumpReport) -> u64 needs { platform.AssetLoader } {
+    let most = std.num.min(room.limit.items.left(out.used().to_u64()), std.u32.MAX.to_u64()).to_u32()
+    let (bytes, alone) = (room.limit.bytes.left(out.uploaded_bytes), room.limit.allow_oversized_first && out.uploaded_items == 0u32)
+    if bytes == 0u64 { out.hit_limit = true; return 0u64 }
+    // Whoever gave no limit of bytes wants the large ones too.
+    if room.limit.time_ns is .AtMost(_) && room.limit.bytes == .Unlimited { bytes = TIMED_COPY; alone = true }
+    let came = 0u64
+    for load in move platform.AssetLoader.poll(most, bytes, alone) {
+        out.copied_bytes += load.cost()
+        // One that was cancelled too late.
+        if s.flight.remove(load.token) is .Some((key, vertex)) { s.arrived.push_back(Arrived { key: move key, vertex, load: move load }); came += 1u64 }
+    }
+    came
+}
+
+/// The place in `batches`, and in its uses, of the use that is `at` places after the first one, over all that are open.
+priv fn AssetStore.use_at(s: AssetStore, at: u64) -> (u64, u64) {
+    let left = at
+    for b in 0..s.batches.len() {
+        if s.batches[b].outcome != .Open { continue }
+        if left < s.batches[b].uses.len() { return (b, left) }
+        left -= s.batches[b].uses.len()
+    }
+    (0u64, 0u64)
+}
+
+/// Has the pipelines made of all uses whose shader is there, one after the other. Where a limit ends it, the next call goes on, so that
+/// those which another thread is slow with do not hold up the ones behind them.
+priv fn AssetStore.prepare(mut s: AssetStore, room: Room, mut out: PumpReport) needs { platform.Render } {
+    if !s.batches.any({ b => b.outcome == .Open && b.uses_open > 0 }) { return }
+    let all = 0u64
+    for b in s.batches { if b.outcome == .Open { all += b.uses.len() } }
+    let first = s.next_use % all
+    s.next_use = 0u64
+    let probes = 0u32
+    for n in 0..all {
+        let at = (first + n) % all
+        let (b, k) = s.use_at(at)
+        if s.batches[b].uses[k].done { continue }
+        let draw = s.batches[b].uses[k].of.draw
+        if s.batches[b].uses[k].of.key is .Some(key) {
+            let found = s.index.lookup(key)
+            if found is .Some(i) && s.items[i].pending { continue }
+            draw.id = if found is .Some(i) { s.items[i].raw } else { 0u32 }
+            // It has no handle at all, which the batch has told already.
+            if draw.id == 0u32 { s.batches[b].finish_use(k); continue }
+        }
+        let implied = s.batches[b].uses[k].implied
+        let step = platform.PrepareStep.More
+        while step == .More {
+            // The implied ones were started by the upload, so asking for them makes nothing.
+            if probes >= room.limit.max_pipeline_probes || (!implied && !room.left(out)) { s.next_use = at; out.hit_limit = true; return }
+            probes += 1u32
+            step = platform.Render.prepare_pipeline(draw)
+            if step != .Pending && !implied { out.pipelines_stepped += 1u32 }
+        }
+        // Asking again in this frame would gain nothing.
+        if step == .Pending { out.pipelines_pending += 1u32; continue }
+        if step == .Refused {
+            let d = no_pipeline(s.batches[b].uses[k].of)
+            if !implied || !s.batches[b].diagnostics.any({ x => x.code == d.code && x.path == d.path }) { s.batches[b].diagnostics.push(move d) }
+        }
+        s.batches[b].finish_use(k)
+    }
+}
+
+priv fn Batch.finish_use(mut b: Batch, k: u64) {
+    b.uses[k].done = true
+    b.uses_open -= 1u64
+    if !b.uses[k].implied { b.uses_done += 1u64 }
+    b.done_bytes += b.uses[k].weight()
+}
+
+priv fn no_pipeline(u: DrawUse) -> core.Diagnostic {
+    let name = if u.key is .Some(k) { k.name.clone() } else { "" }
+    core.Diagnostic {
+        code: "assets.no_pipeline", path: name, field: "uses", message: "the graphics driver refused to make what this is drawn with, so it may not show", expected: "a pipeline", actual: u.draw.words(),
+        fix: "see the renderer's own message for the reason, and look at the shader or leave the use out",
+    }
+}
+
+/// Item `i` has its payload: makes a handle from it, or from the stand-in. `vert` is for a surface with a vertex shader.
+priv fn AssetStore.settle(mut s: AssetStore, i: u64, load: platform.LoadReady, vert: platform.LoadReady) needs { platform.Render, platform.Audio } {
+    let key = s.items[i].key.clone()
+    let raw = 0u32
+    let bytes = 0u64
+    let problem: Option<core.Diagnostic> = .None
+    if vert.ok && !s.sizes.contains(key.vertex) { s.sizes.insert(key.vertex.clone(), vert.bytes.len()) }
+    if !key.vertex.is_empty() {
+        let made = s.upload_pair(key, load, vert)
+        raw = made.0
+        bytes = made.1
+        problem = move made.2
+        if load.ok && !s.sizes.contains(key.name) { s.sizes.insert(key.name.clone(), load.bytes.len()) }
+    } else if load.ok {
+        let made = upload(key, load)
+        raw = made.0
+        bytes = made.1
+        if !s.sizes.contains(key.name) { s.sizes.insert(key.name.clone(), std.num.max(load.bytes.len(), load.samples.len() * 4)) }
+        if raw == 0u32 { problem = .Some(refused(key)) }
+    } else { problem = .Some(s.not_loaded(key.name, load)) }
+    if raw == 0u32 {
+        // A stand-in for text is the plain look, so that it can be read.
+        let made = upload(key, platform.LoadReady { ok: true, bytes: if key.role == .TextEffect { render.GLYPH_FRAG.to_vec() } else { stand_in(key.kind) } })
+        raw = made.0
+        bytes = made.1
+    }
+    s.settled(i, raw, bytes, move problem)
+}
+
+/// Item `i` is a stream and has its file, which stays here. Who opens it has the last word on what is in it.
+priv fn AssetStore.keep_file(mut s: AssetStore, i: u64, move load: platform.LoadReady) {
+    let key = s.items[i].key.clone()
+    if load.ok && !s.sizes.contains(key.name) { s.sizes.insert(key.name.clone(), load.bytes.len()) }
+    let fine = load.ok && load.bytes.len() > 4 && load.bytes.view_of()[0..4] == std.bytes.of_str("OggS").view_of()
+    let problem: Option<core.Diagnostic> = if fine { .None } else if load.ok { .Some(refused(key)) } else { .Some(s.not_loaded(key.name, load)) }
+    let platform.LoadReady { bytes, .. } = load
+    s.items[i].file = if fine { move bytes } else { beep_ogg() }
+    s.last_file += 1u32
+    s.settled(i, s.last_file, s.items[i].file.len(), move problem)
+}
+
+/// Item `i` has its handle, or 0.
+priv fn AssetStore.settled(mut s: AssetStore, i: u64, raw: u32, bytes: u64, move problem: Option<core.Diagnostic>) {
+    let key = s.items[i].key.clone()
+    // The host may give two assets of the same content one handle.
+    if raw != 0u32 && !s.items.any({ x => slot(x.key, x.raw) == slot(key, raw) }) { s.acquired += 1u64 }
+    s.items[i].pending = false
+    s.items[i].raw = raw
+    s.items[i].bytes = if raw == 0u32 { 0u64 } else { bytes }
+    s.items[i].stand_in = problem is .Some(_)
+    s.items[i].problem = move problem
+    for b in mut s.batches { if b.outcome == .Open { b.finish(s.items[i]) } }
+}
+
+/// The handle, 0 for none, and the bytes it holds on the GPU or in the mixer.
+priv fn upload(key: AssetKey, load: platform.LoadReady) -> (u32, u64) needs { platform.Render, platform.Audio } {
+    let len = load.bytes.len()
+    match key.kind {
+        .Texture => {
+            if load.width > 0u32 { return (platform.Render.load_rgba(load.bytes, load.width, key.flags.mipmaps).raw, with_mipmaps(len, key.flags.mipmaps)) }
+            let id = platform.Render.load_png(load.bytes, key.flags.srgb, key.flags.mipmaps)
+            (id.raw, png_bytes(load.bytes, key.flags.mipmaps))
+        },
+        .Mesh => (platform.Render.load_mesh(load.bytes).raw, len),
+        .Surface => (match key.role {
+            .Surface => platform.Render.add_surface(load.bytes).raw,
+            .UiEffect => platform.Render.add_ui_fx(load.bytes).raw,
+            .TextEffect => platform.Render.add_text_fx(load.bytes).raw,
+            .Stream => 0u32,
+        }, len),
+        .Sound => if load.samples.is_empty() { (platform.Audio.load_sound(load.bytes).raw, len) } else {
+            (platform.Audio.load_samples(load.samples, load.channels, load.sample_rate).raw, load.samples.len() * 4)
+        },
+        .Rig | .Font | .Data | .Anim | .Sockets | .Blueprint | .Scene | .Scope | .Nav => (0u32, 0u64),
+    }
+}
+
+/// A surface with a vertex shader. When one of the two files cannot be used the other still is, and the problem names it.
+priv fn AssetStore.upload_pair(s: AssetStore, key: AssetKey, load: platform.LoadReady, vert: platform.LoadReady) -> (u32, u64, Option<core.Diagnostic>) needs { platform.Render } {
+    let len = load.bytes.len() + vert.bytes.len()
+    if load.ok && vert.ok {
+        let id = platform.Render.add_surface_pair(vert.bytes, load.bytes)
+        if id.valid() { return (id.raw, len, .None) }
+    }
+    let none: [u8; 0] = []
+    if load.ok {
+        // Without the vertex shader the mesh stands still.
+        let id = platform.Render.add_surface_pair(none, load.bytes)
+        if id.valid() { return (id.raw, len, .Some(if vert.ok { bad_vertex(key) } else { s.not_loaded(key.vertex, vert) })) }
+    }
+    let why = if load.ok { refused(key) } else { s.not_loaded(key.name, load) }
+    if vert.ok {
+        let id = platform.Render.add_surface_pair(vert.bytes, stand_in(.Surface))
+        if id.valid() { return (id.raw, len, .Some(why)) }
+    }
+    (0u32, 0u64, .Some(why))
+}
+
+/// What a PNG file takes once it is a texture. Its size is at a fixed place.
+priv fn png_bytes(png: [u8], mipmaps: bool) -> u64 {
+    if png.len() < 24 { return png.len() }
+    let size = [0u64; 2]
+    for i in 0..8u64 { size[i / 4] = size[i / 4] << 8u64 | png[16 + i].to_u64() }
+    // A damaged header can claim anything.
+    if size[0] > 65_536 || size[1] > 65_536 { return png.len() }
+    with_mipmaps(size[0] * size[1] * 4, mipmaps)
+}
+priv fn with_mipmaps(flat: u64, mipmaps: bool) -> u64 { if mipmaps { flat + flat / 3 } else { flat } }
+
+priv fn refused(key: AssetKey) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "assets.refused", path: key.name.clone(), message: "the file was read, but it cannot be used as a ${key.called()}, so a stand-in takes its place",
+        expected: "a ${key.called()}", actual: key.name.clone(),
+        fix: if key.kind == .Surface { "see that it includes the part for a ${key.called()}, and run `sausage cook`" } else { "open the file in the program that made it, save it again, and run `sausage cook`" },
+    }
+}
+
+priv fn bad_vertex(key: AssetKey) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "assets.refused", path: key.vertex.clone(), field: "vertex", message: "the file was read, but it cannot be the vertex shader of ${key.name}, so the mesh is not moved", expected: "a vertex shader", actual: key.vertex.clone(),
+        fix: "see that it includes surface_vert and has one @vertex fn, and run `sausage cook`",
+    }
+}
+
+priv fn AssetStore.not_loaded(s: AssetStore, name: str, load: platform.LoadReady) -> core.Diagnostic {
+    if !load.pack_id.is_empty() { return pack_away(name, load.pack_id) }
+    if s.catalog.len() > 0 && !s.catalog.any({ f => f.name == name }) { return unknown_asset(s.catalog, name) }
+    core.Diagnostic {
+        code: "assets.not_loaded", path: name.clone(), message: "${if load.error.is_empty() { "the file could not be loaded" } else { load.error }}; a stand-in takes its place",
+        expected: "a cooked file", actual: name.clone(), fix: "see that assets/${name} exists, and run `sausage cook`",
+    }
+}
+
+// -------- ending scopes --------
+
+pub fn AssetStore.active(s: AssetStore, scope: ScopeId) -> bool {
+    s.entered.contains(scope) || s.items.any({ x => x.scopes.contains(scope) }) || s.batches.any({ b => b.scope == scope && b.outcome == .Open })
+}
+
+/// The scopes the game is in, and then those that load.
+pub fn AssetStore.scopes(s: AssetStore) -> Vec<ScopeId> {
+    let out = s.entered.clone()
+    for x in s.items { for id in x.scopes { if !out.contains(id) { out.push(id) } } }
+    out
+}
+
+/// Enters the scope of the last `switch_scope` or `preload` for it, once that is loaded: it needs its manifest and no more, the
+/// scope it replaces is over, and what no scope needs is released. The handles of those are dead at once, so draw the new scene
+/// next, not the old one.
+pub fn AssetStore.commit_scope(mut s: AssetStore, scope: ScopeId) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } fails { core.Diagnostic } {
+    let at: Option<u64> = .None
+    for i in 0..s.batches.len() { if s.batches[i].scope == scope && s.batches[i].outcome == .Open { at = .Some(i) } }
+    let .Some(i) = at else {
+        let open = [b.scope.label() for b in s.batches if b.outcome == .Open]
+        fail core.Diagnostic {
+            code: "scope.nothing_to_commit", field: scope.label(), message: "nothing was loaded for this scope since the last commit", expected: "a scope from switch_scope or preload",
+            actual: scope.label(), did_you_mean: core.suggest_closest(scope.label(), open) ?? "", fix: "call switch_scope first, and commit once",
+        }
+    }
+    s.commit_at(i)?
+}
+
+/// Enters the scope of batch `id`, if it is ready. True also when that was done before.
+pub fn AssetStore.commit_batch(mut s: AssetStore, id: BatchId) -> bool needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let .Some(i) = s.at(id) else { return false }
+    if s.batches[i].outcome == .Committed { return true }
+    try { let _ = s.commit_at(i)?; true } catch { core.Diagnostic { .. } => false }
+}
+
+priv fn AssetStore.commit_at(mut s: AssetStore, i: u64) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } fails { core.Diagnostic } {
+    let scope = s.batches[i].scope
+    let state = s.batches[i].state()
+    if !state.usable() {
+        fail core.Diagnostic {
+            code: "scope.not_ready", field: scope.label(), message: match state { .Failed => "part of this scope could not be loaded at all", .Waiting => "part of this scope is in packs that are not there: ${std.text.join(s.waits_for(s.batches[i].id), ", ")}", _ => "this scope is still loading" }, expected: "Ready or ReadyWithStandIns",
+            actual: "${s.batches[i].done} of ${s.batches[i].members.len()} assets, ${s.batches[i].uses_done} of ${s.batches[i].uses.len()} uses", fix: if state == .Failed { "cancel the batch, and stay in the old scope" } else { "call pump each frame until the batch is ready" },
+        }
+    }
+    let old = s.batches[i].replaces
+    // Older requests for this scope are answered by this one. A newer one goes on, with what it asked for.
+    for k in 0..i { if s.batches[k].scope == scope && s.batches[k].outcome == .Open { s.batches[k].outcome = .Cancelled } }
+    let needed = Set.new<AssetKey>()
+    for b in s.batches { if b.scope == scope && b.outcome == .Open { for m in b.members { let _ = needed.insert(m.key.clone()) } } }
+    for x in mut s.items { if !needed.contains(x.key) { x.drop_scope(scope) } }
+    s.batches[i].outcome = .Committed
+    if !s.entered.contains(scope) { s.entered.push(scope) }
+    if old is .Some(gone) && gone != scope { s.leave(gone) }
+    s.sweep()
+}
+
+/// Ends a scope that nothing replaces, such as a cutscene's.
+pub fn AssetStore.unload_scope(mut s: AssetStore, scope: ScopeId) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    s.leave(scope)
+    s.sweep()
+}
+
+priv fn AssetStore.leave(mut s: AssetStore, scope: ScopeId) {
+    s.entered.retain { x => x != scope }
+    for x in mut s.items { x.drop_scope(scope) }
+    for b in mut s.batches { if b.scope == scope && b.outcome == .Open { b.outcome = .Cancelled } }
+}
+
+/// A handle, told apart from those of other kinds.
+priv fn slot(key: AssetKey, raw: u32) -> u64 { slot_of(match key.role { .Surface => kind_number(key.kind), .UiEffect => 10u64, .TextEffect => 11u64, .Stream => 13u64 }, raw) }
+priv fn slot_of(kind: u64, raw: u32) -> u64 { kind << 32u64 | raw.to_u64() }
+priv fn kind_number(kind: Kind) -> u64 { match kind { .Texture => 1u64, .Mesh => 2u64, .Surface => 3u64, .Sound => 4u64, .Rig => 5u64, .Data => 6u64, .Font => 7u64, .Anim => 8u64, .Sockets => 9u64, .Blueprint => 10u64, .Scene => 11u64, .Scope => 12u64, .Nav => 14u64 } }
+
+/// Releases all that no scope needs, in the order it was loaded.
+priv fn AssetStore.sweep(mut s: AssetStore) -> Sweep needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let out = Sweep {}
+    // A handle that something else still uses stays, and none is released twice.
+    let held = Set.new<u64>()
+    for x in s.items { if x.scopes.len() > 0 { let _ = held.insert(slot(x.key, x.raw)) } }
+    let kept: Vec<Item> = []
+    for x in move std.mem.take(mut s.items) {
+        if x.scopes.len() > 0 {
+            kept.push(move x)
+            continue
+        }
+        if x.pending {
+            for t in [x.token, x.vertex_token] { if s.flight.remove(t) is .Some(_) { platform.AssetLoader.cancel(t) } }
+            if !x.away.is_empty() { s.waits -= 1u64 }
+            continue
+        }
+        if x.raw != 0u32 && held.insert(slot(x.key, x.raw)) {
+            match x.key.kind {
+                .Texture => platform.Render.release_texture(platform.TextureId { raw: x.raw }),
+                .Mesh => platform.Render.release_mesh(platform.MeshId { raw: x.raw }),
+                .Surface => match x.key.role {
+                    .Surface => platform.Render.release_surface(platform.SurfaceId { raw: x.raw }),
+                    .UiEffect => platform.Render.release_ui_fx(platform.UiFxId { raw: x.raw }),
+                    .TextEffect => platform.Render.release_text_fx(platform.TextFxId { raw: x.raw }),
+                    .Stream => (),
+                },
+                // The file of a stream goes with its item.
+                .Sound => if x.key.role != .Stream { platform.Audio.unload_sound(platform.SoundId { raw: x.raw }) },
+                .Rig | .Font | .Data | .Anim | .Sockets | .Blueprint | .Scene | .Scope | .Nav => (),
+            }
+            s.returned += 1u64
+            if x.key.kind == .Sound { out.audio_bytes += x.bytes } else { out.gpu_bytes += x.bytes }
+        }
+        out.released.push(x.key.clone())
+    }
+    s.index.clear()
+    for i in 0..kept.len() { s.index.insert(kept[i].key.clone(), i) }
+    out.kept = kept.len()
+    s.items = move kept
+    s.sweep_owned(mut out)
+    out
+}

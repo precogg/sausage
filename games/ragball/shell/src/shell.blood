@@ -1,0 +1,191 @@
+/// Around a match: who sits where, what is on the screen instead of it, and what is kept. It works with every device faked, so
+/// tests go through its menus without a window.
+namespace shell
+
+@derive(Copy, Eq, std.Json)
+pub enum Page { Playing, Menu, Options, Career, Leave }
+
+@derive(Copy, Eq)
+priv enum Choice { Resume, Options, Career, Restart, Leave, Back, Quit }
+
+/// What the program has to do after a tick of it.
+@derive(Copy)
+pub struct Next {
+    /// For the game.
+    pub input: platform.InputFrame = platform.InputFrame {}
+    /// Without it the match stands still, and the game gets no tick.
+    pub play: bool = true
+    pub quit: bool = false
+}
+
+pub struct Shell {
+    pub options: options.Session<GameOptions>
+    pub seats: input.SeatManager
+    pub saves: save.SaveManager = save.SaveManager.new()
+    pub career: Career = Career {}
+    pub page: Page = .Playing
+    /// What went wrong, in the order it did.
+    pub problems: Vec<core.Diagnostic> = []
+    priv menu: ui.View<Choice>
+    priv panel: ui.View<options_ui.Msg>
+    priv prompt: ui.View<input.PromptAction>
+    priv kit: text.Kit
+    priv overlay: input_ui.Overlay
+    priv navs: [ui.NavTracker; 4] = [ui.NavTracker {}; 4]
+    priv prompt_navs: [ui.NavTracker; 4] = [ui.NavTracker {}; 4]
+    /// Buttons that were down when a menu closed. They are none of the game's until they were let go.
+    priv held: [u32; 4] = [0u32; 4]
+    priv quads: Vec<platform.UiQuad> = []
+    /// Whether the sound is muffled, behind a menu.
+    priv muffled: bool = false
+    priv window_was: Option<(options.WindowMode, u32, u32)> = .None
+    priv present_was: Option<platform.PresentMode> = .None
+    priv was: sim.Phase = .Kickoff
+    priv titled: str = ""
+}
+
+/// `overrides` are options for this once, such as "audio.muted=true".
+pub fn Shell.open(profile: options.Profile, move overrides: Vec<str>) -> Shell needs { platform.OptionStore, platform.SaveStore } {
+    let kit = text.Kit.new()
+    let overlay = input_ui.Overlay.new(mut kit)
+    let h = Shell {
+        options: options.open<GameOptions>(options.Layers { profile, overrides: move overrides }), seats: input.SeatManager.new(.local_coop_dropin()),
+        kit: move kit, overlay: move overlay,
+        menu: ui.View { ctx: ui.Context.new<Choice>() }, panel: ui.View { ctx: ui.Context.new<options_ui.Msg>(256, 4096) },
+        prompt: ui.View { ctx: ui.Context.new<input.PromptAction>(64, 2048) },
+    }
+    for path in NOT_YET { try { let at = h.options.find(path)?; h.options.set_disabled(at, true) } catch { d => h.note(d) } }
+    for d in h.options.problems.clone() { h.note(d) }
+    // What is the game's own comes first.
+    if h.options.categories().find_index({ c => c.name == "game" }) is .Some(i) { h.options.category = i }
+    h.load_career()
+    move h
+}
+
+pub fn Shell.note(mut h: Shell, d: core.Diagnostic) { if h.problems.len() < 32 { h.problems.push(d.clone()) } }
+
+/// The pads of the seats, for `sdl3.Session.set_rumble_pads`. 0 is none.
+pub fn Shell.rumble_pads(h: Shell) -> [u32; 4] {
+    let out = [0u32; 4]
+    for i in 0u32..4u32 { if h.seats.state(i) is .Active(.Pad { device_id, .. }) { out[i.to_u64()] = device_id } }
+    out
+}
+
+priv fn anyone(input: platform.InputFrame, bits: u32) -> bool { input.seats.any { s => s.ui_buttons & bits != 0u32 } }
+
+/// One tick, before the game's. It runs in a menu too, when the game's does not. `now_ms` is the time of day.
+pub fn Shell.tick(mut h: Shell, mut s: sim.GameState, mut show: game.Show, input: platform.InputFrame, pads: [platform.RawPadState; 8], now_ms: u64) -> Next
+    needs { platform.Window, platform.Audio, platform.OptionStore, platform.SaveStore }
+{
+    let seated = h.seats.step(pads, input, time.SimTime { subticks: time.SUBTICKS_PER_SEC / 60i64 })
+    let model = h.seats.prompt_model()
+    h.overlay.update(mut h.kit, model)
+    // Whoever presses something plays.
+    for i in 0u32..4u32 {
+        let seat = seated.frame.seats[i.to_u64()]
+        if seat.buttons != 0u32 || std.f32.abs(seat.move_x) + std.f32.abs(seat.move_y) > 0.5f32 { h.seats.set_joined(i, true) }
+    }
+    let navs = [ui.SeatNav {}; 4]
+    let prompt_navs = [ui.SeatNav {}; 4]
+    let scale = h.scale(input)
+    let pausing = false
+    for i in 0u64..4u64 {
+        if seated.frame.seats[i].ui_buttons & platform.UI_PAUSE & (h.navs[i].prev_ui ^ 0xFFFFFFFFu32) != 0u32 { pausing = true }
+        navs[i] = in_units(h.navs[i].sample(seated.frame.seats[i]), scale)
+        prompt_navs[i] = in_units(h.prompt_navs[i].sample(seated.ui[i]), scale)
+    }
+    let quit = h.window_events(s)
+    h.quads.clear()
+    if h.page != .Playing || model.visible && model.blocking { h.quads.push(platform.UiQuad { w: input.view_w.to_f32(), h: input.view_h.to_f32(), r: 0.02f32, g: 0.03f32, b: 0.07f32, a: 0.62f32 }) }
+    let (w, height) = (input.view_w.to_f32() / scale, input.view_h.to_f32() / scale)
+    let before = h.page
+    if model.visible {
+        let pressed: Vec<input.PromptAction> = []
+        let quads: Vec<platform.UiQuad> = []
+        h.prompt.begin(w, height, ui.Insets.all(20.0f32))
+        input_ui.draw(mut h.prompt, h.overlay, model, input_ui.Look { dim: ui.Color.transparent(), ..input_ui.Look {} })
+        h.prompt.finish(prompt_navs, mut pressed, mut quads)
+        for a in pressed { let _ = h.seats.act(a) }
+        h.keep(quads.view_of(), scale)
+    } else if h.page == .Options {
+        h.options_page(navs, pausing, w, height, scale)
+    } else if h.page != .Playing {
+        if h.menu_page(navs, pausing, w, height, scale, mut s) { quit = true }
+    } else if pausing { h.page = .Menu }
+    if h.options.tick(sim.DT) { h.changed() }
+    h.obey(mut s, mut show)
+    h.send()
+
+    // A match that ended just now is part of the career.
+    if s.phase == .Over && h.was != .Over && h.career.add(s) { h.save_career(now_ms) }
+    h.was = s.phase
+    h.saves.poll(sim.DT)
+    if h.saves.last_diagnostic is .Some(d) { h.note(d); h.saves.last_diagnostic = .None }
+
+    let play = h.page == .Playing && !seated.pause_world
+    h.muffle(!play)
+    h.tell_window(s, play)
+    if before != .Playing && h.page == .Playing { for i in 0u64..4u64 { h.held[i] = seated.frame.seats[i].buttons } }
+    let out = seated.frame
+    for i in 0u64..4u64 {
+        h.held[i] = h.held[i] & out.seats[i].buttons
+        out.seats[i].buttons = out.seats[i].buttons & (h.held[i] ^ 0xFFFFFFFFu32)
+        // A pad on the table, or a keyboard that nobody has touched, is no player.
+        if !h.seats.joined(i.to_u32()) { out.seats[i].active = 0u32 }
+    }
+    Next { input: out, play, quit }
+}
+
+/// Behind a menu everything sounds as from the next room.
+pub fn Shell.muffle(mut h: Shell, on: bool) needs { platform.Audio } {
+    if h.muffled == on { return }
+    h.muffled = on
+    for bus in [platform.AudioBus.Sfx, platform.AudioBus.Ambience, platform.AudioBus.Music] { platform.Audio.set_bus_lowpass(bus, if on { 520.0f32 } else { 20000.0f32 }, 0.2f32) }
+}
+
+/// True when the window has to close now.
+pub fn Shell.window_events(mut h: Shell, s: sim.GameState) -> bool needs { platform.Window } {
+    platform.Window.set_intercept_close(true)
+    let quit = false
+    let events = [platform.WindowEvent.CloseRequested; 8]
+    let n = platform.Window.poll_events(mut events)
+    for e in events[0..n.to_u64()] {
+        match e {
+            // Whoever asks twice means it. So does whoever asks when nobody plays.
+            .CloseRequested => if h.page == .Leave || !playing(s) { quit = true } else { h.page = .Leave },
+            // Nobody can play a game that they do not see.
+            .FocusChanged { focused: false } | .Minimized { minimized: true } => if h.page == .Playing && playing(s) { h.page = .Menu },
+            _ => (),
+        }
+    }
+    quit
+}
+
+priv fn playing(s: sim.GameState) -> bool { s.phase is .Kickoff | .Play | .Goal && s.players.any({ p => p.human }) }
+
+pub fn Shell.tell_window(mut h: Shell, s: sim.GameState, play: bool) needs { platform.Window } {
+    let title = if s.phase == .Kickoff && s.tick < 2u64 { "Ragball" } else { "Ragball  ${s.blue} : ${s.orange}" }
+    if title == h.titled { return }
+    h.titled = title.clone()
+    platform.Window.set_title(title)
+    // The screen may go dark while nobody plays.
+    platform.Window.set_keep_awake(play)
+}
+
+/// Pixels in a unit of the menus, which are laid out for a picture 720 high.
+pub fn Shell.scale(h: Shell, input: platform.InputFrame) -> f32 {
+    let k = std.num.max(0.25f32, input.view_h.to_f32() / 720.0f32) * part(h.options.live.access.ui_scale)
+    // As large as asked for, but never larger than the window: the panel is 940 wide and 640 high.
+    std.num.max(0.25f32, std.num.min(k, std.num.min(input.view_w.to_f32() / 940.0f32, input.view_h.to_f32() / 640.0f32)))
+}
+priv fn in_units(n: ui.SeatNav, scale: f32) -> ui.SeatNav { ui.SeatNav { mouse_x: n.mouse_x / scale, mouse_y: n.mouse_y / scale, ..n } }
+
+pub fn Shell.keep(mut h: Shell, quads: [platform.UiQuad], k: f32) {
+    for q in quads { h.quads.push(platform.UiQuad { x: q.x * k, y: q.y * k, w: q.w * k, h: q.h * k, radius: q.radius * k, border_px: q.border_px * k, ..q }) }
+}
+
+/// What lies over the game, for `game.draw_with`: the boxes, and the big words above them.
+pub fn Shell.over(h: Shell) -> [platform.UiQuad] { h.quads.view_of() }
+pub fn Shell.title(h: Shell) -> str {
+    match h.page { .Playing => "", .Menu => "{wave}PAUSED{/wave}", .Options => "OPTIONS", .Career => "CAREER", .Leave => "LEAVING?" }
+}
