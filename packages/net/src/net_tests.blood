@@ -1,0 +1,219 @@
+namespace net
+
+/// Polls both ends until each has seen `want` events other than None, or a bounded number of polls passed.
+priv fn exchange(a: u64, b: u64, want_a: u64, want_b: u64) -> (Vec<platform.NetEvent>, Vec<platform.NetEvent>) needs { Raw } {
+    let from_a = Vec.new<platform.NetEvent>()
+    let from_b = Vec.new<platform.NetEvent>()
+    for _ in 0..200000 {
+        if from_a.len() >= want_a && from_b.len() >= want_b { break }
+        provide { Live(a) } {
+            let e = platform.Net.poll()
+            if e.kind != .None { from_a.push(e) }
+        }
+        provide { Live(b) } {
+            let e = platform.Net.poll()
+            if e.kind != .None { from_b.push(e) }
+        }
+    }
+    (from_a, from_b)
+}
+
+test "loopback peers connect, exchange packets whole, and disconnect" {
+    provide { Raw } {
+        try {
+            let host = Endpoint.host(0u16)?
+            defer host.close()
+            let port = host.stats().port.to_u16()
+            assert port != 0u16
+            let client = Endpoint.connect("127.0.0.1", port)?
+            let (h, c) = exchange(host.handle, client.handle, 1, 1)
+            assert h.len() == 1 && h[0].kind == .Connected && h[0].peer_id != 0u32
+            assert c.len() == 1 && c[0].kind == .Connected
+
+            // Far over one datagram, and over the 2 KB the prototype cut packets to.
+            let big = Vec.new<u8>()
+            for i in 0..50000 { big.push((i % 251).to_u8()) }
+            provide { Live(client.handle) } {
+                platform.Net.send_reliable(c[0].peer_id, 0u8, big.view_of())
+                platform.Net.send_reliable(0u32, 1u8, [])
+            }
+            provide { Live(host.handle) } {
+                platform.Net.send_unreliable(h[0].peer_id, 1u8, [7u8, 8u8])
+                assert platform.Net.peer_count() == 1u32
+            }
+            let (h2, c2) = exchange(host.handle, client.handle, 2, 1)
+            assert h2.len() == 2 && c2.len() == 1
+            for e in h2 {
+                assert e.kind == .Packet && e.peer_id == h[0].peer_id
+                if e.channel == 0u8 { assert e.data == big } else { assert e.data.len() == 0 }
+            }
+            assert c2[0].channel == 1u8 && c2[0].data.len() == 2 && c2[0].data[1] == 8u8
+
+            let links = host.peers()
+            assert links.len() == 1 && links[0].peer_id == h[0].peer_id && links[0].loss == 0.0f32
+            assert host.stats().bytes_received > 50000u32
+
+            client.close()
+            let (h3, _) = exchange(host.handle, host.handle, 1, 0)
+            assert h3.len() == 1 && h3[0].kind == .Disconnected && h3[0].peer_id == h[0].peer_id
+            assert host.peers().len() == 0
+        } catch { _ => { assert false } }
+    }
+}
+
+test "sends that cannot go anywhere are counted" {
+    provide { Raw } {
+        try {
+            let host = Endpoint.host(0u16)?
+            defer host.close()
+            let client = Endpoint.connect("127.0.0.1", host.stats().port.to_u16())?
+            defer client.close()
+            let (h, _) = exchange(host.handle, client.handle, 1, 1)
+            provide { Live(host.handle) } {
+                platform.Net.send_reliable(h[0].peer_id, 9u8, [1u8])
+                platform.Net.send_reliable(77u32, 0u8, [1u8])
+                platform.Net.send_reliable(h[0].peer_id, 0u8, [1u8])
+            }
+            assert host.stats().failed_sends == 2u32
+        } catch { _ => { assert false } }
+    }
+}
+
+priv fn host_code(port: u16, max_peers: u32, channels: u32) -> str needs { Raw } {
+    try { let e = Endpoint.host(port, max_peers, channels)?; e.close(); "opened" } catch { d => d.code }
+}
+
+test "endpoints that cannot open say why" {
+    provide { Raw } {
+        try {
+            let host = Endpoint.host(0u16)?
+            defer host.close()
+            assert host_code(host.stats().port.to_u16(), 8u32, 2u32) == "net.bind_failed"
+            assert host_code(0u16, 5000u32, 2u32) == "net.bad_limit"
+            assert host_code(0u16, 8u32, 0u32) == "net.bad_limit"
+        } catch { _ => { assert false } }
+        let code = try { let e = Endpoint.connect("not a host name", 1u16)?; e.close(); "opened" } catch { d => d.code }
+        assert code == "net.bad_address"
+    }
+}
+
+/// A host and a client of ENet on the loopback, for the contract that `netlab.Chaos` passes too.
+/// The client dials from a new endpoint each time, so the box has the one of now.
+priv layer EnetPair(host: u64, client: u64): netlab.Pair needs { Raw } {
+    fn poll(side: u32) -> platform.NetEvent { provide { Live(end_of(side, host, client)) } { platform.Net.poll() } }
+    fn receive(side: u32, mut into: [u8]) -> platform.NetArrival { provide { Live(end_of(side, host, client)) } { platform.Net.receive(mut into) } }
+    fn send(side: u32, peer_id: u32, channel: u8, data: [u8], reliable: bool) {
+        provide { Live(end_of(side, host, client)) } {
+            if reliable { platform.Net.send_reliable(peer_id, channel, data) } else { platform.Net.send_unreliable(peer_id, channel, data) }
+        }
+    }
+    fn send_unordered(side: u32, peer_id: u32, channel: u8, data: [u8]) {
+        provide { Live(end_of(side, host, client)) } { platform.Net.send_unordered(peer_id, channel, data) }
+    }
+    fn drop_peer(side: u32, peer_id: u32) { provide { Live(end_of(side, host, client)) } { platform.Net.drop_peer(peer_id) } }
+    fn peer_count(side: u32) -> u32 { provide { Live(end_of(side, host, client)) } { platform.Net.peer_count() } }
+    fn failed_sends(side: u32) -> u64 {
+        let out = [NetStats {}]
+        Raw.stats(end_of(side, host, client), mut out)
+        out[0].failed_sends.to_u64()
+    }
+    fn wait() {}
+    fn hang_up() { Raw.destroy(end_of(1u32, host, client)); std.hot.with_box_mut<u64, ()>(client) { mut c => { c = 0u64 } } }
+    fn dial() {
+        let old = end_of(1u32, host, client)
+        if old != 0u64 { Raw.destroy(old) }
+        let out = [NetStats {}]
+        Raw.stats(host, mut out)
+        let handle = Raw.connect(std.bytes.of_str("127.0.0.1").view_of(), out[0].port.to_u16(), 2u32)
+        std.hot.with_box_mut<u64, ()>(client) { mut c => { c = handle } }
+    }
+}
+priv fn end_of(side: u32, host: u64, client: u64) -> u64 { if side == 0u32 { host } else { std.hot.with_box<u64, u64>(client) { c => c } } }
+
+test "ENet on the loopback keeps the promises that netlab.Chaos keeps" {
+    provide { Raw } {
+        try {
+            let host = Endpoint.host(0u16)?
+            defer host.close()
+            let client = Endpoint.connect("127.0.0.1", host.stats().port.to_u16())?
+            // The contract hangs up and dials again, so it has the client to close.
+            let Endpoint { handle } = client
+            let held = std.hot.box_new(handle)
+            defer std.hot.box_drop<u64>(held)
+            let broken = provide { EnetPair(host.handle, held) } { netlab.check_transport() }
+            Raw.destroy(end_of(1u32, host.handle, held))
+            for b in broken { dbg(b.clone()) }
+            assert broken.is_empty()
+        } catch { _ => { assert false } }
+    }
+}
+
+/// Nothing on the way, and packets of the usual size: what a game's tick does with its transport.
+@budget(max_heap_allocs: 0)
+priv fn receive_all(handle: u64, mut into: [u8]) -> (u32, u32) needs { Raw } {
+    let (count, bytes) = (0u32, 0u32)
+    provide { Live(handle) } {
+        loop {
+            let a = platform.Net.receive(mut into)
+            if a.kind == .None { break }
+            if a.kind == .Packet { count += 1u32; bytes += a.length }
+        }
+    }
+    (count, bytes)
+}
+
+test "receiving into the caller's buffer costs no heap" {
+    provide { Raw } {
+        let host = Endpoint.host(0u16)?
+        defer host.close()
+        let client = Endpoint.connect("127.0.0.1", host.stats().port.to_u16())?
+        defer client.close()
+        let (h, _) = exchange(host.handle, client.handle, 1, 1)
+        let peer = h[0].peer_id
+        let data = Vec.filled<u8>(1180u64, 7u8)
+        provide { Live(host.handle) } {
+            for _ in 0..20 { platform.Net.send_reliable(peer, 0u8, data.view_of()); platform.Net.send_unordered(peer, 1u8, data.view_of()) }
+        }
+        let into = Vec.filled<u8>(1400u64, 0u8)
+        let (count, bytes) = (0u32, 0u32)
+        for _ in 0..200000 {
+            if count >= 40u32 { break }
+            let (n, b) = receive_all(client.handle, mut into.slice_mut(0u64, 1400u64))
+            count += n
+            bytes += b
+        }
+        assert count == 40u32 && bytes == 40u32 * 1180u32 && into[1179u64] == 7u8 && into[1180u64] == 0u8
+    }
+}
+
+test "a dropped peer that answers nothing loses its place all the same, and the next one gets it" {
+    provide { std.sys.Host, Raw, Meanwhile } {
+        let host = Endpoint.host(0u16, 1u32)?
+        defer host.close()
+        Meanwhile.leave_limit(host.handle, 200u32)
+        let port = host.stats().port.to_u16()
+        let silent = Endpoint.connect("127.0.0.1", port)?
+        defer silent.close()
+        let (h, _) = exchange(host.handle, silent.handle, 1, 1)
+        // From here on nobody polls `silent`, so nothing is acknowledged.
+        provide { Live(host.handle) } {
+            platform.Net.send_reliable(h[0].peer_id, 0u8, [1u8])
+            platform.Net.drop_peer(h[0].peer_id)
+            let e = platform.Net.poll()
+            assert e.kind == .Disconnected && e.peer_id == h[0].peer_id && platform.Net.peer_count() == 0u32
+        }
+        assert host.peers().is_empty()
+        let next = Endpoint.connect("127.0.0.1", port)?
+        defer next.close()
+        let start = std.sys.Clock.now()
+        let came = 0u32
+        while came == 0u32 && std.sys.Clock.now() - start < 3_000_000_000u64 {
+            let e = provide { Live(host.handle) } { platform.Net.poll() }
+            if e.kind != .None { assert e.kind == .Connected; came = e.peer_id }
+            let _ = provide { Live(next.handle) } { platform.Net.poll() }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+        }
+        // After the leave limit, and before ENet itself would be sure to give the silent one up.
+        assert came != 0u32 && came != h[0].peer_id && host.peers().len() == 1u64
+    }
+}

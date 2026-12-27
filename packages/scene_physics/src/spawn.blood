@@ -1,0 +1,188 @@
+/// The bodies of a scene, made in many ticks and there in one. See ADR 0100.
+///
+///     s.next.begin(now, graph, nodes, s.areas, words, s.physics.colliders())?          // looks at all of it, and gives physics nothing
+///     // In each tick, one model and 64 bodies at most:
+///     let _ = s.next.step(now, 1u32, 64u32)?
+///     if s.next.is_ready() { s.next.commit(mut s.physics, now, nodes, mut s.areas, words)? }
+///     // Or, at any time before that:
+///     s.next.cancel()
+///
+/// Until `commit` nothing touches the bodies, nothing pulls at them, and no cast, sensor or `overlap_sphere` finds them. After it they are what
+/// `ScenePhysics.take` would have made. This is for a scene, or a part of the world, that is new. For an edit of one that runs, use `take`, which
+/// keeps what has not changed.
+///
+/// Like `ScenePhysics` it is numbers and names only and belongs in the state: a state that is loaded with its physics world goes on where it was.
+/// It owns what it has made, so end it with `commit` or `cancel`. When its scene goes away, that is `cancel` too, such as in the last step that a
+/// `jobs.JobQueue` gives a job of a scope that closes.
+namespace scene_physics
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum SpawnPhase {
+    Idle,
+    /// It gives physics the hulls and meshes.
+    Models,
+    /// It gives physics the bodies.
+    Bodies,
+    /// All are there, and wait for `commit`.
+    Ready,
+}
+
+@derive(Eq, std.Json, core.HotState)
+pub struct SceneSpawnStepper {
+    priv phase: SpawnPhase = .Idle
+    /// As in `ScenePhysics`, one for each thing of the scene.
+    priv things: Vec<Held> = []
+    /// As in `Plan`.
+    priv uses: Vec<u32> = []
+    priv models: Vec<Model> = []
+    /// The things that get a body, and how many of these, and of the models, are made.
+    priv solid: Vec<u32> = []
+    priv bodies_made: u32 = 0u32
+    priv models_made: u32 = 0u32
+    /// Colliders that others have too, and that stay when this is taken back.
+    priv keep: Vec<u32> = []
+}
+pub fn SceneSpawnStepper.new() -> SceneSpawnStepper { SceneSpawnStepper {} }
+pub fn SceneSpawnStepper.phase(s: SceneSpawnStepper) -> SpawnPhase { s.phase }
+pub fn SceneSpawnStepper.is_ready(s: SceneSpawnStepper) -> bool { s.phase == .Ready }
+
+/// Looks at a scene as `ScenePhysics.take` does, and remembers what it needs. Physics gets nothing yet, and no model is read. What an earlier `begin`
+/// had made is taken back. When it fails, all is as it was.
+///
+/// `graph` and `nodes` are those of the scene, after `propagate`: that is where the bodies will be. `keep` are the colliders of what else is there,
+/// from `ScenePhysics.colliders`: two scenes with the same model share its collider, and `cancel` leaves it to the other one.
+pub fn SceneSpawnStepper.begin(mut s: SceneSpawnStepper, now: scene.ResolvedScene, graph: world.TransformGraph, nodes: [world.Handle<world.TransformEntry>], areas: time.AreaSpace, words: Words, keep: [u32]) needs { platform.Physics } fails { core.Diagnostic } {
+    let next = Plan {}
+    next.tags.tags = areas.tags.clone()
+    plan_pure(mut next, now, graph, nodes, words)?
+    s.cancel()
+    s.solid = [i.to_u32() for i in 0..now.entries.len() if now.entries[i].collider.is_some()]
+    std.mem.swap(mut s.things, mut next.things)
+    std.mem.swap(mut s.uses, mut next.uses)
+    std.mem.swap(mut s.models, mut next.models)
+    s.keep = keep.to_vec()
+    s.phase = .Models
+    s.go_on()
+}
+/// To the next phase that has something to do.
+priv fn SceneSpawnStepper.go_on(mut s: SceneSpawnStepper) {
+    if s.phase == .Models && s.models_made.to_u64() == s.models.len() {
+        give_colliders(mut s.things, s.uses, s.models)
+        s.phase = .Bodies
+    }
+    if s.phase == .Bodies && s.bodies_made.to_u64() == s.solid.len() { s.phase = .Ready }
+}
+
+/// Reads and makes up to so many models, and makes up to so many bodies once all models are there. Returns how many it made of both, 0 when there is
+/// nothing to do. `now` is the scene of `begin`.
+///
+/// A model is read, unpacked and made into a hull or mesh in one go, which takes far longer than a body: one in a step is a good number.
+/// When it fails, all that was made is gone again, and the next `begin` starts anew.
+pub fn SceneSpawnStepper.step(mut s: SceneSpawnStepper, now: scene.ResolvedScene, models: u32, bodies: u32) -> u32 needs { platform.Physics, platform.Assets } fails { core.Diagnostic } {
+    if s.phase == .Idle || s.phase == .Ready { return 0u32 }
+    try { s.make(now, models, bodies)? } catch { d => { s.cancel(); fail d } }
+}
+priv fn SceneSpawnStepper.make(mut s: SceneSpawnStepper, now: scene.ResolvedScene, models: u32, bodies: u32) -> u32 needs { platform.Physics, platform.Assets } fails { core.Diagnostic } {
+    if now.entries.len() != s.things.len() { fail other_scene(s.things.len(), now.entries.len()) }
+    let work = 0u32
+    while s.phase == .Models && work < models {
+        let i = s.models_made.to_u64()
+        s.models[i].id = make_model(s.models[i])?
+        s.models_made += 1u32
+        work += 1u32
+        s.go_on()
+    }
+    let left = bodies
+    while s.phase == .Bodies && left > 0u32 {
+        let (descs, ids, from) = ([platform.BodyDesc {}; 64], [0u32; 64], s.bodies_made.to_u64())
+        let n = std.num.min(std.num.min(BATCH, left.to_u64()), s.solid.len() - from)
+        for k in 0..n { let t = s.things[s.solid[from + k].to_u64()]; descs[k] = t.made.waiting(t.at) }
+        let _ = platform.Physics.add_bodies(descs[0..n], [], mut ids)
+        // All that are there have to be known before one that is not ends it.
+        for k in 0..n { s.things[s.solid[from + k].to_u64()].body = ids[k] }
+        for k in 0..n {
+            let i = s.solid[from + k].to_u64()
+            let made = s.things[i].made
+            // One that waits needs no mass, so physics would say no only at the end, where it is too late.
+            if ids[k] == 0u32 || free(made.motion) && !(made.mass > 0.0f32) { fail refused(now.entries[i].path, desc_of(made, s.things[i].at)) }
+        }
+        s.bodies_made += n.to_u32()
+        left -= n.to_u32()
+        work += n.to_u32()
+        s.go_on()
+    }
+    work
+}
+priv fn other_scene(want: u64, got: u64) -> core.Diagnostic { wrong("other_scene", "now", "this is not the scene that was begun", "the ${want} things of the scene that begin had", "${got} things", "give the same scene to begin, step and commit, or begin again with the new one") }
+
+/// The body as it is until `commit`: on no layer and meeting none, so that nothing finds it, and held where it is.
+priv fn Made.waiting(m: Made, at: core.Transform) -> platform.BodyDesc { platform.BodyDesc { layer: 0u32, mask: 0u32, motion: if free(m.motion) { .Kinematic } else { motion_of(m.motion) }, ..desc_of(m, at) } }
+
+/// Lets all bodies in at once, with their areas, and hands them to `p`. What `p` had before is taken away, bodies, colliders and areas, as with
+/// `ScenePhysics.remove`: so a level takes the place of another in one tick. `nodes` are those of `begin`, in the graph that the game has from now on.
+/// When it fails, nothing has changed, and all still wait.
+pub fn SceneSpawnStepper.commit(mut s: SceneSpawnStepper, mut p: ScenePhysics, now: scene.ResolvedScene, nodes: [world.Handle<world.TransformEntry>], mut areas: time.AreaSpace, words: Words) needs { platform.Physics } fails { core.Diagnostic } {
+    if s.phase != .Ready { fail wrong("not_ready", "phase", "not all of the scene is made yet", "Ready", s.inspect_text(), "call step until is_ready()") }
+    if now.entries.len() != s.things.len() || nodes.len() != s.things.len() { fail other_scene(s.things.len(), std.num.min(now.entries.len(), nodes.len())) }
+    // The areas are prepared only here, as others may have named new tags since.
+    let next = Plan {}
+    next.tags.tags = areas.tags.clone()
+    for i in 0..now.entries.len() {
+        if now.entries[i].key != s.things[i].key { fail wrong("other_scene", "now.entries[${i}]", "this is not the scene that was begun", "the things that begin had, in the same order", "'${now.entries[i].path}' in the place of another", "give the same scene to begin, step and commit, or begin again with the new one") }
+        next.areas.push(area_at(now.entries[i], nodes[i], words, mut next.tags)?)
+    }
+
+    // Nothing can fail any more.
+    std.mem.swap(mut next.things, mut s.things)
+    take_areas(p.things, mut next, mut areas)?
+    let gone = [t.body for t in p.things if t.body != 0u32]
+    if !gone.is_empty() { let _ = platform.Physics.remove_bodies(gone) }
+    let changes = [next.things[i.to_u64()].let_in() for i in s.solid]
+    if !changes.is_empty() { platform.Physics.change_bodies(changes) }
+    drop_colliders(p.colliders(), colliders_of(next.things))
+    std.mem.swap(mut p, mut ScenePhysics {})
+    std.mem.swap(mut p.things, mut next.things)
+    sort_out(mut p)
+    s.forget()
+}
+priv fn Held.let_in(h: Held) -> platform.BodyChange {
+    let m = h.made
+    platform.BodyChange { id: h.body, flags: platform.CHANGE_LAYERS | (if free(m.motion) { platform.CHANGE_MOTION } else { 0u32 }), layer: m.layer, mask: m.mask, motion: motion_of(m.motion) }
+}
+
+/// Takes back all that it made. Nothing had met it, so nothing else notices. Does nothing when nothing was begun.
+pub fn SceneSpawnStepper.cancel(mut s: SceneSpawnStepper) needs { platform.Physics } {
+    let gone = [t.body for t in s.things if t.body != 0u32]
+    if !gone.is_empty() { let _ = platform.Physics.remove_bodies(gone) }
+    drop_colliders([m.id for m in s.models], s.keep)
+    s.forget()
+}
+priv fn SceneSpawnStepper.forget(mut s: SceneSpawnStepper) { std.mem.swap(mut s, mut SceneSpawnStepper {}) }
+
+/// For a state that comes without its physics world, such as a saved game: nothing of what was made is there. It begins again with the first model.
+pub fn SceneSpawnStepper.forget_bodies(mut s: SceneSpawnStepper) {
+    if s.phase == .Idle { return }
+    for t in mut s.things { t.body = 0u32; t.made.shape.collider = 0u32 }
+    for m in mut s.models { m.id = 0u32 }
+    s.keep.clear()
+    s.models_made = 0u32
+    s.bodies_made = 0u32
+    s.phase = .Models
+    s.go_on()
+}
+
+// -------- to look at --------
+
+@derive(Copy, Eq, std.Json)
+pub struct SpawnView { pub phase: SpawnPhase = .Idle, pub things: u32 = 0u32, pub models: u32 = 0u32, pub models_made: u32 = 0u32, pub bodies: u32 = 0u32, pub bodies_made: u32 = 0u32 }
+pub fn SceneSpawnStepper.view(s: SceneSpawnStepper) -> SpawnView {
+    SpawnView { phase: s.phase, things: s.things.len().to_u32(), models: s.models.len().to_u32(), models_made: s.models_made, bodies: s.solid.len().to_u32(), bodies_made: s.bodies_made }
+}
+/// As JSON.
+pub fn SceneSpawnStepper.inspect(s: SceneSpawnStepper) -> str { std.json.encode(s.view()) }
+/// One line, such as for a loading bar's tooltip.
+pub fn SceneSpawnStepper.inspect_text(s: SceneSpawnStepper) -> str {
+    let v = s.view()
+    let what = match v.phase { .Idle => return "nothing to spawn", .Models => "making models", .Bodies => "making bodies", .Ready => "ready" }
+    "${what}: ${v.models_made} of ${v.models} models, ${v.bodies_made} of ${v.bodies} bodies"
+}

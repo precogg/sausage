@@ -1,0 +1,179 @@
+namespace sandbox_render_graph
+
+/// What reaches the screen: the finished frame, or one stage of it on its own.
+@derive(Copy, Eq, std.Json) pub enum Show { Final, Scene, Bright, Across, Glow }
+
+/// Everything a frame depends on. The same look gives the same pixels.
+@derive(Copy, std.Json)
+pub struct Look {
+    pub seconds: f32 = 0.0f32
+    /// How far the wave throws the columns.
+    pub lift: f32 = 1.0f32
+    pub glow: f32 = 1.0f32
+    /// Opacity of the curtain on the wave's front; 0 leaves it out.
+    pub veil: f32 = 0.7f32
+    pub show: Show = .Final
+}
+
+pub fn Look.validate(l: Look) fails { core.Diagnostic } {
+    for (field, x, high) in [("seconds", l.seconds, 3600.0f32), ("lift", l.lift, 10.0f32), ("glow", l.glow, 10.0f32), ("veil", l.veil, 1.0f32)] {
+        if !(x >= 0.0f32 && x <= high) {
+            fail core.Diagnostic {
+                code: "causeway.bad_look", field: field.clone(), message: "${field} is out of range",
+                expected: "0 to ${high}", actual: "${x}", fix: "set ${field} between 0 and ${high}",
+            }
+        }
+    }
+}
+
+priv const HDR: platform.PixelFormat = .Rgba16Float
+priv const VERTEX_BYTES: u32 = 28u32
+priv const COLUMN_BYTES: u32 = 16u32
+/// As many segments as veil.vert.saus.wgsl has.
+priv const VEIL_VERTICES: u32 = 768u32
+
+@derive(Copy)
+priv struct Pipelines {
+    column: platform.PipelineId = platform.PipelineId {}
+    veil: platform.PipelineId = platform.PipelineId {}
+    bright: platform.PipelineId = platform.PipelineId {}
+    blur: platform.PipelineId = platform.PipelineId {}
+    composite: platform.PipelineId = platform.PipelineId {}
+}
+
+/// This frame's textures. `color` is multisampled where the GPU can, and resolves into `scene`.
+@derive(Copy)
+priv struct Targets { color: platform.TextureId, depth: platform.TextureId, scene: platform.TextureId, bright: platform.TextureId, across: platform.TextureId, glow: platform.TextureId, width: u32, height: u32 }
+
+/// A field of basalt columns that a shock wave heats and throws about.
+pub struct Causeway {
+    pub device: gpu.Device
+    pub graph: gpu.Graph
+    pub pipelines: Pipelines = Pipelines {}
+    pub smooth: platform.SamplerId = platform.SamplerId {}
+    pub prism: platform.BufferId = platform.BufferId {}
+    pub indices: platform.BufferId = platform.BufferId {}
+    pub field: platform.BufferId = platform.BufferId {}
+    pub columns: u32 = 0u32
+}
+
+priv fn build(mut d: gpu.Device, vertex: str, fragment: str, desc: platform.PipelineDesc, attrs: [platform.VertexAttr]) -> platform.PipelineId needs { platform.Gpu, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let dir = "examples/sandbox_render_graph/shaders"
+    let v = d.shader(std.sys.Fs.read("${dir}/${vertex}.vert.shader")?.view_of())?
+    let f = d.shader(std.sys.Fs.read("${dir}/${fragment}.frag.shader")?.view_of())?
+    let made = d.pipeline(platform.PipelineDesc { vertex: v, fragment: f, ..desc }, attrs)?
+    d.release_shader(v)
+    d.release_shader(f)
+    made
+}
+
+/// Reads its shaders relative to the repository root.
+pub fn Causeway.open() -> Causeway needs { platform.Gpu, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let c = Causeway { device: gpu.Device.open(), graph: gpu.Graph.new() }
+    let solid = platform.PipelineDesc { color: HDR, depth: .Depth32, samples: c.device.caps.samples, cull: .Back, depth_test: 1u32, depth_write: 1u32 }
+    c.pipelines = Pipelines {
+        column: build(mut c.device, "column", "column", platform.PipelineDesc { strides: [VERTEX_BYTES, COLUMN_BYTES, 0u32], per_instance: [0u32, 1u32, 0u32], ..solid }, [
+            platform.VertexAttr { location: 0u32, format: .Float3 },
+            platform.VertexAttr { location: 1u32, format: .Float3, offset: 12u32 },
+            platform.VertexAttr { location: 2u32, format: .Float, offset: 24u32 },
+            platform.VertexAttr { location: 3u32, buffer: 1u32, format: .Float4 },
+        ])?,
+        veil: build(mut c.device, "veil", "veil", platform.PipelineDesc { cull: .None, blend: .Premultiplied, depth_write: 0u32, ..solid }, [])?,
+        bright: build(mut c.device, "full", "bright", platform.PipelineDesc { color: HDR }, [])?,
+        blur: build(mut c.device, "full", "blur", platform.PipelineDesc { color: HDR }, [])?,
+        composite: build(mut c.device, "full", "composite", platform.PipelineDesc { color: .Screen }, [])?,
+    }
+    c.smooth = c.device.sampler(platform.SamplerDesc { linear: 1u32 })?
+    let (vertices, indices) = prism()
+    c.prism = c.device.buffer(platform.BufferDesc { bytes: vertices.len().to_u32(), usage: platform.BUF_VERTEX }, vertices.view_of())?
+    c.indices = c.device.buffer(platform.BufferDesc { bytes: indices.len().to_u32(), usage: platform.BUF_INDEX }, indices.view_of())?
+    let field = field()
+    c.columns = field.len().to_u32() / COLUMN_BYTES
+    c.field = c.device.buffer(platform.BufferDesc { bytes: field.len().to_u32(), usage: platform.BUF_VERTEX }, field.view_of())?
+    c
+}
+
+pub fn Causeway.close(mut c: Causeway) needs { platform.Gpu } {
+    c.graph.close(mut c.device)
+    c.device.close()
+}
+
+pub fn Causeway.view(c: Causeway) -> gpu.GraphView { c.graph.view() }
+
+pub fn Causeway.targets(mut c: Causeway, width: u32, height: u32) -> Targets {
+    let samples = c.device.caps.samples
+    let full = platform.TextureDesc { width, height, format: HDR }
+    let half = platform.TextureDesc { width: std.num.max(width / 2u32, 1u32), height: std.num.max(height / 2u32, 1u32), format: HDR }
+    let quarter = platform.TextureDesc { width: std.num.max(width / 4u32, 1u32), height: std.num.max(height / 4u32, 1u32), format: HDR }
+    let scene = c.graph.transient(full)
+    Targets {
+        color: if samples > 1u32 { c.graph.transient(platform.TextureDesc { samples, ..full }) } else { scene },
+        depth: c.graph.transient(platform.TextureDesc { samples, format: .Depth32, ..full }),
+        scene, bright: c.graph.transient(half), across: c.graph.transient(quarter), glow: c.graph.transient(quarter), width, height,
+    }
+}
+
+pub fn Causeway.scene_pass(mut c: Causeway, t: Targets, l: Look) {
+    let at = c.graph.data.len()
+    push_camera(mut c.graph, t.width.to_f32() / t.height.to_f32(), l)
+    let camera = [c.graph.since(at), platform.Words {}, platform.Words {}]
+    c.graph.pass(gpu.Pass { name: "scene", color: t.color, depth: t.depth, resolve: if t.color == t.scene { platform.TextureId {} } else { t.scene } })
+    c.graph.draw(platform.DrawCall {
+        pipeline: c.pipelines.column, vertices: [c.prism, c.field, platform.BufferId {}], indices: c.indices, vertex_data: camera, count: PRISM_INDICES, instances: c.columns,
+    })
+    if l.veil > 0.0f32 {
+        c.graph.draw(platform.DrawCall { pipeline: c.pipelines.veil, vertex_data: camera, fragment_data: [c.words([l.veil, 0.0f32, 0.0f32, 0.0f32]), platform.Words {}], count: VEIL_VERTICES })
+    }
+}
+
+pub fn Causeway.words(mut c: Causeway, xs: [f32; 4]) -> platform.Words {
+    let at = c.graph.data.len()
+    for x in xs { c.graph.push(x) }
+    c.graph.since(at)
+}
+
+/// One triangle over all of `to`.
+pub fn Causeway.post(mut c: Causeway, name: str, pipeline: platform.PipelineId, from: [platform.TextureId], to: platform.TextureId, data: platform.Words) {
+    c.graph.pass(gpu.Pass { name: name.clone(), color: to })
+    let first_bind = 0u32
+    for i in 0..from.len() {
+        let at = c.graph.bind([platform.TextureBind { texture: from[i], sampler: c.smooth }])
+        if i == 0 { first_bind = at }
+    }
+    c.graph.draw(platform.DrawCall { pipeline, first_bind, bind_count: from.len().to_u32(), fragment_data: [data, platform.Words {}], count: 3u32 })
+}
+
+pub fn Causeway.bright_pass(mut c: Causeway, t: Targets) { c.post("bright", c.pipelines.bright, [t.scene], t.bright, platform.Words {}) }
+
+pub fn Causeway.blur_passes(mut c: Causeway, t: Targets) {
+    let across = c.words([4.0f32 / t.width.to_f32(), 0.0f32, 0.0f32, 0.0f32])
+    c.post("blur across", c.pipelines.blur, [t.bright], t.across, across)
+    let down = c.words([0.0f32, 4.0f32 / t.height.to_f32(), 0.0f32, 0.0f32])
+    c.post("blur down", c.pipelines.blur, [t.across], t.glow, down)
+}
+
+pub fn Causeway.composite_pass(mut c: Causeway, t: Targets, l: Look) {
+    let (scene, glow, corners) = match l.show {
+        .Final => (1.0f32, 0.9f32 * l.glow, 0.75f32),
+        .Scene => (1.0f32, 0.0f32, 0.0f32),
+        .Bright | .Across | .Glow => (0.0f32, 1.0f32, 0.0f32),
+    }
+    let second = match l.show { .Bright => t.bright, .Across => t.across, .Final | .Scene | .Glow => t.glow }
+    let data = c.words([scene, glow, corners, 0.0f32])
+    c.post("composite", c.pipelines.composite, [t.scene, second], platform.SCREEN, data)
+}
+
+/// Draws one frame onto the screen.
+pub fn Causeway.draw(mut c: Causeway, l: Look) needs { platform.Gpu } fails { core.Diagnostic } {
+    l.validate()?
+    let size = platform.Gpu.begin_screen()
+    if size.failed != 0u32 { fail gpu.failure() }
+    if size.ready == 0u32 { return }
+    c.graph.begin()
+    let t = c.targets(size.width, size.height)
+    c.scene_pass(t, l)
+    c.bright_pass(t)
+    c.blur_passes(t)
+    c.composite_pass(t, l)
+    c.graph.submit(mut c.device)?
+}

@@ -1,0 +1,622 @@
+/// The options menu without a picture: what is set, what is being changed, and what waits. Nothing here draws or reads
+/// input, so a menu, a test and an agent all do the same things to it.
+namespace options
+
+/// One row of a menu. It is ready to draw: nothing is formatted again until it changes.
+@derive(std.Json)
+pub struct Item {
+    /// The field's number, which every change takes.
+    pub at: u64 = 0
+    pub path: str = ""
+    pub label: str = ""
+    pub doc: str = ""
+    /// The labels of the structs between the category and this field: "Seat 1 / Keyboard".
+    pub group: str = ""
+    pub widget: Widget = .Toggle
+    /// The staged value.
+    pub text: str = ""
+    /// Where it is between the smallest and the largest, 0 to 1.
+    pub position: f32 = 0.0f32
+    /// Staged, and not applied.
+    pub dirty: bool = false
+    pub disabled: bool = false
+    pub restart_required: bool = false
+    /// Whose it is, or -1.
+    pub seat: i32 = -1i32
+}
+
+@derive(std.Json)
+pub struct Category {
+    /// The first part of its options' paths.
+    pub name: str = ""
+    pub label: str = ""
+    pub first: u64 = 0
+    pub count: u64 = 0
+}
+
+/// Something physical happened. Only a rebinding asks for these.
+@derive(Copy, Eq)
+pub struct RawInput {
+    /// Whose gamepad. A keyboard belongs to nobody.
+    pub seat: u32 = 0u32
+    pub binding: Binding = Binding {}
+    pub pressed: bool = true
+}
+
+/// A held key that repeats counts as not pressed.
+pub fn RawInput.from_key(k: platform.KeyEvent) -> RawInput { RawInput { binding: Binding.key(k.scancode.to_u32()), pressed: k.pressed && !k.repeat } }
+
+/// What went down on a gamepad since `before`: a button, or a stick pushed more than halfway.
+pub fn RawInput.from_pad(seat: u32, before: platform.RawPadState, now: platform.RawPadState) -> Option<RawInput> {
+    let down = now.buttons & (before.buttons ^ 0xFFFFFFFFu32)
+    if down != 0u32 { return .Some(RawInput { seat, binding: Binding.pad(down) }) }
+    let (old, new) = ([before.move_x, before.move_y, before.look_x, before.look_y], [now.move_x, now.move_y, now.look_x, now.look_y])
+    for i in 0..4 {
+        let code = STICK_LEFT + i.to_u32() * 2u32
+        if new[i] < -0.5f32 && !(old[i] < -0.5f32) { return .Some(RawInput { seat, binding: Binding { device: .Pad, code } }) }
+        if new[i] > 0.5f32 && !(old[i] > 0.5f32) { return .Some(RawInput { seat, binding: Binding { device: .Pad, code: code + 1u32 } }) }
+    }
+    .None
+}
+
+/// What `feed_raw_input` made of it.
+@derive(Copy, Eq)
+pub enum Rebound {
+    /// Nothing that could be bound. Still waiting, or never was.
+    Ignored
+    /// Escape, or the button that means back on a gamepad when only a key will do.
+    Cancelled
+    /// F1 to F12 are `sausage dev`'s. Still waiting.
+    Reserved
+    /// Staged. `swapped` had this input before, and has the old one now.
+    Bound { at: u64, swapped: Option<u64> }
+}
+
+/// Which field a key would go to, and which one a gamepad button.
+@derive(Copy)
+priv struct Rebind { key: Option<u64>, pad: Option<u64> }
+
+/// What a change is undone to.
+@derive(Copy)
+priv struct Undo { value: Value, from: Provenance }
+
+/// What `apply` did.
+@derive(Copy, Eq)
+pub struct Applied {
+    pub changed: u64 = 0
+    pub restart_required: bool = false
+    /// `confirm_pending` has to come in time, or it is undone.
+    pub needs_confirm: bool = false
+}
+
+pub struct Session<G> {
+    pub profile: Profile
+    /// What the game goes by. Never write to it: change options through this session.
+    pub live: Bundle<G>
+    /// `live` with the staged changes, to preview them.
+    pub draft: Bundle<G>
+    /// What was wrong with the texts it was made from.
+    pub problems: Vec<core.Diagnostic>
+    /// Where a menu is: which category, and which of its items is the first on the page.
+    pub category: u64
+    pub first_row: u64
+    priv metas: Vec<Meta>
+    priv base: Bundle<G>
+    priv base_from: Vec<Provenance>
+    priv live_from: Vec<Provenance>
+    /// What the player chose, where it differs from `base`.
+    priv user: Vec<Option<Value>>
+    priv undo: Vec<Option<Undo>>
+    priv undo_in: f32
+    priv rows: Vec<Item>
+    priv row_of: Vec<Option<u64>>
+    priv sections: Vec<Category>
+    priv rebind: Option<Rebind>
+    priv pressed: Vec<u64>
+    /// Where `video.preset` is, and where what it sets ends.
+    priv preset_at: u64
+    priv preset_end: u64
+    /// Which counts of samples the GPU has, as in `GpuCaps.sample_mask`.
+    priv samples: u32
+    /// Choices that a menu does not offer: the option and the place in its `choices`.
+    priv absent: Vec<(u64, u32)>
+}
+
+priv const ALL_SAMPLES: u32 = 15u32
+
+/// Puts one layer on top of `into`.
+priv fn cover<G: Schema>(metas: Vec<Meta>, source: str, values: Vec<Option<Value>>, from: Provenance, mut into: Bundle<G>, mut origin: Vec<Provenance>, mut problems: Vec<core.Diagnostic>) {
+    for i in 0..metas.len() {
+        let .Some(v) = values[i] else { continue }
+        if Schema.write_field<Bundle<G>>(mut into, i, v) { origin[i] = from } else { problems.push(refused(metas[i], source, v)) }
+    }
+}
+priv fn refused(m: Meta, source: str, v: Value) -> core.Diagnostic {
+    core.Diagnostic { code: "options.out_of_range", path: source.clone(), field: m.path.clone(), message: "the option's type does not allow this", expected: "a value that keeps its rule", actual: m.show(v), fix: "write another value for ${m.path}" }
+}
+
+/// Resolves the layers. A bad value anywhere is in `problems`, and the layer below it counts.
+pub fn Session.new<G: Schema + std.Clone>(layers: Layers) -> Session<G> {
+    let metas: Vec<Meta> = []
+    Schema.describe<Bundle<G>>(Meta {}, mut metas)
+    for m in mut metas { for (name, label) in layers.labels { if m.widget == .KeyBind && last_of(m.path) == name { m.label = label.clone() } } }
+
+    let problems: Vec<core.Diagnostic> = []
+    let base: Bundle<G> = Schema.defaults<Bundle<G>>()
+    let base_from = [Provenance.Default for _ in metas]
+    for (source, text, from) in [("profile", preset(layers.profile), Provenance.Profile), ("profile", layers.profile_toml.clone(), Provenance.Profile), ("defaults.toml", layers.ship_toml.clone(), Provenance.ShipToml)] {
+        let values = read_text(metas, source, text, mut problems)
+        spell_out(metas, mut values)
+        cover(metas, source, values, from, mut base, mut base_from, mut problems)
+    }
+    let (preset_at, preset_end) = preset_span(metas)
+    base.video = base.video.named(ALL_SAMPLES)
+
+    let live = base.clone()
+    let live_from = base_from.clone()
+    let user: Vec<Option<Value>> = [Option.None for _ in metas]
+    if layers.profile != .Headless {
+        user = read_text(metas, "options.toml", layers.user_toml, mut problems)
+        spell_out(metas, mut user)
+        let shown = user.clone()
+        // A developer who tries the game as players have it does not lose these: they are saved again.
+        if layers.profile == .Ship { for i in 0..metas.len() { if metas[i].scope == .Dev { shown[i] = .None } } }
+        let before = problems.len()
+        cover(metas, "options.toml", shown, .User, mut live, mut live_from, mut problems)
+        if problems.len() > before { for i in 0..metas.len() { if shown[i] is .Some(_) && live_from[i] != .User { user[i] = .None } } }
+        live.video = live.video.named(ALL_SAMPLES)
+        user[preset_at] = .Some(Schema.read_field(live, preset_at))
+        live_from[preset_at] = if live.video.preset == base.video.preset { base_from[preset_at] } else { .User }
+        for i in 0..metas.len() { if user[i] == .Some(Schema.read_field(base, i)) { user[i] = .None } }
+    }
+    for text in layers.overrides {
+        try {
+            let (i, v) = read_override(metas, text)?
+            if layers.profile == .Ship && metas[i].scope == .Dev { fail hidden(metas[i]) }
+            if Schema.write_field<Bundle<G>>(mut live, i, v) { live_from[i] = .Override } else { fail refused(metas[i], "", v) }
+            if i == preset_at && live.video.preset != .Custom {
+                live.video = live.video.with_preset(live.video.preset)
+                for k in preset_at..preset_end { live_from[k] = .Override }
+            }
+            let was = live.video.preset
+            live.video = live.video.named(ALL_SAMPLES)
+            if live.video.preset != was { live_from[preset_at] = .Override }
+        } catch { d => problems.push(core.Diagnostic { path: "override", ..d }) }
+    }
+
+    let s = Session {
+        profile: layers.profile, draft: live.clone(), live, problems, category: 0, first_row: 0,
+        undo: [Option.None for _ in metas], undo_in: 0.0f32, rows: [], row_of: [Option.None for _ in metas], sections: [], rebind: .None, pressed: [],
+        // Nobody chooses to have chosen something else.
+        preset_at, preset_end, samples: ALL_SAMPLES, absent: [(preset_at, 4u32)], metas, base, base_from, live_from, user,
+    }
+    s.list_rows()
+    s
+}
+
+priv fn hidden(m: Meta) -> core.Diagnostic {
+    core.Diagnostic { code: "options.dev_only", field: m.path.clone(), message: "this option is only there while the game is made", expected: "profile dev or headless", actual: "ship", fix: "take it out, or use another profile" }
+}
+
+/// `Session.new` with what the player saved.
+pub fn open<G: Schema + std.Clone>(move layers: Layers) -> Session<G> needs { platform.OptionStore } {
+    if layers.profile != .Headless { layers.user_toml = platform.OptionStore.load() ?? "" }
+    Session.new<G>(layers)
+}
+
+/// Saves what the player chose. False in `.Headless`, where nothing is.
+pub fn save<G: Schema>(s: Session<G>) -> bool needs { platform.OptionStore } fails { core.Diagnostic } {
+    if s.profile == .Headless { return false }
+    if !platform.OptionStore.save(s.to_toml()) {
+        fail core.Diagnostic { code: "options.not_saved", path: "options.toml", message: "the options could not be saved", expected: "a file that can be written", actual: "the store refused it", fix: "check the disk and the folder's permissions, then save again" }
+    }
+    true
+}
+
+// -------- what a menu shows --------
+
+priv fn Session.list_rows<G: Schema>(mut s: Session<G>) {
+    for i in 0..s.metas.len() {
+        let m = s.metas[i].clone()
+        if s.profile == .Ship && m.scope == .Dev { continue }
+        let name = m.path[0..m.path.find(".") ?? m.path.len()].clone()
+        let n = s.sections.len()
+        if n == 0 || s.sections[n - 1].name != name { s.sections.push(Category { name, label: m.category.clone(), first: s.rows.len() }) }
+        s.sections[s.sections.len() - 1].count += 1
+        s.row_of[i] = .Some(s.rows.len())
+        s.rows.push(Item { at: i, path: m.path, label: m.label, doc: m.doc, group: m.group, widget: m.widget, restart_required: m.restart_required, seat: m.seat })
+        s.refresh(i)
+    }
+}
+
+/// Brings one row up to date.
+priv fn Session.refresh<G: Schema>(mut s: Session<G>, at: u64) {
+    let .Some(r) = s.row_of[at] else { return }
+    let v = Schema.read_field(s.draft, at)
+    let span = s.metas[at].max - s.metas[at].min
+    s.rows[r].text = s.metas[at].show(v)
+    s.rows[r].dirty = v != Schema.read_field(s.live, at)
+    s.rows[r].position = match v {
+        .Bool(on) => if on { 1.0f32 } else { 0.0f32 },
+        .Int(n) => ((n.to_f64() - s.metas[at].min) / span).to_f32(),
+        .Float(n) => std.num.clamp((n - s.metas[at].min) / span, 0.0, 1.0).to_f32(),
+        .Choice(k) => if span > 0.0 { (k.to_f64() / span).to_f32() } else { 0.0f32 },
+        _ => 0.0f32,
+    }
+}
+
+/// Without developers' options in `.Ship`, and without what has nothing left.
+pub fn Session.categories<G: Schema>(s: Session<G>) -> [Category] { s.sections.view_of() }
+
+/// The items of the category with this name; none, if there is no such one.
+pub fn Session.items<G: Schema>(s: Session<G>, category: str) -> [Item] {
+    for k in 0..s.sections.len() { if s.sections[k].name == category { return s.items_at(k) } }
+    s.rows.view_of()[0..0]
+}
+pub fn Session.items_at<G: Schema>(s: Session<G>, category: u64) -> [Item] {
+    if category >= s.sections.len() { return s.rows.view_of()[0..0] }
+    s.rows.view_of()[s.sections[category].first..s.sections[category].first + s.sections[category].count]
+}
+
+/// The number of an option, by its path, for everything that takes `at`.
+pub fn Session.find<G: Schema>(s: Session<G>, path: str) -> u64 fails { core.Diagnostic } {
+    let i = find_meta(s.metas, path)?
+    if s.row_of[i] is .None { fail hidden(s.metas[i]) }
+    i
+}
+
+pub fn Session.item<G: Schema>(s: Session<G>, at: u64) -> Option<view Item> {
+    if at >= s.row_of.len() { return .None }
+    let .Some(r) = s.row_of[at] else { return .None }
+    s.rows.get_view(r)
+}
+
+/// All that is known about an option: its range, its choices, who listens.
+pub fn Session.meta<G: Schema>(s: Session<G>, at: u64) -> Option<view Meta> { s.metas.get_view(at) }
+
+/// Where the value that counts now comes from.
+pub fn Session.provenance<G: Schema>(s: Session<G>, at: u64) -> Provenance { s.live_from[at] }
+
+pub fn Session.has_changes<G: Schema>(s: Session<G>) -> bool {
+    for r in s.rows { if r.dirty { return true } }
+    false
+}
+
+/// An item that means nothing now, because of another one or where the game is. It cannot be changed until it is back.
+pub fn Session.set_disabled<G: Schema>(mut s: Session<G>, at: u64, disabled: bool) { if s.row_of[at] is .Some(r) { s.rows[r].disabled = disabled } }
+
+// -------- changing --------
+
+/// Stages a value. False, and nothing changes, when it does not fit or the item cannot be changed.
+pub fn Session.set<G: Schema>(mut s: Session<G>, at: u64, v: Value) -> bool {
+    if at >= s.row_of.len() { return false }
+    let .Some(r) = s.row_of[at] else { return false }
+    if s.rows[r].disabled || !s.allows(at, v) { return false }
+    if !Schema.write_field<Bundle<G>>(mut s.draft, at, v) { return false }
+    s.refresh(at)
+    if at >= s.preset_at && at < s.preset_end {
+        if at == s.preset_at { s.draft.video = s.draft.video.with_preset(s.draft.video.preset).fitted(s.samples) }
+        s.draft.video = s.draft.video.named(s.samples)
+        for i in s.preset_at..s.preset_end { s.refresh(i) }
+    }
+    true
+}
+priv fn Session.allows<G: Schema>(s: Session<G>, at: u64, v: Value) -> bool {
+    match v {
+        .Int(n) => (fit(s.metas[at], n.to_f64()) ?? Value.Unit) != .Unit,
+        .Float(n) => (fit(s.metas[at], n) ?? Value.Unit) != .Unit,
+        .Bind(b) => s.metas[at].hears(b),
+        .Choice(k) => s.offers(at, k),
+        _ => true,
+    }
+}
+
+/// Whether a menu has this choice.
+pub fn Session.offers<G: Schema>(s: Session<G>, at: u64, choice: u32) -> bool {
+    for (i, k) in s.absent { if i == at && k == choice { return false } }
+    true
+}
+/// Takes a choice out of the menu, for a machine or a place where it means nothing.
+pub fn Session.withhold<G: Schema>(mut s: Session<G>, at: u64, choice: u32) { if s.offers(at, choice) { s.absent.push((at, choice)) } }
+
+/// Offers only what the GPU can do, and goes by the next best for what the player had chosen on another one. That stays in the
+/// player's file. Once, after `open`: `session.fit_to(platform.Render.graphics_caps())`.
+pub fn Session.fit_to<G: Schema>(mut s: Session<G>, caps: platform.GpuCaps) {
+    s.samples = caps.sample_mask
+    for (k, bit) in [(2u32, 2u32), (3u32, 4u32), (4u32, 8u32)] { if caps.sample_mask & bit == 0u32 { s.withhold(s.preset_at + 1, k) } }
+    s.base.video = s.base.video.fitted(s.samples).named(s.samples)
+    s.live.video = s.live.video.fitted(s.samples).named(s.samples)
+    s.draft.video = s.draft.video.fitted(s.samples).named(s.samples)
+    for i in s.preset_at..s.preset_end { s.refresh(i) }
+}
+
+/// Stages a value as somebody would write it: ("audio.master", "80"). What is wrong with it is the diagnostic.
+pub fn Session.set_text<G: Schema>(mut s: Session<G>, path: str, text: str) fails { core.Diagnostic } {
+    let at = s.find(path)?
+    let v = s.metas[at].read(.Str { v: text.clone() })?
+    if s.item(at) is .Some(row) && row.disabled { fail bad_value(s.metas[at], "this cannot be changed now", "an option that is not disabled", text, "", "change what disables it first") }
+    if !s.set(at, v) { fail refused(s.metas[at], "", v) }
+}
+
+pub fn Session.toggle<G: Schema>(mut s: Session<G>, at: u64) -> bool {
+    let .Some(.Bool(on)) = s.staged(at) else { return false }
+    s.set(at, .Bool(!on))
+}
+
+pub fn Session.staged<G: Schema>(s: Session<G>, at: u64) -> Option<Value> { if at < s.metas.len() { .Some(Schema.read_field(s.draft, at)) } else { .None } }
+
+/// `dir` steps up, or down when it is negative. A slider stops at its ends, choices go around, a toggle is on above.
+pub fn Session.step<G: Schema>(mut s: Session<G>, at: u64, dir: i32) -> bool {
+    let .Some(v) = s.staged(at) else { return false }
+    let by = dir.to_f64() * s.metas[at].step
+    let (lo, hi) = (s.metas[at].min, s.metas[at].max)
+    match v {
+        .Bool(_) => s.set(at, .Bool(dir > 0i32)),
+        .Int(n) => s.set_near(at, std.num.clamp(n.to_f64() + by, lo, hi)),
+        .Float(n) => {
+            // Onto the step that it all but hits, so that many small ones do not add up to 2.4999.
+            let k = (n + by - lo) / s.metas[at].step
+            let whole = std.f64.floor(k + 0.5)
+            s.set_near(at, std.num.clamp(lo + (if std.f64.abs(k - whole) < 0.001 { whole } else { k }) * s.metas[at].step, lo, hi))
+        },
+        .Choice(k) => {
+            let n = s.metas[at].choices.len().to_i64()
+            let to = k.to_i64()
+            // Past what is not offered. If nothing is, it comes back to where it was.
+            for i in 0..n { to = ((to + (if i == 0 { dir.to_i64() } else if dir < 0i32 { -1 } else { 1 })) % n + n) % n; if s.offers(at, to.to_u32()) { break } }
+            s.set(at, .Choice(to.to_u32()))
+        },
+        _ => false,
+    }
+}
+
+/// Where a slider was dragged to, 0 to 1. It lands on the nearest step.
+pub fn Session.set_normalized<G: Schema>(mut s: Session<G>, at: u64, t: f32) -> bool {
+    let .Some(v) = s.staged(at) else { return false }
+    if !std.f32.is_finite(t) { return false }
+    let x = std.num.clamp(t, 0.0f32, 1.0f32).to_f64()
+    let (lo, hi, step) = (s.metas[at].min, s.metas[at].max, s.metas[at].step)
+    match v {
+        .Bool(_) => s.set(at, .Bool(x >= 0.5)),
+        // The end is there even when no step falls on it.
+        .Int(_) | .Float(_) => s.set_near(at, if x >= 1.0 { hi } else { std.num.min(hi, lo + std.f64.floor(x * (hi - lo) / step + 0.5) * step) }),
+        .Choice(_) => s.set(at, .Choice(std.f64.floor(x * hi + 0.5).to_u32())),
+        _ => false,
+    }
+}
+priv fn Session.set_near<G: Schema>(mut s: Session<G>, at: u64, n: f64) -> bool {
+    let v = fit(s.metas[at], if s.metas[at].number == .Whole { std.f64.floor(n + 0.5) } else { n }) ?? return false
+    s.set(at, v)
+}
+
+/// Presses an `Action`. The game finds it with `take_action`.
+pub fn Session.press<G: Schema>(mut s: Session<G>, at: u64) -> bool {
+    let .Some(row) = s.item(at) else { return false }
+    if row.widget != .Action || row.disabled { return false }
+    s.pressed.push(at)
+    true
+}
+/// The path of the action that was pressed first, once.
+pub fn Session.take_action<G: Schema>(mut s: Session<G>) -> Option<str> {
+    if s.pressed.is_empty() { return .None }
+    let at = s.pressed[0]
+    let _ = s.pressed.remove(0) ?? 0
+    .Some(s.metas[at].path.clone())
+}
+
+/// Makes the staged changes count. What needs confirming counts too, but is undone unless `confirm_pending` comes in
+/// time, and is not saved before that.
+pub fn Session.apply<G: Schema>(mut s: Session<G>) -> Applied {
+    let done = Applied {}
+    let wait = 0u32
+    for i in 0..s.metas.len() {
+        let v = Schema.read_field(s.draft, i)
+        let old = Schema.read_field(s.live, i)
+        if v == old { continue }
+        let _ = Schema.write_field<Bundle<G>>(mut s.live, i, v)
+        done.changed += 1
+        if s.metas[i].restart_required { done.restart_required = true }
+        let secs = s.metas[i].confirm_revert_sec
+        let first = s.undo[i] ?? Undo { value: old, from: s.live_from[i] }
+        if secs == 0u32 { s.keep(i) } else if first.value == v {
+            // Back to what was confirmed before.
+            s.undo[i] = .None
+            s.live_from[i] = first.from
+        } else {
+            s.undo[i] = .Some(first)
+            s.live_from[i] = .User
+            wait = std.num.max(wait, secs)
+        }
+        s.refresh(i)
+    }
+    if wait > 0u32 { s.undo_in = wait.to_f32() }
+    done.needs_confirm = s.awaiting_confirm()
+    done
+}
+
+/// The live value of a field becomes the player's own. The default is nobody's.
+priv fn Session.keep<G: Schema>(mut s: Session<G>, i: u64) {
+    let v = Schema.read_field(s.live, i)
+    let same = v == Schema.read_field(s.base, i)
+    s.user[i] = if same { .None } else { .Some(v) }
+    s.live_from[i] = if same { s.base_from[i] } else { .User }
+}
+
+/// Forgets the staged changes.
+pub fn Session.revert<G: Schema>(mut s: Session<G>) {
+    s.rebind = .None
+    for i in 0..s.metas.len() { s.put_back(i, Schema.read_field(s.live, i)) }
+}
+priv fn Session.put_back<G: Schema>(mut s: Session<G>, i: u64, v: Value) {
+    if Schema.read_field(s.draft, i) == v { return }
+    let _ = Schema.write_field<Bundle<G>>(mut s.draft, i, v)
+    s.refresh(i)
+}
+
+/// Stages the default of one option.
+pub fn Session.reset<G: Schema>(mut s: Session<G>, at: u64) -> bool {
+    if at >= s.metas.len() || s.metas[at].widget == .Action { return false }
+    s.set(at, Schema.read_field(s.base, at))
+}
+/// Stages the defaults of a category. How many changed.
+pub fn Session.reset_category<G: Schema>(mut s: Session<G>, category: str) -> u64 {
+    let .Some(k) = s.sections.find_index { c => c.name == category } else { return 0 }
+    let changed = 0u64
+    for r in s.sections[k].first..s.sections[k].first + s.sections[k].count {
+        let at = s.rows[r].at
+        let before = Schema.read_field(s.draft, at)
+        if s.reset(at) && Schema.read_field(s.draft, at) != before { changed += 1 }
+    }
+    changed
+}
+
+// -------- changes that are undone --------
+
+pub fn Session.awaiting_confirm<G: Schema>(s: Session<G>) -> bool {
+    for u in s.undo { if u is .Some(_) { return true } }
+    false
+}
+/// The whole seconds left to confirm, counting down to 1. 0 when nothing waits.
+pub fn Session.confirm_seconds<G: Schema>(s: Session<G>) -> u32 { if s.awaiting_confirm() { std.f32.ceil(s.undo_in).to_u32() } else { 0u32 } }
+
+/// Keeps what `apply` changed.
+pub fn Session.confirm_pending<G: Schema>(mut s: Session<G>) -> bool {
+    let any = false
+    for i in 0..s.metas.len() {
+        if s.undo[i] is .None { continue }
+        s.undo[i] = .None
+        s.keep(i)
+        any = true
+    }
+    s.undo_in = 0.0f32
+    any
+}
+
+/// Undoes it now.
+pub fn Session.revert_pending<G: Schema>(mut s: Session<G>) -> bool {
+    let any = false
+    for i in 0..s.metas.len() {
+        let .Some(u) = s.undo[i] else { continue }
+        s.undo[i] = .None
+        let _ = Schema.write_field<Bundle<G>>(mut s.live, i, u.value)
+        s.live_from[i] = u.from
+        s.put_back(i, u.value)
+        s.refresh(i)
+        any = true
+    }
+    s.undo_in = 0.0f32
+    any
+}
+
+/// Real seconds went by. True when that undid something, so the window has to change back.
+pub fn Session.tick<G: Schema>(mut s: Session<G>, dt: f32) -> bool {
+    if !(dt > 0.0f32) || !s.awaiting_confirm() { return false }
+    s.undo_in -= dt
+    if s.undo_in > 0.0f32 { return false }
+    s.revert_pending()
+}
+
+// -------- rebinding --------
+
+/// Waits for an input for `target`: a path, or a control such as "south", which takes a key or a button of that seat.
+pub fn Session.begin_rebind<G: Schema>(mut s: Session<G>, seat: u32, target: str) fails { core.Diagnostic } {
+    s.rebind = .None
+    let want = Rebind { key: .None, pad: .None }
+    let names: Vec<str> = []
+    for r in s.rows {
+        if r.widget != .KeyBind || (r.seat >= 0i32 && r.seat != seat.to_i32()) { continue }
+        let name = last_of(r.path)
+        if r.path == target || name == target {
+            if r.disabled { continue }
+            if want.key == .None && s.metas[r.at].listens != .Pad { want.key = .Some(r.at) }
+            if want.pad == .None && s.metas[r.at].listens != .Keyboard { want.pad = .Some(r.at) }
+        }
+        names.push(name)
+        names.push(r.path.clone())
+    }
+    if want.key == .None && want.pad == .None { fail core.Diagnostic { code: "options.nothing_to_bind", message: "seat ${seat} has no such control", ..core.unknown_field("", target, names) } }
+    s.rebind = .Some(want)
+}
+
+/// The same for one item, as a menu does it.
+pub fn Session.begin_rebind_at<G: Schema>(mut s: Session<G>, at: u64) -> bool {
+    let .Some(row) = s.item(at) else { return false }
+    if row.widget != .KeyBind || row.disabled { return false }
+    let listens = s.metas[at].listens
+    s.rebind = .Some(Rebind { key: if listens == .Pad { .None } else { .Some(at) }, pad: if listens == .Keyboard { .None } else { .Some(at) } })
+    true
+}
+
+pub fn Session.rebinding<G: Schema>(s: Session<G>) -> bool { s.rebind is .Some(_) }
+/// Whether this item is what the next input goes to.
+pub fn Session.rebinding_at<G: Schema>(s: Session<G>, at: u64) -> bool { if s.rebind is .Some(r) { r.key == .Some(at) || r.pad == .Some(at) } else { false } }
+pub fn Session.cancel_rebind<G: Schema>(mut s: Session<G>) { s.rebind = .None }
+
+/// While `rebinding`, everything physical goes here and nothing to the menu, or the button that is bound would press
+/// something too.
+pub fn Session.feed_raw_input<G: Schema>(mut s: Session<G>, e: RawInput) -> Rebound {
+    let .Some(want) = s.rebind else { return .Ignored }
+    if !e.pressed || e.binding.is_none() { return .Ignored }
+    if e.binding == Binding.key(41u32) { s.rebind = .None; return .Cancelled }
+    if s.profile != .Ship && e.binding.is_function_key() { return .Reserved }
+    let .Some(at) = (if e.binding.device == .Pad { want.pad } else { want.key }) else {
+        // Who only holds a gamepad has no Escape.
+        if e.binding != Binding.pad(platform.BTN_EAST) { return .Ignored }
+        s.rebind = .None
+        return .Cancelled
+    }
+    let seat = s.metas[at].seat
+    if e.binding.device == .Pad && seat >= 0i32 && seat != e.seat.to_i32() { return .Ignored }
+    let .Some(.Bind(old)) = s.staged(at) else { return .Ignored }
+    if !s.set(at, .Bind(e.binding)) { return .Ignored }
+    s.rebind = .None
+    // The input it had already: whatever shares it did so before.
+    if old == e.binding { return .Bound { at, swapped: .None } }
+    let swapped = s.other_with(at, e.binding)
+    if swapped is .Some(other) && !s.set(other, .Bind(old)) { let _ = s.set(other, .Bind(Binding {})) }
+    .Bound { at, swapped }
+}
+
+/// Another field that does something else with the same input, at the same time.
+/// Not private only for the tests, which are in another file.
+pub fn Session.other_with<G: Schema>(s: Session<G>, at: u64, b: Binding) -> Option<u64> {
+    for r in s.rows {
+        if r.at == at || r.widget != .KeyBind || r.disabled || s.metas[r.at].context != s.metas[at].context { continue }
+        // Everybody has a gamepad of their own, but there is one keyboard.
+        if b.device == .Pad && r.seat >= 0i32 && s.metas[at].seat >= 0i32 && r.seat != s.metas[at].seat { continue }
+        if Schema.read_field(s.draft, r.at) == .Bind(b) { return .Some(r.at) }
+    }
+    .None
+}
+
+// -------- as text --------
+
+/// The player's `options.toml`: only what differs from the defaults, so a later default reaches everybody who left it.
+/// What is staged, waits to be confirmed or was overridden is not in it.
+pub fn Session.to_toml<G: Schema>(s: Session<G>) -> str { write_text(s.metas, s.user) }
+
+/// Every option with its value, the default, where it comes from and whether a change is staged.
+pub fn Session.dump_json<G: Schema>(s: Session<G>) -> str {
+    let fields: Vec<toml.Entry> = []
+    for i in 0..s.metas.len() {
+        let m = s.metas[i].clone()
+        let .Some(r) = s.row_of[i] else { continue }
+        fields.push(toml.Entry { key: m.path.clone(), value: .Table { entries: [
+            entry("value", as_toml(m, Schema.read_field(s.live, i))),
+            entry("draft", as_toml(m, Schema.read_field(s.draft, i))),
+            entry("default", as_toml(m, Schema.read_field(s.base, i))),
+            entry("provenance", .Str { v: provenance_name(s.live_from[i]) }),
+            entry("dirty", .Bool { v: s.rows[r].dirty }),
+            entry("disabled", .Bool { v: s.rows[r].disabled }),
+            entry("awaiting_confirm", .Bool { v: s.undo[i] is .Some(_) }),
+        ] } })
+    }
+    toml.encode_json(.Table { entries: [
+        entry("profile", .Str { v: match s.profile { .Ship => "ship", .Dev => "dev", .Headless => "headless" } }),
+        entry("confirm_seconds", .Int { v: s.confirm_seconds().to_i64() }),
+        entry("rebinding", .Bool { v: s.rebinding() }),
+        entry("options", .Table { entries: fields }),
+    ] }, false)
+}
+priv fn entry(key: str, move value: toml.Value) -> toml.Entry { toml.Entry { key: key.clone(), value } }
+priv fn provenance_name(p: Provenance) -> str { match p { .Default => "default", .Profile => "profile", .ShipToml => "ship_toml", .User => "user", .Override => "override" } }

@@ -1,0 +1,430 @@
+/// The colliders and areas of a resolved scene as bodies in `platform.Physics` and areas in a `time.AreaSpace`:
+///
+///     let next = world.TransformGraph.new()                              // the edited scene has a graph of its own
+///     scene.instantiate_transforms(now, mut next, mut links, mut nodes)?
+///     let delta = scene.SceneDelta {}
+///     scene.diff(s.level, now, mut delta)
+///     scene_physics.carry_places(s.level, s.graph, s.nodes, now, delta, mut next, nodes)
+///     next.propagate()
+///     s.physics.take(now, next, nodes, mut s.areas, words)?              // for the first time, and after each edit
+///
+///     s.physics.drive(s.graph, s.nodes)                                  // each tick: what the game moves
+///     platform.Physics.step(dt)
+///     let _ = s.physics.read_back(s.nodes, mut s.graph)                  // what physics moves
+///     s.graph.propagate()
+///     s.areas.follow(s.graph)
+///
+/// `ScenePhysics` is numbers only, so it belongs in a game's state: reload, scrub and a loaded state bring physics back with the
+/// ids that it holds. `take` compares what each thing has with what it should have, and touches only what differs.
+namespace scene_physics
+
+/// What a body was made of. Two of one `Made` are the same body.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Made {
+    pub motion: scene.Motion = .Static
+    pub sensor: bool = false
+    pub swept: bool = false
+    /// With the thing's scale in it.
+    pub shape: platform.Shape = platform.Shape {}
+    pub mass: f32 = 1.0f32
+    pub friction: f32 = 0.6f32
+    pub restitution: f32 = 0.0f32
+    pub layer: u32 = 1u32
+    pub mask: u32 = platform.ALL_LAYERS
+}
+
+/// What one thing of the scene has. Those without a collider or area have one too, with zeros.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Held {
+    pub key: scene.InstanceKey = scene.InstanceKey {}
+    /// 0: none.
+    pub body: u32 = 0u32
+    pub made: Made = Made {}
+    /// Where the body was last put or seen. The turn of an upright one is its file's, as its body never turns.
+    pub at: core.Transform = core.Transform {}
+    /// `ResolvedEntry.world` of the file it was made from.
+    pub file: core.Transform = core.Transform {}
+    /// `raw` 0: none.
+    pub area: time.AreaId = time.AreaId {}
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Owner { pub body: u32 = 0u32, pub of: u64 = 0u64 }
+
+@derive(Eq, std.Json, core.HotState)
+pub struct ScenePhysics {
+    /// `things[i]` is of `entries[i]` of the scene that `take` had last.
+    pub things: Vec<Held> = []
+    /// Places in `things`: what physics moves, and what the game does.
+    pub loose: Vec<u64> = []
+    pub driven: Vec<u64> = []
+    /// Sorted by body.
+    priv owners: Vec<Owner> = []
+    priv inside: time.OverlapTracker = time.OverlapTracker.with_capacity(0)
+}
+
+/// Of no scene yet.
+pub fn ScenePhysics.new() -> ScenePhysics { ScenePhysics {} }
+
+/// So many bodies go to and from physics in one call.
+priv const BATCH: u64 = 64u64
+
+/// Whether physics moves it: a dynamic or an upright one.
+pub fn is_loose(e: scene.ResolvedEntry) -> bool { if e.collider is .Some(c) { c.motion == .Dynamic || c.motion == .Upright } else { false } }
+/// Whether the game moves it.
+pub fn is_driven(e: scene.ResolvedEntry) -> bool { if e.collider is .Some(c) { c.motion == .Kinematic } else { false } }
+
+/// The body of `entries[i]`, or 0.
+pub fn ScenePhysics.body_of(p: ScenePhysics, i: u64) -> u32 { if i < p.things.len() { p.things[i].body } else { 0u32 } }
+/// The thing whose body it is, as its place in `entries`.
+pub fn ScenePhysics.thing_of(p: ScenePhysics, body: u32) -> Option<u64> {
+    let (low, high) = (0u64, p.owners.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if p.owners[mid].body < body { low = mid + 1 } else { high = mid }
+    }
+    if low < p.owners.len() && p.owners[low].body == body && body != 0u32 { .Some(p.owners[low].of) } else { .None }
+}
+
+priv fn motion_of(m: scene.Motion) -> platform.Motion { match m { .Static => .Fixed, .Dynamic => .Dynamic, .Kinematic => .Kinematic, .Upright => .Upright } }
+priv fn free(m: scene.Motion) -> bool { m == .Dynamic || m == .Upright }
+
+/// A body that is to be made.
+priv fn desc_of(m: Made, at: core.Transform) -> platform.BodyDesc {
+    platform.BodyDesc {
+        motion: motion_of(m.motion), shape: m.shape, pos: at.pos, rot: at.rot, mass: m.mass, friction: m.friction, restitution: m.restitution, layer: m.layer, mask: m.mask,
+        is_sensor: if m.sensor { 1u32 } else { 0u32 }, swept: if m.swept { 1u32 } else { 0u32 },
+    }
+}
+/// Whether physics can turn a body of `a` into one of `b`.
+priv fn same_body(a: Made, b: Made) -> bool { a.shape == b.shape && a.sensor == b.sensor && a.swept == b.swept && (a.motion == .Static) == (b.motion == .Static) }
+priv fn change_of(a: Held, b: Held) -> platform.BodyChange {
+    let (x, y) = (a.made, b.made)
+    // What the game drives is where its last tick had it, which is no edit: `drive` takes it on.
+    let moved = if y.motion == .Kinematic && x.motion == .Kinematic { a.file != b.file } else { a.at != b.at }
+    let flags = (if moved { platform.CHANGE_POSE } else { 0u32 })
+        | (if x.mass != y.mass && y.motion != .Static { platform.CHANGE_MASS } else { 0u32 })
+        | (if x.friction != y.friction || x.restitution != y.restitution { platform.CHANGE_SURFACE } else { 0u32 })
+        | (if x.layer != y.layer || x.mask != y.mask { platform.CHANGE_LAYERS } else { 0u32 })
+        | (if x.motion != y.motion { platform.CHANGE_MOTION } else { 0u32 })
+    platform.BodyChange { id: a.body, flags, pos: b.at.pos, rot: b.at.rot, mass: y.mass, friction: y.friction, restitution: y.restitution, layer: y.layer, mask: y.mask, motion: motion_of(y.motion) }
+}
+
+/// What the things above one are, as far as its own collider minds.
+@derive(Copy)
+priv struct Above { loose: bool = false, moves: bool = false }
+
+priv fn check_motion(e: scene.ResolvedEntry, c: scene.ColliderFacet, on: Above) fails { core.Diagnostic } {
+    let field = "${e.path}.collider"
+    if free(c.motion) && e.parent is .Some(_) {
+        fail wrong("loose_part", "${field}.motion", "physics cannot move what is on another thing", "static or kinematic", motion_name(c.motion), "place it on its own, or make it kinematic")
+    }
+    if on.loose && !c.sensor {
+        fail wrong("on_loose", field, "a collider on a thing that physics moves would push that thing away", "a sensor", "a solid collider", "write sensor = true with motion = \"kinematic\", or make the shape of the thing itself larger")
+    }
+    if on.moves && c.motion == .Static {
+        fail wrong("left_behind", "${field}.motion", "it is on a thing that moves, and a static collider stays where it is", "kinematic", "static", "write motion = \"kinematic\"")
+    }
+    if c.shape is .Mesh && (c.motion != .Static || c.sensor) {
+        fail wrong("mesh_moves", "${field}.mesh", "a mesh can only stand still and be solid", "box, sphere, capsule or hull", "mesh", "use hull, or a static collider that is no sensor")
+    }
+}
+
+/// What a scene should have, before anything of it is there. `uses[i]` is which of `models` the collider of `things[i]` is made of, counted from
+/// 1; 0 is none.
+priv struct Plan { things: Vec<Held> = [], uses: Vec<u32> = [], tags: time.AreaSpace = time.AreaSpace.with_capacity(0, 0), areas: Vec<Option<time.Area>> = [], models: Vec<Model> = [] }
+
+/// All that can be wrong with a scene in itself. It asks nobody for anything, so nothing has to be taken back when it fails: what is left is to
+/// read the models and to give them and the bodies to physics.
+priv fn plan_pure(mut out: Plan, now: scene.ResolvedScene, graph: world.TransformGraph, nodes: [world.Handle<world.TransformEntry>], words: Words) fails { core.Diagnostic } {
+    if nodes.len() != now.entries.len() { fail wrong("other_graph", "nodes", "these nodes are of another scene", "one for each of the ${now.entries.len()} things", "${nodes.len()}", "give the handles that instantiate_transforms made for this scene") }
+    let above: Map<u64, Above> = Map.new<u64, Above>()
+    for i in 0..now.entries.len() {
+        let e = now.entries[i]
+        let on = if e.parent is .Some(k) { above.lookup(k.raw) ?? Above {} } else { Above {} }
+        if e.attach_joint != scene.NO_JOINT { on.moves = true }
+        let below = Above { loose: on.loose || is_loose(e), moves: on.moves || is_loose(e) || is_driven(e) }
+        above.insert(e.key.raw, below)
+        let (held, model) = (Held { key: e.key, file: e.world }, 0u32)
+        if e.collider.is_some() || e.area.is_some() {
+            let .Some(at) = graph.world_of(nodes[i]) else { fail wrong("other_graph", "nodes[${i}]", "'${e.path}' is not in this graph", "a node of it", "one that is gone", "give the graph that instantiate_transforms filled for this scene") }
+            if !finite(at) { fail wrong("nowhere", e.path, "a body or area cannot be there", "finite numbers", std.json.encode(at), "look at what set its place in the graph") }
+            if e.collider.is_some() { held.at = at }
+        }
+        if e.collider is .Some(c) {
+            check_motion(e, c, on)?
+            if c.motion == .Upright { held.at.rot = e.world.rot }
+            let (made, uses) = made_of(e, c, held.at.scale, words, mut out.models)?
+            held.made = made
+            model = uses
+        }
+        out.areas.push(area_at(e, nodes[i], words, mut out.tags)?)
+        out.things.push(held)
+        out.uses.push(model)
+    }
+}
+
+/// With which of `models` it is made of, counted from 1. Its collider is 0 until that has one.
+priv fn made_of(e: scene.ResolvedEntry, c: scene.ColliderFacet, by: core.V3, words: Words, mut models: Vec<Model>) -> (Made, u32) fails { core.Diagnostic } {
+    let field = "${e.path}.collider"
+    let (layer, mask) = words.layer_of(c.layer, "${field}.layer")?
+    let (asset, solid) = match c.shape { .Hull { asset } => (asset.clone(), true), .Mesh { asset } => (asset.clone(), false), _ => ("", false) }
+    let uses = 0u32
+    let shape = if simple_collider(c, by) is .Some(s) { s } else {
+        // The turn is in the points only where the scale would skew them.
+        let rot = if scene.is_even(by) { core.Quat {} } else { c.rot }
+        let at = models.find_index({ m => m.asset == asset && m.solid == solid && m.scale == by && m.rot == rot }) ?? models.len()
+        if at == models.len() { models.push(Model { asset, solid, scale: by, rot, field }) }
+        uses = at.to_u32() + 1u32
+        (platform.Shape { kind: if solid { .ConvexHull } else { .TriangleMesh }, size: core.V3 {} }).at(c.at.mul(by), c.rot)
+    }
+    // A static one has no mass and is never swept, so neither can make a difference.
+    let still = c.motion == .Static
+    (Made { motion: c.motion, sensor: c.sensor, swept: c.swept && !still, shape, mass: if still { 1.0f32 } else { c.mass }, friction: c.friction, restitution: c.restitution, layer, mask }, uses)
+}
+/// Once all of the models have their colliders.
+priv fn give_colliders(mut things: Vec<Held>, uses: [u32], models: [Model]) {
+    for i in 0..things.len() { if uses[i] != 0u32 { things[i].made.shape.collider = models[uses[i].to_u64() - 1].id } }
+}
+
+/// The area of a thing that has one, on its node.
+priv fn area_at(e: scene.ResolvedEntry, node: world.Handle<world.TransformEntry>, words: Words, mut space: time.AreaSpace) -> Option<time.Area> fails { core.Diagnostic } {
+    let .Some(a) = e.area else { return .None }
+    .Some(try { area_of(e, a, node, words, mut space)? } catch { d => fail if d.field.starts_with(e.path) { d } else { core.Diagnostic { field: "${e.path}.area.${d.field}", ..d } } })
+}
+/// On the thing's node, which gives it the scale.
+priv fn area_of(e: scene.ResolvedEntry, a: scene.AreaFacet, node: world.Handle<world.TransformEntry>, words: Words, mut space: time.AreaSpace) -> time.Area fails { core.Diagnostic } {
+    let shape: time.AreaShape = match a.shape {
+        .Box { size } => .Obb { half: size.scale(0.5f32) },
+        .Sphere { radius } => .Sphere { radius },
+        .Capsule { radius, length } => .Capsule { radius, half_height: std.num.max(0.0f32, length * 0.5f32 - radius) },
+        .Hull | .Mesh => fail wrong("area_shape", "${e.path}.area", "an area has a simple shape", "box, sphere or capsule", "a model", "use a box about as large"),
+    }
+    for t in a.is_tags { let _ = space.tags.register(t)? }
+    for t in a.detects { let _ = space.tags.register(t)? }
+    space.prepare(time.AreaDesc { shape, node, is_tags: a.is_tags.clone(), detects: a.detects.clone(), passive: a.detects.is_empty(), entity: e.key.raw, clock: words.clock_of(a.clock, "${e.path}.area.clock")? })?
+}
+priv fn refused(path: str, d: platform.BodyDesc) -> core.Diagnostic {
+    wrong("refused", "${path}.collider", "physics did not take this body", "sizes and a place that a body can have, and room for one more", std.json.encode(d), "look at its size, its scale and its place, and at how many bodies there are")
+}
+
+/// Each once.
+priv fn colliders_of(things: [Held]) -> Vec<u32> {
+    let seen: Set<u32> = Set.new<u32>()
+    let out: Vec<u32> = []
+    for t in things { let id = t.made.shape.collider; if id != 0u32 && seen.insert(id) { out.push(id) } }
+    out
+}
+/// Each once, as two models with the same corners have one collider. 0 is none.
+priv fn drop_colliders(ids: [u32], keep: [u32]) needs { platform.Physics } {
+    let gone: Vec<u32> = []
+    for id in ids { if id != 0u32 && !keep.any({ k => k == id }) && !gone.contains(id) { gone.push(id) } }
+    if !gone.is_empty() { let _ = platform.Physics.remove_colliders(gone) }
+}
+
+/// Gives the things of `now` the bodies and areas they should have, and takes away those of things that are gone. `graph` says
+/// where they are, after its `propagate`; `nodes[i]` is of `now.entries[i]`. When it fails, nothing has changed.
+///
+/// A body stays the same one while its shape, its thing's scale, `sensor`, `swept` and whether it is static do; mass, surface,
+/// layer, place and the other motions change on it, with its speed, its joints and what touches it as they were. Otherwise it is
+/// a new body, and only its speed is taken over. An area always stays the same one, with whoever is in it.
+///
+/// It looks at every thing of the scene and reads every model again, so an edited model or table of `words` counts too, also when
+/// nothing else has changed: then call it with the same graph, which leaves `p` and physics exactly as they were if it finds
+/// nothing. That takes heap: it is for edits and not for ticks.
+pub fn ScenePhysics.take(mut p: ScenePhysics, now: scene.ResolvedScene, graph: world.TransformGraph, nodes: [world.Handle<world.TransformEntry>], mut areas: time.AreaSpace, words: Words) needs { platform.Physics, platform.Assets } fails { core.Diagnostic } {
+    let had = colliders_of(p.things)
+    let next = Plan {}
+    next.tags.tags = areas.tags.clone()
+    plan_pure(mut next, now, graph, nodes, words)?
+    for i in 0..next.models.len() {
+        try { next.models[i].id = make_model(next.models[i])? } catch { d => { drop_colliders([m.id for m in next.models].view_of(), had.view_of()); fail d } }
+    }
+    give_colliders(mut next.things, next.uses, next.models)
+
+    let was: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..p.things.len() { was.insert(p.things[i].key.raw, i) }
+    let kept = Vec.filled<bool>(p.things.len(), false)
+    let changes: Vec<platform.BodyChange> = []
+    let fresh: Vec<u64> = []
+    let descs: Vec<platform.BodyDesc> = []
+    // Bodies whose speed a new one takes over, and which.
+    let (from, to): (Vec<u32>, Vec<u64>) = ([], [])
+    for i in 0..now.entries.len() {
+        let old = if was.lookup(now.entries[i].key.raw) is .Some(k) { p.things[k] } else { Held {} }
+        if old.area.raw != 0u64 && now.entries[i].area.is_some() { next.things[i].area = old.area }
+        if now.entries[i].collider.is_none() { continue }
+        if old.body != 0u32 && same_body(old.made, next.things[i].made) {
+            next.things[i].body = old.body
+            if was.lookup(old.key.raw) is .Some(k) { kept[k] = true }
+            let c = change_of(old, next.things[i])
+            if c.flags & platform.CHANGE_POSE == 0u32 { next.things[i].at = old.at }
+            if c.flags != 0u32 { changes.push(c) }
+            continue
+        }
+        if old.body != 0u32 && free(old.made.motion) && free(next.things[i].made.motion) { from.push(old.body); to.push(fresh.len()) }
+        fresh.push(i)
+        descs.push(desc_of(next.things[i].made, next.things[i].at))
+    }
+    let ids = Vec.filled<u32>(descs.len(), 0u32)
+    if !descs.is_empty() { let _ = platform.Physics.add_bodies(descs, [], mut ids.view_of_mut()) }
+    if ids.find_index({ id => id == 0u32 }) is .Some(k) {
+        let made = [id for id in ids if id != 0u32]
+        if !made.is_empty() { let _ = platform.Physics.remove_bodies(made) }
+        drop_colliders([m.id for m in next.models].view_of(), had.view_of())
+        fail refused(now.entries[fresh[k]].path, descs[k])
+    }
+
+    // Nothing can fail any more.
+    let seen = Vec.filled<platform.BodyObs>(from.len(), platform.BodyObs {})
+    if !from.is_empty() { let _ = platform.Physics.capture(from, mut seen.view_of_mut()) }
+    let gone = [p.things[k].body for k in 0..p.things.len() if p.things[k].body != 0u32 && !kept[k]]
+    if !gone.is_empty() { let _ = platform.Physics.remove_bodies(gone) }
+    if !changes.is_empty() { platform.Physics.change_bodies(changes) }
+    for k in 0..fresh.len() { next.things[fresh[k]].body = ids[k] }
+    let speeds: Vec<platform.BodyCmd> = []
+    for k in 0..seen.len() {
+        let (v, w) = (seen[k].velocity(), seen[k].spin())
+        speeds.push(platform.BodyCmd { id: ids[to[k]], flags: platform.CMD_SET_VEL | platform.CMD_SET_SPIN, ix: v.x, iy: v.y, iz: v.z, tx: w.x, ty: w.y, tz: w.z })
+    }
+    if !speeds.is_empty() { platform.Physics.flush(speeds) }
+    take_areas(p.things, mut next, mut areas)?
+    drop_colliders(had, colliders_of(next.things))
+    std.mem.swap(mut p.things, mut next.things)
+    sort_out(mut p)
+}
+
+priv fn take_areas(old: [Held], mut next: Plan, mut areas: time.AreaSpace) fails { core.Diagnostic } {
+    areas.tags = next.tags.tags.clone()
+    let kept: Set<u64> = Set.new<u64>()
+    for i in 0..next.things.len() {
+        let .Some(a) = next.areas[i] else { continue }
+        let own = a
+        if areas.get(next.things[i].area) is .Some(was) {
+            // Whether it is on is the game's, and `follow` has not looked for its new node yet.
+            own.active = was.active
+            own.world = was.world
+            own.lost = was.lost
+            let _ = areas.areas.set(next.things[i].area.handle(), own)
+        } else { next.things[i].area = areas.insert(own)? }
+        let _ = kept.insert(next.things[i].area.raw)
+    }
+    for t in old { if t.area.raw != 0u64 && !kept.contains(t.area.raw) { let _ = areas.remove(t.area) } }
+}
+
+/// The lists that a tick goes through.
+priv fn sort_out(mut p: ScenePhysics) {
+    p.loose = [i for i in 0..p.things.len() if p.things[i].body != 0u32 && free(p.things[i].made.motion)]
+    p.driven = [i for i in 0..p.things.len() if p.things[i].body != 0u32 && p.things[i].made.motion == .Kinematic]
+    p.owners = [Owner { body: p.things[i].body, of: i } for i in 0..p.things.len() if p.things[i].body != 0u32]
+    p.owners.sort_by({ (a: Owner, b: Owner) -> Ordering => a.body.cmp(b.body) })
+}
+
+/// The hulls and meshes that its bodies are made of, each once.
+pub fn ScenePhysics.colliders(p: ScenePhysics) -> Vec<u32> { colliders_of(p.things) }
+
+/// Takes all of its bodies, colliders and areas away. The next `take` begins anew.
+pub fn ScenePhysics.remove(mut p: ScenePhysics, mut areas: time.AreaSpace) needs { platform.Physics } {
+    let gone = [t.body for t in p.things if t.body != 0u32]
+    if !gone.is_empty() { let _ = platform.Physics.remove_bodies(gone) }
+    drop_colliders(colliders_of(p.things), [])
+    for t in p.things { if t.area.raw != 0u64 { let _ = areas.remove(t.area) } }
+    std.mem.swap(mut p, mut ScenePhysics {})
+}
+/// For a state that comes without its physics world, such as a saved game: the bodies it speaks of are not there. The next
+/// `take` makes all of them anew where the graph has the things, at rest. Areas stay, as they are in the state.
+pub fn ScenePhysics.forget_bodies(mut p: ScenePhysics) {
+    for t in mut p.things { t.body = 0u32; t.made = Made {} }
+    p.loose.clear()
+    p.driven.clear()
+    p.owners.clear()
+}
+
+/// What comes to rest in physics is a little off, and still where the file put it.
+pub const SETTLED_METRES: f32 = 0.03f32
+pub const SETTLED_DEGREES: f32 = 1.5f32
+
+/// Gives what physics moves its place in the new graph, for `propagate` and `take` after it: the one it has in the old graph,
+/// or, when the file moved it and the game has not, that of the file (`scene.merge_local_within`). What is new stays where
+/// the file has it, and so does what physics does not move: a door is the game's own to open again.
+pub fn carry_places(was: scene.ResolvedScene, old_graph: world.TransformGraph, old_nodes: [world.Handle<world.TransformEntry>], now: scene.ResolvedScene, delta: scene.SceneDelta, mut graph: world.TransformGraph, nodes: [world.Handle<world.TransformEntry>]) {
+    for same in [delta.unchanged.view_of(), delta.changed.view_of()] {
+        for c in same {
+            if c.was >= was.entries.len() || c.was >= old_nodes.len() || c.now >= now.entries.len() || c.now >= nodes.len() { continue }
+            let a = was.entries[c.was]
+            let b = now.entries[c.now]
+            if !is_loose(b) || b.parent.is_some() || a.parent.is_some() { continue }
+            let .Some(e) = old_graph.entries.get(old_nodes[c.was]) else { continue }
+            // Unless the file moved it, not even by the hair that it settled.
+            let _ = graph.set_local(nodes[c.now], if a.local == b.local { e.local } else { scene.merge_local_within(a, e.local, b, SETTLED_METRES, SETTLED_DEGREES) })
+        }
+    }
+}
+
+// -------- each tick --------
+
+/// Sends what the game moves on its way to where the graph has it. Before `platform.Physics.step`, in which it gets there.
+pub fn ScenePhysics.drive(mut p: ScenePhysics, graph: world.TransformGraph, nodes: [world.Handle<world.TransformEntry>]) needs { platform.Physics } {
+    let cmds = [platform.BodyCmd {}; 64]
+    let n = 0u64
+    for i in p.driven {
+        if i >= nodes.len() { continue }
+        let .Some(at) = graph.world_of(nodes[i]) else { continue }
+        if !finite(at) { continue }
+        p.things[i].at = core.Transform { scale: p.things[i].at.scale, ..at }
+        cmds[n] = platform.BodyCmd.move_to(platform.BodyId { raw: p.things[i].body }, at.pos, at.rot)
+        n += 1
+        if n == BATCH { platform.Physics.flush(cmds); n = 0 }
+    }
+    if n > 0 { platform.Physics.flush(cmds[0..n]) }
+}
+
+/// Puts what physics moves to where it has it now, for `graph.propagate` after it. Of an upright one only the place: its body
+/// never turns, so where it looks is the game's to say. Gives how many it left where they were, as their bodies are gone or
+/// nowhere.
+pub fn ScenePhysics.read_back(mut p: ScenePhysics, nodes: [world.Handle<world.TransformEntry>], mut graph: world.TransformGraph) -> u64 needs { platform.Physics } {
+    let (ids, seen, left, from) = ([0u32; 64], [platform.BodyObs {}; 64], 0u64, 0u64)
+    while from < p.loose.len() {
+        let n = std.num.min(BATCH, p.loose.len() - from)
+        for k in 0..n { ids[k] = p.things[p.loose[from + k]].body }
+        let _ = platform.Physics.capture(ids[0..n], mut seen)
+        for k in 0..n {
+            let (i, o) = (p.loose[from + k], seen[k])
+            // A body that is gone comes back without a mass, at the origin.
+            let here = o.id == ids[k] && (o.inv_mass > 0.0f32 || o.position() != core.V3 {})
+            let at = core.Transform { pos: o.position(), rot: o.rotation(), scale: p.things[i].at.scale }
+            if !here || !finite(at) || i >= nodes.len() { left += 1; continue }
+            let .Some(e) = graph.entries.get(nodes[i]) else { left += 1; continue }
+            let turned = if p.things[i].made.motion == .Upright { e.local.rot } else { at.rot }
+            let _ = graph.set_local(nodes[i], core.Transform { rot: turned, ..at })
+            p.things[i].at = if p.things[i].made.motion == .Upright { core.Transform { rot: p.things[i].at.rot, ..at } } else { at }
+        }
+        from += n
+    }
+    left
+}
+
+/// So many pairs of a sensor and what is in it are looked at in a tick.
+pub const SENSOR_PAIRS: u64 = 512u64
+
+/// Who came into the scene's sensors, stayed and left, as `time.AreaSpace.step` tells it of areas: `area` is the key of the
+/// sensor's thing, and `other` that of the thing inside, or the id of a body that is none of the scene's. After
+/// `platform.Physics.step`, with how long that was. Sensors that are not the scene's are left out. False when there are more
+/// pairs than it looks at, so that some may be missing.
+pub fn ScenePhysics.step_sensors(mut p: ScenePhysics, dt: time.SimTime, mut out: Vec<time.OverlapEvent>) -> bool needs { platform.Physics } {
+    let pairs = [platform.OverlapPair {}; 512]
+    let n = std.num.min(platform.Physics.capture_overlaps(mut pairs).to_u64(), SENSOR_PAIRS)
+    for o in pairs[0..n] {
+        let .Some(i) = p.thing_of(o.sensor) else { continue }
+        let other = if p.thing_of(o.other) is .Some(k) { p.things[k].key.raw } else { o.other.to_u64() }
+        p.inside.add(time.AreaId.from_raw(p.things[i].key.raw), other, dt)
+    }
+    p.inside.finish(mut out)
+    n < SENSOR_PAIRS
+}
+/// Who is in which of the scene's sensors, with the numbers of `step_sensors`.
+pub fn ScenePhysics.sensors(p: ScenePhysics) -> view time.OverlapTracker { p.inside }
+/// How many are in the sensor of `entries[i]`.
+pub fn ScenePhysics.count_in(p: ScenePhysics, i: u64) -> u64 { if i < p.things.len() { p.inside.count(time.AreaId.from_raw(p.things[i].key.raw)) } else { 0u64 } }
+/// Room for that many pairs at once, so that ticks take no heap. For `on_reload`: a loaded state has none left over.
+pub fn ScenePhysics.reserve(mut p: ScenePhysics, pairs: u64) { p.inside.reserve(pairs) }

@@ -1,0 +1,157 @@
+/// What is seen through, after everything opaque (ADR 0041): meshes whose material is transparent or adds light, and among
+/// them the ribbons and particles of ADR 0022.
+///
+/// In each pane the meshes come first to last by how far ahead of its camera their middle is, the farthest first, and as they
+/// were given where that is equal. Ribbons and particles go between them: a ribbon by its middle, a particle by its own
+/// place. What lies between the same two meshes keeps the order it has without any: the ribbons as given, then the particles.
+namespace render
+
+/// A mesh or a ribbon in the order of one pane.
+@derive(Copy)
+priv struct Veil { metres: f32 = 0.0f32, at: u32 = 0u32 }
+
+/// A ribbon in one pane, and how many meshes are drawn before it.
+@derive(Copy)
+priv struct Strip { pane: u64 = 0, after: u32 = 0u32, at: u32 = 0u32 }
+
+/// The see-through meshes of this frame, and in what order each pane draws them. The vectors keep their room.
+@derive(std.Default)
+priv struct Glass {
+    draws: Vec<platform.DrawMesh> = []
+    middles: Vec<core.V3> = []
+    /// The first word of each instance, as `Renderer.lead_of` gives it.
+    leads: Vec<u32> = []
+    /// One pane's after the other's, each as long as `draws`.
+    order: Vec<Veil> = []
+    one: Vec<Veil> = []
+    strips: Vec<Strip> = []
+}
+
+/// Where in the world the middle of a mesh is, moved as its shape keys move its vertices on average. A skinned one goes with
+/// the joint that holds most of it.
+priv fn middle_of(m: Mesh, d: platform.DrawMesh, joints: [platform.JointMatrix], shift: core.V3) -> core.V3 {
+    let p = m.middle.add(shift)
+    if m.joints > 0u32 {
+        let j = joints[(d.first_joint + m.rides).to_u64()]
+        p = core.V3.new(j.xx * p.x + j.xy * p.y + j.xz * p.z + j.xo, j.yx * p.x + j.yy * p.y + j.yz * p.z + j.yo, j.zx * p.x + j.zy * p.y + j.zz * p.z + j.zo)
+    }
+    core.Quat.new(d.rot_x, d.rot_y, d.rot_z, d.rot_w).rotate(p.mul(core.V3.new(d.stretch_x, d.stretch_y, d.stretch_z))).scale(d.scale).add(core.V3.new(d.pos_x, d.pos_y, d.pos_z))
+}
+
+/// Keeps a see-through draw for later. False when it is nowhere, which no order has a place for.
+pub fn Renderer.push_glass(mut r: Renderer, m: Mesh, d: platform.DrawMesh, joints: [platform.JointMatrix], lead: u32) -> bool {
+    let shift = core.V3 {}
+    if m.shapes > 0u32 && d.shapes > 0u32 {
+        let (moves, from) = (r.shifts[d.mesh.to_u64() - 1].view_of(), d.shapes.to_u64() - 1)
+        for k in 0..moves.len() { shift = shift.add(moves[k].scale(r.shapes[from + k])) }
+    }
+    let middle = middle_of(m, d, joints, shift)
+    if !middle.is_finite() { return false }
+    r.glass.draws.push(d)
+    r.glass.middles.push(middle)
+    r.glass.leads.push(lead)
+    r.stats.transparent_meshes += 1u32
+    true
+}
+
+/// How far ahead of the pane's camera a place is. Zero for one too far off to say.
+priv fn metres_to(p: Pane, ahead: core.V3, place: core.V3) -> f32 {
+    let m = place.sub(p.seen.camera.eye()).dot(ahead)
+    if std.f32.is_finite(m) { m } else { 0.0f32 }
+}
+
+priv fn ahead_of(p: Pane) -> core.V3 { (p.seen.camera.axes() ?? platform.ViewAxes {}).forward }
+
+/// Sorts for every pane and uploads the instances in that order, so that neighbours which are alike share a draw call.
+pub fn Renderer.prepare_glass(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    r.glass.order.clear()
+    if r.glass.draws.is_empty() { return }
+    let at = r.graph.data.len()
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        let ahead = ahead_of(pane)
+        r.glass.one.clear()
+        for k in 0..r.glass.draws.len() { r.glass.one.push(Veil { metres: metres_to(pane, ahead, r.glass.middles[k]), at: k.to_u32() }) }
+        r.glass.one.sort_unstable_by { a, b => if a.metres == b.metres { a.at.cmp(b.at) } else if a.metres > b.metres { .Less } else { .Greater } }
+        for v in r.glass.one {
+            r.glass.order.push(v)
+            push_draw(mut r.graph, r.glass.draws[v.at.to_u64()], r.glass.leads[v.at.to_u64()])
+        }
+    }
+    r.stats.mesh_bytes += r.graph.since(at).count * 4u32
+    let _ = r.fill(SORTED, platform.BUF_VERTEX, at)?
+}
+
+/// How many of the pane's see-through meshes are drawn before something this far ahead: those as far or farther.
+priv fn drawn_before(g: Glass, pane: u64, metres: f32) -> u32 {
+    let from = pane * g.draws.len()
+    let (low, high) = (0u64, g.draws.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if g.order[from + mid].metres >= metres { low = mid + 1 } else { high = mid }
+    }
+    low.to_u32()
+}
+
+/// Whether a ribbon is for the pane: one for all, or one that names its viewport.
+priv fn ribbon_for(panes: u32, p: Pane) -> bool { panes == 0u32 || p.at < platform.RIBBON_PANES.to_u64() && (panes >> p.at.to_u32()) & 1u32 != 0u32 }
+
+/// Finds each ribbon of each pane its place among the meshes there. A pane's strips name only its own ribbons, so that
+/// `draw_ribbons` never joins those of two panes. A ribbon that some pane draws counts in `stats.ribbons`.
+pub fn Renderer.place_ribbons(mut r: Renderer) {
+    for k in 0..r.vfx.ribbons.len() {
+        for p in r.panes {
+            if ribbon_for(r.vfx.ribbon_panes[k], p) {
+                r.stats.ribbons += 1u32
+                break
+            }
+        }
+    }
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        let ahead = ahead_of(pane)
+        let from = r.glass.strips.len()
+        for k in 0..r.vfx.ribbons.len() {
+            if !ribbon_for(r.vfx.ribbon_panes[k], pane) { continue }
+            let after = if r.glass.draws.is_empty() { 0u32 } else { drawn_before(r.glass, i, metres_to(pane, ahead, r.vfx.ribbon_middles[k])) }
+            // There are few, and most come in order: put it behind all that are drawn as early.
+            let to = r.glass.strips.len()
+            r.glass.strips.push(Strip {})
+            while to > from && r.glass.strips[to - 1].after > after {
+                r.glass.strips[to] = r.glass.strips[to - 1]
+                to -= 1
+            }
+            r.glass.strips[to] = Strip { pane: i, after, at: k.to_u32() }
+        }
+    }
+}
+
+/// `depth` is that of the opaque things, for what is soft.
+pub fn Renderer.draw_transparent(mut r: Renderer, pane: u64, maps: Maps, depth: platform.TextureId, skinned: [platform.Words; 2]) {
+    let n = r.glass.draws.len()
+    let (strip, batch) = (0u64, 0u64)
+    while strip < r.glass.strips.len() && r.glass.strips[strip].pane < pane { strip += 1 }
+    while batch < r.vfx.particles.len() && r.vfx.particles[batch].pane < pane { batch += 1 }
+    let run = Run {}
+    for k in 0..n + 1 {
+        let ribbon_next = strip < r.glass.strips.len() && r.glass.strips[strip].pane == pane && r.glass.strips[strip].after.to_u64() == k
+        let batch_next = batch < r.vfx.particles.len() && r.vfx.particles[batch].pane == pane && r.vfx.particles[batch].after.to_u64() == k
+        let next = Run {}
+        if k < n {
+            let d = r.glass.draws[r.glass.order[pane * n + k].at.to_u64()]
+            next = Run { mesh: d.mesh.to_u64() - 1, material: d.material.to_u64() - 1, first: (pane * n + k).to_u32(), count: 1u32 }
+            if run.count > 0u32 && !ribbon_next && !batch_next && next.mesh == run.mesh && next.material == run.material {
+                run.count += 1u32
+                continue
+            }
+        }
+        if run.count > 0u32 {
+            r.draw_run(.Surface, run, r.this_frame(SORTED, skinned), r.panes[pane].camera, maps)
+            let inside = has_inside((r.materials[run.material] ?? platform.MaterialDesc {}).flags)
+            r.stats.transparent_draws += if inside { run.count * 2u32 } else { 1u32 }
+        }
+        run = next
+        if ribbon_next { strip = r.draw_ribbons(pane, strip, depth) }
+        if batch_next { batch = r.draw_particles(pane, batch, depth) }
+    }
+}

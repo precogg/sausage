@@ -1,0 +1,362 @@
+/// Steam behind `platform.Online` (`Live`) and `platform.Net` (`Relay`), from a libsteam_api loaded at run time (ADR 0068).
+/// A game opens one `Session` for the run; when it cannot, the diagnostic says why and the game plays on with
+/// `platform.NullOnline`.
+namespace steam
+
+/// How to start Steam.
+pub struct Options {
+    /// The library's path. "" looks for it as ADR 0068 says: named by SAUSAGE_STEAM_API, beside the program, then where
+    /// the system looks.
+    pub library: str = ""
+    /// For a run that Steam did not start, such as from a terminal: the app id that steam_appid.txt would give. 0 leaves it
+    /// to Steam.
+    pub app_id: u32 = 0u32
+    /// The program's arguments: `+connect_lobby <id>` among them becomes a `JoinRequested`.
+    pub args: Vec<str> = []
+}
+
+/// Steam for this run. Close it exactly once, at the end; it closes its relay too.
+pub linear struct Session {
+    pub handle: u64
+}
+
+/// What a host lets in.
+@derive(Copy)
+pub struct ListenOptions {
+    pub channels: u32 = 2u32
+    pub max_peers: u32 = 8u32
+    /// Only members of this lobby, 0 for anyone who reaches the port.
+    pub lobby: u64 = 0u64
+    /// How long a connection may wait for its account to show among the lobby's members, which can reach this machine later.
+    pub member_wait_ms: u32 = 8000u32
+}
+
+/// What a `Session` shows of itself, for logs and `sausage` views.
+@derive(std.Json)
+pub struct SessionView {
+    pub status: platform.OnlineStatus = platform.OnlineStatus {}
+    pub relay: RelayStats = RelayStats {}
+    pub peers: Vec<RelayPeer> = []
+    /// Online events dropped because the game did not poll Online for a long time: lobby data first, then members.
+    pub dropped_events: u32 = 0u32
+    pub content: ContentView = ContentView {}
+}
+
+priv const MISSING_FIX: str = "put the Steamworks SDK's redistributable libsteam_api (redistributable_bin/linux64/libsteam_api.so, win64/steam_api64.dll or osx/libsteam_api.dylib) beside the game, or name it with SAUSAGE_STEAM_API; the game plays offline meanwhile"
+
+priv fn open_failure(outcome: u32, why: str) -> core.Diagnostic {
+    match outcome {
+        1u32 => core.Diagnostic { code: "steam.no_library", message: "libsteam_api is not there", actual: why.clone(), fix: MISSING_FIX },
+        2u32 => core.Diagnostic {
+            code: "steam.old_library", message: "this libsteam_api is from another Steamworks SDK", expected: "the library of Steamworks SDK 1.65",
+            actual: why.clone(), fix: "use the redistributable library of SDK 1.65, or update packages/steam's pinned interfaces (ADR 0068)",
+        },
+        3u32 => core.Diagnostic {
+            code: "steam.no_client", message: "Steam is not running, or not signed in to an account that has this game", actual: why.clone(),
+            fix: "start Steam and sign in, then try again; the game plays offline meanwhile",
+        },
+        4u32 => core.Diagnostic { code: "steam.version_mismatch", message: "the Steam client is older than this game's libsteam_api", actual: why.clone(), fix: "update Steam" },
+        7u32 => core.Diagnostic {
+            code: "steam.already_open", message: "Steam is already open in this program", actual: why.clone(),
+            fix: "keep the first Session for the whole run, or close it before opening another",
+        },
+        6u32 => core.Diagnostic { code: "steam.bad_path", field: "library", message: "the library path cannot be used", actual: why.clone(), fix: "give a plain path" },
+        _ => core.Diagnostic { code: "steam.init_failed", message: "Steam did not start", actual: why.clone(), fix: "read Steam's words above; the game plays offline meanwhile" },
+    }
+}
+
+/// Starts Steam. Never trusts that it is there: a missing library or client is a diagnostic, not a crash.
+pub fn Session.open(o: Options) -> Session needs { Raw } fails { core.Diagnostic } {
+    let out = [RawOpened {}]
+    let why = Vec.filled<u8>(2048u64, 0u8)
+    let path = std.bytes.of_str(o.library)
+    let handle = Raw.open(path.view_of(), o.app_id, mut out, mut why.slice_mut(0u64, why.len()))
+    if handle == 0u64 {
+        let n = std.num.min(out[0].why_len.to_u64(), why.len())
+        fail open_failure(out[0].outcome, platform.clean_text(why.slice(0u64, n).view_of(), 2048u64))
+    }
+    let lobby = platform.lobby_in_args(o.args.view_of())
+    if lobby != 0u64 { Raw.ask_join(handle, lobby) }
+    Session { handle }
+}
+
+pub fn Session.close(move s: Session) needs { Raw } {
+    let Session { handle } = s
+    Raw.close(handle)
+}
+
+/// Opens the session's relay as a host on a virtual port. The relay is the session's one transport: a new one closes the old.
+pub fn Session.listen(s: Session, port: u16, o: ListenOptions) needs { Raw } fails { core.Diagnostic } {
+    check_relay(o.channels, o.max_peers)?
+    if Raw.listen(s.handle, port.to_i32(), o.channels, o.max_peers, o.lobby, o.member_wait_ms) != 0u32 {
+        fail core.Diagnostic { code: "steam.listen_failed", message: "Steam would not listen on virtual port ${port}", fix: "check that Steam is signed in, and listen once" }
+    }
+}
+
+/// Dials a host's account on its virtual port. `Connected` arrives from `platform.Net.poll`, or `Disconnected` with peer 0
+/// when nobody answers.
+pub fn Session.dial(s: Session, host: u64, port: u16, channels: u32 = 2u32) needs { Raw } fails { core.Diagnostic } {
+    check_relay(channels, 1u32)?
+    if host == 0u64 {
+        fail core.Diagnostic { code: "steam.bad_account", field: "host", message: "there is no account 0", expected: "the host's Steam ID", actual: "0", fix: "dial the lobby owner's account" }
+    }
+    if Raw.dial(s.handle, host, port.to_i32(), channels) != 0u32 {
+        fail core.Diagnostic { code: "steam.dial_failed", message: "Steam would not dial ${host}", fix: "check that Steam is signed in" }
+    }
+}
+
+priv fn check_relay(channels: u32, max_peers: u32) fails { core.Diagnostic } {
+    if channels == 0u32 || channels > 255u32 {
+        fail core.Diagnostic {
+            code: "steam.bad_limit", field: "channels", message: "a relay cannot have ${channels} channels",
+            expected: "1 to 255", actual: "${channels}", fix: "pick a number in that range",
+        }
+    }
+    if max_peers == 0u32 || max_peers > platform.MAX_LOBBY_MEMBERS {
+        fail core.Diagnostic {
+            code: "steam.bad_limit", field: "max_peers", message: "a relay cannot have ${max_peers} peers",
+            expected: "1 to ${platform.MAX_LOBBY_MEMBERS}", actual: "${max_peers}", fix: "pick a number in that range",
+        }
+    }
+}
+
+/// Closes the relay: each peer hears `Disconnected`.
+pub fn Session.hang_up(s: Session) needs { Raw } { Raw.hang_up(s.handle) }
+
+/// Closes every connection of `account` and refuses it for as long as this relay is open. Returns the peers closed; each
+/// is told as `Disconnected` here too.
+pub fn Session.kick(s: Session, account: u64) -> u32 needs { Raw } { Raw.kick(s.handle, account) }
+
+pub fn Session.refused(s: Session, account: u64) -> bool needs { Raw } { Raw.refused(s.handle, account) != 0u32 }
+
+/// The account behind a connected peer, 0 for none.
+pub fn Session.account_of(s: Session, peer_id: u32) -> u64 needs { Raw } { Raw.account_of(s.handle, peer_id) }
+
+pub fn Session.stats(s: Session) -> RelayStats needs { Raw } {
+    let out = [RelayStats {}]
+    Raw.relay_stats(s.handle, mut out)
+    out[0]
+}
+
+pub fn Session.peers(s: Session) -> Vec<RelayPeer> needs { Raw } {
+    let out = Vec.filled<RelayPeer>(platform.MAX_LOBBY_MEMBERS.to_u64(), RelayPeer {})
+    let n = Raw.relay_peers(s.handle, mut out.slice_mut(0u64, out.len()))
+    out.slice(0u64, n.to_u64())
+}
+
+pub fn Session.view(s: Session) -> SessionView needs { Raw } {
+    let raw = [RawStatus {}]
+    Raw.status(s.handle, mut raw)
+    SessionView { status: provide { Live(s.handle) } { platform.Online.status() }, relay: s.stats(), peers: s.peers(), dropped_events: raw[0].dropped, content: s.content().view() }
+}
+
+priv fn kind_code(kind: platform.LobbyKind) -> u32 {
+    match kind { .Private => 0u32, .Friends => 1u32, .Public => 2u32, .Hidden => 3u32 }
+}
+
+priv fn compare_code(c: platform.LobbyCompare) -> i32 {
+    match c { .Equal => 0i32, .NotEqual => 3i32, .Less => -1i32, .LessOrEqual => -2i32, .Greater => 1i32, .GreaterOrEqual => 2i32 }
+}
+
+priv fn reach_code(r: platform.LobbyReach) -> u32 {
+    match r { .Near => 0u32, .Region => 1u32, .Far => 2u32, .Worldwide => 3u32 }
+}
+
+/// Why Steam did not let this player in, from EChatRoomEnterResponse.
+priv fn enter_problem(code: u32) -> str {
+    match code {
+        2u32 => "that lobby is not there any more",
+        3u32 => "that lobby does not let you in",
+        4u32 => "that lobby is full",
+        6u32 => "you are banned from that lobby",
+        7u32 => "a limited account cannot join",
+        10u32 => "a member of that lobby blocked you",
+        11u32 => "you blocked a member of that lobby",
+        15u32 => "too many tries: wait a little",
+        _ => "Steam could not let you in (${code})",
+    }
+}
+
+priv fn read_value(handle: u64, lobby: u64, member: u64, key: str, own: bool) -> str needs { Raw } {
+    if !(try { platform.check_data_key(key)?; true } catch { core.Diagnostic { .. } => false }) { return "" }
+    let k = std.bytes.of_str(key)
+    let out = Vec.filled<u8>(platform.MAX_DATA_VALUE + 1u64, 0u8)
+    let n = if own { Raw.lobby_data(handle, lobby, k.view_of(), mut out.slice_mut(0u64, out.len())) } else { Raw.member_data(handle, lobby, member, k.view_of(), mut out.slice_mut(0u64, out.len())) }
+    // Another player wrote it.
+    platform.clean_text(out.slice(0u64, std.num.min(n, out.len())).view_of(), platform.MAX_DATA_VALUE)
+}
+
+priv fn refused(what: str) -> core.Diagnostic {
+    core.Diagnostic { code: "steam.refused", message: "Steam refused to ${what}", fix: "check that Steam is signed in, then try again" }
+}
+
+/// `platform.Online` over an open `Session`.
+pub layer Live(handle: u64): platform.Online needs { Raw } {
+    fn status() -> platform.OnlineStatus {
+        let out = [RawStatus {}]
+        Raw.status(handle, mut out)
+        let name = Vec.filled<u8>(platform.MAX_NAME * 4u64, 0u8)
+        let n = Raw.name_of(handle, 0u64, mut name.slice_mut(0u64, name.len()))
+        platform.OnlineStatus {
+            state: if out[0].logged_on != 0u32 { .Ready } else { .SignedOut }, account: out[0].account,
+            name: platform.clean_text(name.slice(0u64, std.num.min(n, name.len())).view_of(), platform.MAX_NAME),
+            app: out[0].app_id, overlay: out[0].overlay != 0u32,
+        }
+    }
+
+    fn poll() -> platform.OnlineEvent {
+        let ev = [RawEvent {}]
+        let ids = Vec.filled<u64>(platform.MAX_FOUND.to_u64(), 0u64)
+        let text = Vec.filled<u8>(256u64, 0u8)
+        // A connect string that names no lobby is passed over, so a bounded number of tries.
+        for _ in 0..64 {
+            if Raw.next(handle, mut ev, mut ids.slice_mut(0u64, ids.len()), mut text.slice_mut(0u64, text.len())) == 0u32 { return platform.OnlineEvent {} }
+            let e = ev[0]
+            let ok = e.ok != 0u32
+            let n = e.count.to_u64()
+            match e.kind {
+                1u32 => return platform.OnlineEvent { kind: .LobbyCreated, request: e.request, ok, lobby: e.lobby, problem: if ok { "" } else { "Steam could not make the lobby (${e.code})" } },
+                2u32 => return platform.OnlineEvent { kind: .LobbyEntered, request: e.request, ok, lobby: e.lobby, problem: if ok { "" } else { enter_problem(e.code) } },
+                3u32 => return platform.OnlineEvent { kind: .LobbiesFound, request: e.request, ok, lobbies: ids.slice(0u64, std.num.min(n, ids.len())) },
+                4u32 => return platform.OnlineEvent { kind: .LobbyData, ok: true, lobby: e.lobby, account: e.account },
+                5u32 => return platform.OnlineEvent { kind: .MemberJoined, ok: true, lobby: e.lobby, account: e.account },
+                6u32 => return platform.OnlineEvent { kind: .MemberLeft, ok: true, lobby: e.lobby, account: e.account },
+                7u32 => if e.lobby != 0u64 { return platform.OnlineEvent { kind: .JoinRequested, ok: true, lobby: e.lobby, account: e.account } },
+                8u32 => {
+                    let said = platform.clean_text(text.slice(0u64, std.num.min(n, text.len())).view_of(), 256u64)
+                    if platform.lobby_in_connect(said) is .Some(lobby) { return platform.OnlineEvent { kind: .JoinRequested, ok: true, lobby, account: e.account } }
+                },
+                9u32 => return platform.OnlineEvent { kind: .ServersChanged, ok },
+                _ => {},
+            }
+        }
+        platform.OnlineEvent {}
+    }
+
+    fn create_lobby(kind: platform.LobbyKind, max_members: u32) -> u64 fails { core.Diagnostic } {
+        platform.check_lobby_size(max_members)?
+        let request = Raw.create_lobby(handle, kind_code(kind), max_members)
+        if request == 0u64 { fail refused("make a lobby") }
+        request
+    }
+
+    fn join_lobby(lobby: u64) -> u64 fails { core.Diagnostic } {
+        if lobby == 0u64 {
+            fail core.Diagnostic { code: "online.bad_lobby", field: "lobby", message: "there is no lobby 0", expected: "a lobby's id", actual: "0", fix: "join a lobby that a search or an invitation gave" }
+        }
+        let request = Raw.join_lobby(handle, lobby)
+        if request == 0u64 { fail refused("join the lobby") }
+        request
+    }
+
+    fn find_lobbies(query: platform.LobbyQuery) -> u64 fails { core.Diagnostic } {
+        platform.check_query(query)?
+        let text = std.bytes.Bytes.new()
+        let filters: Vec<RawFilter> = []
+        for f in query.filters {
+            let key_at = text.len().to_u32()
+            text.push_str(f.key)
+            let value_at = text.len().to_u32()
+            if !f.numeric { text.push_str(f.value) }
+            filters.push(RawFilter {
+                key_at, key_len: f.key.len().to_u32(), value_at, value_len: text.len().to_u32() - value_at,
+                number: f.number, compare: compare_code(f.compare), numeric: if f.numeric { 1u32 } else { 0u32 },
+            })
+        }
+        let request = Raw.find_lobbies(handle, filters.view_of(), text.view_of(), query.free_slots, query.max_results, reach_code(query.reach))
+        if request == 0u64 { fail refused("search for lobbies") }
+        request
+    }
+
+    fn leave_lobby(lobby: u64) { Raw.leave_lobby(handle, lobby) }
+    fn lobby_data(lobby: u64, key: str) -> str { read_value(handle, lobby, 0u64, key, true) }
+
+    fn set_lobby_data(lobby: u64, key: str, value: str) -> bool fails { core.Diagnostic } {
+        platform.check_data_key(key)?
+        platform.check_data_value(value)?
+        Raw.set_lobby_data(handle, lobby, std.bytes.of_str(key).view_of(), std.bytes.of_str(value).view_of()) != 0u32
+    }
+
+    fn member_data(lobby: u64, member: u64, key: str) -> str { read_value(handle, lobby, member, key, false) }
+
+    fn set_member_data(lobby: u64, key: str, value: str) -> bool fails { core.Diagnostic } {
+        platform.check_data_key(key)?
+        platform.check_data_value(value)?
+        Raw.set_member_data(handle, lobby, std.bytes.of_str(key).view_of(), std.bytes.of_str(value).view_of()) != 0u32
+    }
+
+    fn members(lobby: u64) -> Vec<u64> {
+        let out = Vec.filled<u64>(platform.MAX_LOBBY_MEMBERS.to_u64(), 0u64)
+        let n = Raw.members(handle, lobby, mut out.slice_mut(0u64, out.len()))
+        out.slice(0u64, n.to_u64())
+    }
+
+    fn lobby_owner(lobby: u64) -> u64 { Raw.lobby_owner(handle, lobby) }
+    fn set_lobby_open(lobby: u64, open: bool) -> bool { Raw.set_joinable(handle, lobby, if open { 1u32 } else { 0u32 }) != 0u32 }
+    fn set_lobby_kind(lobby: u64, kind: platform.LobbyKind) -> bool { Raw.set_lobby_kind(handle, lobby, kind_code(kind)) != 0u32 }
+    fn invite(lobby: u64) -> bool { Raw.invite(handle, lobby) != 0u32 }
+
+    fn set_presence(key: str, value: str) -> bool fails { core.Diagnostic } {
+        platform.check_presence(key, value)?
+        Raw.set_presence(handle, std.bytes.of_str(key).view_of(), std.bytes.of_str(value).view_of()) != 0u32
+    }
+
+    fn clear_presence() { Raw.clear_presence(handle) }
+
+    fn name_of(account: u64) -> str {
+        let out = Vec.filled<u8>(platform.MAX_NAME * 4u64, 0u8)
+        let n = Raw.name_of(handle, account, mut out.slice_mut(0u64, out.len()))
+        platform.clean_text(out.slice(0u64, std.num.min(n, out.len())).view_of(), platform.MAX_NAME)
+    }
+}
+
+/// How `Raw.relay_send` sends.
+priv const UNRELIABLE: u32 = 0u32
+priv const RELIABLE: u32 = 1u32
+priv const UNORDERED: u32 = 2u32
+
+/// What a poll found, without the bytes of a packet.
+priv fn arrival_of(m: RawPoll) -> platform.NetArrival {
+    let kind = match m.kind {
+        1u32 => platform.NetKind.Connected,
+        2u32 => platform.NetKind.Disconnected,
+        3u32 => platform.NetKind.Packet,
+        _ => { return platform.NetArrival {} },
+    }
+    platform.NetArrival { kind, peer_id: m.peer_id, channel: m.channel.to_u8(), length: m.length }
+}
+
+/// `platform.Net` over the session's relay, as `net.Live` is over ENet: peer 0 is everyone, a guest's host is peer 1.
+pub layer Relay(handle: u64): platform.Net needs { Raw } {
+    fn poll() -> platform.NetEvent {
+        let polled = [RawPoll {}]
+        Raw.relay_poll(handle, mut polled)
+        let a = arrival_of(polled[0])
+        let n = a.length.to_u64()
+        let data = Vec.filled<u8>(n, 0u8)
+        if n > 0u64 { let _ = Raw.relay_take(handle, mut data.slice_mut(0u64, n)) }
+        platform.NetEvent { kind: a.kind, peer_id: a.peer_id, channel: a.channel, data }
+    }
+
+    fn receive(mut into: [u8]) -> platform.NetArrival {
+        let polled = [RawPoll {}]
+        Raw.relay_poll(handle, mut polled)
+        let a = arrival_of(polled[0])
+        if a.length > 0u32 && a.length.to_u64() <= into.len() { let _ = Raw.relay_take(handle, mut into) }
+        a
+    }
+
+    fn send_reliable(peer_id: u32, channel: u8, data: [u8]) { Raw.relay_send(handle, peer_id, channel.to_u32(), data, RELIABLE) }
+    fn send_unreliable(peer_id: u32, channel: u8, data: [u8]) { Raw.relay_send(handle, peer_id, channel.to_u32(), data, UNRELIABLE) }
+    fn send_unordered(peer_id: u32, channel: u8, data: [u8]) { Raw.relay_send(handle, peer_id, channel.to_u32(), data, UNORDERED) }
+    /// The account may come back; `Session.kick` refuses it too, and so does `netcode.Host.kick`.
+    fn drop_peer(peer_id: u32) { Raw.relay_drop(handle, peer_id) }
+
+    fn peer_count() -> u32 {
+        let out = [RelayStats {}]
+        Raw.relay_stats(handle, mut out)
+        out[0].peers
+    }
+    /// Steam vouches for it.
+    fn account_of(peer_id: u32) -> u64 { Raw.account_of(handle, peer_id) }
+}

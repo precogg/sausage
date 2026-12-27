@@ -1,0 +1,220 @@
+/// The host's machine: the match, the session beside it, and its own players. It knows only services, so it is the same over
+/// `netlab.Chaos` and over `net.Live`.
+namespace sandbox_netcode
+
+pub const CONTENT: u64 = 79u64
+pub const CODE: str = "CROWN"
+/// Within this many metres of one of its players, a guest gets a figure at every send, and beyond it at every second.
+priv const NEAR: f32 = 12.0f32
+
+/// What was done to the match, in order: enough to play it again.
+pub enum Step { Tick(netcode.TickInput), Back(u64) }
+
+pub struct HostMachine {
+    pub host: netcode.Host
+    pub game: Match
+    priv net: netcode.TickInput
+    priv command: netcode.Row
+    priv rows: Vec<netcode.Row>
+    priv pose: Pose = Pose {}
+    priv players: Vec<Player>
+    priv members: Vec<u32> = []
+    priv message: netcode.Message = netcode.Message {}
+    priv ears: world.EventCursor = world.EventCursor.new()
+    /// All that happened, in every past there was. This only grows, so its numbers are good for guests.
+    pub told: Vec<Fact> = []
+    pub truth: Truth
+    /// Copies of the state to go back to; the first is the beginning.
+    pub copies: Vec<Match>
+    pub tape: Vec<Step> = []
+    priv cut: bool = false
+    /// What figures cost by their pace: rows and bits. The steps of all figures at the last 4 sends are in `sent_steps`.
+    priv plan: netcode.Plan
+    priv sent_steps: Vec<u32>
+    priv sends: u64 = 0u64
+    priv pace_rows: [u64; 4] = [0u64; 4]
+    priv pace_bits: [u64; 4] = [0u64; 4]
+    /// The seat that each player had first, by member and local.
+    priv first_seats: Map<u32, u32> = Map.new<u32, u32>()
+    /// How often a guest asked for facts that it had missed.
+    pub asked_again: u32 = 0u32
+}
+
+pub fn HostMachine.open(seed: u64, first: u32, players: u32, guests: u32) -> HostMachine fails { core.Diagnostic } {
+    let host = netcode.Host.open(schema(), netcode.HostOptions { content: CONTENT, code: CODE, max_members: guests + 1u32, seats: PLAYED })?
+    let game = Match.new(seed, first, players)
+    let plan = netcode.Plan.open(schema())?
+    let sent_steps = Vec.filled<u32>(plan.kinds[0].size.to_u64() * FIGURES.to_u64() * 4u64, 0u32)
+    let (net, command, rows) = (host.tick_input(), host.command_row(), [host.row(k) for k in 0u32..KINDS])
+    HostMachine {
+        host, net, command, rows, players: [Player.new(seed, 0u32, k) for k in 0u32..players], truth: Truth.new(first + 1u32),
+        copies: [game.clone()], game, plan, sent_steps,
+    }
+}
+
+/// Keeps the state as it is now, and gives its number for `go_back`.
+pub fn HostMachine.keep(mut h: HostMachine) -> u64 { h.copies.push(h.game.clone()); h.copies.len() - 1u64 }
+
+/// The match is again what it was. The session is not: what guests heard they have heard, and its ticks go on.
+pub fn HostMachine.go_back(mut h: HostMachine, copy: u64) {
+    h.game = h.copies[copy].clone()
+    h.game.went_back()
+    // What is told from here on is new, also where it is the same as before.
+    h.ears = h.game.facts.cursor()
+    h.cut = true
+    h.tape.push(.Back(copy))
+}
+
+/// One tick. When `live` is false the match stands still and only the session goes on.
+pub fn HostMachine.tick(mut h: HostMachine, live: bool) needs { platform.Net, platform.Telemetry, std.sys.Random, platform.Keeper } {
+    for local in 0u32..h.players.len().to_u32() {
+        let .Some(slot) = h.game.seats.of_player(0u32, local) else { continue }
+        let sight = Sight { at: h.game.figures[slot.to_u64()].body.at, crown: h.game.crown, carrier: h.game.carrier, slot }
+        write_pad(h.players[local.to_u64()].play(sight), mut h.command)
+        h.host.command(local, h.command)
+    }
+    h.host.hear(h.game.tick + 1u32, h.game.seats, mut h.net)
+    while h.host.heard(mut h.message) {
+        if h.message.data.len() != 5u64 || h.message.data[0] != SAY_MISSING { continue }
+        h.asked_again += 1u32
+        h.tell_from(h.message.member, get_u32(h.message.data, 1u64))
+    }
+    if live {
+        h.tape.push(.Tick(h.net.clone()))
+        h.game.tick(h.net, mut h.command)
+        for n in h.net.news {
+            if n.change != .Asked { continue }
+            let key = n.member * netcode.MAX_LOCALS + n.local
+            if h.game.seats.of_player(n.member, n.local) is .Some(s) { if !h.first_seats.contains(key) { h.first_seats.insert(key, s) } }
+        }
+        let news = h.game.facts.read(mut h.ears)
+        for i in news.from..news.to {
+            let f = h.game.facts.at(i)
+            h.told.push(f)
+            tell(f, h.told.len())
+        }
+    } else {
+        h.game.tick = h.net.tick
+        h.game.seats.follow(h.net.news, h.net.tick)
+    }
+    h.publish(live)
+    // Who is new or back gets all that happened so far, as it may know nothing.
+    for n in h.net.news { if n.change is .Asked | .Back { h.tell_from(n.member, 0u32) } }
+    h.host.send(h.game.seats)
+    h.cut = false
+}
+
+pub fn HostMachine.game_seat(h: HostMachine, member: u32, local: u32) -> Option<u32> { h.first_seats.lookup(member * netcode.MAX_LOCALS + local) }
+/// How often the tape has that news of a member.
+pub fn HostMachine.news_of(h: HostMachine, member: u32, change: netcode.MemberChange) -> u64 {
+    let count = 0u64
+    for s in h.tape { if s is .Tick(net) { for n in net.news { if n.member == member && n.change == change { count += 1u64 } } } }
+    count
+}
+
+/// The same line on every machine, so that they can be compared.
+pub fn tell(f: Fact, number: u64) needs { platform.Telemetry } { observe.event(f.deed.name(), f.who, "${number}") }
+
+priv fn HostMachine.tell_from(mut h: HostMachine, member: u32, have: u32) needs { platform.Net } {
+    let from = std.num.min(have.to_u64(), h.told.len())
+    let data: Vec<u8> = [SAY_FACTS]
+    put_u32(mut data, from.to_u32())
+    for i in from..h.told.len() { data.push(h.told[i].to_byte()) }
+    let _ = h.host.say(member, data)
+}
+
+priv fn HostMachine.publish(mut h: HostMachine, live: bool) {
+    h.truth.begin(h.cut)
+    for slot in 0u32..FIGURES {
+        let f = h.game.figures[slot.to_u64()]
+        f.pose(slot, mut h.pose)
+        h.truth.add(slot, f.body, h.pose)
+        h.rows[0].clear()
+        for b in 0u64..BONES { h.rows[0].put_v3(h.pose.at[b]); h.rows[0].put_quat(h.pose.turn[b]) }
+        h.host.put(FIGURE, slot, h.rows[0])
+        if live && h.net.tick % 2u32 == 0u32 { h.weigh(slot, f) }
+        if h.cut { h.host.cut(FIGURE, slot) }
+        if slot >= PLAYED { continue }
+        put_own(f.body, mut h.rows[1])
+        h.host.put(OWN, slot, h.rows[1])
+        if h.cut { h.host.cut(OWN, slot) }
+    }
+    if live && h.net.tick % 2u32 == 0u32 { h.sends += 1u64 }
+    h.rows[2].clear()
+    h.rows[2].put_v3(h.game.crown)
+    h.rows[2].put_uint(h.game.carrier)
+    h.host.put(CROWN, 0u32, h.rows[2])
+    if h.cut { h.host.cut(CROWN, 0u32) }
+    let count = h.told.len().to_u32()
+    for n in count - std.num.min(count, RING)..count {
+        let f = h.told[n.to_u64()]
+        h.rows[3].clear()
+        h.rows[3].put_uint((n + 1u32) & 0xFFFFu32)
+        h.rows[3].put_uint(f.deed.number())
+        h.rows[3].put_uint(f.who)
+        h.host.put(FACT, n % RING, h.rows[3])
+    }
+    h.rows[4].clear()
+    h.rows[4].put_uint(h.game.points[0] & 1023u32)
+    h.rows[4].put_uint(h.game.points[1] & 1023u32)
+    h.rows[4].put_uint(h.game.tick / HZ & 4095u32)
+    h.host.put(BOARD, 0u32, h.rows[4])
+    h.want()
+}
+
+/// Works out what the row in `rows[0]` costs against the same figure 4 sends ago.
+priv fn HostMachine.weigh(mut h: HostMachine, slot: u32, f: Figure) {
+    let size = h.plan.kinds[0].size.to_u64()
+    let at = (h.sends % 4u64 * FIGURES.to_u64() + slot.to_u64()) * size
+    let now = Vec.filled<u32>(size, 0u32)
+    let _ = h.plan.kinds[0].pack(h.rows[0], mut now)
+    if h.sends >= 4u64 && !h.cut {
+        let speed = core.V2.new(f.body.speed.x, f.body.speed.z).len()
+        let pace = if f.body.at.y > HIPS + 0.01f32 || f.fallen > 0.02f32 { 3u64 } else if speed < 0.5f32 { 0u64 } else if speed < 5.0f32 { 1u64 } else { 2u64 }
+        h.pace_rows[pace] += 1u64
+        h.pace_bits[pace] += std.num.min(h.plan.kinds[0].delta_bits(h.sent_steps[at..at + size], now), h.plan.kinds[0].bits).to_u64()
+    }
+    for i in 0u64..size { h.sent_steps[at + i] = now[i] }
+}
+pub fn HostMachine.costs(h: HostMachine) -> Vec<PaceCost> {
+    let (out, paces) = (Vec.new<PaceCost>(), [Pace.Still, .Jog, .Sprint, .Tumble])
+    for i in 0u64..4u64 {
+        let bits = h.pace_bits[i].to_f32() / std.num.max(h.pace_rows[i], 1u64).to_f32()
+        out.push(PaceCost { pace: paces[i], rows: h.pace_rows[i], bits, saved_pct: 100.0f32 * (1.0f32 - bits / h.plan.kinds[0].bits.to_f32()) })
+    }
+    out
+}
+
+/// What is near to one of a guest's players matters more to it.
+priv fn HostMachine.want(mut h: HostMachine) {
+    h.host.guests(mut h.members)
+    for member in h.members {
+        for slot in 0u32..FIGURES {
+            let at = h.game.figures[slot.to_u64()].body.at
+            let near = false
+            for s in 0u64..PLAYED.to_u64() {
+                let seat = h.game.seats.seats[s]
+                if seat.use != .Open && seat.member == member && h.game.figures[s].body.at.distance(at) < NEAR { near = true }
+            }
+            h.host.want(member, FIGURE, slot, if near { 1u32 } else { 2u32 }, if near { 2.0f32 } else { 1.0f32 })
+            if slot >= PLAYED { continue }
+            let seat = h.game.seats.seats[slot.to_u64()]
+            h.host.want(member, OWN, slot, if seat.use != .Open && seat.member == member { 1u32 } else { 0u32 }, 2.0f32)
+        }
+    }
+}
+
+/// The state as bytes, to compare two.
+pub fn Match.bytes(m: Match) -> str { std.json.encode(m) }
+
+/// Plays the tape from the beginning: the inputs alone have to make the same match.
+pub fn HostMachine.replayed(h: HostMachine) -> Match {
+    let (m, row) = (h.copies[0].clone(), h.command.clone())
+    for s in h.tape {
+        match s {
+            .Tick(net) => m.tick(net, mut row),
+            .Back(copy) => { m = h.copies[copy].clone(); m.went_back() },
+        }
+    }
+    m
+}

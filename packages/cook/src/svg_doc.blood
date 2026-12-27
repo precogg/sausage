@@ -1,0 +1,422 @@
+/// Reads an SVG picture into what there is to paint, in order. It takes what flat icons are made of, and says so when a file has
+/// anything else, instead of leaving it out.
+namespace cook
+
+/// What a picture is made of, back to front.
+priv enum Step {
+    Fill { path: svg.PathBuf, tf: svg.Transform, even_odd: bool, color: svg.Rgba8, alpha: f64 }
+    Stroke { path: svg.PathBuf, tf: svg.Transform, style: svg.StrokeStyle, color: svg.Rgba8, alpha: f64 }
+    /// What comes until its end is painted on a sheet of its own first, which then goes on with this opacity.
+    Group { alpha: f64 }
+    GroupEnd
+}
+
+/// `width` and `height` are the size of the picture; what lies outside of it does not show.
+priv struct Drawing { width: f64 = 0.0, height: f64 = 0.0, steps: Vec<Step> = [] }
+
+/// How much of a hostile file is looked at.
+priv const MOST_SVG_ELEMENTS: u64 = 20_000u64
+priv const DEEPEST: u64 = 64u64
+priv const DEEPEST_GROUPS: u64 = 16u64
+priv const MOST_GROUPS: u64 = 512u64
+priv const MOST_STEPS_COMMANDS: u64 = 200_000u64
+
+priv const SVG_SPACE: str = "http://www.w3.org/2000/svg"
+priv const DRAWN: [str; 10] = ["svg", "g", "a", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
+/// They show nothing by themselves.
+priv const SILENT: [str; 14] = ["defs", "title", "desc", "metadata", "symbol", "clipPath", "mask", "linearGradient", "radialGradient", "pattern", "filter", "marker", "script", "view"]
+/// Properties that change a picture in a way that is not drawn, and the value with which they do nothing.
+priv const NOT_DRAWN: [(str, str); 13] = [
+    ("stroke-dasharray", "none"), ("clip-path", "none"), ("mask", "none"), ("filter", "none"), ("marker", "none"), ("marker-start", "none"), ("marker-mid", "none"),
+    ("marker-end", "none"), ("mix-blend-mode", "normal"), ("paint-order", "normal"), ("vector-effect", "none"), ("backdrop-filter", "none"), ("transform-origin", "0 0"),
+]
+
+/// What an element hands down to those in it.
+@derive(Copy)
+priv struct Look {
+    fill: Option<svg.Rgba8> = .Some(svg.Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 })
+    fill_alpha: f64 = 1.0
+    even_odd: bool = false
+    stroke: Option<svg.Rgba8> = .None
+    stroke_alpha: f64 = 1.0
+    width: f64 = 1.0
+    cap: svg.LineCap = .Butt
+    join: svg.LineJoin = .Miter
+    miter: f64 = 4.0
+    /// What `currentColor` is.
+    color: svg.Rgba8 = svg.Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+    hidden: bool = false
+}
+
+/// An element that is open.
+priv struct Level { name: str = "", look: Look = Look {}, tf: svg.Transform = svg.tf_identity(), group: bool = false, silent: bool = false, spaces: u64 = 0u64 }
+
+/// An element's own values, those of `style` after the others, as they win.
+priv struct Element { name: str = "", line: u64 = 1u64, attrs: Vec<(str, str)> = [] }
+
+pub fn Element.get(e: Element, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for (k, v) in e.attrs { if k == name { out = .Some(v.clone()) } }
+    out
+}
+
+pub fn Element.fault(e: Element, code: str, attr: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: code.clone(), field: if attr.is_empty() { "line ${e.line}, <${e.name}>" } else { "line ${e.line}, <${e.name}> ${attr}" }, message: message.clone(), expected: expected.clone(),
+        actual: if actual.len() > 60 { "${actual[..actual.floor_char_boundary(60)]}…" } else { actual.clone() }, fix: fix.clone(),
+    }
+}
+pub fn Element.bad_value(e: Element, attr: str, given: str, expected: str) -> core.Diagnostic {
+    e.fault("svg.bad_value", attr, "this is no value for ${attr}", expected, given, "correct it, or export the picture again as plain SVG")
+}
+pub fn Element.unsupported(e: Element, attr: str, what: str, actual: str) -> core.Diagnostic {
+    e.fault("atlas.unsupported_svg_feature", attr, "${what} cannot be drawn", "paths and basic shapes with flat fills and strokes", actual, "export the picture as PNG and name it with png = \"..\" in a sheet with mode = \"color_png\", or turn this into plain paths in a drawing program")
+}
+
+/// The value as a length, or `other` when it is not there.
+pub fn Element.length(e: Element, attr: str, whole: f64, other: f64 = 0.0) -> f64 fails { core.Diagnostic } {
+    let .Some(v) = e.get(attr) else { return other }
+    length_of(v, whole) ?? fail e.bad_value(attr, v, "a number, or one with px, pt, mm, cm, in or %")
+}
+/// The same, where less than nothing makes no sense.
+pub fn Element.size(e: Element, attr: str, whole: f64) -> f64 fails { core.Diagnostic } {
+    let x = e.length(attr, whole)?
+    if x < 0.0 { fail e.bad_value(attr, e.get(attr) ?? "", "a length from 0") }
+    x
+}
+
+pub fn Element.paint(e: Element, attr: str, value: str, current: svg.Rgba8) -> Option<svg.Rgba8> fails { core.Diagnostic } {
+    let b = std.bytes.of_str(value)
+    if std.text.ascii_lower_str(value).starts_with("url(") { fail e.unsupported(attr, "a gradient or a pattern", value) }
+    match svg.parse_paint(b.view_of(), svg.Span { start: 0u64, end: b.len() }) {
+        .Some(.None) => .None,
+        .Some(.CurrentColor) => .Some(current),
+        .Some(.Color(c)) => .Some(c),
+        _ => fail e.bad_value(attr, value, "none, currentColor, #rrggbb, rgb(r, g, b) or the name of a color"),
+    }
+}
+
+/// Changes `look` as the element says. Its own opacity, which is not handed down, comes back; 0 also when it is not displayed.
+pub fn Element.apply(e: Element, mut look: Look, diagonal: f64) -> f64 fails { core.Diagnostic } {
+    let opacity = 1.0
+    let displayed = true
+    // `currentColor` is this element's own color, wherever that stands.
+    if e.get("color") is .Some(v) && v != "inherit" { look.color = e.paint("color", v, look.color)? ?? look.color }
+    for (key, v) in e.attrs {
+        for (name, idle) in NOT_DRAWN {
+            if key == name && v != idle && !(v is "inherit" | "initial" | "none" | "0" | "0px 0px" | "fill" | "fill stroke markers") { fail e.unsupported(key, key, v) }
+        }
+        if v == "inherit" { continue }
+        match key {
+            "fill" => { look.fill = e.paint(key, v, look.color)? },
+            "stroke" => { look.stroke = e.paint(key, v, look.color)? },
+            "fill-opacity" => { look.fill_alpha = share_of(v) ?? fail e.bad_value(key, v, "0 to 1") },
+            "stroke-opacity" => { look.stroke_alpha = share_of(v) ?? fail e.bad_value(key, v, "0 to 1") },
+            "opacity" => { opacity = share_of(v) ?? fail e.bad_value(key, v, "0 to 1") },
+            "fill-rule" => { look.even_odd = match v { "evenodd" => true, "nonzero" => false, _ => fail e.bad_value(key, v, "nonzero or evenodd") } },
+            "stroke-width" => {
+                look.width = length_of(v, diagonal) ?? fail e.bad_value(key, v, "a length")
+                if look.width < 0.0 { fail e.bad_value(key, v, "a length from 0") }
+            },
+            "stroke-linecap" => { look.cap = match v { "butt" => .Butt, "round" => .Round, "square" => .Square, _ => fail e.bad_value(key, v, "butt, round or square") } },
+            "stroke-linejoin" => { look.join = match v { "miter" | "miter-clip" => .Miter, "round" => .Round, "bevel" => .Bevel, "arcs" => fail e.unsupported(key, "this join", v), _ => fail e.bad_value(key, v, "miter, round or bevel") } },
+            "stroke-miterlimit" => {
+                look.miter = length_of(v, 0.0) ?? fail e.bad_value(key, v, "a number from 1")
+                if look.miter < 1.0 { fail e.bad_value(key, v, "a number from 1") }
+            },
+            "visibility" => { look.hidden = match v { "visible" => false, "hidden" | "collapse" => true, _ => fail e.bad_value(key, v, "visible or hidden") } },
+            "display" => { if v == "none" { displayed = false } },
+            _ => (),
+        }
+    }
+    if displayed { opacity } else { 0.0 }
+}
+
+/// A copy without the blanks around it.
+priv fn trimmed(s: str) -> str { let t = s.trim(); t.clone() }
+
+/// Takes apart `a: b; c: d`. Comments go, and so does `!important`, as nothing else could win.
+priv fn declarations(style: str) -> Option<Vec<(str, str)>> {
+    let (text, at) = ("", 0u64)
+    loop {
+        let from = style.find_from("/*", at) ?? break
+        let to = style.find_from("*/", from + 2) ?? return .None
+        text.push(style[at..from])
+        text.push(" ")
+        at = to + 2
+    }
+    text.push(style[at..])
+    let out: Vec<(str, str)> = []
+    for part in text.split(";") {
+        if part.trim().is_empty() { continue }
+        let colon = part.find(":") ?? return .None
+        out.push((std.text.ascii_lower_str(part[..colon].trim()), trimmed(part[colon + 1..].clone().replace("!important", ""))))
+    }
+    .Some(out)
+}
+
+/// The text of an XML file on its way through the scanner.
+priv struct Reader {
+    scan: xml.Scanner
+    bytes: Vec<u8>
+    /// Lines are counted along the way.
+    at: u64 = 0u64
+    line: u64 = 1u64
+    /// `<!ENTITY name "value">`, which old drawing programs shorten their namespaces with.
+    entities: Vec<(str, str)> = []
+}
+
+priv fn bad_xml(line: u64, message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: "svg.bad_xml", field: "line ${line}", message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: "export the picture again as plain SVG" }
+}
+
+pub fn Reader.move_to(mut r: Reader, to: u64) {
+    while r.at < to && r.at < r.bytes.len() { if r.bytes[r.at] == 10u8 { r.line += 1u64 }; r.at += 1u64 }
+}
+
+pub fn Reader.next(mut r: Reader) -> Option<xml.Token> fails { core.Diagnostic } {
+    let step = try { r.scan.next()? } catch {
+        xml.Error.Malformed { at, fault } => { r.move_to(at); fail bad_xml(r.line, "this is not well-formed XML", "an SVG file", "${fault}") },
+        xml.Error.Truncated { at } => { r.move_to(at); fail bad_xml(r.line, "the file ends within this", "its end", "nothing") },
+        xml.Error.TooManyAttributes { at, cap } => { r.move_to(at); fail bad_xml(r.line, "an element has too many attributes", "at most ${cap}", "more") },
+        xml.Error.TooLarge { .. } | xml.Error.WrongState { .. } => fail bad_xml(r.line, "the file is too large", "at most 16 MiB in one piece", "more"),
+    }
+    match step {
+        .Token { token } => { r.move_to(token.start); .Some(token) },
+        .NeedMore | .Eof => .None,
+    }
+}
+
+/// The value with its entities replaced, once: what an entity stands for is not searched for others, so none can blow up.
+pub fn Reader.value(r: Reader, raw: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(raw)
+    if s.contains("&") { for (name, v) in r.entities { if s.len() < 100_000 { s = s.replace("&${name};", v) } } }
+    xml.decode(std.bytes.of_str(s).view_of())
+}
+
+pub fn Reader.read_entities(mut r: Reader, declaration: str) {
+    let at = 0u64
+    while r.entities.len() < 64 {
+        let from = (declaration.find_from("<!ENTITY", at) ?? return) + 8
+        let open = declaration.find_from("\"", from) ?? return
+        let close = declaration.find_from("\"", open + 1) ?? return
+        let before = declaration[from..open].clone()
+        let words = [w.clone() for w in before.split(" ") if !w.trim().is_empty()]
+        // Only those that stand for a text of their own, not for a file.
+        if words.len() == 1 && close - open < 1000 { r.entities.push((trimmed(words[0]), declaration[open + 1..close].clone())) }
+        at = close + 1
+    }
+}
+
+/// Reads a whole file.
+priv fn read_svg(bytes: [u8]) -> Drawing fails { core.Diagnostic } {
+    let r = Reader { scan: xml.Scanner.new(), bytes: bytes.to_vec() }
+    // Before the first element nothing may stand but a byte order mark, which the scanner takes for text.
+    r.scan.push(bytes)
+    r.scan.finish()
+    let out = Drawing {}
+    let open: Vec<Level> = []
+    let spaces: Vec<(str, str)> = []
+    let seen = false
+    let (elements, commands, groups, deep) = (0u64, 0u64, 0u64, 0u64)
+    let view: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    loop {
+        let .Some(token) = r.next()? else { break }
+        let buf = r.scan.buffer()
+        match token.kind {
+            .Declaration => { let text = std.text.from_utf8_lossy(token.content(buf)); r.read_entities(text); continue },
+            .EndTag => {
+                let name = std.text.from_utf8_lossy(token.qualified(buf))
+                if open.is_empty() { fail bad_xml(r.line, "nothing is open that </${name}> could close", "an element", "</${name}>") }
+                let level = open.pop() ?? Level {}
+                if level.name != name { fail bad_xml(r.line, "</${name}> closes another element than the one that is open", "</${level.name}>", "</${name}>") }
+                if level.group { out.steps.push(.GroupEnd); deep -= 1 }
+                spaces.truncate(level.spaces)
+                continue
+            },
+            .StartTag | .EmptyTag => (),
+            _ => continue,
+        }
+        elements += 1
+        if elements > MOST_SVG_ELEMENTS { fail bad_xml(r.line, "the picture has too many elements", "at most ${MOST_SVG_ELEMENTS}", "more") }
+        if open.len() >= DEEPEST { fail bad_xml(r.line, "the elements lie too deep in each other", "at most ${DEEPEST} levels", "more") }
+        let closed = token.kind is .EmptyTag
+        let whole_name = std.text.from_utf8_lossy(token.qualified(buf))
+        let e = Element { name: std.text.from_utf8_lossy(token.local(buf)), line: r.line }
+        let level = Level { name: whole_name.clone(), spaces: spaces.len() }
+        if open.len() > 0 {
+            let p = open[open.len() - 1]
+            level.look = p.look
+            level.tf = p.tf
+            level.silent = p.silent
+        }
+
+        // Its attributes, and the namespaces it declares.
+        let styled: Vec<(str, str)> = []
+        let it = token.attrs(buf)
+        while it.next(buf) is .Some(a) {
+            let (prefix, name) = (std.text.from_utf8_lossy(a.prefix(buf)), std.text.from_utf8_lossy(a.local(buf)))
+            let value = r.value(a.raw_value(buf)).trim()
+            if prefix == "xmlns" { spaces.push((name, value)); continue }
+            if prefix.is_empty() && name == "xmlns" { spaces.push(("", value)); continue }
+            // Those of other programs, such as inkscape:label.
+            if !prefix.is_empty() { continue }
+            if name == "style" { styled = declarations(value) ?? fail e.bad_value("style", value, "property: value; property: value"); continue }
+            e.attrs.push((name, value))
+        }
+        for s in move styled {
+            if s.0 == "transform" && s.1 != "none" { fail e.unsupported("style", "a transform in style", s.1) }
+            e.attrs.push(move s)
+        }
+
+        let prefix = std.text.from_utf8_lossy(token.prefix(buf))
+        let space: Option<str> = .None
+        for (p, uri) in spaces { if p == prefix { space = .Some(uri.clone()) } }
+        // Without any namespace it is taken for what it looks like.
+        let ours = if space is .Some(uri) { uri == SVG_SPACE || uri.is_empty() } else { prefix.is_empty() }
+        if open.is_empty() {
+            if seen { fail bad_xml(r.line, "a second picture begins after the first", "one <svg>", "<${whole_name}>") }
+            if !ours || e.name != "svg" { fail e.fault("svg.not_svg", "", "this is not an SVG picture", "a file that begins with <svg xmlns=\"${SVG_SPACE}\">", "<${whole_name}>", "export the picture as SVG") }
+            seen = true
+        } else if !ours { level.silent = true }
+
+        if !level.silent {
+            if !DRAWN.to_vec().contains(e.name) {
+                if SILENT.to_vec().contains(e.name) { level.silent = true }
+                else if e.name == "style" {
+                    if !closed { fail e.unsupported("", "a style sheet", "<style>") }
+                }
+                else { fail core.Diagnostic { did_you_mean: core.suggest_closest(e.name, DRAWN) ?? "", ..e.unsupported("", "<${e.name}>", "<${e.name}>") } }
+            } else if e.name == "svg" && !open.is_empty() { fail e.unsupported("", "a picture in a picture", "<svg> in <svg>") }
+        }
+        if !level.silent && e.name != "style" {
+            if open.is_empty() {
+                let (w, h, v, tf) = svg_frame(e)?
+                out.width = w
+                out.height = h
+                view = v
+                level.tf = tf
+            }
+            let diagonal = std.f64.sqrt((view.2 * view.2 + view.3 * view.3) * 0.5)
+            let opacity = e.apply(mut level.look, diagonal)?
+            if e.get("transform") is .Some(t) && !t.is_empty() && t != "none" {
+                level.tf = svg.tf_mul(level.tf, transform_of(t) ?? fail e.bad_value("transform", t, "matrix, translate, scale, rotate, skewX or skewY, with their numbers"))
+                if !is_sane(level.tf) { fail e.bad_value("transform", t, "transforms that keep the picture within a million pixels") }
+            }
+            if opacity <= 0.0 { level.silent = true }
+            else if e.name is "svg" | "g" | "a" {
+                if opacity < 1.0 && !closed {
+                    out.steps.push(.Group { alpha: opacity })
+                    level.group = true
+                    groups += 1
+                    deep += 1
+                    if deep > DEEPEST_GROUPS || groups > MOST_GROUPS { fail e.fault("svg.too_many_groups", "opacity", "there are too many groups with an opacity", "at most ${MOST_GROUPS}, and ${DEEPEST_GROUPS} in each other", "more", "flatten the opacity in a drawing program") }
+                }
+            } else if !level.look.hidden {
+                let path = e.shape(view.2, view.3, diagonal)?
+                commands += path.cmds.len()
+                if commands > MOST_STEPS_COMMANDS { fail e.fault("svg.too_detailed", "", "the picture has too many points for an icon", "at most ${MOST_STEPS_COMMANDS}", "more", "simplify it, or export it as PNG") }
+                let box = svg.path_bbox(path)
+                for (x, y) in [(box.min_x, box.min_y), (box.max_x, box.min_y), (box.min_x, box.max_y), (box.max_x, box.max_y)] {
+                    let p = level.tf.apply(x, y)
+                    if !path.is_empty() && !(std.f64.abs(p.x) < LARGEST && std.f64.abs(p.y) < LARGEST) { fail e.fault("svg.bad_value", "", "this lies far too far outside of the picture", "places within a million pixels", "${p.x}, ${p.y}", "check its place, its transform and the viewBox") }
+                }
+                if !path.is_empty() { paint_shape(path, level, opacity, e.name == "line", mut out.steps) }
+            }
+        }
+        if closed { spaces.truncate(level.spaces); if level.group { out.steps.push(.GroupEnd); deep -= 1 } } else { open.push(level) }
+    }
+    if open.len() > 0 { fail bad_xml(r.line, "<${open[open.len() - 1].name}> is never closed", "</${open[open.len() - 1].name}>", "the end of the file") }
+    if !seen { fail bad_xml(r.line, "there is no picture in this file", "<svg>", "${bytes.len()} bytes without it") }
+    out
+}
+
+priv fn paint_shape(path: svg.PathBuf, level: Level, opacity: f64, is_line: bool, mut steps: Vec<Step>) {
+    let l = level.look
+    let fill: Option<svg.Rgba8> = if is_line { .None } else { l.fill }
+    let has_stroke = l.stroke is .Some(_) && l.width > 0.0 && l.stroke_alpha > 0.0
+    // Fill and stroke overlap, so an opacity of both is one of what they are together.
+    let both = opacity < 1.0 && has_stroke && fill is .Some(_)
+    let own = if both { 1.0 } else { opacity }
+    if both { steps.push(.Group { alpha: opacity }) }
+    if fill is .Some(c) && l.fill_alpha > 0.0 && c.a > 0u8 { steps.push(.Fill { path: path.clone(), tf: level.tf, even_odd: l.even_odd, color: c, alpha: l.fill_alpha * own }) }
+    if l.stroke is .Some(c) && has_stroke && c.a > 0u8 {
+        steps.push(.Stroke { path: path.clone(), tf: level.tf, style: svg.StrokeStyle { width: l.width, cap: l.cap, join: l.join, miter_limit: l.miter }, color: c, alpha: l.stroke_alpha * own })
+    }
+    if both { steps.push(.GroupEnd) }
+}
+
+/// The path of a shape; empty when it has no size.
+pub fn Element.shape(e: Element, w: f64, h: f64, diagonal: f64) -> svg.PathBuf fails { core.Diagnostic } {
+    let out = svg.path_buf_new(8u64)
+    match e.name {
+        "path" => {
+            if e.get("d") is .Some(d) && d != "none" { return try { read_commands(d)? } catch { x => fail core.Diagnostic { field: "line ${e.line}, <path> d", ..x } } }
+        },
+        "rect" => {
+            // One radius stands for both.
+            let (rx, ry) = (e.radius("rx", w)?, e.radius("ry", h)?)
+            svg.build_rect_path(mut out, e.length("x", w)?, e.length("y", h)?, e.size("width", w)?, e.size("height", h)?, rx ?? ry ?? 0.0, ry ?? rx ?? 0.0)
+        },
+        "circle" => { let r = e.size("r", diagonal)?; svg.build_ellipse_path(mut out, e.length("cx", w)?, e.length("cy", h)?, r, r) },
+        "ellipse" => {
+            let (rx, ry) = (e.radius("rx", w)?, e.radius("ry", h)?)
+            svg.build_ellipse_path(mut out, e.length("cx", w)?, e.length("cy", h)?, rx ?? ry ?? 0.0, ry ?? rx ?? 0.0)
+        },
+        "line" => {
+            out.move_to(e.length("x1", w)?, e.length("y1", h)?)
+            out.line_to(e.length("x2", w)?, e.length("y2", h)?)
+        },
+        _ => {
+            let raw = e.get("points") ?? ""
+            let n = numbers_of(raw) ?? fail e.bad_value("points", raw, "numbers, two for each point")
+            if n.len() % 2 != 0 { fail e.bad_value("points", raw, "an even count of numbers, not ${n.len()}") }
+            for i in 0..n.len() / 2 { if i == 0 { out.move_to(n[0], n[1]) } else { out.line_to(n[i * 2], n[i * 2 + 1]) } }
+            if e.name == "polygon" && n.len() > 0 { out.close() }
+        },
+    }
+    out
+}
+
+pub fn Element.radius(e: Element, attr: str, whole: f64) -> Option<f64> fails { core.Diagnostic } {
+    if (e.get(attr) ?? "auto") == "auto" { .None } else { .Some(e.size(attr, whole)?) }
+}
+
+/// Below 0 for a word that is none.
+priv fn place_of(s: str) -> f64 { match s { "min" => 0.0, "mid" => 0.5, "max" => 1.0, _ => -1.0 } }
+
+/// The size of the picture, its viewBox as left, top, width and height, and what takes a place in the box to its pixel.
+pub fn svg_frame(e: Element) -> (f64, f64, (f64, f64, f64, f64), svg.Transform) fails { core.Diagnostic } {
+    let sides: [f64; 2] = [0.0, 0.0]
+    let names = ["width", "height"]
+    for i in 0..2 {
+        let .Some(v) = e.get(names[i]) else { continue }
+        // A share of the page it is shown on is no size.
+        if v.ends_with("%") || v == "auto" { continue }
+        sides[i] = e.size(names[i], 0.0)?
+    }
+    let box: Option<(f64, f64, f64, f64)> = .None
+    if e.get("viewBox") is .Some(v) {
+        let n = numbers_of(v) ?? fail e.bad_value("viewBox", v, "four numbers: left, top, width and height")
+        if n.len() != 4 || !(n[2] > 0.0001) || !(n[3] > 0.0001) { fail e.bad_value("viewBox", v, "four numbers: left, top, width and height, the last two above 0") }
+        box = .Some((n[0], n[1], n[2], n[3]))
+    }
+    let (bw, bh) = if box is .Some(b) { (b.2, b.3) } else { (sides[0], sides[1]) }
+    if !(bw > 0.0) || !(bh > 0.0) { fail e.fault("svg.no_size", "viewBox", "the picture does not say how large it is", "a viewBox, or a width and a height", "neither", "write viewBox=\"0 0 24 24\" into <svg>, with its real size") }
+    // One side alone goes with the other as the box has them.
+    let w = if sides[0] > 0.0 { sides[0] } else if sides[1] > 0.0 { sides[1] * bw / bh } else { bw }
+    let h = if sides[1] > 0.0 { sides[1] } else if sides[0] > 0.0 { sides[0] * bh / bw } else { bh }
+    if !(w > 0.0001 && h > 0.0001 && w / h < 100.0 && h / w < 100.0) { fail e.fault("svg.no_size", "width", "this is no shape for an icon", "at most a hundred times as long as it is wide", "${w} by ${h}", "correct width, height or viewBox") }
+    let .Some(b) = box else { return (w, h, (0.0, 0.0, w, h), svg.tf_identity()) }
+    let (sx, sy) = (w / b.2, h / b.3)
+    let how = std.text.ascii_lower_str(e.get("preserveAspectRatio") ?? "xMidYMid meet")
+    let words = [x.clone() for x in how.split(" ") if !x.is_empty()]
+    let shares: (f64, f64) = (0.5, 0.5)
+    if words.len() > 0 && words[0] == "none" { return (w, h, b, svg.tf_mul(svg.tf_scale(sx, sy), svg.tf_translate(-b.0, -b.1))) }
+    let known = words.len() > 0 && words.len() <= 2 && words[0].is_ascii() && words[0].len() == 8 && (words.len() == 1 || words[1] == "meet" || words[1] == "slice")
+    if known { shares = (place_of(words[0][1..4]), place_of(words[0][5..8])) }
+    if !known || shares.0 < 0.0 || shares.1 < 0.0 || !words[0].starts_with("x") || words[0][4..5] != "y" { fail e.bad_value("preserveAspectRatio", how, "none, or a place such as xMidYMid with meet or slice") }
+    let scale = if words.len() == 2 && words[1] == "slice" { std.num.max(sx, sy) } else { std.num.min(sx, sy) }
+    let shift = svg.tf_translate((w - b.2 * scale) * shares.0, (h - b.3 * scale) * shares.1)
+    (w, h, b, svg.tf_mul(shift, svg.tf_mul(svg.tf_scale(scale, scale), svg.tf_translate(-b.0, -b.1))))
+}

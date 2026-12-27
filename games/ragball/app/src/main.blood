@@ -1,0 +1,205 @@
+namespace app
+
+priv const TITLE: str = "Ragball"
+priv const W: u32 = 1280u32
+priv const H: u32 = 720u32
+priv const SMOKE_IMAGE: str = "smoke.png"
+
+@derive(std.Json)
+priv struct SmokeReport {
+    ok: bool = false
+    frames: u64 = 0u64
+    image: str = SMOKE_IMAGE
+    state: sim.GameState = sim.GameState {}
+    show: game.ShowView = game.ShowView {}
+    /// Pipelines that a frame had to wait for (ADR 0051 of the engine). There should be none.
+    late: Vec<core.Diagnostic> = []
+    /// What the menus and the options found wrong.
+    problems: Vec<core.Diagnostic> = []
+    render: render.Stats = render.Stats {}
+    physics: jolt.WorldStats = jolt.WorldStats {}
+    audio: audio.MixerView = audio.MixerView {}
+}
+
+/// What was asked for on the command line.
+priv struct Wants {
+    /// 0 opens a window.
+    smoke: u64 = 0
+    options: Vec<str> = []
+    start: sdl3.StartArgs = sdl3.StartArgs {}
+}
+
+/// The picture has the quality of the options, or stays as it was.
+priv fn follow(mut quality: platform.QualityChange, around: shell.Shell, view: render.Session) needs { platform.Render, std.sys.Stdio } {
+    if quality.follow(around.options.live.video.quality()) == .Refused && view.last_error() is .Some(d) { std.sys.Stdio.eprintln(d.format_human()) }
+}
+
+/// Opens the window and plays until it closes.
+priv fn play(move wants: Wants) needs { sdl3.Raw, audio.Raw, jolt.Raw, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    let Wants { options: chosen, start, .. } = wants
+    let screen = sdl3.Session.open(TITLE, W, H, false, render.shader_formats())?
+    defer screen.close()
+    let files = assets.Session.open_own()?
+    defer files.close()
+    let loader = sdl3.Loader.open_for(files)?
+    defer { if !loader.close() { std.sys.Stdio.eprintln("the disk took too long: check it, or the network drive that the game is on") } }
+    loader.decode_sounds_with(audio.sound_decoder())
+    let folders = sdl3.find_storage(.Ship, "precogg", "ragball", "", start.save_dir)?
+    let disk = sdl3.SaveDisk.open(folders.paths, sdl3.SecondCopy { allowed: start.allow_second_copy })?
+    defer { if !disk.close() { std.sys.Stdio.eprintln("the last save may be lost: the disk took too long") } }
+    // `shell` says which pad has which seat.
+    screen.set_auto_seats(false)
+    provide { sdl3.Gpu(screen.handle), sdl3.Input(screen.handle), sdl3.Window(screen.handle), sdl3.Haptics(screen.handle), sdl3.SaveStore(disk.handle), sdl3.OptionFile(folders.paths.config.clone()) } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        let mixer = audio.Mixer.open(.Speakers)
+        defer mixer.close()
+        let world = jolt.World.open()
+        defer world.close()
+        provide { render.Live(view.handle), audio.Live(mixer.handle), assets.Live(files.handle), sdl3.AssetLoader(loader.handle), jolt.Live(world.handle), platform.TelemetryNoop } {
+            let state = sim.GameState { seed: (sdl3.ticks_ns() % 1_000_000_007u64).to_u32() }
+            let show = game.Show {}
+            let around = shell.Shell.open(.Ship, chosen)
+            around.options.fit_to(platform.Render.graphics_caps())
+            around.obey(mut state, mut show)
+            // Before anything waits for a pipeline that another quality would take again.
+            let quality = platform.QualityChange.new()
+            follow(mut quality, around, view)
+            // The game's first assets load while the driver makes its pipelines.
+            let boot = render.Boot.new(render.BootLook {})
+            let input = platform.Input.poll()
+            let _ = boot.frame(view, input.view_w, input.view_h)
+            game.on_reload(mut state, mut show)
+            for d in show.problems { std.sys.Stdio.eprintln(d.format_human()) }
+            if files.last_error() is .Some(d) { fail d }
+            while boot.frame(view, input.view_w, input.view_h) {
+                input = input.followed_by(screen.poll_after(input))
+                if input.quit != 0u32 { return }
+                sdl3.delay_ms(2u32)
+            }
+            if view.last_error() is .Some(d) { fail d }
+            let clock = core.FixedStep.hz(60u32)
+            let last = sdl3.ticks_ns()
+            input = platform.InputFrame {}
+            let pads = [platform.RawPadState {}; 8]
+            let done = false
+            while !done {
+                input = input.followed_by(screen.poll_after(input))
+                if input.quit != 0u32 { break }
+                let _ = screen.poll_raw_pads(mut pads)
+                let now = sdl3.ticks_ns()
+                for _ in 0..clock.advance((now - last).to_f32() / 1.0e9f32) {
+                    let next = around.tick(mut state, mut show, input, pads, (std.sys.Clock.wall().ns / 1_000_000i64).to_u64())
+                    screen.set_rumble_pads(around.rumble_pads())
+                    if next.quit { platform.Window.confirm_close(); done = true; break }
+                    // Nobody misses a kickoff because of a slow disk.
+                    if next.play { if show.waiting() { show.travel(state) } else { game.tick(mut state, mut show, next.input) } }
+                    input = input.after_tick()
+                }
+                last = now
+                follow(mut quality, around, view)
+                game.draw_with(state, mut show, core.Rect.new(0.0f32, 0.0f32, input.view_w.to_f32(), input.view_h.to_f32()), around.over(), around.title())
+                if view.last_error() is .Some(d) { fail d }
+                if world.diagnose() is .Some(d) { fail d }
+                let cap = around.options.live.video.fps_cap
+                if cap > 0u32 {
+                    let (spent, each) = (sdl3.ticks_ns() - now, 1_000_000_000u64 / cap.to_u64())
+                    if spent < each { sdl3.delay_ms(((each - spent) / 1_000_000u64).to_u32()) }
+                }
+            }
+            let _ = around.saves.drain(400u32, { => sdl3.delay_ms(5u32) })
+            for d in around.problems { std.sys.Stdio.eprintln(d.format_human()) }
+        }
+    }
+}
+
+/// Plays `frames` ticks without a window, with the first seat running and jumping, and saves the last frame. It neither reads
+/// nor writes the player's own files.
+priv fn smoke(move wants: Wants) -> SmokeReport needs { sdl3.Raw, audio.Raw, jolt.Raw, std.sys.Fs, std.sys.Process } fails { core.Diagnostic, std.sys.IoError } {
+    let Wants { smoke: frames, options: chosen, .. } = wants
+    let screen = sdl3.Session.open(TITLE, W, H, true, render.shader_formats())?
+    defer screen.close()
+    let files = assets.Session.open_own()?
+    defer files.close()
+    let loader = sdl3.Loader.open_for(files)?
+    defer loader.close()
+    loader.decode_sounds_with(audio.sound_decoder())
+    let saves = std.hot.box_new<platform.MemorySaveStoreState>(platform.MemorySaveStoreState {})
+    defer std.hot.box_drop<platform.MemorySaveStoreState>(saves)
+    let window = std.hot.box_new<platform.WindowProbeState>(platform.WindowProbeState.new())
+    defer std.hot.box_drop<platform.WindowProbeState>(window)
+    provide { sdl3.Gpu(screen.handle), platform.WindowProbe(window), platform.NullOptionStore, platform.MemorySaveStore(saves), platform.HapticsNull } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        let mixer = audio.Mixer.open(.Offline)
+        defer mixer.close()
+        let world = jolt.World.open()
+        defer world.close()
+        provide { render.Live(view.handle), audio.Live(mixer.handle), assets.Live(files.handle), sdl3.AssetLoader(loader.handle), jolt.Live(world.handle), platform.TelemetryNoop } {
+            let report = SmokeReport {}
+            let input = platform.InputFrame { view_w: W, view_h: H }
+            input.seats[0] = platform.SeatInput { active: 1u32, move_x: 1.0f32, buttons: platform.BTN_SOUTH }
+            let show = game.Show {}
+            let around = shell.Shell.open(.Headless, chosen)
+            around.options.fit_to(platform.Render.graphics_caps())
+            around.obey(mut report.state, mut show)
+            game.on_reload(mut report.state, mut show)
+            if files.last_error() is .Some(d) { fail d }
+            let quality = platform.QualityChange.new()
+            for _ in 0..frames {
+                let next = around.tick(mut report.state, mut show, input, [platform.RawPadState {}; 8], 0u64)
+                if next.play { if show.waiting() { show.travel(report.state) } else { game.tick(mut report.state, mut show, next.input) } }
+                let _ = quality.follow(around.options.live.video.quality())
+                game.draw_with(report.state, mut show, core.Rect.new(0.0f32, 0.0f32, W.to_f32(), H.to_f32()), around.over(), around.title())
+                mixer.skip(audio.RATE / 60u32)
+                if view.last_error() is .Some(d) { fail d }
+                if world.diagnose() is .Some(d) { fail d }
+                if mixer.last_error() is .Some(d) { fail d }
+                report.frames += 1u64
+            }
+            let image = observe.Canvas { width: W, height: H, rgba: screen.read_pixels() }
+            std.sys.Fs.write_atomic(SMOKE_IMAGE, image.encode_png()?.view_of())?
+            report.show = show.view()
+            report.problems = around.problems.clone()
+            report.late = view.take_late_pipelines()
+            report.render = view.stats()
+            report.audio = mixer.view()
+            report.physics = world.stats()
+            report.ok = report.show.problems.is_empty() && report.problems.is_empty() && report.late.is_empty()
+            report
+        }
+    }
+}
+
+priv fn read_args(args: [str]) -> Wants fails { core.Diagnostic } {
+    let w = Wants { start: sdl3.StartArgs.read(args)? }
+    let own = w.start.rest.clone()
+    let i = 0u64
+    while i < own.len() {
+        let (name, value) = (own[i].clone(), if i + 1 < own.len() { own[i + 1].clone() } else { "" })
+        let good = !value.is_empty() && match name {
+            "--smoke" => { w.smoke = std.text.parse_u64(value) ?? 0; w.smoke > 0 },
+            "--opt" => { w.options.push(value.clone()); true },
+            _ => false,
+        }
+        if !good { fail sdl3.unknown_arg(name, ["--smoke FRAMES", "--opt NAME=VALUE"]) }
+        i += 2
+    }
+    w
+}
+
+priv fn run(args: [str]) needs { sdl3.Raw, audio.Raw, jolt.Raw, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    let wants = read_args(args)?
+    // Whoever starts the game from a desktop sees no terminal.
+    if wants.smoke == 0 { return try { play(wants)? } catch { d => { let _ = sdl3.tell_player(TITLE, d); fail d } } }
+    std.sys.Stdio.write_out("${std.json.encode(smoke(wants)?)}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sdl3.Raw, audio.Raw, jolt.Raw } {
+        try { run(std.os.args().view_of())?; 0u8 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot write ${path}"); 1u8 },
+            d => { std.sys.Stdio.eprintln(d.format_human()); 1u8 },
+        }
+    }
+}

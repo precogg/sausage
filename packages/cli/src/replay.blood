@@ -1,0 +1,346 @@
+/// Recorded play as a test: `sausage loop run` plays a take with the code there is now and says where it goes another way,
+/// `sausage tape diff` compares two takes, and `sausage test --max-allocs` counts what the ticks allocate. None of them opens
+/// a window, a GPU or an audio device. See docs/decisions/0084-headless-replay.md.
+namespace cli
+
+/// Where the pass of `sausage loop run` goes when nobody says where.
+pub const REPLAY: str = ".sausage/dev/replay"
+/// The game library that is built for one run, beside those that `sausage dev` plays.
+priv const OWN_LIB: str = ".sausage/dev/own-lib"
+/// Ticks before those that count: what a game allocates once, as it starts, is not what each tick costs.
+pub const WARM_UP: u64 = 60u64
+/// Ticks that are measured when no take says how many.
+pub const MEASURED: u64 = 240u64
+
+/// Cooks and builds the game as it is now, and runs it in the runner with these arguments beside those that say which game.
+/// A `sausage dev` of the same project goes on undisturbed.
+pub fn run_own_build(p: Project, setup: cook.Setup, move args: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { core.Diagnostic } {
+    if missing_dev_archives(p) is .Some(e) { fail e }
+    cook_all(setup)?
+    try {
+        write_glue(p)?
+        let libs = join_path(p.dir, OWN_LIB)
+        std.sys.Fs.make_dir_all(libs)?
+        let runner_bin = program_name(join_path(p.dir, RUNNER))
+        let by = build_runner(p, runner_bin)?
+        let lib = std.path.join(std.sys.Fs.resolve(libs)?, "game-${std.sys.Process.pid()}${std.os.DLL_SUFFIX}")
+        defer std.sys.Fs.remove(lib) ?? ()
+        let built = build_glue(p, lib)?
+        if !built.ok { fail core.Diagnostic { code: "dev.build_failed", message: words(built), fix: "fix the compile error first" } }
+        if std.path.host_flavor() is .Windows { std.sys.Fs.remove(join_path(libs, "game-${std.sys.Process.pid()}.lib")) ?? () }
+
+        let cmd = std.sys.command(std.sys.Fs.resolve(runner_bin)?)
+        cmd.args = ["--lib", lib.clone(), "--blood", by, "--title", p.name.clone(), "--assets", setup.out.clone()].to_vec()
+        for x in args { cmd.args.push(x.clone()) }
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { path, kind } => fail core.Diagnostic { code: "dev.io_error", path, message: "the game could not be built and run: ${kind}", fix: "check permissions and disk space" },
+        d => fail d,
+    }
+}
+
+@derive(std.Json)
+priv struct ReplayEvent { event: str = "", replay: observe.ReplayReport = observe.ReplayReport {}, diagnostic: core.Diagnostic = core.Diagnostic {} }
+
+/// What the runner said of a replay, out of its lines. `end` is how it ended, for one that said nothing.
+pub fn read_replay(stdout: str, stderr: str) -> observe.ReplayReport fails { core.Diagnostic } {
+    let found: Option<observe.ReplayReport> = .None
+    let fault: Option<core.Diagnostic> = .None
+    let warnings: Vec<core.Diagnostic> = []
+    for line in stdout.split("\n") {
+        if line.trim().is_empty() { continue }
+        let e = try { std.json.decode<ReplayEvent>(line)? } catch { std.json.Bad { .. } => continue }
+        if e.event == "replayed" { found = .Some(e.replay.clone()) }
+        if e.event == "failed" { fault = .Some(e.diagnostic.clone()) }
+        if e.event == "diagnostic" { warnings.push(e.diagnostic.clone()) }
+    }
+    if fault is .Some(d) { fail d }
+    let r = found ?? fail core.Diagnostic {
+        code: "loop.runner_failed", message: if stderr.trim().is_empty() { "the runner ended without a word" } else { stderr.trim() },
+        fix: "play the game in `sausage dev`, which says more; when it does well there, this is a fault of the engine",
+    }
+    for w in warnings { r.refused.push(w.clone()) }
+    r
+}
+
+// -------- sausage loop run --------
+
+priv struct RunArgs { take: str = "", out: str = "" }
+
+/// Whether these arguments of `sausage loop` are for `run`, which needs a build and no running game.
+pub fn is_loop_run(args: [str]) -> bool { args.any({ x => x == "run" }) && !args.any({ x => x is "record" | "play" | "stop" | "wait" }) }
+
+pub fn parse_run_args(args: [str]) -> RunArgs fails { core.Diagnostic } {
+    let a = RunArgs {}
+    let verb = false
+    // It never opens a window, so `--headless` says nothing new, and is fine.
+    for (name, value) in flags("sausage loop run", args, ["--out"], ["--headless"])? {
+        match name {
+            "" if !verb && value == "run" => { verb = true },
+            "" if a.take.is_empty() => { a.take = value.clone() },
+            "--headless" => (),
+            "--out" => { a.out = value.clone() },
+            _ => fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage loop run", message: "this is one argument too many", actual: value.clone(), fix: "give one take" },
+        }
+    }
+    if a.take.is_empty() {
+        fail core.Diagnostic { code: "cli.missing_arg", field: "sausage loop run", message: "say which take to play", expected: "TAKE [--headless] [--out DIR]", fix: "run e.g. `sausage loop run ${TAKES}/1`; `sausage dvr export` and `sausage ask` save takes" }
+    }
+    a
+}
+
+/// What `sausage loop run --json` prints.
+@derive(std.Json)
+pub struct RunTold {
+    /// The take did what was recorded, up to its end.
+    pub ok: bool = false
+    pub exit_code: u8 = 0u8
+    /// The take, and the folder with the pass that was just played.
+    pub take: str = ""
+    pub out: str = ""
+    pub ticks: u64 = 0u64
+    pub played: u64 = 0u64
+    /// Why it is not ok: a trap, or the first field that differs.
+    pub diagnostic: Option<core.Diagnostic> = .None
+    pub diff: observe.TakeDiff = observe.TakeDiff {}
+    /// Requests of the take that the code refuses now, and what the engine refused.
+    pub refused: Vec<core.Diagnostic> = []
+}
+
+/// What to say of a pass. `crash` is whether the take is of a trap, which has next to no states: that it is played to its end is
+/// what counts.
+pub fn judge_run(take: str, out: str, r: observe.ReplayReport, diff: observe.TakeDiff, crash: bool) -> RunTold {
+    let told = RunTold { take: take.clone(), out: out.clone(), ticks: r.ticks, played: r.played, refused: r.refused.clone(), diff: diff.clone() }
+    if r.trap is .Some(d) {
+        told.exit_code = 4u8
+        told.diagnostic = .Some(core.Diagnostic { path: take.clone(), field: "tick ${r.from + r.played}", ..d.clone() })
+    } else if diff.first is .Some(s) && s.at == 0u64 {
+        // Not a tick went another way: the game does not even begin as it did. That is so for a take from the middle of a
+        // game whose `on_reload` sets more than ids, also with the code that recorded it.
+        let f = s.fields[0].clone()
+        told.exit_code = 1u8
+        told.diagnostic = .Some(core.Diagnostic {
+            code: "loop.other_start", path: take.clone(), field: f.path, message: "`on_reload` left another state than the take starts with, so its ticks cannot be compared", expected: f.a ?? "not there", actual: f.b ?? "not there",
+            fix: "make this pass the recording: copy ${out} over ${take}. It starts with what `on_reload` leaves, and plays the same from then on",
+        })
+    } else if r.bytes is .Some(d) && (if diff.first is .Some(s) { r.bytes_tick <= s.tick } else { true }) {
+        // What else went another way follows from it.
+        told.exit_code = 1u8
+        told.diagnostic = .Some(core.Diagnostic { path: take.clone(), ..d.clone() })
+    } else if diff.first is .Some(s) {
+        let f = s.fields[0].clone()
+        told.exit_code = 1u8
+        told.diagnostic = .Some(core.Diagnostic {
+            code: "loop.diverged", path: take.clone(), field: f.path, message: s.show(), expected: f.a ?? "not there", actual: f.b ?? "not there",
+            fix: "if the change is meant, make this pass the recording: copy ${out} over ${take}; `sausage tape diff ${take} ${out}` compares them again",
+        })
+    } else if diff.compared == 0u64 && !crash {
+        told.exit_code = 1u8
+        told.diagnostic = .Some(core.Diagnostic {
+            code: "loop.nothing_compared", path: take.clone(), message: "the take played to its end, but it has no states to compare that with", expected: "a take with states.jsonl or trace.jsonl",
+            fix: "make this pass the recording: copy ${out} over ${take}",
+        })
+    }
+    told.ok = told.exit_code == 0u8
+    told
+}
+
+pub fn RunTold.format(t: RunTold) -> str {
+    let out = ""
+    if t.diagnostic is .Some(d) { out.push("${d.format_human()}\n") }
+    if t.ok { out.push("${t.take} plays as recorded: ${t.ticks} ticks, and the ${t.diff.compared} states that were recorded are the same\n") } else {
+        out.push("played ${t.played} of ${t.ticks} ticks\n")
+        if t.diff.first is .Some(s) {
+            if t.exit_code == 4u8 { out.push("${s.show()}\n") }
+            for f in s.fields { out.push("  ${f.show()}\n") }
+            if s.count > s.fields.len() { out.push("  and ${s.count - s.fields.len()} more fields\n") }
+            if t.diff.decision is .Some(d) { out.push("${d.show()}\n") }
+        } else if t.diff.compared > 0u64 { out.push("the ${t.diff.compared} states up to there are the same\n") }
+    }
+    for n in t.diff.notes { out.push("note: ${n}\n") }
+    if !t.diff.uncompared.is_empty() { out.push("note: not compared: ${std.text.join(t.diff.uncompared, ", ")}\n") }
+    if !t.diff.ids.is_empty() { out.push("note: on_reload handed out ${t.diff.ids.len()} other ids than in the recording, such as ${t.diff.ids[0].show()}, which is no difference\n") }
+    for d in t.refused { out.push("note: refused: ${d.code}: ${d.message}\n") }
+    out.push("this pass is in ${t.out}")
+    out
+}
+
+/// `sausage loop run TAKE [--headless] [--out DIR]`. Exit code 1 when the game goes another way than was recorded, and 4 when it
+/// traps.
+pub fn run_loop_run(p: Project, setup: cook.Setup, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let a = try { parse_run_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    let told = try { play_take(p, setup, a)? } catch { d => { emit_diag(d, json_out); return if d.code.starts_with("cli.") { 2u8 } else { 1u8 } } }
+    out_line(if json_out { std.json.encode(told) } else { told.format() })
+    told.exit_code
+}
+
+priv fn play_take(p: Project, setup: cook.Setup, a: RunArgs) -> RunTold needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { core.Diagnostic } {
+    let take = take_folder(a.take)?
+    let recorded = load_take(take)?
+    let out = if a.out.is_empty() { join_path(p.dir, REPLAY) } else { a.out.clone() }
+    // The recording is what this pass is compared with, and a take is never written over another.
+    if (!a.out.is_empty() || same_folder(take, out)) && file_exists(join_path(out, "take.json")) {
+        fail core.Diagnostic { code: "cli.bad_value", field: "--out", path: out.clone(), message: "there is a take in this folder already", expected: "a new folder", actual: out, fix: "give --out another folder, or remove this one first" }
+    }
+    std.sys.Fs.remove_tree(join_path(out, "take.json")) ?? ()
+    let ran = run_own_build(p, setup, ["--replay", "--tape", take.clone(), "--out", out.clone()].to_vec())?
+    let r = read_replay(ran.stdout, ran.stderr)?
+    let diff = observe.diff_takes(recorded, load_take(out)?, true)?
+    find_decision(mut diff, take, out)
+    judge_run(take, out, r, diff, file_exists(join_path(take, "crash.json")))
+}
+
+priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.resolve(a)? == std.sys.Fs.resolve(b)? } catch { std.sys.IoError { .. } => false } }
+
+/// Adds the first decision that differs between two takes whose states do. Where a timeline is
+/// missing or broken, a note says so.
+priv fn find_decision(mut diff: observe.TakeDiff, a: str, b: str) needs { std.sys.Fs } {
+    if diff.first is .None { return }
+    let (from, to) = (diff.from + 1u64, diff.from + std.num.min(diff.ticks, diff.other_ticks))
+    try { diff.decision = observe.diff_decisions(read_timeline(a)?, read_timeline(b)?, from, to) } catch { d => diff.notes.push("the decisions are not compared: ${d.path}: ${d.message}") }
+}
+
+/// Reads what is compared of a take: its states of every tick if it has them, else those of its trace.
+pub fn load_take(dir: str) -> observe.TakeStates needs { std.sys.Fs } fails { core.Diagnostic } {
+    let states = std.sys.Fs.read_text(join_path(dir, "states.jsonl")) ?? std.sys.Fs.read_text(join_path(dir, "trace.jsonl")) ?? ""
+    let ticks: Vec<u8> = std.sys.Fs.read(join_path(dir, observe.TICKS_FILE)) ?? []
+    observe.read_take(dir, take_file(dir, "take.json")?, states, .Some(ticks.view_of()))?
+}
+
+// -------- sausage tape diff --------
+
+@derive(std.Json)
+priv struct TakesTold { a: str = "", b: str = "", diff: observe.TakeDiff = observe.TakeDiff {} }
+
+/// `sausage tape diff A B`. Exit code 1 when they differ.
+pub fn run_tape_diff(args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let names: Vec<str> = []
+        for (_, value) in flags("sausage tape diff", args, [], [])? { names.push(value.clone()) }
+        if names.len() != 2 {
+            fail core.Diagnostic { code: if names.len() < 2 { "cli.missing_arg" } else { "cli.unknown_arg" }, field: "sausage tape diff", message: "say which two takes to compare", expected: "A B", actual: std.text.join(names, " "), fix: "run e.g. `sausage tape diff ${TAKES}/1 ${REPLAY}`" }
+        }
+        let (a, b) = (take_folder(names[0])?, take_folder(names[1])?)
+        let (x, y) = (load_take(a)?, load_take(b)?)
+        let diff = observe.diff_takes(x, y)?
+        // Ticks are compared by their numbers.
+        if x.tick == y.tick { find_decision(mut diff, a, b) }
+        let code = if diff.same { 0u8 } else { 1u8 }
+        out_line(if json_out { std.json.encode(TakesTold { a, b, diff }) } else { diff.format(a, b).trim_end() })
+        code
+    } catch { d => { emit_diag(d, json_out); if d.code.starts_with("cli.") { 2u8 } else { 1u8 } } }
+}
+
+// -------- sausage test --max-allocs --------
+
+/// The arguments of `sausage test` beside `-k`.
+pub struct GateArgs { pub most: Option<u64> = .None, pub take: str = "", pub warm_up: Option<u64> = .None }
+
+pub fn parse_gate_args(args: [str]) -> GateArgs fails { core.Diagnostic } {
+    let a = GateArgs {}
+    for (name, value) in flags("sausage test", args, ["--max-allocs", "--take", "--warmup"], [])? {
+        match name {
+            "--max-allocs" => { a.most = .Some(whole_arg("--max-allocs", value, 16_000_000u64)?) },
+            "--take" => { a.take = value.clone() },
+            "--warmup" => { a.warm_up = .Some(whole_arg("--warmup", value, 17_000u64)?) },
+            _ => fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage test", message: "`sausage test` takes the name of a test behind -k", actual: value.clone(), fix: "run `sausage test -k ${value}`" },
+        }
+    }
+    if a.most is .None && (!a.take.is_empty() || a.warm_up is .Some(_)) {
+        fail core.Diagnostic { code: "cli.missing_arg", field: "--max-allocs", message: "--take and --warmup say what --max-allocs measures", expected: "--max-allocs N", fix: "add e.g. `--max-allocs 0`" }
+    }
+    a
+}
+
+/// What the ticks of a game allocated on the heap.
+@derive(std.Json)
+pub struct AllocsTold {
+    pub ok: bool = false
+    /// The most that a tick may allocate.
+    pub limit: u64 = 0u64
+    /// What was played: a take, or empty for the game from its first state with nothing pressed.
+    pub take: str = ""
+    /// The ticks that were measured, both included.
+    pub from: u64 = 0u64
+    pub to: u64 = 0u64
+    /// The most that one of them allocated, and the first that did.
+    pub worst: u64 = 0u64
+    pub worst_tick: u64 = 0u64
+    /// How many were over the limit, and the first of them.
+    pub over: u64 = 0u64
+    pub first_over: Option<u64> = .None
+    pub diagnostic: Option<core.Diagnostic> = .None
+}
+
+/// Holds what each tick allocated against the limit. A tick without a count is not taken for one that allocated nothing.
+pub fn judge_allocs(r: observe.ReplayReport, take: str, limit: u64, warm_up: u64) -> AllocsTold {
+    let t = AllocsTold { limit, take: take.clone(), from: r.from + warm_up, to: r.from + r.allocs.len() - std.num.min(1u64, r.allocs.len()) }
+    if r.trap is .Some(d) {
+        t.diagnostic = .Some(core.Diagnostic { path: take.clone(), field: "tick ${r.from + r.played}", ..d.clone() })
+        return t
+    }
+    if r.allocs.len() <= warm_up {
+        t.diagnostic = .Some(core.Diagnostic {
+            code: "test.nothing_measured", field: "--warmup", path: take.clone(), message: "no tick is left to measure after the warm-up", expected: "more than ${warm_up} ticks", actual: "${r.allocs.len()} ticks",
+            fix: "give a longer take, or a shorter --warmup",
+        })
+        return t
+    }
+    for i in warm_up..r.allocs.len() {
+        let tick = r.from + i
+        let .Some(n) = r.allocs[i] else {
+            t.diagnostic = .Some(core.Diagnostic {
+                code: "test.not_counted", field: "tick ${tick}", path: take.clone(), message: "the allocations of this tick were not told, so nothing can be said of it", expected: "a count for each tick",
+                fix: "the tick may record more than 128 counters: record fewer, or measure another take",
+            })
+            return t
+        }
+        if n > t.worst || i == warm_up { t.worst = n; t.worst_tick = tick }
+        if n > limit {
+            t.over += 1u64
+            if t.first_over is .None { t.first_over = .Some(tick) }
+        }
+    }
+    if t.over > 0u64 {
+        t.diagnostic = .Some(core.Diagnostic {
+            code: "test.too_many_allocs", field: "tick ${t.worst_tick}", path: take.clone(),
+            message: "this tick allocated ${t.worst} times on the heap, ${t.worst - limit} more than it may; ${t.over} of ${t.to + 1u64 - t.from} measured ticks are over the limit, the first is tick ${t.first_over ?? 0u64}",
+            expected: "at most ${limit} allocations in each tick from ${t.from} to ${t.to}", actual: "${t.worst}",
+            fix: "keep what the tick needs in the state and clear it instead of making it anew; `@budget(max_heap_allocs: 0)` on a function that a test calls stops at the very allocation",
+        })
+        return t
+    }
+    t.ok = true
+    t
+}
+
+/// Plays the game, or a take of it, and counts what each tick allocates.
+pub fn run_alloc_gate(p: Project, setup: cook.Setup, a: GateArgs) -> AllocsTold needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { core.Diagnostic } {
+    let warm_up = a.warm_up ?? WARM_UP
+    // Only this channel: the others are not in the game that is shipped, and their ticks would not be its ticks.
+    let args = ["--replay", "--perf", "allocs"].to_vec()
+    let take = ""
+    if a.take.is_empty() { args.push("--ticks"); args.push("${warm_up + MEASURED}") } else {
+        take = take_folder(a.take)?
+        args.push("--tape")
+        args.push(take.clone())
+    }
+    let ran = run_own_build(p, setup, args)?
+    judge_allocs(read_replay(ran.stdout, ran.stderr)?, take, a.most ?? 0u64, warm_up)
+}
+
+pub fn AllocsTold.format(t: AllocsTold) -> str {
+    if t.diagnostic is .Some(d) { return d.format_human() }
+    "allocations: at most ${t.worst} in a tick, and ${t.limit} are allowed (ticks ${t.from} to ${t.to}${if t.take.is_empty() { ", nothing pressed" } else { " of ${t.take}" }})"
+}
+
+/// `sausage test --max-allocs N`, after the tests themselves: they are in `tests`, which passed or not.
+pub fn run_test_gate(p: Project, setup: cook.Setup, a: GateArgs, move tests: CommandReport, json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if !tests.ok { return emit_report(tests, json_out) }
+    let told = try { run_alloc_gate(p, setup, a)? } catch { d => AllocsTold { limit: a.most ?? 0u64, take: a.take.clone(), diagnostic: .Some(d) } }
+    if !told.ok { tests.ok = false; tests.exit_code = 1u8 }
+    if json_out { tests.allocs = .Some(told); return emit_report(tests, true) }
+    let code = emit_report(tests, false)
+    if told.ok { out_line(told.format()) } else { std.sys.Stdio.eprintln(told.format()) }
+    code
+}

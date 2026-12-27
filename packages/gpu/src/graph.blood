@@ -1,0 +1,318 @@
+namespace gpu
+
+/// One pass as its author states it. What happens to the results afterwards follows from the passes that come later.
+pub struct Pass {
+    pub name: str = ""
+    pub color: platform.TextureId = platform.TextureId {}
+    /// Takes the averaged samples of a multisampled `color` when the pass ends.
+    pub resolve: platform.TextureId = platform.TextureId {}
+    pub depth: platform.TextureId = platform.TextureId {}
+    pub color_load: platform.LoadOp = .Clear
+    pub depth_load: platform.LoadOp = .Clear
+    pub clear_color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub clear_depth: f32 = 1.0f32
+    /// x, y, width and height in pixels; all zero is the whole target.
+    pub view: [f32; 4] = [0.0f32; 4]
+}
+
+@derive(Copy)
+priv struct Transient { desc: platform.TextureDesc = platform.TextureDesc {}, sampled: bool = false, written: bool = false, texture: platform.TextureId = platform.TextureId {} }
+
+@derive(Copy)
+priv struct Pooled { desc: platform.TextureDesc, texture: platform.TextureId, used: u64 }
+
+priv const TRANSIENT: u32 = 0x8000_0000u32
+/// Textures nobody asked for in this many frames are released. Enough for a few targets of different sizes to take
+/// turns, small enough that dragging a window's edge does not pile them up.
+priv const KEEP_FRAMES: u64 = 4
+
+/// A frame: passes, their draws, and the data both use. Reuse one graph for every frame, so that a steady frame
+/// allocates nothing. Transient textures exist from the pass that writes them to the last that reads them, and come
+/// from a pool.
+pub struct Graph {
+    priv names: Vec<str> = []
+    priv passes: Vec<platform.PassDesc> = []
+    priv draws: Vec<platform.DrawCall> = []
+    priv binds: Vec<platform.TextureBind> = []
+    priv writes: Vec<platform.BufferWrite> = []
+    priv transients: Vec<Transient> = []
+    priv pool: Vec<Pooled> = []
+    priv frame: u64 = 0
+    /// Buffer contents and shader data. Push words, and name them with `since`.
+    pub data: Vec<u32> = []
+}
+
+pub fn Graph.new() -> Graph { Graph {} }
+
+/// Forgets the last frame's passes. The pool stays.
+pub fn Graph.begin(mut g: Graph) {
+    g.names.clear()
+    g.passes.clear()
+    g.draws.clear()
+    g.binds.clear()
+    g.writes.clear()
+    g.transients.clear()
+    g.data.clear()
+}
+
+/// A texture for this frame only. Its `usage` follows from the passes.
+pub fn Graph.transient(mut g: Graph, desc: platform.TextureDesc) -> platform.TextureId {
+    g.transients.push(Transient { desc: platform.TextureDesc { usage: platform.TEX_TARGET, ..desc } })
+    platform.TextureId { raw: TRANSIENT | (g.transients.len() - 1).to_u32() }
+}
+
+pub fn Graph.push(mut g: Graph, x: f32) { g.data.push(std.f32.to_bits(x)) }
+
+/// The words pushed since `data.len()` was `at`.
+pub fn Graph.since(g: Graph, at: u64) -> platform.Words { platform.Words { at: at.to_u32(), count: (g.data.len() - at).to_u32() } }
+
+/// Fills the start of a buffer before the first pass.
+pub fn Graph.write(mut g: Graph, buffer: platform.BufferId, words: platform.Words) { g.writes.push(platform.BufferWrite { buffer, words }) }
+
+pub fn Graph.pass(mut g: Graph, move p: Pass) {
+    g.passes.push(platform.PassDesc {
+        color: p.color, resolve: p.resolve, depth: p.depth, color_load: p.color_load, depth_load: p.depth_load,
+        clear_color: p.clear_color, clear_depth: p.clear_depth, view: p.view, first_draw: g.draws.len().to_u32(),
+    })
+    g.names.push(p.name)
+}
+
+/// Adds a run of textures for draws to name as `first_bind` and `bind_count`. Returns where it starts.
+pub fn Graph.bind(mut g: Graph, textures: [platform.TextureBind]) -> u32 {
+    let at = g.binds.len().to_u32()
+    for t in textures { g.binds.push(t) }
+    at
+}
+
+/// Draws of all passes so far.
+pub fn Graph.draw_count(g: Graph) -> u32 { g.draws.len().to_u32() }
+
+/// Adds a draw to the last pass.
+pub fn Graph.draw(mut g: Graph, d: platform.DrawCall) {
+    let n = g.passes.len()
+    if n == 0 { return }
+    g.draws.push(d)
+    g.passes[n - 1].draw_count += 1u32
+}
+
+priv fn transient_index(id: platform.TextureId) -> Option<u64> {
+    if id.raw & TRANSIENT != 0u32 { .Some((id.raw ^ TRANSIENT).to_u64()) } else { .None }
+}
+
+priv fn Graph.fault(g: Graph, pass: u64, code: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: code.clone(), path: "pass ${pass} (${g.names[pass]})", message: message.clone(),
+        expected: expected.clone(), actual: actual.clone(), fix: fix.clone(),
+    }
+}
+
+/// The description behind an id used in a pass; the screen's has no size.
+priv fn Graph.desc_of(g: Graph, d: Device, pass: u64, id: platform.TextureId, role: str) -> platform.TextureDesc fails { core.Diagnostic } {
+    if id == platform.SCREEN { return platform.TextureDesc { width: 0u32, height: 0u32, format: .Screen, usage: platform.TEX_TARGET } }
+    if transient_index(id) is .Some(i) {
+        if i < g.transients.len() { return g.transients[i].desc }
+    } else if d.texture_desc(id) is .Some(desc) { return desc }
+    fail g.fault(pass, "gpu.unknown", "its ${role} is not a texture", "a live texture, or a transient of this frame", "id ${id.raw}", "make the texture first, and transients after `begin`")
+}
+
+priv fn Graph.reads(mut g: Graph, pass: u64, id: platform.TextureId, what: str) fails { core.Diagnostic } {
+    if transient_index(id) is .Some(i) && !g.transients[i].written {
+        fail g.fault(pass, "gpu.read_before_write", "it ${what} transient ${i}, which no earlier pass has drawn", "an earlier pass that draws it", "none", "move the pass that draws it up, or clear it here")
+    }
+}
+
+priv fn Graph.wrote(mut g: Graph, id: platform.TextureId) {
+    if transient_index(id) is .Some(i) { g.transients[i].written = true }
+}
+
+/// Finds mistakes in terms of passes and names, before anything is submitted.
+priv fn Graph.check(mut g: Graph, d: Device) fails { core.Diagnostic } {
+    for i in 0..g.passes.len() {
+        let p = g.passes[i]
+        let color: Option<platform.TextureDesc> = if p.color.valid() { .Some(g.desc_of(d, i, p.color, "color")?) } else { .None }
+        let depth: Option<platform.TextureDesc> = if p.depth.valid() { .Some(g.desc_of(d, i, p.depth, "depth")?) } else { .None }
+        if color is .None && depth is .None {
+            fail g.fault(i, "gpu.no_target", "it draws to nothing", "a color or depth texture", "neither", "give the pass a target")
+        }
+        let samples = if color is .Some(c) { c.samples } else if depth is .Some(z) { z.samples } else { 1u32 }
+        if p.color.valid() && p.color_load == .Load { g.reads(i, p.color, "loads")? }
+        if p.depth.valid() && p.depth_load == .Load { g.reads(i, p.depth, "loads")? }
+        for k in p.first_draw..p.first_draw + p.draw_count {
+            let draw = g.draws[k.to_u64()]
+            let s = slot(draw.pipeline.raw)
+            if s >= d.pipelines.len() || d.pipelines[s].raw != draw.pipeline.raw || !draw.pipeline.valid() {
+                fail g.fault(i, "gpu.unknown", "draw ${k - p.first_draw} has no pipeline", "a live pipeline", "id ${draw.pipeline.raw}", "make the pipeline first")
+            }
+            let made = d.pipelines[s].desc
+            let on_color: platform.PixelFormat = if color is .Some(c) { c.format } else { .None }
+            let on_depth: platform.PixelFormat = if depth is .Some(z) { z.format } else { .None }
+            if made.color != on_color || made.depth != on_depth || made.samples != samples {
+                fail g.fault(
+                    i, "gpu.format_mismatch", "draw ${k - p.first_draw} uses a pipeline made for other targets",
+                    "${std.json.encode(on_color)} with depth ${std.json.encode(on_depth)}, ${samples} samples",
+                    "${std.json.encode(made.color)} with depth ${std.json.encode(made.depth)}, ${made.samples} samples", "make a pipeline for these targets",
+                )
+            }
+            for vertex in [false, true] {
+                let (first, count, wanted) = if vertex { (draw.vertex_first_bind, draw.vertex_bind_count, d.pipelines[s].vertex.samplers) } else { (draw.first_bind, draw.bind_count, d.pipelines[s].fragment.samplers) }
+                if count != wanted || first.to_u64() + count.to_u64() > g.binds.len() {
+                    fail g.fault(i, "gpu.binding_count", "draw ${k - p.first_draw} binds the wrong number of textures", "${wanted}", "${count}", "bind exactly what the shader declares")
+                }
+                for b in first..first + count {
+                    let sampler = g.binds[b.to_u64()].sampler.raw
+                    if vertex && (sampler == 0u32 || slot(sampler) >= d.samplers.len() || d.samplers[slot(sampler)] != sampler) {
+                        fail g.fault(i, "gpu.sampler", "missing vertex sampler", "a live sampler", "${sampler}", "create a sampler before drawing")
+                    }
+                    let id = g.binds[b.to_u64()].texture
+                    let desc = g.desc_of(d, i, id, "texture ${b - first}")?
+                    if id == p.color || id == p.depth || id == p.resolve {
+                        fail g.fault(i, "gpu.feedback", "it samples a texture that it also draws to", "another texture", "id ${id.raw}", "draw to a second texture, then swap")
+                    }
+                    if desc.samples > 1u32 || desc.format == .Screen {
+                        fail g.fault(i, "gpu.unreadable", "texture ${b - first} cannot be sampled", "a texture with one sample per pixel", if desc.samples > 1u32 { "${desc.samples} samples" } else { "the screen" }, "resolve it, or draw to a texture first")
+                    }
+                    g.reads(i, id, "samples")?
+                    if transient_index(id) is .Some(t) { g.transients[t].sampled = true }
+                }
+            }
+        }
+        g.wrote(p.color)
+        g.wrote(p.depth)
+        g.wrote(p.resolve)
+    }
+}
+
+/// Whether a pass after `pass` uses what is in the texture now.
+priv fn Graph.needed(g: Graph, pass: u64, id: platform.TextureId) -> bool {
+    if transient_index(id) is .None { return true }
+    for i in pass + 1..g.passes.len() {
+        let p = g.passes[i]
+        for k in p.first_draw..p.first_draw + p.draw_count {
+            let d = g.draws[k.to_u64()]
+            for b in d.vertex_first_bind..d.vertex_first_bind + d.vertex_bind_count { if g.binds[b.to_u64()].texture == id { return true } }
+            for b in d.first_bind..d.first_bind + d.bind_count { if g.binds[b.to_u64()].texture == id { return true } }
+        }
+        if p.color == id { return p.color_load == .Load }
+        if p.depth == id { return p.depth_load == .Load }
+        if p.resolve == id { return false }
+    }
+    false
+}
+
+/// Gives every transient a real texture that no other one has this frame.
+priv fn Graph.realise(mut g: Graph, mut d: Device) needs { platform.Gpu } fails { core.Diagnostic } {
+    for i in 0..g.transients.len() {
+        let t = g.transients[i]
+        if !t.written { continue }
+        let desc = platform.TextureDesc { usage: if t.sampled { platform.TEX_TARGET | platform.TEX_SAMPLED } else { platform.TEX_TARGET }, ..t.desc }
+        let found = platform.TextureId {}
+        for k in 0..g.pool.len() {
+            if g.pool[k].used != g.frame && g.pool[k].desc == desc {
+                g.pool[k].used = g.frame
+                found = g.pool[k].texture
+                break
+            }
+        }
+        if !found.valid() {
+            found = d.texture(desc, [])?
+            g.pool.push(Pooled { desc, texture: found, used: g.frame })
+        }
+        g.transients[i].texture = found
+    }
+}
+
+priv fn Graph.real(g: Graph, id: platform.TextureId) -> platform.TextureId {
+    if transient_index(id) is .Some(i) { g.transients[i].texture } else { id }
+}
+
+/// Checks the frame and runs it. On failure nothing was drawn, unless the code starts with `frame.`: then only the
+/// parts it names are missing.
+pub fn Graph.submit(mut g: Graph, mut d: Device) needs { platform.Gpu } fails { core.Diagnostic } {
+    g.check(d)?
+    d.settle_draws(g.draws.view_of())?
+    g.frame += 1
+    g.realise(mut d)?
+    for i in 0..g.passes.len() {
+        g.passes[i].keep_color = if g.needed(i, g.passes[i].color) { 1u32 } else { 0u32 }
+        g.passes[i].keep_depth = if g.needed(i, g.passes[i].depth) { 1u32 } else { 0u32 }
+    }
+    for i in 0..g.passes.len() {
+        g.passes[i].color = g.real(g.passes[i].color)
+        g.passes[i].depth = g.real(g.passes[i].depth)
+        g.passes[i].resolve = g.real(g.passes[i].resolve)
+    }
+    for i in 0..g.binds.len() { g.binds[i].texture = g.real(g.binds[i].texture) }
+    let ok = platform.Gpu.submit(g.passes.view_of(), g.draws.view_of(), g.binds.view_of(), g.writes.view_of(), g.data.view_of())
+    let k = 0u64
+    while k < g.pool.len() {
+        if g.pool[k].used + KEEP_FRAMES <= g.frame {
+            d.release_texture(g.pool[k].texture)
+            let last = g.pool.len() - 1
+            g.pool[k] = g.pool[last]
+            g.pool.truncate(last)
+        } else { k += 1 }
+    }
+    if !ok { fail failure() }
+}
+
+pub fn Graph.close(mut g: Graph, mut d: Device) needs { platform.Gpu } {
+    for p in g.pool { d.release_texture(p.texture) }
+    g.pool.clear()
+}
+
+@derive(std.Json)
+pub struct PassView {
+    pub name: str = ""
+    pub color: u32 = 0u32
+    pub resolve: u32 = 0u32
+    pub depth: u32 = 0u32
+    pub color_load: platform.LoadOp = .Clear
+    pub depth_load: platform.LoadOp = .Clear
+    pub keeps_color: bool = false
+    pub keeps_depth: bool = false
+    pub samples: Vec<u32> = []
+    pub draws: u32 = 0u32
+    /// Of all its draws together. Many more than `draws` means that they share well.
+    pub instances: u64 = 0
+}
+
+/// The last submitted frame, for tools: which pass drew what, from what, and what it kept.
+@derive(std.Json)
+pub struct GraphView {
+    /// What ran it: Vulkan, Direct3D 12 or Metal. A graph alone does not know it.
+    pub driver: platform.GpuDriver = .None
+    pub vertex_samplers: u32 = 0u32
+    pub custom_vertex_draws: u32 = 0u32
+    pub passes: Vec<PassView> = []
+    pub transients: Vec<platform.TextureDesc> = []
+    pub pooled: u64 = 0
+    pub data_words: u64 = 0
+    /// The last ones made, of all frames and between them. A graph alone does not know them.
+    pub pipelines: Vec<PipelineMade> = []
+}
+
+pub fn Graph.view(g: Graph) -> GraphView {
+    let out = GraphView { pooled: g.pool.len(), data_words: g.data.len() }
+    for i in 0..g.passes.len() {
+        let p = g.passes[i]
+        let samples = Vec.new<u32>()
+        let instances = 0u64
+        for k in p.first_draw..p.first_draw + p.draw_count {
+            let d = g.draws[k.to_u64()]
+            instances += d.instances.to_u64()
+            out.vertex_samplers += d.vertex_bind_count
+            for (first, count) in [(d.first_bind, d.bind_count), (d.vertex_first_bind, d.vertex_bind_count)] {
+                for b in first..first + count {
+                    let raw = g.binds[b.to_u64()].texture.raw
+                    if !samples.contains(raw) { samples.push(raw) }
+                }
+            }
+        }
+        out.passes.push(PassView {
+            name: g.names[i].clone(), color: p.color.raw, resolve: p.resolve.raw, depth: p.depth.raw, color_load: p.color_load, depth_load: p.depth_load,
+            keeps_color: p.color.valid() && p.keep_color != 0u32, keeps_depth: p.depth.valid() && p.keep_depth != 0u32, samples, draws: p.draw_count, instances,
+        })
+    }
+    for t in g.transients { out.transients.push(t.desc) }
+    out
+}

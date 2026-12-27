@@ -1,0 +1,105 @@
+namespace game
+
+/// Runs at the start and after every reload or edit of a file in assets/. What is in the world stays; the arena is built
+/// anew, so an edit of sim/src/arena.blood shows at once, and so is all that is seen and heard.
+pub fn on_reload(mut s: sim.GameState, mut show: Show) needs { platform.Render, platform.Assets, platform.Audio, platform.Physics } {
+    load(mut s)
+    // Whoever started these is gone.
+    platform.Audio.stop_all(0.05f32)
+    let fresh = Show.load(show.comfort)
+    try { fresh.spectators = keep_spectators()? } catch { d => fresh.problems.push(d.clone()) }
+    fresh.grass = keep_grass()
+    // The editor can draw before the first tick.
+    fresh.load_now(s.venue)
+    for (id, name) in [(fresh.spectators, "crowd"), (fresh.grass, "grass")] {
+        if !id.valid() {
+            fresh.problems.push(core.Diagnostic {
+                code: "ragball.stadium", path: "assets/${name}.saus.wgsl", message: "could not prepare ${name}",
+                expected: "a loaded mesh and shader pair", actual: "no kept instances", fix: "check the render diagnostic and recook the stadium shaders",
+            })
+        }
+    }
+    let _ = std.mem.replace(mut show, move fresh)
+    let plan = rig.load(platform.Assets.read("player.rig.toml").view_of()) ?? rig.stand_in()
+    if plan != s.plan { for p in mut s.players { p.doll.refit(s.plan, plan) } }
+    s.plan = plan
+    try { show.kit = uniforms(s.plan)? } catch { d => show.problems.push(d.clone()) }
+    s.cams.play = view_from(mut s, s.cams.play, "cam/play.cam.toml", mut show)
+    s.cams.hero = view_from(mut s, s.cams.hero, "cam/hero.cam.toml", mut show)
+    s.cams.winner = view_from(mut s, s.cams.winner, "cam/winner.cam.toml", mut show)
+    build_arena(mut s)
+    if s.players.len() != sim.PLAYERS { kickoff(mut s) } else { look_around(mut s) }
+}
+
+/// The file's camera, in the place of the one that `old` names.
+priv fn view_from(mut s: sim.GameState, old: world.Handle<camera.VirtualCamera>, file: str, mut show: Show) -> world.Handle<camera.VirtualCamera> needs { platform.Assets } {
+    try {
+        let v = camera.VirtualCamera.from_toml(read_text(file), file, HZ)?
+        if s.eyes.vcams.contains(old) { s.eyes.set(old, v)?; return old }
+        s.eyes.add(v)?
+    } catch { d => { show.problems.push(d.clone()); old } }
+}
+
+/// After the state jumped to another moment: a rewind, or a loop that begins again.
+pub fn on_rewind(_s: sim.GameState, mut show: Show) needs { platform.Audio, platform.Haptics } { show.wipe() }
+
+priv fn held(seat: platform.SeatInput, bits: u32) -> bool { seat.buttons & bits != 0u32 }
+
+priv fn wish_of(seat: platform.SeatInput) -> sim.Wish {
+    sim.Wish { x: seat.move_x, z: seat.move_y, jump: held(seat, platform.BTN_SOUTH), dash: held(seat, platform.BTN_R2 | platform.BTN_R1 | platform.BTN_EAST), flop: held(seat, platform.BTN_WEST) }
+}
+
+/// Runs 60 times a second.
+pub fn tick(mut s: sim.GameState, mut show: Show, input: platform.InputFrame) needs { platform.AssetLoader, platform.Render, platform.Audio, platform.Assets, platform.Haptics, platform.Physics, platform.Telemetry } {
+    s.begin()
+    let again = false
+    for i in 0..s.players.len() {
+        let seat = input.seats[i]
+        s.players[i].human = seat.active != 0u32
+        if seat.buttons & (platform.BTN_START | platform.BTN_SOUTH) != 0u32 { again = true }
+    }
+    // Nobody is there: the bots go on to the next arena by themselves.
+    if !s.players.any({ p => p.human }) && s.phase == .Over && s.wait == 0.0f32 { again = true }
+    match s.referee(again, scored(s)) {
+        .Whistle => { s.tell(sim.Moment { what: .Whistle }); observe.mark("kickoff") },
+        .TimeUp => { s.tell(sim.Moment { what: .TimeUp }); observe.mark("full time ${s.blue}:${s.orange}") },
+        .Scored => { blast(mut s); observe.mark("goal ${s.blue}:${s.orange}") },
+        .Again => kickoff(mut s),
+        .Leave => s.tell(sim.Moment { what: .Travel }),
+        .Arrive => {
+            build_arena(mut s)
+            kickoff(mut s)
+            s.eyes.cut()
+            s.tell(sim.Moment { what: .Arrive })
+            observe.mark(sim.VENUES[s.venue.to_u64()].name)
+        },
+        .None => (),
+    }
+    // In a hitstop the world has no time, and nothing in it moves.
+    if s.dt() > 0.0f32 {
+        let _ = s.fuel()
+        for i in 0..s.players.len() {
+            let wish = if s.phase is .Kickoff | .Over | .Travel { sim.Wish {} } else if s.players[i].human { wish_of(input.seats[i]) } else { s.bot(i) }
+            if s.players[i].late_jump { wish.jump = true; s.players[i].late_jump = false }
+            move_player(mut s, i, wish)
+        }
+        // A kick can begin and end within one step, so whoever touched in either has touched.
+        let (touches, n) = ([platform.ContactObs {}; 512], 0u64)
+        for _ in 0..2 {
+            platform.Physics.step(s.dt() * 0.5f32)
+            n += std.num.min(platform.Physics.capture_contacts(mut touches[n..n + 256]).to_u64(), 256)
+        }
+        collide(mut s, touches[0..n])
+        look_around(mut s)
+        if s.shot.fresh { s.shot.fresh = false; s.shot.speed = s.ball_vel.len(); if s.shot.speed > s.record && s.phase == .Play { s.record = s.shot.speed; s.record_by = s.last } }
+        notice(mut s)
+        if s.wedged() { spit(mut s) }
+    } else {
+        // Whoever presses now means it, and a hitstop is shorter than a finger.
+        for i in 0..s.players.len() { if s.players[i].human && held(input.seats[i], platform.BTN_SOUTH) && !s.players[i].held_jump { s.players[i].late_jump = true } }
+    }
+    s.cheer()
+    s.film(input.view_w.to_f32() / std.num.max(1.0f32, input.view_h.to_f32()))
+    observe.clock("world", s.clocks.effective_scale(.WORLD), s.clocks.freeze_ticks(.WORLD))
+    show.follow(mut s)
+}

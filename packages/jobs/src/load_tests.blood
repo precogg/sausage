@@ -1,0 +1,162 @@
+/// Memory, checkpoints, reloads and damaged states.
+namespace jobs
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Chunk { pub at: u32 = 0u32, pub goal: u32 = 6u32 }
+
+priv fn dig_chunk(mut c: Chunk, mut b: WorkBudget, info: StepInfo) -> StepOut {
+    if info.cancelled { return .Cancelled }
+    c.at += b.take_up_to(std.num.min(2u64, (c.goal - c.at).to_u64())).to_u32()
+    if c.at == c.goal { .Done } else if c.at % 4u32 == 2u32 { .Working { done: c.at, total: c.goal } } else { .Yielded { done: c.at, total: c.goal } }
+}
+
+/// Everything that a tick may do, 200 times: fill the queue and more, replace, supersede, evict, step, cancel, take, close and open.
+@budget(max_heap_allocs: 0)
+priv fn many_ticks(mut q: JobQueue<Chunk>) -> u64 {
+    let (finished, root) = (0u64, q.root_scope())
+    for tick in 0u64..200u64 {
+        q.advance_aging()
+        let level = match q.open_scope() { .Ok(t) => t, .Err(_) => root }
+        let last = JobId {}
+        for i in 0u64..20u64 {
+            let o = q.submit(Chunk {}, SubmitSpec {
+                scope: if i % 3u64 == 0u64 { level } else { root }, priority: if i % 2u64 == 0u64 { .Background } else { .Normal }, coalesce_key: (tick + i) % 9u64,
+                overflow: if i % 4u64 == 0u64 { .EvictBackground } else { .Reject },
+            })
+            if o.id().valid() { last = o.id() }
+        }
+        let budget = WorkBudget.new(.AtMost(30u64), 24u32)
+        q.pump(mut budget) { mut c, mut b, info => dig_chunk(mut c, mut b, info) }
+        budget = WorkBudget.new(.Unlimited, 2u32)
+        while q.begin_step(mut budget) is .Some(a) {
+            let out = if a.info.id.slot % 2u32 == 0u32 { StepOut.Failed(1u32) } else { dig_chunk(mut a.job, mut budget, a.info) }
+            if out is .Failed(_) { let _ = q.ack_failed(a.info.id) }
+            q.end_step(move a, budget, out)
+        }
+        q.finish_pump()
+        if q.take(last) is .Some(_) { finished += 1u64 }
+        let _ = q.cancel(last)
+        if q.take(JobId { slot: 1u32, gen: 1u32 }) is .Some(_) { finished += 1u64 }
+        if tick % 2u64 == 0u64 { let _ = q.close_scope(level) }
+        if tick % 5u64 == 0u64 { finished += q.discard_terminal().to_u64() }
+        if q.is_idle() || q.used() == 0u32 { finished += 1u64 }
+    }
+    finished
+}
+
+priv fn packed_again(q: JobQueue<Chunk>) -> JobQueue<Chunk> fails { std.Malformed } { core.unpack_state(core.pack_state(q))? }
+
+test "a queue takes no memory once it is made, also after a load, and does the same after one" {
+    let q = JobQueue.new_with_root<Chunk>(12u32, 3u32, 5u32)
+    let _ = many_ticks(mut q)
+    assert fault(q) == "" && q.view().totals.evicted > 0u64 && q.view().totals.done > 0u64 && q.view().totals.cancelled > 0u64
+    assert the_same_after_a_load(mut q)?
+    // One that nobody filled yet has the least spare room after a load.
+    let empty = JobQueue.new_with_root<Chunk>(12u32, 3u32, 5u32)
+    assert the_same_after_a_load(mut empty)?
+}
+priv fn the_same_after_a_load(mut q: JobQueue<Chunk>) -> bool fails { std.Malformed, std.json.Bad } {
+    let back = packed_again(q)?
+    let text: JobQueue<Chunk> = std.json.decode(std.json.encode(q))?
+    if back.ensure_room() is .Some(_) || text.ensure_room() is .Some(_) || core.pack_state(back) != core.pack_state(q) || core.pack_state(text) != core.pack_state(q) { return false }
+    let (a, b, c) = (many_ticks(mut q), many_ticks(mut back), many_ticks(mut text))
+    a == b && b == c && core.pack_state(back) == core.pack_state(q) && core.pack_state(text) == core.pack_state(q)
+}
+
+test "a job goes on after a load from where it was, and a step that was out is given up" {
+    let q = JobQueue.new_with_root<Chunk>(4u32)
+    let spec = SubmitSpec { scope: q.root_scope(), coalesce_key: 3u64 }
+    let a = q.submit(Chunk {}, spec).id()
+    let budget = WorkBudget.new(.AtMost(4u64))
+    q.pump(mut budget) { mut c, mut b, info => dig_chunk(mut c, mut b, info) }
+    let next = q.submit(Chunk { goal: 2u32 }, spec).id()
+    let back = packed_again(q)?
+    assert back.ensure_room() is .None && back.progress(a) == (4u32, 6u32) && back.status(next) is .Pending
+    budget = WorkBudget.new(.Unlimited)
+    back.pump(mut budget) { mut c, mut b, info => dig_chunk(mut c, mut b, info) }
+    assert back.take(a) == .Some(Chunk { at: 6u32, goal: 6u32 }) && back.take(next) == .Some(Chunk { at: 2u32, goal: 2u32 })
+    // Nobody saves in the middle of a step, but if somebody does, the job in it is not in the state.
+    let .Some(out) = q.begin_step(mut budget) else { assert false; return }
+    let cut = packed_again(q)?
+    assert cut.ensure_room() is .None && cut.status(a) is .Running && out.info.id == a
+    cut.finish_pump()
+    assert cut.status(a) is .Failed(CODE_ABANDONED) && cut.status(next) is .Pending && fault(cut) == ""
+}
+
+@derive(std.Json, core.HotState)
+priv struct Before { pub work: JobQueue<OldKind> = JobQueue.new_with_root(4u32, 8u32, 60u32) }
+@derive(std.Json, core.HotState)
+priv struct After { pub work: JobQueue<NewKind> = JobQueue.new_with_root(4u32, 8u32, 60u32), pub more: JobQueue<Chunk> = JobQueue.new_with_root(4u32, 8u32, 60u32) }
+/// A job of one of these kinds, before and after an edit that took one of them away.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv enum OldKind { Grow { by: u32 = 0u32 }, Melt { at: u32 = 0u32 } }
+@derive(Copy, Eq, std.Json, core.HotState)
+priv enum NewKind { Grow { by: u32 = 0u32, slow: bool = false } }
+
+test "a reload that cannot read a job says so, and all others go on" {
+    let s = Before {}
+    let spec = SubmitSpec { scope: s.work.root_scope() }
+    let kept = s.work.submit(.Grow { by: 3u32 }, spec).id()
+    let lost = s.work.submit(.Melt { at: 1u32 }, SubmitSpec { coalesce_key: 5u64, ..spec }).id()
+    let (state, report) = core.migrate_state<After>(std.json.encode(s), core.layout_of<Before>())
+    let .Some(n) = state else { assert false; return }
+    assert report.diagnostics.len() == 1u64 && report.diagnostics[0].path.contains("payload")
+    // The queue that the reload added is ready, too.
+    assert n.work.ensure_room() is .None && n.more.ensure_room() is .None && n.more.submit(Chunk {}, SubmitSpec { scope: n.more.root_scope() }) is .Accepted(_)
+    let (budget, names) = (WorkBudget.new(.Unlimited), Vec.new<u32>())
+    n.work.pump(mut budget) { mut k, mut _b, _info => match k { .Grow { by, slow } => { names.push(by); if slow { .Cancelled } else { .Done } } } }
+    assert names == [3u32].to_vec() && n.work.status(kept) is .Done && n.work.status(lost) is .Failed(CODE_LOST) && budget.dispatches_used == 1u32
+    assert n.work.submit(.Grow { by: 4u32 }, SubmitSpec { coalesce_key: 5u64, ..spec }) is .Accepted(_) && fault(n.work) == ""
+}
+
+test "a state that no queue saved is told, and the queue begins anew instead of a trap" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let q = JobQueue.new_with_root<Chunk>(6u32, 2u32)
+    let _ = many_ticks(mut q)
+    let whole = core.pack_state(q)
+    let (broken, fine, unread) = (0u32, 0u32, 0u32)
+    for _ in 0..1500 {
+        let bytes = whole.clone()
+        for _ in 0u32..1u32 + r.next_u32() % 3u32 { bytes[r.next_u32().to_u64() % bytes.len()] = (r.next_u32() % 200u32).to_u8() }
+        let back: Option<JobQueue<Chunk>> = try { .Some(core.unpack_state(bytes)?) } catch { std.Malformed { .. } => .None }
+        let .Some(b) = move back else { unread += 1u32; continue }
+        // A number of rooms that nobody would write by hand takes the memory that it asks for.
+        if b.room > 1000u32 || b.scope_room > 1000u32 { continue }
+        let old = b.root_scope()
+        if b.ensure_room() is .Some(d) {
+            broken += 1u32
+            assert d.code == "jobs.broken_queue" && !d.actual.is_empty() && !d.fix.is_empty() && b.used() == 0u32 && b.root_scope() != old
+        } else { fine += 1u32 }
+        // Whatever it is now, it is a queue.
+        assert fault(b) == ""
+        let _ = many_ticks(mut b)
+        assert fault(b) == ""
+    }
+    assert broken > 100u32 && fine > 100u32 && unread > 50u32
+}
+
+test "the queue tells what is in it, as text and as JSON" {
+    let q = JobQueue.new_with_root<Chunk>(6u32, 2u32)
+    let .Ok(level) = q.open_scope() else { assert false; return }
+    let begun = SubmitSpec { scope: level, coalesce_key: 7u64, priority: .Background }
+    let _ = q.submit(Chunk {}, begun)
+    let budget = WorkBudget.new(.AtMost(2u64))
+    q.pump(mut budget) { mut c, mut b, info => dig_chunk(mut c, mut b, info) }
+    let _ = q.submit(Chunk {}, begun)
+    let f = q.submit(Chunk { goal: 0u32 }, SubmitSpec { scope: q.root_scope(), priority: .Critical }).id()
+    budget = WorkBudget.new(.Unlimited, 1u32)
+    q.pump(mut budget) { mut c, mut _b, _info => .Failed(9u32 + c.at) }
+    for _ in 0..4 { q.advance_aging() }
+    assert q.status(f) is .Failed(9u32)
+    let v = q.view()
+    assert v.used == 3u32 && v.pending == 1u32 && v.parked == 1u32 && v.started == 1u32 && v.failed_unclaimed == 1u32 && v.done_unclaimed == 0u32 && v.scopes == 2u32 && v.scope_room == 3u32 && v.lanes == [1u32, 0u32, 0u32, 0u32].to_vec()
+    assert v.jobs[0].done == 2u32 && v.jobs[0].total == 6u32 && v.jobs[0].superseded && v.jobs[1].parked && v.jobs[0].waited == 4u64 && v.jobs[0].key == 7u64
+    let text = q.inspect_text()
+    assert text.starts_with("3 of 6 places: 1 pending, 1 started, 0 done and 1 failed that nobody took; 2 of 3 scopes\nso far: 3 accepted")
+    assert text.contains("#1.1 background started 2/6 key 7 scope 2.1 waited 4, superseded\n#2.1 background pending key 7 scope 2.1, waits for the one before it\n#3.1 critical failed with 9 scope 1.1")
+    assert q.inspect().contains("\"failed_unclaimed\":1") && q.inspect().contains("\"superseded\":true")
+    // A long one is cut, but counted.
+    let long = JobQueue.new_with_root<Chunk>(99u32)
+    for _ in 0..40 { let _ = long.submit(Chunk {}, SubmitSpec { scope: long.root_scope() }) }
+    assert long.view().jobs.len() == 32u64 && long.view().pending == 40u32 && long.inspect_text().ends_with("and 8 more")
+}

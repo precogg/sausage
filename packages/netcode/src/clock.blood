@@ -1,0 +1,253 @@
+/// What time it is for a guest (ADR 0079, section 2): the host's tick as far as it can know it, the time that is drawn, and
+/// the tick that its next command is for.
+///
+///     let clock = netcode.Clock.start(welcome_tick, plan.schema.hz)
+///
+///     // every tick of the guest
+///     clock.hear(tick, newest, early)                 // for each state packet; see `CommandReport`
+///     clock.advance(dt)                               // also between ticks, when frames are drawn more often
+///     let tick = clock.command_tick()                 // once a tick
+///     sent.put(tick, local, row)                      // `SentCommands`, for each player
+///     let at = clock.drawn()                          // rows are drawn as they were at this tick
+///
+/// Nothing here reads a real clock: time is the calls of `command_tick` and the `dt` of `advance`.
+///
+/// **How the commands get ahead.** The guest counts its own ticks. The host says which command came last, and how many ticks
+/// before its turn. With the count at which that command left, this gives how far the host's tick was from the guest's count
+/// when it arrived. That does not depend on how far ahead the guest was then, so a change does not have to go around the link
+/// before the next one, and nothing swings.
+namespace netcode
+
+/// A state packet moves the estimate by this part of what it is off,
+priv const CLOCK_EASE: f64 = 0.05f64
+/// and by all of it when that is more ticks than this.
+priv const CLOCK_JUMP: f64 = 30.0f64
+/// Without a state packet for this many ticks, the estimate and the picture stand still.
+pub const STALL_TICKS: u32 = 45u32
+/// How far ahead of the welcome the first command is. The first report corrects it.
+priv const FIRST_LEAD: u32 = 8u32
+/// A usual worst command comes this early: then the three packets after its own can still replace one that is lost.
+priv const SPARE_TICKS: i64 = 2i64
+/// The best one is not to come earlier than this, however much the link's delay varies.
+priv const MOST_EARLY: i64 = 8i64
+/// Ticks from one change of how far ahead it is to the next.
+priv const CHANGE_EVERY: u32 = 10u32
+/// Commands that are more ticks too late than this are all lost, so there is nothing to spoil by a jump.
+priv const JUMP_AHEAD: i64 = 12i64
+/// The host refuses what is further ahead than its window, so these would be lost too.
+priv const JUMP_BACK: i64 = 30i64
+/// How many reports are looked at: a second of them.
+priv const REPORTS: u64 = 30u64
+/// Falling back can wait, and one good moment of the link is no reason for it.
+priv const REPORTS_TO_FALL_BACK: u64 = 15u64
+/// Ticks for which the guest knows when their command left: two seconds.
+priv const LEFT_TICKS: u64 = 128u64
+
+/// The command for `tick` left when the guest had counted to `count`.
+@derive(Copy, Eq)
+priv struct CommandLeft { tick: u32 = 0u32, count: i64 = -1i64 }
+
+pub struct Clock {
+    priv hz: f64
+    priv delay: f64
+    /// The newest state's tick, and the ticks since it came. `.None` until the first one: the welcome is no state.
+    priv heard: Option<u32> = .None
+    priv silent: f64 = 0.0f64
+    priv estimate: f64
+    priv drawn: f64
+    /// The guest's own ticks.
+    priv count: i64 = 0i64
+    priv command: u32
+    priv started: bool = false
+    /// Ticks for which the command's number still stands still, and until it may change again.
+    priv standing: u32 = 0u32
+    /// How many numbers the next command leaves out, after a silence.
+    priv catch_up: u32 = 0u32
+    /// `command` less `estimate`, while state came.
+    priv lead: f64 = 0.0f64
+    priv settling: u32 = 0u32
+    priv left: Vec<CommandLeft>
+    /// The newest command that a report was about.
+    priv reported: Option<u32> = .None
+    /// For the last reports: the host's tick less the guest's count, when the command arrived. The largest is the slowest.
+    priv ways: Vec<i64>
+    priv next_way: u64 = 0u64
+    priv last_way: i64 = 0i64
+    priv ahead: u32 = 0u32
+    priv back: u32 = 0u32
+    priv jumps: u32 = 0u32
+}
+
+/// `tick` is the host's, from the welcome. What is drawn is `delay_ticks` behind the estimate.
+pub fn Clock.start(tick: u32, hz: u32, delay_ticks: f32 = 6.0f32) -> Clock {
+    let delay = if std.f32.is_finite(delay_ticks) && delay_ticks > 0.0f32 { delay_ticks.to_f64() } else { 0.0f64 }
+    Clock {
+        hz: hz.to_f64(), delay, estimate: tick.to_f64(), drawn: std.f64.max(0.0f64, tick.to_f64() - delay), command: tick_plus(tick, FIRST_LEAD),
+        left: Vec.filled<CommandLeft>(LEFT_TICKS, CommandLeft {}), ways: Vec.with_capacity<i64>(REPORTS),
+    }
+}
+
+/// A tick from the wire may be the last there is, and adding to it must not trap.
+priv fn tick_plus(tick: u32, by: u32) -> u32 { std.num.min(tick.to_u64() + by.to_u64(), 0xFFFFFFFFu64).to_u32() }
+
+/// For each state packet, in any order: its tick, and its report of the commands (`CommandReport`). Of `newest` only the low
+/// 16 bits count, so it may come as it was on the wire.
+pub fn Clock.hear(mut c: Clock, tick: u32, newest: u32, early: i32) {
+    c.hear_report(newest, early)
+    // One that was overtaken says nothing new about the time.
+    if c.heard is .Some(t) && tick <= t { return }
+    if c.stalled() && c.started { c.resume(tick); return }
+    let off = tick.to_f64() - c.estimate
+    if c.heard.is_none() || std.f64.abs(off) > CLOCK_JUMP { c.estimate = tick.to_f64() } else { c.estimate += off * CLOCK_EASE }
+    c.heard = .Some(tick)
+    c.silent = 0.0f64
+    c.move_picture()
+}
+
+/// State comes again after a silence. Whether the host stood still or only the link was dead, its tick says where it is now, and
+/// the commands go back to being as far ahead of that as they were.
+priv fn Clock.resume(mut c: Clock, tick: u32) {
+    c.estimate = tick.to_f64()
+    c.heard = .Some(tick)
+    c.silent = 0.0f64
+    c.move_picture()
+    let off = (tick.to_f64() + c.lead - c.command.to_f64()).round().to_i64()
+    c.catch_up = std.num.clamp(off, 0i64, 0xFFFFFFFFi64).to_u32()
+    c.standing = std.num.clamp(-off, 0i64, 0xFFFFFFFFi64).to_u32()
+    // Commands that left during the silence may have waited for the host. How long they took says nothing about the link.
+    c.ways.clear()
+    c.next_way = 0u64
+    c.reported = .Some(c.command)
+}
+
+priv fn Clock.hear_report(mut c: Clock, newest: u32, early: i32) {
+    if early <= NOTHING_CAME { return }
+    let tick = widen(c.command, newest & 0xFFFFu32)
+    // Every state packet repeats the last report.
+    if c.reported is .Some(t) && tick <= t { return }
+    let left = c.left[tick.to_u64() % LEFT_TICKS]
+    // Not a command of this guest, or one of long ago.
+    if left.count < 0i64 || left.tick != tick { return }
+    c.reported = .Some(tick)
+    let way = tick.to_i64() - early.to_i64() - left.count
+    // One side stood still for a while, or the link is another. What was before says nothing about now.
+    if !c.ways.is_empty() && (way - c.last_way > JUMP_AHEAD || c.last_way - way > JUMP_AHEAD) {
+        c.ways.clear()
+        c.next_way = 0u64
+    }
+    c.last_way = way
+    if c.ways.len() < REPORTS { c.ways.push(way) } else { c.ways[c.next_way] = way }
+    c.next_way = (c.next_way + 1u64) % REPORTS
+}
+
+/// Time goes on by `dt` seconds. What is not a time counts as none.
+pub fn Clock.advance(mut c: Clock, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let ticks = dt.to_f64() * c.hz
+    c.estimate += std.f64.min(ticks, std.f64.max(0.0f64, STALL_TICKS.to_f64() - c.silent))
+    c.silent += ticks
+    c.move_picture()
+}
+
+/// It never goes back: when the estimate falls, the picture waits.
+priv fn Clock.move_picture(mut c: Clock) { c.drawn = std.f64.max(c.drawn, c.estimate - c.delay) }
+
+/// The tick that the commands of now are for. Call it once a tick, also for a guest without seats, so that its first command
+/// comes in time. It is one more than the last time, but for a change of how far ahead the guest is: then it is two more, or
+/// the same again. While it is stalled it stays the same. `SentCommands.put` knows what to do with all of these.
+pub fn Clock.command_tick(mut c: Clock) -> u32 {
+    c.count += 1i64
+    // Without state nobody knows whether the host's tick goes on. A guest that counted on beside a host that stood still would
+    // be so far ahead after it that the host repeats its last command until the two meet. `resume` finds the place again.
+    let by = if c.stalled() { 0u32 } else { c.next_step() }
+    c.command = tick_plus(c.command, by)
+    // Of two ticks that share a number, the first one's command counts, and that is when it left.
+    if by > 0u32 || !c.started { c.left[c.command.to_u64() % LEFT_TICKS] = CommandLeft { tick: c.command, count: c.count } }
+    c.started = true
+    if !c.stalled() { c.lead = c.command.to_f64() - c.estimate }
+    c.command
+}
+
+priv fn Clock.next_step(mut c: Clock) -> u32 {
+    if !c.started { return 0u32 }
+    if c.catch_up > 0u32 {
+        let by = c.catch_up
+        c.catch_up = 0u32
+        c.jumps += 1u32
+        c.settling = CHANGE_EVERY
+        return by
+    }
+    if c.standing > 0u32 { c.standing -= 1u32; return 0u32 }
+    if c.settling > 0u32 { c.settling -= 1u32 }
+    if c.ways.is_empty() { return 1u32 }
+    let (worst, best) = c.how_early(1i64)
+    let off = worst - std.num.min(SPARE_TICKS, MOST_EARLY - (best - worst))
+    // The first report is the first that is known about the way at all, and is taken as it is.
+    if off < -JUMP_AHEAD || (off < 0i64 && c.jumps == 0u32 && c.ways.len() == 1u64) {
+        c.jumps += 1u32
+        c.settling = CHANGE_EVERY
+        return (1i64 - off).to_u32()
+    }
+    let steady = c.ways.len() >= REPORTS_TO_FALL_BACK
+    if off > JUMP_BACK && steady {
+        c.jumps += 1u32
+        c.settling = CHANGE_EVERY
+        c.standing = (off - 1i64).to_u32()
+        return 0u32
+    }
+    if c.settling > 0u32 { return 1u32 }
+    if off < 0i64 { c.ahead += 1u32; c.settling = CHANGE_EVERY; return 2u32 }
+    // One tick too many is left alone, or the guest would go to and fro.
+    if off > 1i64 && steady { c.back += 1u32; c.settling = CHANGE_EVERY; return 0u32 }
+    1u32
+}
+
+/// How many ticks early a command of `later` ticks from now would come, on the slowest and on the fastest way of late.
+priv fn Clock.how_early(c: Clock, later: i64) -> (i64, i64) {
+    let (slowest, fastest) = (c.ways[0], c.ways[0])
+    for w in c.ways {
+        slowest = std.num.max(slowest, w)
+        fastest = std.num.min(fastest, w)
+    }
+    let ahead = c.command.to_i64() + later - c.count
+    (ahead - slowest, ahead - fastest)
+}
+
+/// The host's tick when what arrives now was sent.
+pub fn Clock.estimate(c: Clock) -> f64 { c.estimate }
+/// The tick that is drawn. It never goes back.
+pub fn Clock.drawn(c: Clock) -> f64 { c.drawn }
+/// Nothing was heard for `STALL_TICKS`, and the picture stands still.
+pub fn Clock.stalled(c: Clock) -> bool { c.silent >= STALL_TICKS.to_f64() }
+/// Ticks since the newest state came.
+pub fn Clock.silence(c: Clock) -> f64 { c.silent }
+
+@derive(Eq, std.Json)
+pub struct ClockView {
+    pub estimate: f64 = 0.0f64
+    pub drawn: f64 = 0.0f64
+    pub command: u32 = 0u32
+    /// `command` less `estimate`: a round trip, and the ticks to spare.
+    pub lead: f64 = 0.0f64
+    /// How early a command sent now would come, at worst and at best. 0 while `reports` is.
+    pub early_worst: i64 = 0i64
+    pub early_best: i64 = 0i64
+    pub reports: u64 = 0u64
+    /// How often the lead changed: by one tick more, one less, and by many.
+    pub ahead: u32 = 0u32
+    pub back: u32 = 0u32
+    pub jumps: u32 = 0u32
+    pub stalled: bool = false
+}
+
+pub fn Clock.view(c: Clock) -> ClockView {
+    let (worst, best) = if c.ways.is_empty() { (0i64, 0i64) } else { c.how_early(0i64) }
+    ClockView {
+        estimate: c.estimate, drawn: c.drawn, command: c.command, lead: c.command.to_f64() - c.estimate, early_worst: worst, early_best: best,
+        reports: c.ways.len(), ahead: c.ahead, back: c.back, jumps: c.jumps, stalled: c.stalled(),
+    }
+}
+
+pub fn ClockView.show(v: ClockView) -> str {
+    "clock: host at ${v.estimate}, drawn ${v.drawn}, commands for ${v.command} (${v.lead} ahead, ${v.early_worst} to ${v.early_best} early in ${v.reports} reports; changed +${v.ahead} -${v.back}, ${v.jumps} jumps)${if v.stalled { ", stalled" } else { "" }}\n"
+}

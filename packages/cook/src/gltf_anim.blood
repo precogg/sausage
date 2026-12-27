@@ -1,0 +1,240 @@
+/// The clips of a glTF file, sampled anew at the rate of packages/anim.
+///
+/// A clip goes from its first key to its last. It gets the nearest whole number of frames, the last of which is the last
+/// key, so that a loop closes; it may be up to half a frame longer or shorter than it was.
+namespace cook
+
+/// Ten minutes. A longer one is damaged, or no clip.
+priv const LONGEST: f32 = 600.0f32
+/// Frames times joints, in all clips.
+priv const MOST_TURNS: u64 = 4_000_000u64
+/// Numbers of keys that all clips read, each as often as a channel names it.
+priv const MOST_KEYS: u64 = 500_000_000u64
+/// How far a joint may move on its parent before that counts, in metres.
+priv const STILL: f32 = 0.001f32
+
+@derive(Copy, Eq)
+pub enum TrackKind { At, Turn }
+
+/// The keys of one node's place or turn.
+pub struct Track {
+    pub node: u64 = 0u64
+    pub kind: TrackKind = .At
+    pub how: str = "LINEAR"
+    pub times: Vec<f32> = []
+    pub values: Vec<f32> = []
+}
+
+/// A clip as sampled, before anyone knows which joint carries the movement. By frame, then by joint.
+priv struct Take { name: str = "", seconds: f32 = 0.0f32, frames: u64 = 0u64, at: Vec<core.V3> = [], turn: Vec<core.Quat> = [], extras: std.json.Value = .Null }
+
+/// What key `i` has. A cubic one has three: how it is reached, its value, and how it is left.
+pub fn Track.value(k: Track, i: u64, part: u64) -> [f32; 4] {
+    let parts = if k.kind == .At { 3u64 } else { 4u64 }
+    let from = if k.how == "CUBICSPLINE" { (i * 3 + part) * parts } else { i * parts }
+    let v = [0.0f32; 4]
+    for p in 0..parts { v[p] = k.values[from + p] }
+    v
+}
+
+/// The place, or the turn in `w` too, at `time`.
+pub fn Track.at(k: Track, time: f32) -> [f32; 4] {
+    let parts = if k.kind == .At { 3u64 } else { 4u64 }
+    let cubic = k.how == "CUBICSPLINE"
+    let last = k.times.len() - 1
+    if time <= k.times[0] { return k.value(0, 1) }
+    if time >= k.times[last] { return k.value(last, 1) }
+    // The key before `time`.
+    let (low, high) = (0u64, last)
+    while high - low > 1 { let mid = (low + high) / 2; if k.times[mid] <= time { low = mid } else { high = mid } }
+    if k.how == "STEP" { return k.value(low, 1) }
+    let span = k.times[high] - k.times[low]
+    let u = (time - k.times[low]) / span
+    let (a, b) = (k.value(low, 1), k.value(high, 1))
+    let out = [0.0f32; 4]
+    if cubic {
+        let (leave, reach) = (k.value(low, 2), k.value(high, 0))
+        let (uu, uuu) = (u * u, u * u * u)
+        for p in 0..parts { out[p] = (2.0f32 * uuu - 3.0f32 * uu + 1.0f32) * a[p] + span * (uuu - 2.0f32 * uu + u) * leave[p] + (3.0f32 * uu - 2.0f32 * uuu) * b[p] + span * (uuu - uu) * reach[p] }
+        return out
+    }
+    if k.kind == .Turn {
+        let q = core.Quat.slerp(quat_of(a), quat_of(b), u)
+        return [q.x, q.y, q.z, q.w]
+    }
+    for p in 0..parts { out[p] = a[p] * (1.0f32 - u) + b[p] * u }
+    out
+}
+
+priv fn quat_of(v: [f32; 4]) -> core.Quat { core.Quat.new(v[0], v[1], v[2], v[3]).normalized() }
+
+/// What the clips hold that the game does not get, told once for each clip.
+priv struct ClipNotes { scaled: bool = false, others: Places = Places {}, morphs: bool = false }
+
+/// Refuses a file whose clips would read too many numbers, before any is read: many channels may name the same keys.
+priv fn check_keys(g: Gltf, s: Skeleton) fails { core.Diagnostic } {
+    let asked = 0u64
+    for a in 0..g.doc.animations.len() {
+        let x = g.doc.animations[a]
+        for c in 0..x.channels.len() {
+            let (node, sampler) = ((x.channels[c].target.node ?? continue).to_u64(), x.channels[c].sampler.to_u64())
+            // What names nothing is told by `read_tracks`.
+            if node >= s.carries.len() || !s.carries[node] || sampler >= x.samplers.len() { continue }
+            asked += g.count_of(x.samplers[sampler].input) + g.count_of(x.samplers[sampler].output) * 4
+            if asked > MOST_KEYS { fail bad_gltf("too_large", "animations[${a}].channels[${c}]", "the clips of this file have too many keys together", "at most ${MOST_KEYS} numbers", "more", "sample the clips at 30 frames a second, or put some into a file of their own") }
+        }
+    }
+}
+
+priv fn read_tracks(g: Gltf, t: Tree, s: Skeleton, a: u64, mut n: ClipNotes) -> Vec<Track> fails { core.Diagnostic } {
+    let x = g.doc.animations[a]
+    let out: Vec<Track> = []
+    let seen: Set<(u64, str)> = Set.new<(u64, str)>()
+    for c in 0..x.channels.len() {
+        let field = "animations[${a}].channels[${c}]"
+        let ch = x.channels[c]
+        let .Some(target) = ch.target.node else { continue }
+        let node = gltf_index(target, g.doc.nodes.len(), "${field}.target.node", "node")?
+        let sm = x.samplers[gltf_index(ch.sampler, x.samplers.len(), "${field}.sampler", "sampler")?]
+        let place = "animations[${a}].samplers[${ch.sampler}]"
+        if ch.target.path == "weights" { n.morphs = true; continue }
+        if !s.carries[node] { note(mut n.others, g.doc.nodes[node].name); continue }
+        let (kind, types, parts): (TrackKind, str, u64) = match ch.target.path {
+            "translation" | "scale" => (.At, "VEC3", 3u64),
+            "rotation" => (.Turn, "VEC4", 4u64),
+            path => fail bad_gltf("bad_clip", "${field}.target.path", "a clip cannot move this", "translation, rotation, scale or weights", path, EXPORT_AGAIN),
+        }
+        if !(sm.interpolation is "LINEAR" | "STEP" | "CUBICSPLINE") { fail bad_gltf("bad_clip", "${place}.interpolation", "there is no such way between two keys", "LINEAR, STEP or CUBICSPLINE", sm.interpolation, EXPORT_AGAIN) }
+        if !seen.insert((node, ch.target.path.clone())) { fail bad_gltf("bad_clip", "${field}.target", "two channels of one clip move the same thing", "one channel for the ${ch.target.path} of nodes[${node}]", "two", EXPORT_AGAIN) }
+        let times = g.reals(sm.input, "${place}.input", ["SCALAR"])?
+        for k in 1..times.len() { if !(times[k] > times[k - 1]) { fail bad_gltf("bad_clip", "${place}.input", "key ${k} is not after the one before it", "more than ${times[k - 1]}", "${times[k]}", EXPORT_AGAIN) } }
+        let values = g.reals(sm.output, "${place}.output", [types])?
+        let each = if sm.interpolation == "CUBICSPLINE" { 3u64 } else { 1u64 }
+        if values.len() != times.len() * parts * each { fail bad_gltf("bad_clip", "${place}.output", "there is not one value for each key", "${times.len() * each}", "${values.len() / parts}", EXPORT_AGAIN) }
+        let k = Track { node, kind, how: sm.interpolation.clone(), times: move times, values: move values }
+        if ch.target.path == "scale" {
+            let rest = t.locals[node].size
+            for i in 0..k.times.len() {
+                let v = k.at(k.times[i])
+                if rest.distance(core.V3.new(v[0], v[1], v[2])) > 0.01f32 * std.num.max(rest.len(), 0.01f32) { n.scaled = true }
+            }
+            continue
+        }
+        out.push(move k)
+    }
+    out
+}
+
+/// `moving` are the nodes that carry joints, parents first. `locals` and `wholes` are those at rest of all nodes, which the
+/// clip moves; it leaves `locals` as they were.
+priv fn read_take(g: Gltf, t: Tree, s: Skeleton, moving: [u64], mut locals: Vec<Local>, mut wholes: Vec<anim.Affine>, a: u64, mut room: u64, mut warnings: Vec<core.Diagnostic>) -> Option<Take> fails { core.Diagnostic } {
+    let x = g.doc.animations[a]
+    let field = "animations[${a}]"
+    let name = if x.name.is_empty() { "clip_${a}" } else { x.name.clone() }
+    let n = ClipNotes {}
+    let tracks = read_tracks(g, t, s, a, mut n)?
+    if n.morphs { warnings.push(gltf_warning("morph_targets", field, "the clip ${name} moves shape keys, which a clip cannot do yet", "give the weights from code with platform.Render.set_frame_shapes, or use bones")) }
+    if n.scaled { warnings.push(gltf_warning("scale_keys", field, "the clip ${name} scales joints, which is left out: joints only turn", "take the scale keys out, or see that the clip does without them")) }
+    if !n.others.all.is_empty() { warnings.push(gltf_warning("loose_nodes", field, "the clip ${name} moves ${some_of(n.others.all)}, which is no joint, so that is left out", "weight it to a bone, or move it in the game's code")) }
+    if tracks.is_empty() { return .None }
+    let (start, end) = (tracks[0].times[0], tracks[0].times[0])
+    for k in tracks { start = std.num.min(start, k.times[0]); end = std.num.max(end, k.times[k.times.len() - 1]) }
+    let seconds = end - start
+    if !(seconds <= LONGEST) { fail bad_gltf("too_long", field, "the clip ${name} is too long", "at most ${LONGEST} seconds", "${seconds}", "cut it into shorter clips") }
+    let take = Take { name: name.clone(), seconds, frames: std.f32.round(seconds * anim.FPS).to_u64() + 1, extras: x.extras.clone() }
+    if take.frames == 1 && seconds > 0.0f32 { take.frames = 2 }
+    let turns = take.frames * moving.len()
+    if turns > room { fail bad_gltf("too_long", field, "the clips of this file are too long together", "at most ${MOST_TURNS} turns of joints", "more", "put some clips into a file of their own") }
+    room -= turns
+
+    let last = Vec.with_capacity<core.Quat>(s.nodes.len())
+    for f in 0..take.frames {
+        let time = if take.frames == 1 { start } else { start + seconds * (f.to_f32() / (take.frames - 1).to_f32()) }
+        for k in tracks {
+            let v = k.at(time)
+            locals[k.node].matrix = .None
+            if k.kind == .At { locals[k.node].at = core.V3.new(v[0], v[1], v[2]) } else { locals[k.node].turn = quat_of(v) }
+        }
+        for i in moving {
+            let local = locals[i].whole()
+            wholes[i] = if t.parent[i] == NO_JOINT { local } else { wholes[t.parent[i].to_u64()].then_apply(local) }
+            if !is_whole(wholes[i]) { fail bad_gltf("not_finite", field, "the clip ${name} moves a joint too far away", "less than ${FAR} metres", "more", "look for a broken key in the clip") }
+        }
+        let frames = [frame_of(wholes[i]) for i in s.nodes]
+        for j in 0..frames.len() {
+            let local = if s.parent[j] == NO_JOINT { frames[j] } else { frames[s.parent[j].to_u64()].seen(frames[j]) }
+            // The same turn has two signs. Between two frames it goes on with the one it had.
+            let q = local.turn
+            if f == 0 { last.push(q) } else { if q.dot(last[j]) < 0.0f32 { q = core.Quat.new(-q.x, -q.y, -q.z, -q.w) }; last[j] = q }
+            take.at.push(local.at)
+            take.turn.push(q)
+        }
+    }
+    for k in tracks { locals[k.node] = t.locals[k.node].clone() }
+    .Some(move take)
+}
+
+/// Where each joint is on its parent at rest.
+priv fn offsets(s: Skeleton) -> Vec<Frame> { [if s.parent[j] == NO_JOINT { s.rest[j] } else { s.rest[s.parent[j].to_u64()].seen(s.rest[j]) } for j in 0..s.nodes.len()] }
+
+/// The skeleton with all clips, or with one frame of its rest pose when it has none.
+priv fn read_clips(g: Gltf, t: Tree, s: Skeleton, m: ModelSpec, mut warnings: Vec<core.Diagnostic>) -> anim.Rig fails { core.Diagnostic } {
+    let rest = offsets(s)
+    let takes: Vec<Take> = []
+    let room = MOST_TURNS
+    check_keys(g, s)?
+    let moving = [i for i in t.order if s.carries[i]]
+    let (locals, wholes) = (t.locals.clone(), t.wholes.clone())
+    for a in 0..g.doc.animations.len() { if read_take(g, t, s, moving, mut locals, mut wholes, a, mut room, mut warnings)? is .Some(k) { takes.push(k) } }
+    // The first joint that moves on its parent carries the figure, unless the settings name another.
+    let moves: Vec<bool> = [false for _ in 0..rest.len()]
+    for k in takes { for i in 0..k.at.len() { if k.at[i].distance(rest[i % rest.len()].at) > STILL { moves[i % rest.len()] = true } } }
+    let main = moves.find_index({ x => x }) ?? 0
+    if m.root_motion_joint.len() > 0 { main = s.names.find_index({ n => n == m.root_motion_joint }) ?? fail unknown_in_model("root_motion_joint", "joint", m.root_motion_joint, s.names) }
+    let others = [s.names[j].clone() for j in 0..moves.len() if moves[j] && j != main]
+    if !others.is_empty() {
+        warnings.push(gltf_warning("joint_slides", "animations", "only ${s.names[main]} may move on its parent, so ${some_of(others)} only turn", "name the joint that carries the figure as root_motion_joint in the .model.toml, or take the location keys from the other bones"))
+    }
+
+    let r = anim.Rig { root_motion_joint: main }
+    for j in 0..rest.len() { r.joints.push(anim.Joint { name: s.names[j].clone(), parent: if s.parent[j] == NO_JOINT { anim.NO_PARENT } else { s.parent[j] }, offset: rest[j].at, inverse_bind: s.inverse_bind[j] }) }
+    if takes.is_empty() {
+        r.clips.push(anim.Clip { name: "rest" })
+        r.push_frame(anim.Pose { root: rest[main].at, turns: [f.turn for f in rest] })
+    }
+    let first = 0u64
+    for k in takes {
+        let short = short_joint(k.name)
+        if short.len() < k.name.len() { warnings.push(gltf_warning("long_name", "animations", "the clip ${k.name} is called ${short} in the game, as a name has 32 bytes there", "give it a shorter name")) }
+        if r.clips.any({ c => c.name == short }) { warnings.push(gltf_warning("same_name", "animations", "two clips are called ${short}, and the game finds only the first", "give them different names, of at most 32 bytes")) }
+        let c = anim.Clip { name: short, first, count: k.frames, loops: k.name.ends_with("-loop") || is_set(k.extras, "loops"), stride: extra_number(k.extras, "stride"), cadence: extra_number(k.extras, "cadence") }
+        for x in m.clips {
+            if x.name != k.name && x.name != c.name { continue }
+            c.loops = x.loops ?? c.loops
+            c.stride = x.stride ?? c.stride
+            c.cadence = x.cadence ?? c.cadence
+        }
+        for f in 0..k.frames {
+            let from = f * rest.len()
+            r.push_frame(anim.Pose { root: k.at[from + main], turns: k.turn.view_of()[from..from + rest.len()].to_vec() })
+        }
+        first += k.frames
+        r.clips.push(move c)
+    }
+    let names: Vec<str> = []
+    for k in takes { names.push(k.name.clone()) }
+    for x in m.clips { if !names.contains(x.name) && !r.clips.any({ c => c.name == x.name }) { fail unknown_in_model("clips.${x.name}", "clip", x.name, names) } }
+    r
+}
+
+/// The first four names, and how many more there are.
+priv fn some_of(names: Vec<str>) -> str {
+    let some = std.text.join(names.view_of()[0..std.num.min(names.len(), 4)].to_vec(), ", ")
+    if names.len() > 4 { "${some} and ${names.len() - 4} more" } else { some }
+}
+
+priv fn extra_number(extras: std.json.Value, key: str) -> f32 {
+    let .Some(v) = extras.get_view(key) else { return 0.0f32 }
+    let x = (v.as_f64() ?? 0.0f64).to_f32()
+    if std.f32.is_finite(x) && x >= 0.0f32 { x } else { 0.0f32 }
+}

@@ -1,0 +1,209 @@
+/// The game over real ENet on the loopback, in real time. Each machine is a process of its own, with its own socket, its own
+/// clock and nothing in common with the others but the network: this one is the host, and it starts the guests. One of them
+/// ends in the middle without a word, as when a game crashes, and another process takes its place with its ticket.
+/// What each guest drew and told it writes into a file, and the host compares that with what it knows.
+namespace sandbox_netcode
+
+priv const LEAVER: u32 = 7u32
+/// Its own ticks until it ends, and the host's until it is started again: in between are more than the 5 s after which a
+/// silent guest is away.
+priv const LEAVES_AT: u32 = 600u32
+priv const STARTS_AGAIN: u32 = 1100u32
+priv const PLAY_TICKS: u32 = 1800u32
+priv const TICK_NS: u64 = 16_666_667u64
+/// A guest that heard nothing of an end stops by itself.
+priv const MOST_TICKS: u32 = 6000u32
+
+@derive(std.Json)
+pub struct Shot { pub at: f64 = 0.0f64, pub roots: Vec<core.V3> = [] }
+
+/// What a guest leaves behind.
+@derive(std.Json)
+pub struct GuestLog {
+    pub member: u32 = 0u32
+    pub seats: Vec<Option<u32>> = []
+    pub told: Vec<Fact> = []
+    pub shots: Vec<Shot> = []
+    pub foreseen: Vec<Foreseen> = []
+    pub line: GuestLine = GuestLine {}
+    pub sent: Vec<Sent> = []
+}
+
+/// Ticks at 60 a second by the clock of the machine. A late one is followed at once by the next.
+@derive(Copy)
+pub struct Beat { pub from: u64, pub tick: u64 = 0u64, pub latest: u64 = 0u64 }
+pub fn Beat.wait(mut p: Beat) needs { std.sys.Clock } {
+    p.tick += 1u64
+    let (due, now) = (p.from + p.tick * TICK_NS, std.sys.Clock.now())
+    if now < due { std.sys.Clock.sleep(std.time.Duration { ns: (due - now).to_i64() }) } else { p.latest = std.num.max(p.latest, now - due) }
+}
+
+pub fn failed(why: str) -> core.Diagnostic { core.Diagnostic { code: "sandbox.stopped", message: why.clone() } }
+
+/// The whole of a guest's process.
+pub fn guest_process(node: u32, port: u16, dir: str) needs { net.Raw, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    if node == 0u32 || node > GUESTS { fail failed("there is no guest ${node}") }
+    let ticket_file = "${dir}/${node}.ticket"
+    let ticket: Vec<u8> = if std.sys.Fs.exists(ticket_file) ?? false { std.sys.Fs.read(ticket_file) ?? [] } else { [] }
+    let first = ticket.is_empty()
+    let g = GuestMachine.open(1u64, node, PLAYERS[node.to_u64()], ticket)?
+    let log = GuestLog {}
+    let line = net.Endpoint.connect("127.0.0.1", port)?
+    defer line.close()
+    let meter = std.hot.box_new(Meter {})
+    defer std.hot.box_drop<Meter>(meter)
+    let pace = Beat { from: std.sys.Clock.now() }
+    let kept: Vec<u8> = []
+    for t in 0u32..MOST_TICKS {
+        provide { net.Live(line.handle), Metered(meter), platform.TelemetryNoop, platform.NoKeeper } { g.tick() }
+        std.hot.with_box_mut<Meter, ()>(meter) { mut m => m.next_tick() }
+        if g.guest.state() == .Over { break }
+        if g.ticket != kept {
+            kept = g.ticket.clone()
+            try { std.sys.Fs.write(ticket_file, kept)? } catch { _ => fail failed("cannot write ${ticket_file}") }
+        }
+        if g.settled {
+            log.seats = g.seats()
+            let roots: Vec<core.V3> = []
+            for slot in 0u64..FIGURES.to_u64() {
+                roots.push(g.drawn[slot * BONES])
+                match g.how[slot] { .Nothing => { log.line.missing += 1u64 }, .Between => { log.line.between += 1u64 }, .Reached => { log.line.reached += 1u64 }, .Held => { log.line.held += 1u64 } }
+            }
+            log.shots.push(Shot { at: g.drawn_at, roots })
+        }
+        // Not a word to anybody, and nothing is closed.
+        if node == LEAVER && first && t == LEAVES_AT { std.sys.Process.exit(9u8) }
+        pace.wait()
+    }
+    log.member = g.guest.member() ?? 0u32
+    log.told = g.told.clone()
+    log.foreseen = g.foreseen.clone()
+    log.line.node = node
+    log.line.longest_correction_cm = g.corrected * 100.0f32
+    log.line.ended = if g.guest.problem() is .Some(d) { d.code.clone() } else { "" }
+    let v = g.guest.view()
+    log.line.broken = v.got.malformed + v.got.no_baseline + v.broken
+    log.sent = std.hot.with_box<Meter, Vec<Sent>>(meter) { m => m.sent.clone() }
+    // Whole or not there: the host reads it when this process has ended.
+    try { std.sys.write_text("${dir}/${node}.json", std.json.encode(log))? } catch { _ => fail failed("cannot write what guest ${node} saw") }
+}
+
+priv fn start_guest(mut into: Vec<std.sys.IoChild>, node: u32, port: u16, dir: str, what: str = "--guest") -> Option<core.Diagnostic> needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = [what.clone(), "${node}", "${port}", dir.clone()]
+        cmd.timeout_ns = 120_000_000_000u64
+        into.push(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })?)
+        .None
+    } catch { std.sys.IoError { path, .. } => .Some(failed("could not start a guest: ${path}")) }
+}
+
+/// The host's process. The dice of the match are those of seed 1, but the machines' clocks are real, so no two runs are the same.
+pub fn over_enet(dir: str) -> Run needs { net.Raw, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { core.Diagnostic } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => fail failed("cannot make ${dir}") }
+    let end = net.Endpoint.host(0u16, netcode.places(GUESTS + 1u32))?
+    let meter = std.hot.box_new(Meter {})
+    let out: Result<Run, core.Diagnostic> = try { host_process(end, meter, dir)? }
+    end.close()
+    std.hot.box_drop<Meter>(meter)
+    // Tickets were in it.
+    std.sys.Fs.remove_tree(dir) ?? ()
+    match out { .Ok(run) => run, .Err(d) => fail d }
+}
+
+priv fn host_process(end: net.Endpoint, meter: u64, dir: str) -> Run needs { net.Raw, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { core.Diagnostic } {
+    let port = end.stats().port.to_u16()
+    let h = HostMachine.open(1u64, 0u32, PLAYERS[0], GUESTS)?
+    // Every child is waited for, whatever happens, so a failure is told after that.
+    let children: Vec<std.sys.IoChild> = []
+    let trouble: Option<core.Diagnostic> = .None
+    for n in 1u32..=GUESTS { if start_guest(mut children, n, port, dir) is .Some(d) { trouble = .Some(d) } }
+    let peers: Vec<(u32, u32)> = []
+    let (state, live) = ("", netcode.HostView {})
+    let sent: Vec<Sent> = []
+    let pace = Beat { from: std.sys.Clock.now() }
+    for t in 0u32..PLAY_TICKS + REST + FAREWELL {
+        if t == STARTS_AGAIN { note_peers(mut peers, h.host.view()); if start_guest(mut children, LEAVER, port, dir) is .Some(d) { trouble = .Some(d) } }
+        // Peers come and go by themselves here, so whose they are is looked at now and then.
+        if t % 60u32 == 0u32 && t < PLAY_TICKS { note_peers(mut peers, h.host.view()) }
+        if t == PLAY_TICKS {
+            state = h.game.bytes()
+            live = h.host.view()
+            note_peers(mut peers, live)
+            sent = std.hot.with_box<Meter, Vec<Sent>>(meter) { m => m.sent.clone() }
+        }
+        provide { net.Live(end.handle), Metered(meter), platform.TelemetryNoop, platform.NoKeeper } {
+            if t == PLAY_TICKS + REST { h.host.close("that was it") }
+            h.tick(t < PLAY_TICKS)
+        }
+        std.hot.with_box_mut<Meter, ()>(meter) { mut m => m.next_tick() }
+        pace.wait()
+    }
+    let (ended_well, crashed) = (0u64, 0u64)
+    for c in move children {
+        match (try { std.sys.IoChild.wait(move c)? } catch { std.sys.IoError { .. } => .Unknown }) {
+            .Code { code } => { if code == 0u8 { ended_well += 1u64 } else if code == 9u8 { crashed += 1u64 } },
+            .Signal | .Unknown => {},
+        }
+    }
+    if trouble is .Some(d) { fail d }
+
+    let run = Run {
+        name: "enet", seed: 1u64, first_tick: 1u32, last_tick: PLAY_TICKS + REST, facts: h.told.len(), motion: motion_of(h.truth, PLAY_TICKS, h.told), figures: h.costs(),
+        kinds: kinds_of(live, PLAY_TICKS.to_f32() / HZ.to_f32() * GUESTS.to_f32()),
+    }
+    run.check("guest processes that ended well, and that ended at once", "7 and 1", "${ended_well} and ${crashed}", ended_well == 7u64 && crashed == 1u64)
+    let back = (0u32, "", "")
+    for n in 1u32..=GUESTS {
+        let log = read_log(dir, n)?
+        run.guests.push(compare(log, h, live, sent, peers))
+        if n != LEAVER { continue }
+        let had: Vec<Option<u32>> = []
+        for k in 0u32..log.seats.len().to_u32() { had.push(h.game_seat(log.member, k)) }
+        back = (log.member, seats_text(log.seats), seats_text(had))
+    }
+    run.check_guests(GUESTS.to_u64())
+    let (gone, came) = (h.news_of(back.0, .Absent), h.news_of(back.0, .Back))
+    run.check("times that guest ${LEAVER} was away and came back as the member it was", "1 and 1", "${gone} and ${came}", gone == 1u64 && came == 1u64)
+    run.check("guest ${LEAVER} is back in its seats", back.2, back.1, back.1 == back.2 && !back.1.contains("none"))
+    let again = h.replayed().bytes()
+    run.check("the recorded inputs alone make the same match", "the same bytes", if again == state { "the same ${state.len()} bytes" } else { "others" }, again == state)
+    // Not a limit: it says how busy the machine was.
+    run.late_ms = pace.latest.to_f32() / 1_000_000.0f32
+    run
+}
+
+priv fn read_log(dir: str, node: u32) -> GuestLog needs { std.sys.Fs } fails { core.Diagnostic } {
+    try { std.json.decode<GuestLog>(std.sys.Fs.read_text("${dir}/${node}.json")?)? } catch { _ => fail failed("guest ${node} left no log that can be read") }
+}
+
+priv fn compare(log: GuestLog, h: HostMachine, live: netcode.HostView, sent: [Sent], peers: [(u32, u32)]) -> GuestLine {
+    let line = log.line.clone()
+    line.member = log.member
+    line.players = PLAYERS[line.node.to_u64()]
+    line.facts_told = log.told.len()
+    for i in 0u64..std.num.min(log.told.len(), h.told.len()) { if log.told[i] != h.told[i] { break }; line.facts_agreed += 1u64 }
+    let (roots, own, alone) = (Spread {}, Spread {}, Spread {})
+    for s in log.shots {
+        if s.at > PLAY_TICKS.to_f64() { continue }
+        for slot in 0u32..FIGURES { if h.truth.root(slot, s.at) is .Some(right) { roots.add(right.distance(s.roots[slot.to_u64()])) } else { line.missing += 1u64 } }
+    }
+    for f in log.foreseen {
+        if f.tick > PLAY_TICKS { continue }
+        let .Some(right) = h.truth.body(f.slot, f.tick) else { continue }
+        own.add(right.distance(f.at))
+        if h.truth.alone(f.slot, f.tick) { alone.add(right.distance(f.at)) }
+    }
+    line.root_p95_cm = roots.cm(95u64)
+    line.root_max_cm = roots.most * 100.0f32
+    line.roots = roots.count
+    line.own_p95_cm = own.cm(95u64)
+    line.own_max_cm = own.most * 100.0f32
+    line.own_alone_p95_cm = alone.cm(95u64)
+    line.own_alone_max_cm = alone.most * 100.0f32
+    line.own_alone = alone.count
+    line.take_sent(sent, peers, log.sent)
+    // What the guest counted is in the line already.
+    line.take_host(live)
+    line
+}

@@ -1,0 +1,130 @@
+namespace runner
+
+/// A game in a runner that has no GPU, no window and no speakers. It plays `played`, saves that as a take, and then replays as `o` says.
+priv fn with_replay(lib: str, played: Vec<u32>, o: Options) -> observe.ReplayReport needs { Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    let window = sdl3.Session.open_without_gpu("test", 64u32, 64u32)?
+    defer window.close()
+    let world = jolt.World.open()
+    defer world.close()
+    let mixer = audio.Mixer.open(.Offline)
+    defer mixer.close()
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    let ctx = std.hot.box_new(Kept { handles: Handles { window: window.handle, world: world.handle, mixer: mixer.handle, probe }, told: Told.new(Raw.telemetry(), observe.Channels {}, 600u64) })
+    defer std.hot.box_drop<Kept>(ctx)
+    provide { Device(window.handle, probe), Going(world.handle, mixer.handle, ctx) } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.handles.view = view.handle }
+        provide { render.Live(view.handle) } {
+            let p = Play { game: host.Session.empty(table(ctx), "of the tests"), ctx, state_file: "", title: "small", headless: true, dvr: Dvr.new(300u64, 60u64) }
+            let loaded = p.load(lib)
+            if !loaded.ok { fail loaded.diagnostics[0].clone() }
+            // What a player did, saved as `sausage dvr export` does it.
+            if !played.is_empty() {
+                p.set_tape(.Recording)?
+                for w in played {
+                    p.tick(platform.InputFrame { view_w: w, view_h: 64u32 })?
+                    // An edit after a tick is part of it, and a pass makes it before it looks.
+                    if p.tape.view().ticks == 9u64 { let _ = p.edit("{\"add\":5}")? }
+                }
+                std.sys.Fs.make_dir_all("live")?
+                p.tape.end_trace(p.game)?
+                p.tape.write_recorded("live", p.tape.to_whole_file(p.title)?)?
+                let _ = export_take(mut p, .None, .None, "was")?
+            }
+            let done: Result<observe.ReplayReport, core.Diagnostic> = try { .Ok(replay(mut p, o, mixer)?) } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, d => .Err(d) }
+            p.game.close()
+            match done { .Ok(r) => r, .Err(d) => fail d }
+        }
+    }
+}
+
+priv const WAS: str = ".sausage/dev/takes/was"
+priv fn states_of(dir: str) -> observe.TakeStates needs { std.sys.Fs } fails { core.Diagnostic } {
+    observe.read_take(dir, std.sys.Fs.read_text("${dir}/take.json") ?? "", std.sys.Fs.read_text("${dir}/states.jsonl") ?? "")?
+}
+
+test "a take plays the same in a runner without a GPU, and the first tick that does not is found" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-replay")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        let lib = "${dir.path()}/a.so"
+        let said = std.hot.box_new<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.hot.box_drop<std.bytes.Bytes>(said)
+        provide { std.sys.MemFs, Said(said) } {
+            let widths: Vec<u32> = [100u32 + (i * 7u32) % 90u32 for i in 0u32..50u32]
+            let r = with_replay(lib, widths, Options { replay: true, tape: WAS, out: "again" })?
+            assert r.trap is .None && r.played == r.ticks && r.ticks >= 49u64 && r.refused.is_empty()
+            let (was, again) = (states_of(WAS)?, states_of("again")?)
+            // Every tick was looked at, in the recording too, and the trace is as thin as it always was.
+            assert was.game == "small" && was.states.len() == r.ticks && again.states.len() == r.ticks
+            assert std.sys.Fs.read_text("${WAS}/trace.jsonl")?.split("\n").len() < 12
+            assert observe.diff_takes(was, again, true)?.same
+
+            // So does what was recorded while it was played, with a request in it.
+            let live = states_of("live")?
+            assert live.requests.len() == 1 && live.states.len() == 50
+            let _ = with_replay("${dir.path()}/c.so", [], Options { replay: true, tape: "live", out: "live_again" })?
+            assert observe.diff_takes(live, states_of("live_again")?, true)?.same
+
+            // Another input in tick 30 of the take is another game from there on.
+            let file: TakeFile = std.json.decode(std.sys.Fs.read_text("${WAS}/take.json")?)?
+            let before = 0u64
+            for h in mut file.input { if before == 29u64 { h.view_w += 1u32 }; before += h.ticks }
+            std.sys.Fs.make_dir_all("other")?
+            std.sys.write_text("other/take.json", std.json.encode(file))?
+            let _ = with_replay("${dir.path()}/b.so", [], Options { replay: true, tape: "other", out: "turned" })?
+            let .Some(split) = observe.diff_takes(was, states_of("turned")?, true)?.first else { assert false; return }
+            assert split.at == 30u64 && split.same_to == .Some(split.tick - 1u64) && split.fields[0].path == "x"
+        }
+    }
+}
+
+test "a replay that traps says in which tick, and keeps what came before" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-replay")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        let lib = "${dir.path()}/a.so"
+        let said = std.hot.box_new<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.hot.box_drop<std.bytes.Bytes>(said)
+        provide { std.sys.MemFs } {
+            let _ = with_replay(lib, [100u32 + i for i in 0u32..20u32], Options { replay: true, tape: WAS })?
+            let file: TakeFile = std.json.decode(std.sys.Fs.read_text("${WAS}/take.json")?)?
+            // The width that the game traps at.
+            file.input[10].view_w = 666u32
+            std.sys.write_text("${WAS}/take.json", std.json.encode(file))?
+            let r = with_replay("${dir.path()}/b.so", [], Options { replay: true, tape: WAS, out: "again" })?
+            let .Some(trap) = r.trap else { assert false; return }
+            assert trap.code == "hot.trap" && r.played == 10u64
+            assert states_of("again")?.states.len() == 10
+        }
+    }
+}
+
+test "without a take the game runs from its first state with nothing pressed" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-replay")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        let said = std.hot.box_new<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.hot.box_drop<std.bytes.Bytes>(said)
+        provide { std.sys.MemFs, Said(said) } {
+            let o = parse_options(["--lib", "${dir.path()}/a.so", "--blood", "of the tests", "--replay", "--ticks", "25", "--perf", "allocs", "--out", "idle"])?
+            assert o.replay && o.headless && o.ticks == 25u64
+            let r = with_replay(o.lib, [], o)?
+            assert r.played == 25u64 && r.trap is .None && states_of("idle")?.ticks == 25u64
+            // This game does not count what it allocates, and that is not zero.
+            assert r.allocs.is_empty() || r.allocs.all({ n => n is .None })
+        }
+        assert options_fault(["--replay"]) == "--ticks" && options_fault(["--replay", "--ticks", "5", "--tape", "x"]) == "--ticks" && options_fault(["--tape", "x"]) == "--video"
+        assert options_fault(["--replay", "--tape", "x", "--video", "y"]) == "--replay" && options_fault(["--replay", "--ticks", "0"]) == "--ticks"
+    }
+}
+priv fn options_fault(more: Vec<str>) -> str {
+    let args = ["--lib", "a"].to_vec()
+    for x in more { args.push(x.clone()) }
+    try { let _ = parse_options(args)?; "" } catch { d => d.field }
+}
