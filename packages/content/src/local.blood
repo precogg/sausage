@@ -1,0 +1,256 @@
+/// Brings packs from a folder: one that the player got by other means, on a stick, or beside what `sausage build` made. No network.
+///
+///     let delivery = content.LocalDelivery.open(files, "packs from here", start.later_packs(folders).folder)?
+///     defer delivery.close()
+///     delivery.start()?
+///     provide { content.Local(delivery.handle) } {
+///         while !state.quit {
+///             if delivery.tend(files) && loader.follow(files) { game.on_reload(mut state, mut show) }
+///             ..
+///         }
+///     }
+///
+/// All that takes time is on a thread of its own, which `start` begins. `main` provides `std.sys.Threads.Live` for it. What the game's
+/// thread calls in a frame never waits for a disk, and has no heap while nothing changes. A program without threads takes the `worker` and
+/// calls its `step`.
+///
+/// What lies in the source folder is a stranger's. A pack of it is copied, all of the copy is compared with what the catalog of the
+/// game says, and only then it gets the name under which the game looks for it. What is cut, damaged or swapped is thrown away and
+/// copied again; after `MOST_TRIES` it is `Corrupt`, until somebody asks again or there is another file.
+namespace content
+
+pub linear struct LocalDelivery {
+    /// For `Local`. Only the thread that opened it uses this.
+    pub handle: u64
+    /// For `bring`, on any thread, once.
+    pub work: u64
+    pub from: str
+    pub to: str
+}
+
+/// What the game's thread and the worker tell each other. Neither has it for longer than it takes to copy a few numbers.
+pub struct Board {
+    pub rows: Vec<Row>
+    /// Goes up with each change of a state, and with each pack that is all here.
+    pub serial: u64 = 0u64
+    pub arrivals: u64 = 0u64
+    /// How often something was asked for.
+    pub orders: u64 = 0u64
+    pub stop: bool = false
+}
+pub struct Row { pub state: PackState = .Unknown, pub wish: Wish = Wish {}, pub problem: Option<core.Diagnostic> = .None }
+/// What the game wants of one pack.
+@derive(Copy, Eq)
+pub struct Wish {
+    pub asked: bool = false
+    pub priority: u8 = 0u8
+    /// Which order this was. Another number: begin anew.
+    pub order: u64 = 0u64
+    /// How often its file gave something else than it should while the game read it.
+    pub lost: u64 = 0u64
+    /// The game reads it.
+    pub resident: bool = false
+    /// The game found it as another build has it, or without its patch, and left it out.
+    pub other: bool = false
+}
+
+/// The side of the game's thread.
+pub linear struct Desk {
+    pub packs: Vec<assets.LaterPack>
+    pub board: std.sync.Shared<std.sync.Mutex<Board>>
+    pub shown: Vec<Shown>
+    pub serial: u64 = 0u64
+    pub arrivals: u64 = 0u64
+    /// The `std.hot` box of the thread that runs `bring`, once `start` was called.
+    pub thread: u64 = 0u64
+}
+@derive(Copy)
+pub struct Shown { pub state: PackState = .Unknown, pub changed: bool = false, pub resident: bool = false, pub other: bool = false }
+
+/// `from` has the packs under the names that `sausage build` gave them, `winter.patty`. `to` is the folder that the game was told to
+/// look in for packs that come later (`assets.LaterPacks`). None of them has to be there.
+pub fn LocalDelivery.open(files: assets.Session, from: str, to: str) -> LocalDelivery fails { core.Diagnostic } {
+    let packs = files.later_packs()
+    let board = std.sync.Shared.new_mutex<Board>(Board { rows: [Row { wish: Wish { resident: files.has_pack(p.id), other: files.needs_update(p.id) } } for p in packs] })
+    let shown = [Shown { resident: files.has_pack(p.id), other: files.needs_update(p.id), state: if files.has_pack(p.id) { PackState.Resident } else { PackState.Unknown } } for p in packs]
+    let work = match std.hot.try_box_new_shared<Start>(Start { board: board.share(), packs: packs.clone(), from: from.clone(), to: to.clone() }) { .Ok(h) => h, .Err(s) => { s.drop(); 0u64 } }
+    let handle = match std.hot.try_box_new<Desk>(Desk { packs: move packs, board: move board, shown: move shown }) { .Ok(h) => h, .Err(d) => { d.drop(); 0u64 } }
+    if work != 0u64 && handle != 0u64 { return LocalDelivery { handle, work, from: from.clone(), to: to.clone() } }
+    if work != 0u64 { std.hot.box_into_inner<Start>(work).drop() }
+    if handle != 0u64 { std.hot.box_into_inner<Desk>(handle).drop() }
+    fail no_room()
+}
+priv fn no_room() -> core.Diagnostic { core.Diagnostic { code: "content.no_room", message: "there is no room for another delivery", expected: "one for a game", actual: "too many", fix: "close those that are not used" } }
+
+/// Call it once a frame, outside of a tick. It hands to the worker what `files` could not read any more, and brings the states up to
+/// date. True when the game can have another set of files: a pack is all here, one has to go, or `hold_sim` is off again. Then
+/// `loader.follow(files)`, or `files.stage()` and `files.publish()`. No heap while nothing changes.
+pub fn LocalDelivery.tend(d: LocalDelivery, files: assets.Session) -> bool {
+    let lost = files.take_lost_packs()
+    let desk = std.hot.box_take<Desk>(d.handle)
+    defer std.hot.box_put<Desk>(d.handle, move desk)
+    for id in lost { if desk.place(id) is .Some(i) { desk.board.with_mutex({ mut b => { b.rows[i].wish.lost += 1; b.rows[i].wish.resident = false; b.ask(i, .None) } }) } }
+    let (serial, arrivals) = desk.board.with_mutex({ mut b => (b.serial, b.arrivals) })
+    let news = serial != desk.serial
+    for i in 0..desk.packs.len() {
+        let (resident, other) = (files.has_pack(desk.packs[i].id), files.needs_update(desk.packs[i].id))
+        if resident != desk.shown[i].resident || other != desk.shown[i].other {
+            desk.shown[i].resident = resident
+            desk.shown[i].other = other
+            desk.board.with_mutex({ mut b => { b.rows[i].wish.resident = resident; b.rows[i].wish.other = other } })
+            news = true
+        }
+    }
+    // What one is depends on those that come with it.
+    if news { for i in 0..desk.packs.len() { desk.show(i) } }
+    let more = !lost.is_empty() || arrivals != desk.arrivals || files.held_can_come()
+    desk.serial = serial
+    desk.arrivals = arrivals
+    more
+}
+
+/// What a worker begins with.
+pub linear struct Start {
+    pub board: std.sync.Shared<std.sync.Mutex<Board>>
+    pub packs: Vec<assets.LaterPack>
+    pub from: str
+    pub to: str
+}
+pub fn Start.drop(move s: Start) { let Start { board, .. } = s; std.sync.Shared.release_mutex(move board) }
+priv fn Desk.drop(move d: Desk) { let Desk { board, .. } = d; std.sync.Shared.release_mutex(move board) }
+
+/// Brings what is asked for, on a thread of its own until `close`. A second call does nothing.
+pub fn LocalDelivery.start(d: LocalDelivery) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    if std.hot.with_box<Desk, u64>(d.handle, { desk => desk.thread }) != 0u64 { return }
+    let t = match std.sys.Thread.spawn(d.work, std.sys.Thread.Options { name: .Some("sausage packs") }, { move work => bring(work) }) {
+        .Ok(t) => t,
+        .Err(e) => fail core.Diagnostic { code: "content.no_thread", message: "no thread can be started to bring packs (${e.error.kind})", expected: "one thread more", actual: "none", fix: "provide std.sys.Threads.Live in main, or take the `worker` and call its `step`" },
+    }
+    let thread = match std.hot.try_box_new<std.sys.Thread<()>>(move t) { .Ok(h) => h, .Err(t) => { d.stop(); std.sys.Thread.join(move t); 0u64 } }
+    if thread == 0u64 { fail no_room() }
+    std.hot.with_box_mut<Desk, ()>(d.handle) { mut desk => { desk.thread = thread } }
+}
+
+/// Brings what is asked for until `stop`, or until the tasks around it are cancelled. `work` is that of a `LocalDelivery`. `start` runs it;
+/// a program that would rather have a task can too, but a task is always waited for, also when the disk hangs. It is one worker: a
+/// second call has nothing to do and returns.
+pub fn bring(work: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(start) = std.hot.try_box_into_inner<Start>(work) else { return }
+    let w = Worker.new(move start)
+    while !w.stopped() { if !w.step(PIECE) { std.sys.Clock.sleep(std.time.Duration { ns: NAP }) } }
+    w.close()
+}
+/// What `bring` does, a step at a time. Take it once.
+pub fn LocalDelivery.worker(d: LocalDelivery) -> Worker { Worker.new(std.hot.box_into_inner<Start>(d.work)) }
+/// The worker ends as soon as it can. The packs that were on their way have to be asked for again.
+pub fn LocalDelivery.stop(d: LocalDelivery) { std.hot.with_box<Desk, ()>(d.handle) { desk => desk.board.with_mutex({ mut b => { b.stop = true } }) } }
+/// Stops the thread that `start` began, and waits for it. False when it did not end in 2 seconds, as its disk hangs: then it is left alone
+/// until the program ends, or until the disk answers. It has all that it uses for itself, and nothing is lost: what it was copying is
+/// copied again when somebody asks.
+pub fn LocalDelivery.close(move d: LocalDelivery) -> bool needs { std.sys.Clock } {
+    d.stop()
+    let LocalDelivery { handle, work, .. } = d
+    let thread = std.hot.with_box<Desk, u64>(handle) { desk => desk.thread }
+    std.hot.box_into_inner<Desk>(handle).drop()
+    if std.hot.try_box_into_inner<Start>(work) is .Some(s) { s.drop() }
+    if thread == 0u64 { return true }
+    end_thread(thread)
+}
+/// Waits for the thread in this box. False when it does not end.
+priv fn end_thread(thread: u64) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + CLOSE_WAIT
+    while !std.hot.with_box<std.sys.Thread<()>, bool>(thread, { t => t.is_finished() }) {
+        // A thread is joined or kept for good, so its box stays.
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+    }
+    std.sys.Thread.join(std.hot.box_into_inner<std.sys.Thread<()>>(thread))
+    true
+}
+priv const CLOSE_WAIT: u64 = 2_000_000_000u64
+pub fn LocalDelivery.view(d: LocalDelivery) -> DeliveryView { std.hot.with_box<Desk, DeliveryView>(d.handle) { desk => DeliveryView { caps: LOCAL_CAPS, from: d.from.clone(), to: d.to.clone(), packs: desk.packs_now() } } }
+
+priv const LOCAL_CAPS: DeliveryCaps = DeliveryCaps { can_cancel: true, can_prioritize: true }
+
+priv fn Desk.place(d: Desk, id: str) -> Option<u64> { d.packs.find_index({ p => p.id == id }) }
+/// Takes over what the board says of a pack.
+priv fn Desk.show(mut d: Desk, i: u64) {
+    let state = if d.shown[i].resident { PackState.Resident } else { d.board.with_mutex({ mut b => b.rows[i].state }) }
+    // It is here, and the game left it out for want of a patch that nobody brings yet.
+    if state is .Arrived { let bytes = d.lacks(i); if bytes > 0 { state = .NeedsUpdate { bytes } } }
+    if state != d.shown[i].state { d.shown[i].state = state; d.shown[i].changed = true }
+}
+/// How much there is still to ask for before the game takes pack `i`, which is here. 0 when it was not left out.
+priv fn Desk.lacks(d: Desk, i: u64) -> u64 {
+    let (out, bytes) = (d.shown[i].other, 0u64)
+    for id in d.packs[i].with {
+        let k = d.place(id) ?? continue
+        if d.shown[k].other { out = true }
+        if !d.shown[k].resident && !d.board.with_mutex({ mut b => b.rows[k].state.on_its_way() }) { bytes += d.packs[k].bytes }
+    }
+    if out { bytes } else { 0u64 }
+}
+priv fn Desk.packs_now(d: Desk) -> Vec<PackStatus> {
+    let out: Vec<PackStatus> = []
+    for i in 0..d.packs.len() {
+        let (p, there) = (d.packs[i].clone(), d.shown[i].resident)
+        let (priority, problem) = d.board.with_mutex({ mut b => (b.rows[i].wish.priority, if there { Option<core.Diagnostic>.None } else { b.rows[i].problem.clone() }) })
+        out.push(PackStatus { id: p.id.clone(), state: d.shown[i].state, bytes: p.bytes, priority, with: p.with.clone(), problem: move problem })
+    }
+    out
+}
+priv fn Desk.wrong_name(d: Desk, id: str) -> core.Diagnostic { unknown_pack(id, [p.id.clone() for p in d.packs]) }
+
+/// Wants pack `i`. Without a priority it keeps the one it had.
+pub fn Board.ask(mut b: Board, i: u64, priority: Option<u8>) {
+    let again = b.rows[i].wish
+    b.orders += 1
+    b.rows[i].wish = Wish { asked: true, priority: priority ?? again.priority, order: b.orders, ..again }
+    // One that is on its way stays that, with another turn.
+    if !b.rows[i].state.on_its_way() || b.rows[i].state is .Stalled(_) || again.lost != 0 && b.rows[i].state is .Arrived { b.rows[i].state = .Queued; b.rows[i].problem = .None; b.serial += 1 }
+}
+
+/// Returns what is wrong with the name, if anything.
+pub fn ask_for(handle: u64, id: str, priority: u8) -> Option<core.Diagnostic> {
+    std.hot.with_box_mut<Desk, Option<core.Diagnostic>>(handle) { mut d => d.ask(id, priority) }
+}
+priv fn Desk.ask(mut d: Desk, id: str, priority: u8) -> Option<core.Diagnostic> {
+    let i = d.place(id) ?? return .Some(d.wrong_name(id))
+    if d.shown[i].resident || d.shown[i].state is .Arrived { return .None }
+    d.board.with_mutex({ mut b => b.ask(i, .Some(priority)) })
+    d.show(i)
+    .None
+}
+priv fn Desk.give_up(d: Desk, id: str) -> Option<core.Diagnostic> {
+    let i = d.place(id) ?? return .Some(d.wrong_name(id))
+    d.board.with_mutex({ mut b => { b.rows[i].wish.asked = false } })
+    .None
+}
+
+/// `Delivery` over an open `LocalDelivery`, on the game's thread.
+pub layer Local(handle: u64): Delivery needs { platform.Assets } {
+    fn caps() -> DeliveryCaps { LOCAL_CAPS }
+    fn packs() -> Vec<PackStatus> { std.hot.with_box<Desk, Vec<PackStatus>>(handle) { d => d.packs_now() } }
+    fn pack_state(pack_id: str) -> PackState { std.hot.with_box<Desk, PackState>(handle) { d => if d.place(pack_id) is .Some(i) { d.shown[i].state } else { PackState.Unknown } } }
+    fn owner_of(asset_name: str) -> Option<str> {
+        let id = platform.Assets.stat(asset_name).pack_id
+        if id.is_empty() { .None } else { .Some(id) }
+    }
+    fn request_pack(pack_id: str, priority: u8) fails { core.Diagnostic } {
+        if ask_for(handle, pack_id, priority) is .Some(d) { fail d }
+    }
+    fn cancel_pack(pack_id: str) fails { core.Diagnostic } {
+        let no = std.hot.with_box<Desk, Option<core.Diagnostic>>(handle) { d => d.give_up(pack_id) }
+        if no is .Some(d) { fail d }
+    }
+    fn poll(mut out: [ContentEvent]) -> u32 {
+        let d = std.hot.box_take<Desk>(handle)
+        defer std.hot.box_put<Desk>(handle, move d)
+        let n = 0u64
+        for i in 0..d.shown.len() {
+            if n == out.len() { break }
+            if d.shown[i].changed { out[n] = ContentEvent { pack: i.to_u32(), state: d.shown[i].state }; d.shown[i].changed = false; n += 1 }
+        }
+        n.to_u32()
+    }
+}

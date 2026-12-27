@@ -1,0 +1,440 @@
+/// The state of the game as a tree, at the right edge of the window (F10): folded and unfolded, searched by path, with
+/// watched paths on top, and while the game stands still what differs from another tick. It only reads. What it knows of a
+/// state is the JSON that `host.Session.inspect` writes; see docs/decisions/0085-state-inspector.md.
+namespace runner
+
+pub const F10: u32 = 1u32 << 9u32
+
+/// The panel is this many letters wide, or half of the window.
+priv const PANEL_CELLS: f32 = 62.0f32
+/// Watched paths and differences that have room at a time.
+priv const MOST_WATCHED: u64 = 10u64
+priv const MOST_CHANGES: u64 = 12u64
+/// Differences that are looked for. More than that nobody reads.
+priv const MOST_DIFFS: u64 = 1000u64
+/// It looks ten times a second at most, and less often when a look takes long: `SHARE` times as long as it took.
+priv const LOOK_WAIT: u64 = 100_000_000u64
+priv const SHARE: u64 = 20u64
+
+/// Which build plays, and which past the DVR has of it: a tick of the same is the same.
+@derive(Copy, Eq)
+pub struct Past { pub build: u64 = 0u64, pub turns: u64 = 0u64 }
+
+/// The state after a tick. Without a text, `why` says why there is none. `of` is which past it is from (`past_of`).
+pub struct Shot { pub tick: u64 = 0u64, pub of: Past = Past {}, pub text: str = "", pub why: str = "" }
+
+/// What a place in the panel does when it is clicked.
+priv enum Spot {
+    Fold(str),
+    /// Watches a path, or no longer.
+    Watch(str),
+    Find,
+    /// The tick to compare with: the one that is shown, or again the one before.
+    Compare,
+    Close,
+}
+priv struct Hit { area: core.Rect, does: Spot }
+
+/// For the state file: what the panel shows, and what that costs.
+@derive(std.Json)
+pub struct StatePanelView {
+    pub shown: bool = false
+    pub tick: u64 = 0u64
+    pub bytes: u64 = 0u64
+    /// All rows, in sight or not.
+    pub rows: u64 = 0u64
+    pub watched: Vec<str> = []
+    /// The tick it is compared with, and the fields that differ.
+    pub compared: Option<u64> = .None
+    pub changes: u64 = 0u64
+    /// How often it looked, how long the last look took and the longest one, and the shortest time to the next.
+    pub looks: u64 = 0u64
+    pub look_us: u64 = 0u64
+    pub longest_us: u64 = 0u64
+    pub wait_ms: u64 = 0u64
+}
+
+pub struct StatePanel {
+    pub shown: bool = false
+    priv now: Shot = Shot {}
+    /// The state after the tick before the one that is shown, while the game stands still.
+    priv before: Shot = Shot {}
+    /// The tick that was picked to compare with.
+    priv picked: Option<Shot> = .None
+    /// The tick whose state is wanted when the game goes through it.
+    priv wants: u64 = 0u64
+    priv still: bool = false
+    priv changes: Vec<observe.FieldDiff> = []
+    priv no_changes_why: str = ""
+    priv folds: observe.Folds = observe.Folds {}
+    priv find: str = ""
+    priv typing: bool = false
+    /// Whether the keyboard is still down from typing, which the game is not to see.
+    priv muted: bool = false
+    priv watched: Vec<str> = []
+    priv watched_rows: Vec<(str, str)> = []
+    priv from: u64 = 0u64
+    priv changes_from: u64 = 0u64
+    priv rows: observe.StateRows = observe.StateRows {}
+    priv room: u64 = 0u64
+    /// Whether the rows are to be made again.
+    priv stale: bool = true
+    priv due: u64 = 0u64
+    priv looks: u64 = 0u64
+    priv look_ns: u64 = 0u64
+    /// The same for making the rows of it.
+    priv rows_ns: u64 = 0u64
+    priv longest_ns: u64 = 0u64
+    priv whole: core.Rect = core.Rect {}
+    priv changes_area: core.Rect = core.Rect {}
+    priv hits: Vec<Hit> = []
+    priv pointer_x: f32 = -1.0f32
+    priv pointer_y: f32 = -1.0f32
+}
+
+pub fn StatePanel.has(s: StatePanel, x: f32, y: f32) -> bool { s.shown && inside(s.whole, x, y) }
+
+/// Opens or closes it. Closed it keeps what to show, and nothing of the state.
+pub fn StatePanel.toggle(mut s: StatePanel) {
+    s.shown = !s.shown
+    s.now = Shot {}
+    s.before = Shot {}
+    s.picked = .None
+    s.wants = 0u64
+    s.changes = []
+    s.watched_rows = []
+    s.rows = observe.StateRows {}
+    s.hits = []
+    s.typing = false
+    s.stale = true
+    s.due = 0u64
+}
+
+pub fn StatePanel.view(s: StatePanel) -> StatePanelView {
+    let compared: Option<u64> = if !s.still { .None } else if s.picked is .Some(p) { .Some(p.tick) } else if s.before.text.is_empty() { .None } else { .Some(s.before.tick) }
+    StatePanelView {
+        shown: s.shown, tick: s.now.tick, bytes: s.now.text.len(), rows: s.rows.count, watched: s.watched.clone(), compared, changes: s.changes.len(),
+        looks: s.looks, look_us: s.took() / 1000u64, longest_us: s.longest_ns / 1000u64, wait_ms: wait_after(s.took()) / 1_000_000u64,
+    }
+}
+
+priv fn StatePanel.took(s: StatePanel) -> u64 { s.look_ns + s.rows_ns }
+
+/// So that looking takes a twentieth of the time at most, however large the state is.
+pub fn wait_after(took: u64) -> u64 { std.num.max(LOOK_WAIT, took * SHARE) }
+
+pub fn StatePanel.watch(mut s: StatePanel, path: str) {
+    if s.watched.contains(path) { s.watched.retain { p => p != path } } else { s.watched.push(path.clone()) }
+    s.stale = true
+}
+
+/// Another text to search for. Empty shows the tree again.
+pub fn StatePanel.set_find(mut s: StatePanel, text: str) { s.find = text.clone(); s.from = 0u64; s.stale = true }
+
+// -------- keys and mouse --------
+
+/// The keyboard while something is typed into the search. The game does not see it, and neither do the keys of the timeline;
+/// a key that ended the typing is hidden until it is up. The first seat's pad rests meanwhile.
+pub fn StatePanel.take_keys(mut s: StatePanel, mut input: platform.InputFrame) {
+    if s.typing {
+        s.muted = true
+        let text = s.find.clone()
+        for k in input.key_events() {
+            if !k.pressed { continue }
+            match k.keycode {
+                platform.KEY_ESCAPE => { if text.is_empty() { s.typing = false }; text = "" },
+                platform.KEY_ENTER | platform.KEY_KP_ENTER => { s.typing = false },
+                platform.KEY_BACKSPACE => { text = text[0u64..text.floor_char_boundary(text.len() - std.num.min(text.len(), 1u64))].clone() },
+                // A path needs no more than these, and a key says what it is also while the game takes no text.
+                c if c >= 32u32 && c < 127u32 && k.mods & (platform.MOD_CTRL | platform.MOD_ALT | platform.MOD_GUI) == 0u16 => text.push(std.text.from_scalar(if c == 45u32 && k.mods & platform.MOD_SHIFT != 0u16 { 95u32 } else { c })),
+                _ => (),
+            }
+        }
+        if text != s.find { s.set_find(text) }
+    }
+    if !s.muted { return }
+    let seat = input.seats[0]
+    if !s.typing && seat.buttons == 0u32 && seat.ui_buttons == 0u32 && seat.move_x == 0.0f32 && seat.move_y == 0.0f32 { s.muted = false }
+    input.key_count = 0u32
+    input.text_len = 0u32
+    input.seats[0].buttons = 0u32
+    input.seats[0].ui_buttons = 0u32
+    input.seats[0].move_x = 0.0f32
+    input.seats[0].move_y = 0.0f32
+}
+
+/// A click and the wheel, at a place in the panel. A click elsewhere ends the typing.
+pub fn StatePanel.use_mouse(mut s: StatePanel, nav: ui.SeatNav) {
+    s.pointer_x = nav.mouse_x
+    s.pointer_y = nav.mouse_y
+    if !s.has(nav.mouse_x, nav.mouse_y) { if nav.mouse_clicked { s.typing = false }; return }
+    if nav.scroll_y != 0.0f32 && std.f32.is_finite(nav.scroll_y) {
+        let by = std.num.max(1u64, std.f32.round(std.num.min(20.0f32, std.f32.abs(nav.scroll_y)) * 3.0f32).to_u64())
+        if inside(s.changes_area, nav.mouse_x, nav.mouse_y) { s.changes_from = moved(s.changes_from, by, nav.scroll_y > 0.0f32, s.changes.len(), MOST_CHANGES) }
+        else { s.from = moved(s.from, by, nav.scroll_y > 0.0f32, s.rows.count, s.room); s.stale = true }
+    }
+    if !nav.mouse_clicked { return }
+    s.typing = false
+    // The last one drawn is on top.
+    let does: Option<Spot> = .None
+    for h in s.hits { if inside(h.area, nav.mouse_x, nav.mouse_y) { does = .Some(h.does.clone()) } }
+    match does {
+        .Some(.Fold(path)) => { s.folds.turn(path); s.stale = true },
+        .Some(.Watch(path)) => s.watch(path),
+        .Some(.Find) => { s.typing = true },
+        .Some(.Compare) => {
+            s.picked = if s.picked is .Some(_) { .None } else { .Some(s.now.clone()) }
+            s.find_changes()
+        },
+        .Some(.Close) => s.toggle(),
+        .None => (),
+    }
+}
+priv fn moved(at: u64, by: u64, up: bool, count: u64, room: u64) -> u64 { if up { at - std.num.min(at, by) } else { std.num.min(at + by, count - std.num.min(count, room)) } }
+
+// -------- looking --------
+
+priv fn past_of(p: Play) -> Past { Past { build: p.dvr.build, turns: p.dvr.turns } }
+
+/// While the game goes through ticks to stand still at another, the panel takes the state of the one before it on the way.
+pub fn Play.glance(mut p: Play) needs { host.Raw } {
+    if !p.panel.shown || p.panel.wants == 0u64 || p.game.tick_count() != p.panel.wants { return }
+    p.panel.before = Shot { tick: p.panel.wants, of: past_of(p), text: p.game.inspect() ?? "" }
+}
+
+/// Has the panel look at the state there is, when it is open and it is time to.
+pub fn Play.look_at_state(mut p: Play) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } {
+    if !p.panel.shown { return }
+    let (from, tick, still) = (std.perf.now_ns(), p.state_tick(), p.scrub.on)
+    let moved = still && (tick != p.panel.now.tick || !p.panel.still || p.panel.now.of != past_of(p))
+    if !moved && from < p.panel.due { return }
+    let text = try { p.game.inspect()? } catch { d => { p.panel.now.why = d.message.clone(); "" } }
+    // A game that stands still says the same again.
+    let same = !moved && still && text == p.panel.now.text
+    if !same { p.panel.now = Shot { tick, of: past_of(p), text, why: if text.is_empty() { "the game told nothing of its state" } else { "" } } }
+    if !still { p.panel.picked = .None; p.panel.wants = 0u64 }
+    p.panel.still = still
+    if still && p.panel.picked is .None && tick > 0u64 {
+        p.panel.wants = tick - 1u64
+        if p.panel.before.tick != tick - 1u64 || p.panel.before.of != past_of(p) {
+            p.panel.before = try { Shot { tick: tick - 1u64, of: past_of(p), text: p.state_after(tick - 1u64)? } } catch { d => Shot { tick: tick - 1u64, of: past_of(p), why: d.message.clone() } }
+            same = false
+        }
+    }
+    if !same { p.panel.find_changes(); p.panel.stale = true }
+    p.panel.looked(std.perf.now_ns() - from)
+}
+
+/// Finds what differs from the tick to compare with. Only while the game stands still: else every field that moves would.
+pub fn StatePanel.find_changes(mut s: StatePanel) {
+    s.changes = []
+    s.no_changes_why = ""
+    s.stale = true
+    if !s.still { return }
+    let other = (s.picked ?? s.before).clone()
+    if other.text.is_empty() { s.no_changes_why = if other.why.is_empty() { "nothing is kept of the tick before" } else { other.why.clone() }; return }
+    try { s.changes = observe.diff_states(other.text, s.now.text, MOST_DIFFS)? } catch { d => { s.no_changes_why = d.message.clone() } }
+    s.changes_from = std.num.min(s.changes_from, s.changes.len() - std.num.min(s.changes.len(), MOST_CHANGES))
+}
+
+/// A look took so long. Making the rows comes on top of it.
+priv fn StatePanel.looked(mut s: StatePanel, took: u64) {
+    s.looks += 1u64
+    s.look_ns = took
+    s.rows_ns = 0u64
+    s.due = std.perf.now_ns() + wait_after(took)
+}
+
+/// The rows that are in sight, made anew when there is something new to show.
+priv fn StatePanel.gather(mut s: StatePanel, room: u64) {
+    if !s.stale && room == s.room { return }
+    let from = std.perf.now_ns()
+    s.stale = false
+    s.room = room
+    s.watched_rows = []
+    for path in s.watched { s.watched_rows.push((path.clone(), try { observe.short(observe.state_at(s.now.text, path)?.value, 400u64) } catch { d => if d.code == "observe.bad_state" { "?" } else { "not there" } })) }
+    s.rows = observe.StateRows {}
+    if s.now.text.is_empty() { return }
+    try {
+        s.rows = s.rows_from(s.from, room)?
+        // The state got shorter than where the panel was scrolled to.
+        let last = s.rows.count - std.num.min(s.rows.count, room)
+        if s.from > last { s.from = last; s.rows = s.rows_from(last, room)? }
+    } catch { d => { s.now.why = d.message.clone() } }
+    s.rows_ns = std.perf.now_ns() - from
+    s.longest_ns = std.num.max(s.longest_ns, s.took())
+    s.due = std.num.max(s.due, std.perf.now_ns() + wait_after(s.took()))
+}
+priv fn StatePanel.rows_from(s: StatePanel, from: u64, room: u64) -> observe.StateRows fails { core.Diagnostic } {
+    observe.state_rows(s.now.text, observe.StateQuery { folds: observe.Folds { depth: s.folds.depth, turned: s.folds.turned.clone() }, find: s.find.clone(), from, room })?
+}
+
+// -------- drawing --------
+
+/// The last `most` letters of a path, whose end says more than its beginning.
+pub fn path_end(path: str, most: u64) -> str {
+    if path.len() <= most { return path.clone() }
+    if most < 3u64 { return "" }
+    let from = path.len() - (most - 2u64)
+    while !path.is_char_boundary(from) { from += 1u64 }
+    "..${path[from..path.len()]}"
+}
+
+/// The first letters of a text, and two dots when that is not all of it.
+pub fn cut(text: str, most: u64) -> str { if text.len() <= most || most < 3u64 { observe.short(text, most) } else { "${observe.short(text, most - 2u64)}.." } }
+
+/// A name and its value in `cells` letters: the value gets what the name leaves, and at least half.
+priv fn shares(name: str, value: str, cells: u64) -> (str, str) {
+    let least = std.num.min(value.len(), cells / 2u64)
+    let n = path_end(name, cells - std.num.min(cells, least + 1u64))
+    let v = cut(value, cells - std.num.min(cells, n.len() + 1u64))
+    (n, v)
+}
+
+/// Draws it at the right edge, down to `bottom`.
+pub fn StatePanel.draw(mut s: StatePanel, w: f32, bottom: f32, ink: Ink, mut out: Layer) {
+    s.hits = []
+    s.changes_area = core.Rect {}
+    let (cell, line) = (ink.cell, ink.line)
+    let wide = std.num.min(PANEL_CELLS * cell, std.f32.round(w / 2.0f32))
+    // The bar that says that something is wrong, and the dot of a recording, stay in sight.
+    let top = 44.0f32
+    let cells = letters(wide - 2.0f32 * cell, cell)
+    if cells < 20u64 || bottom - top < 8.0f32 * line { s.whole = core.Rect {}; return }
+    s.whole = core.Rect.new(w - wide, top, wide, bottom - top)
+    out.fill(s.whole, ground(0.92f32))
+    let (x, y) = (w - wide + cell, top + cell / 2.0f32)
+    let right = x + cells.to_f32() * cell
+    let gold = ui.Color.gold()
+
+    let at = ink.write("STATE", x, y, gold, mut out) + cell
+    let _ = ink.write(if s.still { "tick ${s.now.tick}, standing still" } else { "after tick ${s.now.tick}" }, at, y, bright(), mut out)
+    let _ = ink.write("F10 closes", right - 10.0f32 * cell, y, faint(), mut out)
+    s.hits.push(Hit { area: core.Rect.new(right - 10.0f32 * cell, y, 10.0f32 * cell, line), does: .Close })
+    y += line * 1.25f32
+
+    // The search.
+    let field = core.Rect.new(x, y, right - x, line)
+    out.fill(field, if s.typing { ui.Color.rgba(0.11f32, 0.42f32, 0.94f32, 0.45f32) } else { ui.Color.rgba(0.3f32, 0.33f32, 0.4f32, 0.35f32) })
+    s.hits.push(Hit { area: field, does: .Find })
+    let said = if s.typing { "${path_end(s.find, cells - 8u64)}_" } else if s.find.is_empty() { "click here to search paths" } else { path_end(s.find, cells - 8u64) }
+    let _ = ink.write(said, ink.write("find", x + cell / 2.0f32, y, soft(), mut out) + cell, y, if s.typing || !s.find.is_empty() { bright() } else { faint() }, mut out)
+    y += line * 1.25f32
+
+    // How the room is shared follows from what there is, so the rows are made for it.
+    let watched = std.num.min(s.watched.len(), MOST_WATCHED)
+    let shown_changes = std.num.min(s.changes.len(), MOST_CHANGES)
+    let above = if watched > 0u64 { watched.to_f32() + 1.5f32 } else { 0.0f32 } + if s.watched.len() > watched { 1.0f32 } else { 0.0f32 } + if s.still { shown_changes.to_f32() + 1.5f32 } else { 0.0f32 }
+    let left = bottom - y - line * 1.5f32
+    // In a low window the tree keeps a few rows, and the differences give theirs.
+    while shown_changes > 0u64 && left - above * line < 5.0f32 * line { shown_changes -= 1u64; above -= 1.0f32 }
+    let room = std.num.max(0.0f32, (left - above * line) / line).to_u64()
+    s.gather(room)
+
+    if watched > 0u64 {
+        let _ = ink.write("WATCHED", x, y, gold, mut out)
+        y += line
+        for i in 0u64..watched { s.draw_pair(s.watched_rows[i].0, s.watched_rows[i].1, s.differs(s.watched_rows[i].0), x, y, cells, ink, mut out); y += line }
+        if s.watched.len() > watched { let _ = ink.write("and ${s.watched.len() - watched} more", x + 2.0f32 * cell, y, faint(), mut out); y += line }
+        y += line * 0.5f32
+    }
+    if s.still { y = s.draw_changes(shown_changes, x, y, cells, ink, mut out) }
+
+    if s.rows.rows.is_empty() {
+        let none = if !s.now.why.is_empty() { s.now.why.clone() } else if s.find.is_empty() { "there is nothing in it" } else { "no path has `${s.find}` in it" }
+        let _ = ink.write(cut(ink.clean(none), cells), x, y, soft(), mut out)
+    }
+    for r in s.rows.rows { s.draw_row(r, x, y, cells, ink, mut out); y += line }
+
+    let n = s.rows.rows.len()
+    let total = "${s.rows.count}${if s.rows.complete { "" } else { " or more" }}${if s.find.is_empty() { "" } else { " found" }}"
+    let which = if n == 0u64 { "" } else if n == s.rows.count { "all ${total}" } else { "${s.from + 1u64} to ${s.from + n} of ${total}, the wheel goes on" }
+    let foot = bottom - line * 1.25f32
+    let end = ink.write(which, x, foot, faint(), mut out)
+    let help = "* watches a path"
+    if end + (help.len() + 2u64).to_f32() * cell < right { let _ = ink.write(help, right - help.len().to_f32() * cell, foot, faint(), mut out) }
+}
+
+/// Whether something at the path or in it differs.
+pub fn StatePanel.differs(s: StatePanel, path: str) -> bool { s.changes.any({ d => d.path.starts_with(path) && part_over(d.path, path.len()) }) }
+priv fn part_over(path: str, n: u64) -> bool { path.len() == n || path.byte(n) == 46u8 || path.byte(n) == 91u8 }
+
+/// The star before a row, which is there when the path is watched, or when the pointer is on the row.
+priv fn StatePanel.draw_star(mut s: StatePanel, path: str, x: f32, y: f32, cells: u64, ink: Ink, mut out: Layer) {
+    let row = core.Rect.new(x - ink.cell, y, (cells + 2u64).to_f32() * ink.cell, ink.line)
+    let over = inside(row, s.pointer_x, s.pointer_y)
+    if over { out.fill(row, ui.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.07f32)) }
+    if s.watched.contains(path) { let _ = ink.write("*", x, y, ui.Color.gold(), mut out) } else if over { let _ = ink.write("*", x, y, faint(), mut out) }
+    s.hits.push(Hit { area: core.Rect.new(x - ink.cell, y, 2.5f32 * ink.cell, ink.line), does: .Watch(path.clone()) })
+}
+
+priv fn StatePanel.draw_pair(mut s: StatePanel, path: str, value: str, differs: bool, x: f32, y: f32, cells: u64, ink: Ink, mut out: Layer) {
+    s.draw_star(path, x, y, cells, ink, mut out)
+    let (name, v) = shares(ink.clean(path), ink.clean(value), cells - 2u64)
+    let _ = ink.write(v, ink.write(name, x + 2.0f32 * ink.cell, y, soft(), mut out) + ink.cell, y, if differs { ui.Color.gold() } else { bright() }, mut out)
+}
+
+/// The fields that differ from the tick to compare with. Returns where the rest goes on.
+priv fn StatePanel.draw_changes(mut s: StatePanel, rows: u64, x: f32, top: f32, cells: u64, ink: Ink, mut out: Layer) -> f32 {
+    let (cell, line, y) = (ink.cell, ink.line, top)
+    let n = s.changes.len()
+    let since = if s.picked is .Some(p) { "since tick ${p.tick}, picked" } else { "since the tick before" }
+    let many = if !s.no_changes_why.is_empty() { "?" } else if n == MOST_DIFFS { "${n} or more" } else { "${n}" }
+    let at = ink.write("CHANGED", x, y, ui.Color.gold(), mut out) + cell
+    let end = ink.write("${many} ${since}", at, y, bright(), mut out)
+    let offer = if s.picked is .Some(_) { "[tick before]" } else { "[compare with this]" }
+    if end + (offer.len() + 1u64).to_f32() * cell > x + cells.to_f32() * cell { offer = if s.picked is .Some(_) { "[before]" } else { "[compare]" } }
+    let from = x + (cells - std.num.min(cells, offer.len())).to_f32() * cell
+    if end + cell <= from {
+        let _ = ink.write(offer, from, y, soft(), mut out)
+        s.hits.push(Hit { area: core.Rect.new(from, y, offer.len().to_f32() * cell, line), does: .Compare })
+    }
+    y += line
+    if !s.no_changes_why.is_empty() {
+        // It takes the half row that is left below.
+        let _ = ink.write(cut(ink.clean(s.no_changes_why), cells), x, y - line * 0.1f32, faint(), mut out)
+        return y + line * 0.9f32
+    }
+    s.changes_area = core.Rect.new(s.whole.x, y, s.whole.w, rows.to_f32() * line)
+    s.changes_from = std.num.min(s.changes_from, n - std.num.min(n, rows))
+    for i in s.changes_from..std.num.min(n, s.changes_from + rows) {
+        let d = s.changes[i]
+        let path = d.path.clone()
+        s.draw_star(path, x, y, cells, ink, mut out)
+        let (a, b) = (ink.clean(d.a ?? "none"), ink.clean(d.b ?? "none"))
+        // Both values stay readable, and the path gives.
+        let each = (cells - 2u64) / 3u64
+        a = cut(a, std.num.max(each, each * 2u64 - std.num.min(each * 2u64, b.len())))
+        b = cut(b, std.num.max(each, each * 2u64 - std.num.min(each * 2u64, a.len())))
+        let name = path_end(ink.clean(path), cells - 2u64 - std.num.min(cells - 2u64, a.len() + b.len() + 5u64))
+        let next = ink.write(name, x + 2.0f32 * cell, y, soft(), mut out) + cell
+        next = ink.write(a, next, y, faint(), mut out) + cell
+        next = ink.write("->", next, y, faint(), mut out) + cell
+        let _ = ink.write(b, next, y, bright(), mut out)
+        y += line
+    }
+    y + line * 0.5f32
+}
+
+priv fn StatePanel.draw_row(mut s: StatePanel, r: observe.StateRow, x: f32, y: f32, cells: u64, ink: Ink, mut out: Layer) {
+    let (cell, folds, differs) = (ink.cell, r.kind != .Value, s.differs(r.path))
+    let colour = if differs { ui.Color.gold() } else { bright() }
+    if !s.find.is_empty() { s.draw_pair(r.path, r.value, differs, x, y, cells, ink, mut out); return }
+    if folds { s.hits.push(Hit { area: core.Rect.new(x - cell, y, (cells + 2u64).to_f32() * cell, ink.line), does: .Fold(r.path.clone()) }) }
+    s.draw_star(r.path, x, y, cells, ink, mut out)
+    let indent = std.num.min(2u64 + 2u64 * r.depth, cells / 2u64)
+    let at = x + indent.to_f32() * cell
+    if folds { let _ = ink.write(if r.open { "-" } else { "+" }, at, y, soft(), mut out) }
+    let room = cells - indent - 2u64
+    if !folds {
+        let (name, v) = shares(ink.clean(r.name), ink.clean(r.value), room)
+        let _ = ink.write(v, ink.write(name, at + 2.0f32 * cell, y, soft(), mut out) + cell, y, colour, mut out)
+        return
+    }
+    let name = path_end(ink.clean(r.name), room / 2u64)
+    let count = if r.kind == .List { "[${r.count}]" } else { "{${r.count}}" }
+    let next = ink.write(count, ink.write(name, at + 2.0f32 * cell, y, colour, mut out) + cell, y, faint(), mut out) + cell
+    let used = name.len() + count.len() + 2u64
+    // A small part can be read without unfolding it.
+    if !r.open && used < room { let _ = ink.write(cut(ink.clean(r.value), room - used), next, y, soft(), mut out) }
+}

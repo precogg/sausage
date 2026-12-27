@@ -1,0 +1,760 @@
+/// The session's side of who is there (ADR 0079, sections 7, 10 and 12): which connection is which member, who is away and
+/// for how long, and the tickets that bring them back. It is not in the game's state, and never goes into one:
+///
+///     let members = netcode.Members.open(plan, netcode.MembersOptions { content: 7u64, code: "ABCD" })?
+///     // each tick, for what `platform.Net` has
+///     members.connected(peer, mut out)                          // on `Connected`
+///     members.disconnected(peer)                                // on `Disconnected`
+///     members.heard(peer)                                       // on any packet of a peer: whose it is, and it is not silent
+///     members.take(peer, packet, tick, mut out)                 // on a packet on `CHANNEL_TALK`
+///     while members.next_waiting(tick, mut out) is .Some(_) {}  // once, after them: those that wait for their code to be read
+///     members.step(mut news, mut out)                           // once, after them: the news for the tick
+///     // the game's tick, with `news`
+///     members.tell(state.seats, mut out)                        // each machine hears of its own seats
+///     // send every `out.letters` reliably on `CHANNEL_TALK`, THEN `drop_peer` every `out.drops`, then `out.clear()`
+///
+/// Time is the number of calls of `step`: no clock, and not the game's tick either, which a game may take back. A host that
+/// stands still for a while so takes nobody for silent.
+///
+/// Under `sausage dev` a host stands still while a person looks at a trap, and its guests stand still too. `wait_for_all` tells
+/// newcomers so, and nobody is then removed for being silent while the connection is open.
+///
+/// A peer may say one thing before it is a member: a hello. It gets one answer, a welcome or a refusal, or none when that was
+/// no hello, and after a refusal its connection ends. Whatever peers send, there are at most `STRANGERS` of them, or `max_members`
+/// when that is more, and `max_members - 1` members, one letter for each packet, and four news and two more for each member and step.
+///
+/// **Whoever calls can say who it is.** Open the transport with `places(max_members)` connections, so that there is one left when all
+/// members are there and all strangers that may be. A newcomer then takes the place of the stranger that has been silent for longest.
+/// That one had `GRACE_S` at least to say its hello, so nobody can end the call of a friend who is about to join by calling often.
+/// One that waits for its code to be looked at is never sent away for a newcomer: it said all it had to say, and it is this host that
+/// makes it wait. So that a hello each does not hold every place, those are at most half of the strangers. There is no turn soon
+/// for one more, and it is told so at once.
+///
+/// **A code can be guessed, but not fast.** All connections together have `FREE_GUESSES` wrong codes, and then one more for each
+/// half second. When they are used up, a hello waits, and those that wait are looked at in an order that nobody can foresee: a
+/// friend with the right code gets in between the guesses. Whoever has a ticket never waits. That is 7,200 guesses an hour, so take
+/// a code of 5 letters or more, drawn by chance: with 32 letters to choose from, an hour finds one of 5 once in 4,600 times, and one
+/// of 4 once in 145.
+namespace netcode
+
+/// Connections without a welcome at one time, or `max_members` when that is more, so that all may call at once.
+pub const STRANGERS: u32 = 32u32
+/// For how long nobody takes the place of a silent stranger. On a line of 200 ms that loses 5 %, 95 of 100 hellos come sooner.
+pub const GRACE_S: u32 = 1u32
+/// What a stranger may send besides its hello. An honest one sends nothing.
+priv const MAX_STRAY: u32 = 256u32
+/// Machines in a session, the host's own with them.
+pub const MAX_MEMBERS: u32 = 64u32
+/// Broken packets of one member in a minute. With one more it is removed.
+pub const MAX_BROKEN: u32 = 32u32
+
+/// How many connections the transport of a host needs: 40 for 8 members. With places for its members only, a host is full as soon
+/// as that many strangers call and say nothing, and none of them has to know the code.
+pub fn places(max_members: u32) -> u32 { let n = std.num.min(max_members, MAX_MEMBERS); n + std.num.max(n, STRANGERS) }
+/// Accounts of kicked members that are kept out. With more, the first is forgotten.
+pub const MAX_KEPT_OUT: u64 = 64u64
+/// Wrong codes that all connections together may try at once. Then it is one in each half second.
+pub const FREE_GUESSES: u32 = 20u32
+
+pub struct MembersOptions {
+    /// One number for the game's build.
+    pub content: u64 = 0u64
+    /// What the game reads, with the mods: `platform.sim_files()`.
+    pub files: platform.SimFiles = platform.SimFiles {}
+    /// What a guest has to know to join. "" lets in all who know none. Spaces around it do not count.
+    pub code: str = ""
+    /// The host's own machine is one of them.
+    pub max_members: u32 = 8u32
+    /// How long a member that is away keeps its number, its seats and its ticket.
+    pub hold_s: f32 = 60.0f32
+    /// After this long without a packet a member is away, though its connection is open. Also how long a hello waits for its turn
+    /// when many wrong codes came. A connection without a hello lasts for `HOST_SILENCE_S`, as a guest waits that long for an answer.
+    pub silence_s: f32 = 5.0f32
+}
+
+/// A message for one peer: reliable, on `CHANNEL_TALK`. A welcome has a ticket in it, so do not log the bytes.
+pub struct Letter { pub peer: u32, pub data: Vec<u8> }
+
+/// What the caller does with the transport: first all letters, then all drops.
+pub struct Outbox {
+    pub letters: Vec<Letter> = []
+    pub drops: Vec<u32> = []
+}
+pub fn Outbox.clear(mut o: Outbox) { o.letters.clear(); o.drops.clear() }
+
+/// What `Members.take` made of a packet, for the log and for the caller's own messages.
+@derive(Copy, Eq, std.Json)
+pub enum MemberHeard {
+    /// Not of this part: a message for the game. The caller reads it, and calls `broken` if it cannot.
+    Other { member: u32 }
+    Welcomed { member: u32 }
+    /// Welcomed with a ticket.
+    Returned { member: u32 }
+    /// Sent away with that answer.
+    Refused { code: RefusalCode }
+    Asked { member: u32 }
+    /// Unreadable, or not in its place. It is counted already.
+    Broken
+    /// Of a peer that nobody listens to any more, or never did.
+    Ignored
+    /// Too many wrong codes came. Its own is looked at later, by `next_waiting`.
+    Waiting
+}
+
+/// `Waiting` said its hello, and is in `waiting` too. `Answered` waits for its end, which `drops` had already.
+@derive(Copy, Eq)
+priv enum StrangerState { Silent, Waiting, Answered }
+
+@derive(Copy)
+priv struct Stranger {
+    peer: u32
+    since: u64
+    state: StrangerState = .Silent
+    /// Packets that nobody asked for.
+    stray: u32 = 0u32
+    /// What the transport vouches for, 0 for nothing.
+    account: u64 = 0u64
+}
+
+/// Said hello `since` then, and nobody has looked at its code yet. Not for a log. It is in `strangers` too.
+priv struct Waiting { peer: u32, since: u64, hello: Hello }
+
+/// Not for a log: it has the ticket.
+priv struct Member {
+    number: u32
+    slot: u32
+    name: str
+    ticket: Vec<u8>
+    /// The one it came back with, until it says something after its welcome. That may have been lost with the connection, and
+    /// then it has no other.
+    before: Vec<u8> = []
+    /// `.None` when its connection is gone.
+    peer: Option<u32>
+    heard_at: u64
+    away_since: Option<u64> = .None
+    /// The tick has had `Absent`, and no `Back` since.
+    told_away: bool = false
+    /// It came with its ticket, and the tick has to hear so.
+    returned: bool = false
+    /// For the next tick, by `local`. A later one takes the place of an earlier one, so that nobody can pile them up.
+    asked: [Wanted; 4] = [.Nothing; 4]
+    /// The last that the tick heard each player ask for, for a game that goes back to before it.
+    wishes: [Wanted; 4] = [.Nothing; 4]
+    /// What it was told. A new connection knows of no seat.
+    seats: [Option<u32>; 4] = [.None; 4]
+    broken: u32 = 0u32
+    broken_since: u64 = 0u64
+    broken_ever: u32 = 0u32
+    /// Times that it said hello again, in the same minute as `broken`.
+    hellos: u32 = 0u32
+    /// Under `sausage dev`: its files are not this host's, as they changed while it was here.
+    other_files: bool = false
+    /// Of the connection that it came with last. 0 when the transport vouches for nobody.
+    account: u64 = 0u64
+}
+
+/// The tickets and the code are in it: `view` is what a log may have.
+pub struct Members {
+    priv edition: Edition
+    priv code: str
+    priv max_members: u32
+    priv hold: u64
+    priv silence: u64
+    priv minute: u64
+    priv patient: bool = false
+    priv now: u64 = 0u64
+    priv next: u32 = 1u32
+    /// The first that came first.
+    priv strangers: Vec<Stranger> = []
+    priv waiting: Vec<Waiting> = []
+    /// Strangers that ended for want of a place: newcomers, and silent ones that gave theirs to one.
+    priv crowded: u32 = 0u32
+    /// Steps that one wrong code costs, and what is still owed for those that came. Each step pays one back.
+    priv guess: u64
+    priv owed: u64 = 0u64
+    priv wrong_codes: u32 = 0u32
+    priv all: Vec<Member> = []
+    /// Accounts of those who were kicked, the first first.
+    priv kept_out: Vec<u64> = []
+    /// Members that were removed, and that the next tick hears of.
+    priv gone: Vec<u32> = []
+    priv refused: u32 = 0u32
+    priv broken: u32 = 0u32
+}
+
+/// Refuses what cannot be used with `netcode.bad_option`, and `path` says which one.
+pub fn Members.open(plan: Plan, move options: MembersOptions) -> Members fails { core.Diagnostic } {
+    let code = check_code(options.code)?
+    if options.max_members == 0u32 || options.max_members > MAX_MEMBERS { fail bad_option("max_members", "1 to ${MAX_MEMBERS} machines, the host's with them", "${options.max_members}") }
+    // Written so that NaN is refused too.
+    if !(options.hold_s >= 0.0f32 && options.hold_s <= 86400.0f32) { fail bad_option("hold_s", "0 to 86400 seconds", "${options.hold_s}") }
+    if !(options.silence_s > 0.0f32 && options.silence_s <= 3600.0f32) { fail bad_option("silence_s", "more than 0 and at most 3600 seconds", "${options.silence_s}") }
+    let hz = plan.schema.hz.to_u64()
+    Members {
+        edition: edition_of(plan, options.content, options.files), code, max_members: options.max_members, minute: hz * 60u64, guess: std.num.max(hz / 2u64, 1u64),
+        hold: steps_in(options.hold_s, plan.schema.hz), silence: std.num.max(steps_in(options.silence_s, plan.schema.hz), 1u64),
+    }
+}
+
+priv fn steps_in(seconds: f32, hz: u32) -> u64 { std.f64.round(seconds.to_f64() * hz.to_f64()).to_u64() }
+
+priv fn bad_option(field: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "netcode.bad_option", path: field.clone(), field: field.clone(), message: "`${field}` cannot be used",
+        expected: expected.clone(), actual: actual.clone(), fix: "set `${field}` within that range",
+    }
+}
+
+/// This host may stand still for long: see the head of this file.
+pub fn Members.wait_for_all(mut m: Members, yes: bool) { m.patient = yes }
+
+// -------- finding --------
+
+priv fn Members.stranger_at(m: Members, peer: u32) -> Option<u64> {
+    for i in 0u64..m.strangers.len() { if m.strangers[i].peer == peer { return .Some(i) } }
+    .None
+}
+priv fn Members.at_peer(m: Members, peer: u32) -> Option<u64> {
+    for i in 0u64..m.all.len() { if m.all[i].peer == .Some(peer) { return .Some(i) } }
+    .None
+}
+priv fn member_index(m: Members, member: u32) -> Option<u64> {
+    for i in 0u64..m.all.len() { if m.all[i].number == member { return .Some(i) } }
+    .None
+}
+
+/// The member that this peer is. `.None` for a peer without a welcome.
+pub fn Members.member_of(m: Members, peer: u32) -> Option<u32> { if m.at_peer(peer) is .Some(i) { .Some(m.all[i].number) } else { .None } }
+/// Where to send for a member. `.None` when it has no connection now.
+pub fn Members.peer_of(m: Members, member: u32) -> Option<u32> { if member_index(m, member) is .Some(i) { m.all[i].peer } else { .None } }
+/// A small number for the caller's buffers: below `max_members - 1`, and a member keeps its own until it has left. A member's
+/// number is given only once in a session, so it can grow.
+pub fn Members.slot(m: Members, member: u32) -> Option<u32> { if member_index(m, member) is .Some(i) { .Some(m.all[i].slot) } else { .None } }
+
+// -------- what the transport says --------
+
+/// `account` is what `platform.Net.account_of` says of the peer.
+pub fn Members.connected(mut m: Members, peer: u32, mut out: Outbox, account: u64 = 0u64) {
+    if m.stranger_at(peer).is_some() || m.at_peer(peer).is_some() { return }
+    if m.strangers.len() >= std.num.max(m.max_members, STRANGERS).to_u64() && !m.make_room(mut out) {
+        m.crowded = one_more(m.crowded)
+        out.drops.push(peer)
+        return
+    }
+    m.strangers.push(Stranger { peer, since: m.now, account })
+}
+
+/// Ends the stranger that has been silent for longest. False when nobody was so for `GRACE_S`.
+priv fn Members.make_room(mut m: Members, mut out: Outbox) -> bool {
+    let gone: Option<u32> = .None
+    for s in m.strangers {
+        // One that had its answer has no place any more.
+        if s.state == .Answered { gone = .Some(s.peer); break }
+        if gone.is_none() && s.state == .Silent && m.now - s.since >= m.minute / 60u64 * GRACE_S.to_u64() { gone = .Some(s.peer) }
+    }
+    let .Some(peer) = gone else { return false }
+    if m.state_of(peer) == .Some(.Silent) { out.drops.push(peer); m.crowded = one_more(m.crowded) }
+    m.strangers.retain({ s => s.peer != peer })
+    true
+}
+priv fn Members.state_of(m: Members, peer: u32) -> Option<StrangerState> { if m.stranger_at(peer) is .Some(s) { .Some(m.strangers[s].state) } else { .None } }
+
+/// A packet of a stranger that is no hello, or comes after it. Whoever sends many takes the time that a tick has for all.
+priv fn stray_packet(mut m: Members, peer: u32, mut out: Outbox) {
+    let .Some(s) = m.stranger_at(peer) else { return }
+    if m.strangers[s].state == .Answered { return }
+    m.strangers[s].stray += 1u32
+    if m.strangers[s].stray <= MAX_STRAY { return }
+    m.broken = one_more(m.broken)
+    m.strangers[s].state = .Answered
+    m.waiting.retain({ w => w.peer != peer })
+    out.drops.push(peer)
+}
+
+/// Its member is away from now on, and keeps its seats for `hold_s`.
+pub fn Members.disconnected(mut m: Members, peer: u32) {
+    m.strangers.retain({ s => s.peer != peer })
+    m.waiting.retain({ w => w.peer != peer })
+    let .Some(i) = m.at_peer(peer) else { return }
+    m.all[i].peer = .None
+    // One that was silent before has been away since then.
+    // A patient host may have waited for longer than `hold_s` already, so there it counts from here.
+    if m.all[i].away_since.is_none() || m.patient { m.all[i].away_since = .Some(m.now) }
+}
+
+/// Any packet of a peer came. Whose it is; `.None` when it is no member, and then only `take` may read the packet.
+///
+/// A guest says nothing between its hello and the welcome. So a packet of a member shows that the welcome came, and the ticket
+/// that brought it back is used up.
+pub fn Members.heard(mut m: Members, peer: u32) -> Option<u32> {
+    let .Some(i) = m.at_peer(peer) else { return .None }
+    m.all[i].heard_at = m.now
+    m.all[i].away_since = .None
+    m.all[i].before.clear()
+    .Some(m.all[i].number)
+}
+
+/// It is a member, or connected without a welcome.
+priv fn knows_peer(m: Members, peer: u32) -> bool { m.stranger_at(peer).is_some() || m.at_peer(peer).is_some() }
+
+/// A peer that was connected before this host was there, and takes it for the last one. It has to join anew.
+priv fn end_old_session(mut m: Members, peer: u32, mut out: Outbox) {
+    let .Some(s) = m.stranger_at(peer) else { return }
+    m.strangers[s].state = .Answered
+    let _ = m.turn_away(peer, Refusal { code: .HostLeft, words: "the host began a new session" }, mut out)
+}
+
+/// A packet that nobody can read. A member with more than `MAX_BROKEN` of them in a minute is removed.
+pub fn Members.broken(mut m: Members, peer: u32, mut out: Outbox) {
+    m.broken = one_more(m.broken)
+    let .Some(i) = m.at_peer(peer) else { return }
+    m.turn_minute(i)
+    m.all[i].broken += 1u32
+    m.all[i].broken_ever = one_more(m.all[i].broken_ever)
+    if m.all[i].broken > MAX_BROKEN { m.remove(i, .Kicked, "it sent too many broken packets", mut out) }
+}
+
+priv fn Members.turn_minute(mut m: Members, i: u64) {
+    if m.now - m.all[i].broken_since < m.minute { return }
+    m.all[i].broken = 0u32
+    m.all[i].hellos = 0u32
+    m.all[i].broken_since = m.now
+}
+
+/// Counters that a peer can drive stop at the end.
+priv fn one_more(n: u32) -> u32 { if n == 0xFFFFFFFFu32 { n } else { n + 1u32 } }
+
+/// A packet on `CHANNEL_TALK`. `tick` is the host's, for the welcome, and so is `inputs_from`: see `CommandInbox.later`.
+pub fn Members.take(mut m: Members, peer: u32, data: [u8], tick: u32, mut out: Outbox, inputs_from: u32 = 0u32) -> MemberHeard needs { std.sys.Random } {
+    // Before `heard`, which takes its hello for a sign that it has the ticket of its last welcome.
+    if m.at_peer(peer) is .Some(i) {
+        match read_hello(data) {
+            .Fine(h) => return m.greet_again(i, peer, h, tick, inputs_from, mut out),
+            .OtherVersion(v) => {
+                m.disconnected(peer)
+                return m.turn_away(peer, Refusal { code: .Version, host: WIRE_VERSION.to_u64(), guest: v.to_u64() }, mut out)
+            },
+            .Stranger | .Broken => {},
+        }
+    }
+    if m.heard(peer) is .Some(member) {
+        // Nothing begins with an S but a handshake, and a good hello is answered above.
+        if data.is_empty() || data[0] == 83u8 { m.broken(peer, mut out); return .Broken }
+        if data[0].to_u32() != TALK_ASK { return .Other { member } }
+        let .Some(asks) = read_asks(data) else { m.broken(peer, mut out); return .Broken }
+        let .Some(i) = m.at_peer(peer) else { return .Broken }
+        for k in 0u64..4u64 { if asks[k] != .Nothing { m.all[i].asked[k] = asks[k] } }
+        return .Asked { member }
+    }
+    let .Some(s) = m.stranger_at(peer) else { return .Ignored }
+    if m.strangers[s].state != .Silent { stray_packet(mut m, peer, mut out); return .Ignored }
+    // Whatever comes of it, it was this peer's one word.
+    m.strangers[s].state = .Answered
+    match read_hello(data) {
+        .Stranger | .Broken => {
+            m.broken = one_more(m.broken)
+            out.drops.push(peer)
+            .Broken
+        },
+        .OtherVersion(v) => m.turn_away(peer, Refusal { code: .Version, host: WIRE_VERSION.to_u64(), guest: v.to_u64() }, mut out),
+        .Fine(h) => m.greet(peer, h, tick, mut out),
+    }
+}
+
+priv fn Members.turn_away(mut m: Members, peer: u32, move why: Refusal, mut out: Outbox) -> MemberHeard {
+    m.refused = one_more(m.refused)
+    if m.stranger_at(peer) is .Some(s) { m.strangers[s].state = .Answered }
+    out.letters.push(Letter { peer, data: write_refusal(why) })
+    out.drops.push(peer)
+    .Refused { code: why.code }
+}
+
+priv fn Members.greet(mut m: Members, peer: u32, h: Hello, tick: u32, mut out: Outbox) -> MemberHeard needs { std.sys.Random } {
+    if compare_editions(m.edition, h) is .Some(differs) { return m.turn_away(peer, move differs, mut out) }
+    if m.keeps_out(peer) { return m.turn_away(peer, kept_out(), mut out) }
+    // Whoever has a ticket knew the code once. All others stand behind those that wait already.
+    if m.holder(h.ticket).is_none() && !m.code.is_empty() && (!m.may_guess() || !m.waiting.is_empty()) {
+        if m.waiting.len() >= std.num.max(m.max_members, STRANGERS).to_u64() / 2u64 { return m.turn_away(peer, no_turn(), mut out) }
+        if m.stranger_at(peer) is .Some(s) { m.strangers[s].state = .Waiting }
+        // Each waits for as long as the others, however long its hello took to come.
+        m.waiting.push(Waiting { peer, since: m.now, hello: h.clone() })
+        return .Waiting
+    }
+    m.judge(peer, h, tick, mut out)
+}
+
+priv fn Members.stranger_account(m: Members, peer: u32) -> u64 { if m.stranger_at(peer) is .Some(s) { m.strangers[s].account } else { 0u64 } }
+priv fn Members.keeps_out(m: Members, peer: u32) -> bool { let account = m.stranger_account(peer); account != 0u64 && m.kept_out.contains(account) }
+/// Not a word about its code, as nobody looked at it.
+priv fn no_turn() -> Refusal { Refusal { code: .Refused, words: "somebody is trying many wrong codes, so joining takes longer now; try again" } }
+priv fn kept_out() -> Refusal { Refusal { code: .Kicked, words: "you were removed from this session, and cannot join it again" } }
+
+priv fn Members.may_guess(m: Members) -> bool { m.owed + m.guess <= m.guess * FREE_GUESSES.to_u64() }
+
+/// The place in `all` of whoever has that ticket.
+priv fn Members.holder(m: Members, ticket: [u8]) -> Option<u64> {
+    let who: Option<u64> = .None
+    if ticket.is_empty() { return who }
+    // All of them, so that the time tells nothing about which one was near.
+    for i in 0u64..m.all.len() { if same_secret(m.all[i].ticket, ticket) || same_secret(m.all[i].before, ticket) { who = .Some(i) } }
+    who
+}
+
+/// Looks at one hello that waits, any of them, and answers it. `.None` when nobody waits, or none may be looked at now. Until it
+/// says so, once for each host tick, after what came and before `step`.
+pub fn Members.next_waiting(mut m: Members, tick: u32, mut out: Outbox) -> Option<MemberHeard> needs { std.sys.Random } {
+    if m.waiting.is_empty() || !m.may_guess() { return .None }
+    // By lot: in the order they came, a guesser who fills the line keeps everybody else at its end.
+    let lot = 0u64
+    let drawn: Vec<u8> = try { std.sys.Random.bytes(4u64)? } catch { std.os.Errno { .. } => [] }
+    for b in drawn { lot = lot * 256u64 + b.to_u64() }
+    let w = try { m.waiting.remove(lot % m.waiting.len())? } catch { std.NotFound { .. } => return .None }
+    .Some(m.judge(w.peer, w.hello, tick, mut out))
+}
+
+/// Those for whom there was no turn.
+priv fn Members.end_waiting(mut m: Members, mut out: Outbox) {
+    let i = 0u64
+    while i < m.waiting.len() {
+        if m.now - m.waiting[i].since < m.silence { i += 1u64; continue }
+        let peer = m.waiting[i].peer
+        let _ = m.turn_away(peer, no_turn(), mut out)
+        m.waiting.retain({ w => w.peer != peer })
+    }
+}
+
+priv fn Members.judge(mut m: Members, peer: u32, h: Hello, tick: u32, mut out: Outbox) -> MemberHeard needs { std.sys.Random } {
+    // It may have been kicked over another connection since it waits.
+    if m.keeps_out(peer) { return m.turn_away(peer, kept_out(), mut out) }
+    if !same_secret(std.bytes.of_str(h.code.trim()).view_of(), std.bytes.of_str(m.code).view_of()) {
+        // Never more than makes the next one wait its half second: whoever holds a ticket may try wrong codes past the limit.
+        m.owed = std.num.min(m.owed + m.guess, m.guess * FREE_GUESSES.to_u64())
+        m.wrong_codes = one_more(m.wrong_codes)
+        return m.turn_away(peer, Refusal { code: .Code }, mut out)
+    }
+    // The answer has names of the host's mods in it, which only those hear who know the code.
+    if compare_files(m.edition, h) is .Some(differs) { return m.turn_away(peer, move differs, mut out) }
+    let who = m.holder(h.ticket)
+    if !h.ticket.is_empty() {
+        if who.is_none() { return m.turn_away(peer, Refusal { code: .Ticket }, mut out) }
+    } else if m.all.len().to_u32() + 1u32 >= m.max_members || m.next == 0xFFFFFFFFu32 {
+        return m.turn_away(peer, Refusal { code: .Full, host: m.max_members.to_u64() }, mut out)
+    }
+    let ticket = m.draw_ticket()
+    if ticket.is_empty() { return m.turn_away(peer, Refusal { code: .Refused, words: "the host could not make a ticket" }, mut out) }
+    let account = m.stranger_account(peer)
+    m.strangers.retain({ s => s.peer != peer })
+    let returned = who.is_some()
+    let i = if who is .Some(i) { i } else {
+        m.all.push(Member { number: m.next, slot: m.free_slot(), name: "", ticket: [], peer: .None, heard_at: m.now })
+        m.next += 1u32
+        m.all.len() - 1u64
+    }
+    let number = m.all[i].number
+    if m.all[i].peer is .Some(old) {
+        out.letters.push(Letter { peer: old, data: write_refusal(Refusal { code: .Kicked, words: "this member came back on another connection" }) })
+        out.drops.push(old)
+    }
+    m.welcome(i, peer, h, move ticket, tick, 0u32, mut out)
+    m.all[i].before = h.ticket.clone()
+    m.all[i].returned = returned
+    m.all[i].other_files = false
+    m.all[i].account = account
+    if returned { .Returned { member: number } } else { .Welcomed { member: number } }
+}
+
+priv fn Members.welcome(mut m: Members, i: u64, peer: u32, h: Hello, move ticket: Vec<u8>, tick: u32, inputs_from: u32, mut out: Outbox) {
+    out.letters.push(Letter { peer, data: write_welcome(m.all[i].number, tick, if m.patient { DEV_SILENCE_S } else { HOST_SILENCE_S }, inputs_from, ticket) })
+    if m.all[i].name.is_empty() || !h.name.is_empty() { m.all[i].name = h.name.clone() }
+    m.all[i].peer = .Some(peer)
+    m.all[i].ticket = move ticket
+    m.all[i].heard_at = m.now
+    m.all[i].away_since = .None
+    m.all[i].seats = [.None; 4]
+}
+
+/// A member says hello over the connection it has: its game was loaded anew. The connection says who it is, whatever ticket it
+/// has. One that has another build now goes, and keeps its seats and its ticket as if it had lost the connection. Files change with
+/// every save under `sausage dev`, and not on both machines in the same moment, so there it stays with other ones.
+priv fn Members.greet_again(mut m: Members, i: u64, peer: u32, h: Hello, tick: u32, inputs_from: u32, mut out: Outbox) -> MemberHeard needs { std.sys.Random } {
+    m.turn_minute(i)
+    m.all[i].hellos += 1u32
+    let number = m.all[i].number
+    if m.all[i].hellos > MAX_BROKEN {
+        m.remove(i, .Kicked, "it said hello too often", mut out)
+        return .Refused { code: .Kicked }
+    }
+    let why: Option<Refusal> = compare_editions(m.edition, h)
+    if why.is_none() && !same_secret(std.bytes.of_str(h.code.trim()).view_of(), std.bytes.of_str(m.code).view_of()) { why = .Some(Refusal { code: .Code }) }
+    let other_files = h.digest != m.edition.files.digest
+    if why.is_none() && other_files && !m.patient { why = compare_files(m.edition, h) }
+    let ticket: Vec<u8> = if why.is_none() { m.draw_ticket() } else { [] }
+    if why.is_none() && ticket.is_empty() { why = .Some(Refusal { code: .Refused, words: "the host could not make a ticket" }) }
+    if why is .Some(f) {
+        m.disconnected(peer)
+        return m.turn_away(peer, f.clone(), mut out)
+    }
+    // Until it says more, the welcome may get lost with the connection. Then it comes back with what it had.
+    let had = !h.ticket.is_empty() && (same_secret(m.all[i].ticket, h.ticket) || same_secret(m.all[i].before, h.ticket))
+    let seats = m.all[i].seats
+    m.welcome(i, peer, h, move ticket, tick, inputs_from, mut out)
+    // Its seats too, or it would wait for them behind all that the game has to say to one that is back.
+    if seats != [Option<u32>.None; 4] { out.letters.push(Letter { peer, data: write_seats(seats) }) }
+    m.all[i].seats = seats
+    m.all[i].other_files = other_files
+    m.all[i].before = if had { h.ticket.clone() } else { [] }
+    m.all[i].returned = true
+    .Returned { member: number }
+}
+
+/// The members of the host before this one. Those whose guests cannot go on with this build are told so, and may come back
+/// with their tickets.
+priv fn resume_members(mut m: Members, move members: Vec<NotedMember>, edition: Edition, steps: u32, next: u32, mut out: Outbox) {
+    m.now = steps.to_u64()
+    m.next = next
+    let differs = compare_editions(m.edition, Hello { schema: edition.schema, content: edition.content, kinds: edition.kinds.clone() })
+    for n in members {
+        let x = n.member.clone()
+        if x.slot + 1u32 >= m.max_members {
+            if x.peer is .Some(peer) {
+                out.letters.push(Letter { peer, data: write_refusal(Refusal { code: .Full, host: m.max_members.to_u64() }) })
+                out.drops.push(peer)
+            }
+            m.gone.push(x.number)
+            continue
+        }
+        if differs is .Some(why) {
+            if x.peer is .Some(peer) {
+                out.letters.push(Letter { peer, data: write_refusal(Refusal { words: "the host's game has changed; your ticket stays good, so come back with the same build", ..why.clone() }) })
+                out.drops.push(peer)
+                x.peer = .None
+                x.away_since = .Some(m.now)
+            }
+        }
+        m.all.push(move x)
+    }
+}
+
+/// Who was connected to the host before this one without an answer. One that said nothing may still say its hello, for as long as was
+/// left of its time. Of one that waited for its turn the hello is gone, and it says no other: it is told to try again.
+priv fn resume_strangers(mut m: Members, strangers: [NotedStranger], mut out: Outbox) {
+    for s in strangers {
+        m.strangers.push(Stranger { peer: s.peer, since: s.since, account: s.account })
+        if s.waits { let _ = m.turn_away(s.peer, no_turn(), mut out) }
+    }
+}
+
+priv fn Members.free_slot(m: Members) -> u32 {
+    let slot = 0u32
+    while m.all.any({ x => x.slot == slot }) { slot += 1u32 }
+    slot
+}
+
+/// Empty when there is none to be had: the system gave no random bytes, or some that a member has already.
+priv fn Members.draw_ticket(m: Members) -> Vec<u8> needs { std.sys.Random } {
+    let drawn: Vec<u8> = try { std.sys.Random.bytes(TICKET_BYTES.to_u64())? } catch { std.os.Errno { .. } => [] }
+    if drawn.len() != TICKET_BYTES.to_u64() || m.all.any({ x => same_secret(x.ticket, drawn) }) { return [] }
+    drawn
+}
+
+// -------- what the caller does --------
+
+/// Once for each host tick, after what came: moves the time on, and adds the news to `news`. For one member they come in the
+/// order `Back`, `Asked` and `Left` of its players, `Absent`; and `Left` of a whole machine is the last that is ever said of
+/// it. With a ticket used while the old connection was still open, there is a `Back` without an `Absent` before it.
+pub fn Members.step(mut m: Members, mut news: Vec<MemberNews>, mut out: Outbox) {
+    m.now += 1u64
+    for number in m.gone { news.push(MemberNews { change: .Left, member: number, all: true }) }
+    m.gone.clear()
+    m.owed -= std.num.min(m.owed, 1u64)
+    m.end_waiting(mut out)
+    let (now, silence) = (m.now, m.silence)
+    let patience = m.minute / 60u64 * HOST_SILENCE_S.to_u64()
+    for s in m.strangers { if now - s.since >= patience && s.state == .Silent { out.drops.push(s.peer) } }
+    m.strangers.retain({ s => now - s.since < patience || s.state == .Waiting })
+    let i = 0u64
+    while i < m.all.len() {
+        if m.all[i].away_since.is_none() && now - m.all[i].heard_at >= silence { m.all[i].away_since = .Some(now) }
+        let kept = m.patient && m.all[i].peer.is_some()
+        if m.all[i].away_since is .Some(since) && now - since >= m.hold && !kept {
+            m.remove(i, .Kicked, "it was away for too long", mut out)
+            news.push(MemberNews { change: .Left, member: m.gone.pop() ?? 0u32, all: true })
+            continue
+        }
+        m.all[i].tell_tick(mut news)
+        i += 1u64
+    }
+}
+
+priv fn Member.tell_tick(mut x: Member, mut news: Vec<MemberNews>) {
+    let away = x.away_since.is_some()
+    if x.returned || (x.told_away && !away) {
+        news.push(MemberNews { change: .Back, member: x.number, all: true })
+        x.returned = false
+        x.told_away = false
+    }
+    for local in 0u32..MAX_LOCALS {
+        match x.asked[local.to_u64()] {
+            .Nothing => {},
+            .Seat(wish) => news.push(MemberNews { change: .Asked, member: x.number, local, wish }),
+            .NoSeat => news.push(MemberNews { change: .Left, member: x.number, local }),
+        }
+        if x.asked[local.to_u64()] != .Nothing { x.wishes[local.to_u64()] = x.asked[local.to_u64()] }
+        x.asked[local.to_u64()] = .Nothing
+    }
+    if away && !x.told_away {
+        news.push(MemberNews { change: .Absent, member: x.number, all: true })
+        x.told_away = true
+    }
+}
+
+/// The game is at another tick than the one after its last, so what it knows of members may be from another time. The next `step`
+/// says `Back` for everyone who is here. A player who once asked, and has no seat in `seats`, asks again; one who gave its seat
+/// up, and has one, gives it up again.
+pub fn Members.tell_again(mut m: Members, seats: Seats) {
+    for x in mut m.all {
+        if x.away_since.is_none() { x.returned = true }
+        for local in 0u32..MAX_LOCALS {
+            let k = local.to_u64()
+            if x.asked[k] != .Nothing { continue }
+            let seated = seats.of_player(x.number, local).is_some()
+            if (x.wishes[k] is .Seat(_) && !seated) || (x.wishes[k] == .NoSeat && seated) { x.asked[k] = x.wishes[k] }
+        }
+    }
+}
+
+/// Numbers of members that a table from elsewhere has already are not given to others.
+priv fn skip_numbers(mut m: Members, seats: Seats) {
+    for s in seats.seats { if s.use != .Open && s.member >= m.next { m.next = tick_plus(s.member, 1u32) } }
+}
+
+/// Tells each machine which seats its players have, when that is not what it knows. After the game's tick.
+pub fn Members.tell(mut m: Members, seats: Seats, mut out: Outbox) {
+    for x in mut m.all {
+        let .Some(peer) = x.peer else { continue }
+        // One that is silent hears of it when it is back.
+        if x.away_since.is_some() { continue }
+        let has: [Option<u32>; 4] = [seats.of_player(x.number, 0u32), seats.of_player(x.number, 1u32), seats.of_player(x.number, 2u32), seats.of_player(x.number, 3u32)]
+        if has == x.seats { continue }
+        x.seats = has
+        out.letters.push(Letter { peer, data: write_seats(has) })
+    }
+}
+
+/// Removes a member: with `.Refused` because the game does not want it, with `.Kicked` for what it did. It hears the words,
+/// its ticket is worth nothing, and the next `step` says `Left`. False for a member that there is not, and for 0. It may join
+/// again as a new member, unless `keep_out` was called before.
+pub fn Members.send_away(mut m: Members, member: u32, code: RefusalCode, words: str, mut out: Outbox) -> bool {
+    let .Some(i) = member_index(m, member) else { return false }
+    m.remove(i, code, words, mut out)
+    true
+}
+
+/// The account of this member cannot join again as long as this session lasts, with whatever name, code or connection. Before
+/// `send_away`. False when the transport vouches for nobody, as over ENet: nothing that a machine says then tells it from another,
+/// so whoever knows the code can come back. Only a new session with another code keeps it out.
+pub fn Members.keep_out(mut m: Members, member: u32) -> bool {
+    let .Some(i) = member_index(m, member) else { return false }
+    let account = m.all[i].account
+    if account == 0u64 { return false }
+    if m.kept_out.contains(account) { return true }
+    if m.kept_out.len() >= MAX_KEPT_OUT { let _ = try { let _ = m.kept_out.remove(0u64)?; true } catch { std.NotFound { .. } => false } }
+    m.kept_out.push(account)
+    true
+}
+
+/// The host ends the session: all hear so, and nobody is a member any more.
+pub fn Members.close(mut m: Members, words: str, mut out: Outbox) {
+    while !m.all.is_empty() { m.remove(m.all.len() - 1u64, .HostLeft, words, mut out) }
+    for w in m.waiting {
+        out.letters.push(Letter { peer: w.peer, data: write_refusal(Refusal { code: .HostLeft, words: words.clone() }) })
+        out.drops.push(w.peer)
+    }
+    m.waiting.clear()
+    for s in m.strangers { if s.state == .Silent { out.drops.push(s.peer) } }
+    m.strangers.clear()
+}
+
+priv fn Members.remove(mut m: Members, i: u64, code: RefusalCode, words: str, mut out: Outbox) {
+    if m.all[i].peer is .Some(peer) {
+        out.letters.push(Letter { peer, data: write_refusal(Refusal { code, words: words.clone() }) })
+        out.drops.push(peer)
+    }
+    let left = try { Option.Some(m.all.remove(i)?) } catch { std.NotFound { .. } => .None }
+    if left is .Some(x) { m.gone.push(x.number) }
+}
+
+// -------- what a person or an agent looks at --------
+
+@derive(Copy, Eq, std.Json)
+pub enum MemberState {
+    Here
+    /// Its connection is open, and nothing came for `silence_s`.
+    Silent
+    /// It has no connection.
+    Gone
+}
+
+@derive(Eq, std.Json)
+pub struct MemberView {
+    pub member: u32 = 0u32
+    pub slot: u32 = 0u32
+    pub name: str = ""
+    pub state: MemberState = .Here
+    pub peer: Option<u32> = .None
+    /// Steps until it has left. 0 while it is here, and for one that is silent beside a host that waits for all.
+    pub leaves_in: u64 = 0u64
+    /// What it was told of its seats, by `local`.
+    pub seats: Vec<Option<u32>> = []
+    /// Broken packets since it joined.
+    pub broken: u32 = 0u32
+    /// Under `sausage dev`: it came back with other files than the host's, and stays.
+    pub other_files: bool = false
+    /// Its Steam account, over Steam's relay. With 0 a kick does not keep it out for good: see `Members.keep_out`.
+    pub account: u64 = 0u64
+}
+
+/// No tickets and no code.
+@derive(Eq, std.Json)
+pub struct MembersView {
+    pub steps: u64 = 0u64
+    pub max_members: u32 = 0u32
+    pub members: Vec<MemberView> = []
+    /// Connections without a welcome.
+    pub strangers: u32 = 0u32
+    pub refused: u32 = 0u32
+    /// Broken packets of everybody.
+    pub broken: u32 = 0u32
+    /// Wrong codes that were looked at, and connections that wait until theirs is: see `FREE_GUESSES`.
+    pub wrong_codes: u32 = 0u32
+    pub waiting: u32 = 0u32
+    /// Accounts that were kicked, and cannot join again.
+    pub kept_out: u32 = 0u32
+    /// Connections that ended without a welcome because too many had none. Somebody calls often, and says nothing.
+    pub crowded: u32 = 0u32
+}
+
+pub fn Members.view(m: Members) -> MembersView {
+    let v = MembersView { steps: m.now, max_members: m.max_members, strangers: m.strangers.len().to_u32(), refused: m.refused, broken: m.broken, wrong_codes: m.wrong_codes, waiting: m.waiting.len().to_u32(), kept_out: m.kept_out.len().to_u32(), crowded: m.crowded }
+    for x in m.all {
+        let left = if x.away_since is .Some(since) && !(m.patient && x.peer.is_some()) { m.hold - std.num.min(m.now - since, m.hold) } else { 0u64 }
+        let state: MemberState = if x.peer.is_none() { .Gone } else if x.away_since.is_some() { .Silent } else { .Here }
+        v.members.push(MemberView { member: x.number, slot: x.slot, name: x.name.clone(), state, peer: x.peer, leaves_in: left, seats: [s for s in x.seats], broken: x.broken_ever, other_files: x.other_files, account: x.account })
+    }
+    v
+}
+
+pub fn MembersView.show(v: MembersView) -> str {
+    let out = "${v.members.len()} guest machines of at most ${v.max_members - 1u32}, ${v.strangers} connections without a welcome, ${v.refused} refused, ${v.broken} broken packets\n"
+    if v.wrong_codes > 0u32 || v.waiting > 0u32 { out.push("  ${v.wrong_codes} wrong codes, and ${v.waiting} connections wait for theirs to be looked at\n") }
+    if v.crowded > 0u32 { out.push("  ${v.crowded} connections ended as too many said nothing\n") }
+    if v.kept_out > 0u32 { out.push("  ${v.kept_out} accounts were kicked, and cannot join again\n") }
+    for x in v.members {
+        let state = match x.state { .Here => "here", .Silent => if x.leaves_in == 0u64 { "silent" } else { "silent, leaves in ${x.leaves_in} steps" }, .Gone => "gone, leaves in ${x.leaves_in} steps" }
+        out.push("  member ${x.member} '${x.name}': ${state}")
+        for i in 0u64..x.seats.len() { if x.seats[i] is .Some(s) { out.push(", player ${i} in seat ${s}") } }
+        if x.other_files { out.push(", with other files") }
+        out.push(if x.broken > 0u32 { ", ${x.broken} broken packets\n" } else { "\n" })
+    }
+    out
+}

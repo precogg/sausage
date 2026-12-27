@@ -1,0 +1,735 @@
+// Every test runs against fake/fake_steam_api.c, built here into a temporary folder and loaded once per player: never a real
+// libsteam_api, never the Steam client (ADR 0068).
+namespace steam
+
+priv fn library_name() -> str {
+    match std.os.target() { .Windows => "steam_api64.dll", .MacOs => "libsteam_api.dylib", _ => "libsteam_api.so" }
+}
+
+/// A file of the engine, from the workspace or from this package.
+priv fn engine_file(rel: str) -> str needs { std.sys.Fs } {
+    for root in ["", "../../"] { if std.sys.Fs.exists("${root}${rel}") ?? false { return "${root}${rel}" } }
+    rel.clone()
+}
+
+/// Builds the fake library into `dir`, returning its path. With `old`, it lacks one pinned accessor, as a library of another
+/// SDK would.
+priv fn build_fake(dir: str, old: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } { build_lacking(dir, if old { "FAKE_OLD_SDK" } else { "" })? }
+
+/// The same without what `flag` leaves out of it.
+priv fn build_lacking(dir: str, flag: str) -> str needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    let out = "${dir}/build/${flag}${library_name()}"
+    try { std.sys.Fs.make_dir_all("${dir}/build")? } catch { _ => fail core.Diagnostic { code: "test.io", message: "cannot make ${dir}/build" } }
+    let cc = match std.os.target() { .Linux => "cc", _ => "clang" }
+    let args = [cc, "-shared", "-O1", "-fvisibility=hidden", "-I", engine_file("packages/steam/csrc"), "-o", out.clone(), engine_file("packages/steam/fake/fake_steam_api.c")].to_vec()
+    if !flag.is_empty() { args.push("-D${flag}") }
+    // Clang refuses it for Windows, where every library can be moved.
+    if std.os.target() != .Windows { args.push("-fPIC") }
+    try { let _ = std.sys.Process.run(std.sys.argv_command(args))? } catch {
+        std.sys.Nonzero { output } => fail core.Diagnostic { code: "test.cc", message: "the fake did not build", actual: output.stderr.clone() },
+        std.sys.IoError { kind, .. } => fail core.Diagnostic { code: "test.cc", message: "no C compiler to build the fake: ${kind}" },
+    }
+    out
+}
+
+/// One player: a copy of the fake in its own folder of the world, with its setup lines. Returns the copy's path.
+priv fn player(world: str, fake: str, name: str, setup: str) -> str needs { std.sys.Fs } fails { core.Diagnostic } {
+    let dir = "${world}/${name}"
+    let lib = "${dir}/${library_name()}"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file(fake, lib)?
+        std.sys.write_text("${dir}/fake_steam.cfg", setup)?
+    } catch { _ => fail core.Diagnostic { code: "test.io", message: "cannot set up ${dir}" } }
+    lib
+}
+
+priv fn open_code(lib: str) -> str needs { Raw } {
+    try { let s = Session.open(Options { library: lib.clone() })?; s.close(); "opened" } catch { d => d.code }
+}
+
+priv fn open_diag(lib: str) -> core.Diagnostic needs { Raw } {
+    try { let s = Session.open(Options { library: lib.clone() })?; s.close(); core.Diagnostic {} } catch { d => d }
+}
+
+/// Polls each session's Online until it heard `want` events other than None, or long enough that it will not.
+priv fn heard(s: u64, want: u64) -> Vec<platform.OnlineEvent> needs { Raw } {
+    let out: Vec<platform.OnlineEvent> = []
+    for _ in 0..200 {
+        if out.len() >= want { break }
+        let e = provide { Live(s) } { platform.Online.poll() }
+        if e.kind != .None { out.push(e) }
+    }
+    out
+}
+
+/// The answer to `request` among what `s` hears next.
+priv fn answer(s: u64, request: u64) -> platform.OnlineEvent needs { Raw } {
+    for _ in 0..200 {
+        let e = provide { Live(s) } { platform.Online.poll() }
+        if e.request == request && e.kind != .None { return e }
+    }
+    platform.OnlineEvent {}
+}
+
+test "Steam that is missing, too old, not running or failing says why, and the game goes on" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-open")?
+        defer t.close() ?? ()
+        let dir = t.path()
+        let none = open_diag("${dir}/nowhere/${library_name()}")
+        assert none.code == "steam.no_library" && none.actual.contains("nowhere") && none.fix.contains("SAUSAGE_STEAM_API")
+        assert open_code("bad\u{0}path") == "steam.bad_path"
+
+        let old = build_fake(dir, true)?
+        let d = open_diag(player(dir, old, "old", "")?)
+        assert d.code == "steam.old_library" && d.actual.contains("SteamAPI_SteamUser_v023") && d.expected.contains("1.65")
+
+        let fake = build_fake(dir, false)?
+        assert open_code(player(dir, fake, "away", "init=no_client\n")?) == "steam.no_client"
+        assert open_code(player(dir, fake, "stale", "init=version\n")?) == "steam.version_mismatch"
+        // Steam's own words, whatever bytes they hold, reach the diagnostic as plain text.
+        let failed = open_diag(player(dir, fake, "broken", "init=failed\n")?)
+        assert failed.code == "steam.init_failed" && failed.actual.contains("failure") && !failed.actual.contains("\n")
+
+        // Nothing stayed open: the same player starts once Steam is "running".
+        let ok = player(dir, fake, "fine", "account=76561198000000001\nname=Ann\napp=480\n")?
+        let s = Session.open(Options { library: ok, app_id: 480u32 })?
+        defer s.close()
+        let st = provide { Live(s.handle) } { platform.Online.status() }
+        assert st.state == .Ready && st.account == 76561198000000001u64 && st.name == "Ann" && st.app == 480u32 && st.overlay
+    }
+}
+
+test "lobbies are made, found by their data, joined, and left" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-lobby")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let (ann, bea) = (76561198000000001u64, 76561198000000002u64)
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\nname=Ann\n")? })?
+        defer host.close()
+        let guest = Session.open(Options { library: player(t.path(), fake, "guest", "account=${bea}\nname=Bea\n")? })?
+        defer guest.close()
+
+        let made = provide { Live(host.handle) } { platform.Online.create_lobby(.Hidden, 4u32)? }
+        let created = answer(host.handle, made)
+        assert created.kind == .LobbyCreated && created.ok && created.lobby != 0u64
+        let lobby = created.lobby
+        let code = platform.invite_code(0x123456789u64, 7u32)
+        provide { Live(host.handle) } {
+            assert platform.Online.set_lobby_data(lobby, "code", code)?
+            assert platform.Online.set_lobby_data(lobby, "free", "3")?
+            assert platform.Online.set_member_data(lobby, "secret", "for members")?
+            assert platform.Online.lobby_owner(lobby) == ann && platform.Online.members(lobby) == [ann]
+        }
+        // Only the owner may change a lobby's own data.
+        assert !provide { Live(guest.handle) } { platform.Online.set_lobby_data(lobby, "code", "MINE")? }
+
+        let typed = platform.read_invite_code(" ${code[0u64..3u64]}-${code[3u64..7u64]} ", 7u32)?
+        let wrong = platform.LobbyQuery { filters: [platform.LobbyFilter.text("code", "AAAAAAA")] }
+        let right = platform.LobbyQuery {
+            filters: [platform.LobbyFilter.text("code", typed), platform.LobbyFilter.whole("free", .GreaterOrEqual, 2i32)], reach: .Worldwide,
+        }
+        let missed = answer(guest.handle, provide { Live(guest.handle) } { platform.Online.find_lobbies(wrong)? })
+        assert missed.kind == .LobbiesFound && missed.ok && missed.lobbies.is_empty()
+        let found = answer(guest.handle, provide { Live(guest.handle) } { platform.Online.find_lobbies(right)? })
+        assert found.lobbies == [lobby]
+        // Data of a lobby found is readable; members' data is not, until one is a member.
+        provide { Live(guest.handle) } {
+            assert platform.Online.lobby_data(lobby, "free") == "3"
+            assert platform.Online.member_data(lobby, ann, "secret") == ""
+        }
+
+        let entered = answer(guest.handle, provide { Live(guest.handle) } { platform.Online.join_lobby(lobby)? })
+        assert entered.kind == .LobbyEntered && entered.ok && entered.lobby == lobby
+        provide { Live(guest.handle) } {
+            assert platform.Online.member_data(lobby, ann, "secret") == "for members"
+            assert platform.Online.members(lobby).len() == 2u64 && platform.Online.name_of(ann) == "Ann"
+        }
+        let told = heard(host.handle, 8u64)
+        assert told.any({ e => e.kind == .MemberJoined && e.lobby == lobby && e.account == bea })
+        assert told.any({ e => e.kind == .LobbyData && e.lobby == lobby && e.account == 0u64 })
+
+        // A closed lobby lets nobody else in, and says so.
+        let cid = Session.open(Options { library: player(t.path(), fake, "late", "account=76561198000000003\n")? })?
+        defer cid.close()
+        provide { Live(host.handle) } { assert platform.Online.set_lobby_open(lobby, false) }
+        let shut = answer(cid.handle, provide { Live(cid.handle) } { platform.Online.join_lobby(lobby)? })
+        assert !shut.ok && shut.problem == "that lobby does not let you in"
+
+        provide { Live(guest.handle) } { platform.Online.leave_lobby(lobby) }
+        assert heard(host.handle, 1u64).any({ e => e.kind == .MemberLeft && e.account == bea })
+        assert provide { Live(host.handle) } { platform.Online.members(lobby) } == [ann]
+    }
+}
+
+test "invitations, Join Game and +connect_lobby reach the player once; connect strings that name no lobby do not" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-join")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let ann = 76561198000000001u64
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let friend = Session.open(Options { library: player(t.path(), fake, "friend", "account=76561198000000002\n")?, args: ["game", "+connect_lobby", "4242"] })?
+        defer friend.close()
+
+        // Started by Steam for a lobby: told first.
+        let started = heard(friend.handle, 1u64)
+        assert started.len() == 1u64 && started[0].kind == .JoinRequested && started[0].lobby == 4242u64
+
+        let lobby = answer(host.handle, provide { Live(host.handle) } { platform.Online.create_lobby(.Friends, 8u32)? }).lobby
+        provide { Live(host.handle) } {
+            assert platform.Online.invite(lobby)
+            assert platform.Online.set_presence("status", "In a lobby")?
+            assert platform.Online.set_presence("connect", platform.connect_string(lobby))?
+        }
+        let asked = heard(friend.handle, 2u64)
+        assert asked.len() == 2u64 && asked.all({ e => e.kind == .JoinRequested && e.lobby == lobby && e.account == ann })
+        assert heard(friend.handle, 1u64).is_empty()
+
+        // Another player's connect strings: only "+connect_lobby <id>" counts, whatever else they hold.
+        for bad in ["2b2b636f6e6e6563745f6c6f6262792031ff", "2b636f6e6e6563745f6c6f62627920", "2b636f6e6e6563745f6c6f6262792030", "2b636f6e6e6563745f6c6f626279203939393939393939393939393939393939393939", "6578656320726d202d7266"] {
+            let liar = Session.open(Options { library: player(t.path(), fake, "liar${bad.len()}", "connect_hex=${bad}\n")? })?
+            liar.close()
+        }
+        let tricked = Session.open(Options { library: player(t.path(), fake, "spaced", "connect_hex=202b636f6e6e6563745f6c6f6262792020373720\n")? })?
+        tricked.close()
+        let later = heard(friend.handle, 2u64)
+        assert later.len() == 1u64 && later[0].lobby == 77u64
+        assert platform.lobby_in_args(["+connect_lobby", "-1"]) == 0u64 && platform.lobby_in_args(["+connect_lobby 9"]) == 9u64
+    }
+}
+
+test "names and lobby data from other players come cleaned" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-text")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let rude = 76561198000000009u64
+        // A name with a bell, a newline and a byte that is no UTF-8; lobby data the same, and very long.
+        let long = std.text.repeat("41", 9000u64)
+        let other = Session.open(Options { library: player(t.path(), fake, "rude", "account=${rude}\nname_hex=4207650a6ce9\nlobby_data=motd=410a42ff${long}\n")? })?
+        defer other.close()
+        let me = Session.open(Options { library: player(t.path(), fake, "me", "account=76561198000000001\n")? })?
+        defer me.close()
+        let lobby = answer(other.handle, provide { Live(other.handle) } { platform.Online.create_lobby(.Public, 4u32)? }).lobby
+        provide { Live(me.handle) } {
+            let name = platform.Online.name_of(rude)
+            assert name == "Bel\u{FFFD}"
+            let motd = platform.Online.lobby_data(lobby, "motd")
+            assert motd.starts_with("AB\u{FFFD}A") && motd.len() <= platform.MAX_DATA_VALUE && !motd.contains("\n")
+            // A key that could not be asked for is an empty answer, not a crash.
+            assert platform.Online.lobby_data(lobby, "") == "" && platform.Online.lobby_data(lobby, "a\u{1}b") == ""
+        }
+    }
+}
+
+test "what cannot be asked of Steam is refused with a diagnostic" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-refuse")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let s = Session.open(Options { library: player(t.path(), fake, "p", "overlay=0\n")? })?
+        defer s.close()
+        provide { Live(s.handle) } {
+            assert (try { let _ = platform.Online.create_lobby(.Public, 0u32)?; "" } catch { d => d.code }) == "online.bad_limit"
+            assert (try { let _ = platform.Online.create_lobby(.Public, 251u32)?; "" } catch { d => d.code }) == "online.bad_limit"
+            assert (try { let _ = platform.Online.join_lobby(0u64)?; "" } catch { d => d.code }) == "online.bad_lobby"
+            assert (try { let _ = platform.Online.set_lobby_data(1u64, "", "x")?; "" } catch { d => d.code }) == "online.bad_key"
+            assert (try { let _ = platform.Online.set_lobby_data(1u64, "k", std.text.repeat("x", 8192u64))?; "" } catch { d => d.code }) == "online.bad_value"
+            assert (try { let _ = platform.Online.set_presence("status", std.text.repeat("x", 256u64))?; "" } catch { d => d.code }) == "online.bad_value"
+            assert (try { let _ = platform.Online.set_presence("st\ratus", "x")?; "" } catch { d => d.code }) == "online.bad_key"
+            let q = platform.LobbyQuery { filters: [platform.LobbyFilter.text("ok", "x"), platform.LobbyFilter.text(std.text.repeat("k", 300u64), "x")] }
+            let d = try { let _ = platform.Online.find_lobbies(q)?; core.Diagnostic {} } catch { d => d }
+            assert d.code == "online.bad_key" && d.path == "filters[1]"
+            // No overlay, no dialog.
+            assert !platform.Online.invite(5u64)
+        }
+        let listen = try { s.listen(1u16, ListenOptions { channels: 0u32 })?; "" } catch { d => d.code }
+        assert listen == "steam.bad_limit"
+        let dial = try { s.dial(0u64, 1u16)?; "" } catch { d => d.code }
+        assert dial == "steam.bad_account"
+    }
+}
+
+/// A host and a guest over the fake's relay, for the contract that ENet and netlab.Chaos pass too.
+priv layer SteamPair(host: u64, guest: u64): netlab.Pair needs { Raw } {
+    fn poll(side: u32) -> platform.NetEvent { provide { Relay(if side == 0u32 { host } else { guest }) } { platform.Net.poll() } }
+    fn receive(side: u32, mut into: [u8]) -> platform.NetArrival { provide { Relay(if side == 0u32 { host } else { guest }) } { platform.Net.receive(mut into) } }
+    fn send_unordered(side: u32, peer_id: u32, channel: u8, data: [u8]) {
+        provide { Relay(if side == 0u32 { host } else { guest }) } { platform.Net.send_unordered(peer_id, channel, data) }
+    }
+    fn drop_peer(side: u32, peer_id: u32) { provide { Relay(if side == 0u32 { host } else { guest }) } { platform.Net.drop_peer(peer_id) } }
+    fn send(side: u32, peer_id: u32, channel: u8, data: [u8], reliable: bool) {
+        provide { Relay(if side == 0u32 { host } else { guest }) } {
+            if reliable { platform.Net.send_reliable(peer_id, channel, data) } else { platform.Net.send_unreliable(peer_id, channel, data) }
+        }
+    }
+    fn peer_count(side: u32) -> u32 { provide { Relay(if side == 0u32 { host } else { guest }) } { platform.Net.peer_count() } }
+    fn failed_sends(side: u32) -> u64 {
+        let out = [RelayStats {}]
+        Raw.relay_stats(if side == 0u32 { host } else { guest }, mut out)
+        out[0].failed_sends.to_u64()
+    }
+    fn wait() {}
+    fn hang_up() { Raw.hang_up(guest) }
+    fn dial() { let _ = Raw.dial(guest, 76561198000000001u64, 7i32, 2u32) }
+}
+
+test "the relay keeps the promises that ENet and netlab.Chaos keep" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-relay")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        // Steam may deliver an unreliable message twice, or before the one sent ahead of it: this guest's fake does both.
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=76561198000000001\n")? })?
+        defer host.close()
+        let guest = Session.open(Options { library: player(t.path(), fake, "guest", "account=76561198000000002\nshuffle=1\n")? })?
+        defer guest.close()
+        host.listen(7u16, ListenOptions {})?
+        guest.dial(76561198000000001u64, 7u16)?
+        let broken = provide { SteamPair(host.handle, guest.handle) } { netlab.check_transport() }
+        for b in broken { let _ = dbg(b.clone()) }
+        assert broken.is_empty()
+        let st = host.stats()
+        assert st.late > 0u32 && st.malformed == 0u32 && st.listening == 1u32
+    }
+}
+
+test "a dropped peer's messages that wait go with it, and its account may come back" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-drop")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let (ann, bea) = (76561198000000001u64, 76561198000000002u64)
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let guest = Session.open(Options { library: player(t.path(), fake, "guest", "account=${bea}\nshuffle=1\n")? })?
+        defer guest.close()
+        let other = Session.open(Options { library: player(t.path(), fake, "other", "account=76561198000000003\n")? })?
+        defer other.close()
+        host.listen(5u16, ListenOptions {})?
+        guest.dial(ann, 5u16)?
+        let peer = relay_drain(host.handle, 1u64, 200u64)[0].peer_id
+        other.dial(ann, 5u16)?
+        let second = relay_drain(host.handle, 1u64, 200u64)[0].peer_id
+        let _ = relay_drain(guest.handle, 1u64, 200u64)
+        let _ = relay_drain(other.handle, 1u64, 200u64)
+        // This fake gives each unordered message twice and swaps neighbours: the relay leaves both to the game.
+        provide { Relay(guest.handle) } { platform.Net.send_unordered(1u32, 1u8, [1u8]); platform.Net.send_unordered(1u32, 1u8, [2u8]) }
+        let loose = relay_drain(host.handle, 4u64, 200u64)
+        assert loose.len() == 4u64 && loose.all({ e => e.channel == 1u8 }) && host.stats().late == 0u32
+
+        provide { Relay(guest.handle) } { for i in 0u8..5u8 { platform.Net.send_reliable(1u32, 0u8, [i, i]) } }
+        provide { Relay(other.handle) } { platform.Net.send_reliable(1u32, 0u8, [9u8]) }
+        pump_online(host.handle, 3u64)
+        assert host.stats().queued == 6u32
+        provide { Relay(host.handle) } { platform.Net.drop_peer(peer) }
+        let h = relay_drain(host.handle, 3u64, 200u64)
+        assert h.len() == 2u64 && h[0].kind == .Packet && h[0].peer_id == second && h[1].kind == .Disconnected && h[1].peer_id == peer
+        assert host.stats().queued_bytes == 0u64 && host.stats().peers == 1u32 && !host.refused(bea)
+        assert relay_drain(guest.handle, 1u64, 200u64)[0].kind == .Disconnected
+        guest.dial(ann, 5u16)?
+        assert relay_drain(host.handle, 1u64, 200u64)[0].kind == .Connected
+    }
+}
+
+priv fn relay_heard(s: u64, want: u64) -> Vec<platform.NetEvent> needs { Raw } {
+    let out: Vec<platform.NetEvent> = []
+    for _ in 0..200 {
+        if out.len() >= want { break }
+        let e = provide { Relay(s) } { platform.Net.poll() }
+        if e.kind != .None { out.push(e) }
+    }
+    out
+}
+
+test "a host lets in members of its lobby only, kicks by account, and drops messages with a wrong header" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-kick")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let (ann, bea, cid) = (76561198000000001u64, 76561198000000002u64, 76561198000000003u64)
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let member = Session.open(Options { library: player(t.path(), fake, "member", "account=${bea}\nmangle_every=2\n")? })?
+        defer member.close()
+        let stranger = Session.open(Options { library: player(t.path(), fake, "stranger", "account=${cid}\n")? })?
+        defer stranger.close()
+        let lobby = answer(host.handle, provide { Live(host.handle) } { platform.Online.create_lobby(.Public, 4u32)? }).lobby
+        let _ = answer(member.handle, provide { Live(member.handle) } { platform.Online.join_lobby(lobby)? })
+        host.listen(9u16, ListenOptions { lobby, member_wait_ms: 0u32 })?
+
+        // Not a member: closed unheard.
+        stranger.dial(ann, 9u16)?
+        let _ = relay_heard(host.handle, 1u64)
+        let gone = relay_heard(stranger.handle, 1u64)
+        assert gone.len() == 1u64 && gone[0].kind == .Disconnected && gone[0].peer_id == 0u32
+        assert host.stats().refused == 1u32 && host.stats().peers == 0u32
+
+        member.dial(ann, 9u16)?
+        let h = relay_heard(host.handle, 1u64)
+        let m = relay_heard(member.handle, 1u64)
+        assert h.len() == 1u64 && h[0].kind == .Connected && m.len() == 1u64 && m[0].peer_id == 1u32
+        let peer = h[0].peer_id
+        // What `netcode` asks, which keeps a list of its own of those who were kicked.
+        assert provide { Relay(host.handle) } { platform.Net.account_of(peer) == bea && platform.Net.account_of(peer + 1u32) == 0u64 }
+        assert host.account_of(peer) == bea && host.peers().len() == 1u64 && host.peers()[0].account == bea
+
+        // Every second message of this member arrives cut short: dropped and counted, never passed on.
+        provide { Relay(member.handle) } { for i in 0u8..6u8 { platform.Net.send_reliable(1u32, 0u8, [i, i, i]) } }
+        let got = relay_heard(host.handle, 3u64)
+        assert got.len() == 3u64 && got.all({ e => e.data.len() == 3u64 }) && host.stats().malformed == 3u32
+
+        assert host.kick(bea) == 1u32 && host.refused(bea)
+        let kicked = relay_heard(host.handle, 1u64)
+        assert kicked.len() == 1u64 && kicked[0].kind == .Disconnected && kicked[0].peer_id == peer
+        assert relay_heard(member.handle, 1u64).any({ e => e.kind == .Disconnected && e.peer_id == 1u32 })
+        // Coming back does not help.
+        member.dial(ann, 9u16)?
+        let _ = relay_heard(host.handle, 1u64)
+        assert relay_heard(member.handle, 1u64).any({ e => e.kind == .Disconnected }) && host.stats().peers == 0u32
+        let view = std.json.encode(host.view())
+        assert view.contains("\"refused\":2") && view.contains("\"listening\":1")
+    }
+}
+
+/// What `s` hears on its relay in up to `rounds` polls, stopping at `want` events.
+priv fn relay_drain(s: u64, want: u64, rounds: u64) -> Vec<platform.NetEvent> needs { Raw } {
+    let out: Vec<platform.NetEvent> = []
+    for _ in 0u64..rounds {
+        if out.len() >= want { break }
+        let e = provide { Relay(s) } { platform.Net.poll() }
+        if e.kind != .None { out.push(e) }
+    }
+    out
+}
+
+/// Runs Steam's callbacks `times` times through Online only, as a game does that does not poll Net for a while.
+priv fn pump_online(s: u64, times: u64) needs { Raw } {
+    for _ in 0u64..times { let _ = provide { Live(s) } { platform.Online.poll() } }
+}
+
+priv fn count_kind(events: [platform.NetEvent], kind: platform.NetKind) -> u64 {
+    let n = 0u64
+    for e in events { if e.kind == kind { n += 1u64 } }
+    n
+}
+
+test "a host lets in no more than max_peers, also when they all dial at once" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-full")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let ann = 76561198000000001u64
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let p1 = Session.open(Options { library: player(t.path(), fake, "p1", "account=76561198000000011\n")? })?
+        defer p1.close()
+        let p2 = Session.open(Options { library: player(t.path(), fake, "p2", "account=76561198000000012\n")? })?
+        defer p2.close()
+        let p3 = Session.open(Options { library: player(t.path(), fake, "p3", "account=76561198000000013\n")? })?
+        defer p3.close()
+        let p4 = Session.open(Options { library: player(t.path(), fake, "p4", "account=76561198000000014\n")? })?
+        defer p4.close()
+        host.listen(5u16, ListenOptions { max_peers: 2u32 })?
+        // All four reach the host before it runs its callbacks once.
+        p1.dial(ann, 5u16)?
+        p2.dial(ann, 5u16)?
+        p3.dial(ann, 5u16)?
+        p4.dial(ann, 5u16)?
+        let h = relay_drain(host.handle, 4u64, 200u64)
+        assert count_kind(h.view_of(), .Connected) == 2u64
+        assert host.stats().peers == 2u32 && host.stats().refused == 2u32
+        let them = [p1.handle, p2.handle, p3.handle, p4.handle]
+        let (connected, refused) = (0u64, 0u64)
+        for p in them {
+            let e = relay_drain(p, 1u64, 200u64)
+            if e.len() == 1u64 && e[0].kind == .Connected { connected += 1u64 }
+            if e.len() == 1u64 && e[0].kind == .Disconnected && e[0].peer_id == 0u32 { refused += 1u64 }
+        }
+        assert connected == 2u64 && refused == 2u64
+    }
+}
+
+test "an account holds one place: dialing again replaces its old connection, and strangers waiting do not keep members out" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-once")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let (ann, bea) = (76561198000000001u64, 76561198000000002u64)
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let bea1 = Session.open(Options { library: player(t.path(), fake, "bea1", "account=${bea}\n")? })?
+        defer bea1.close()
+        // The same player after their game crashed and started again.
+        let bea2 = Session.open(Options { library: player(t.path(), fake, "bea2", "account=${bea}\n")? })?
+        defer bea2.close()
+        let cid = Session.open(Options { library: player(t.path(), fake, "cid", "account=76561198000000003\n")? })?
+        defer cid.close()
+        let dan = Session.open(Options { library: player(t.path(), fake, "dan", "account=76561198000000004\n")? })?
+        defer dan.close()
+        let lobby = answer(host.handle, provide { Live(host.handle) } { platform.Online.create_lobby(.Public, 4u32)? }).lobby
+        let _ = answer(bea1.handle, provide { Live(bea1.handle) } { platform.Online.join_lobby(lobby)? })
+        host.listen(5u16, ListenOptions { lobby, max_peers: 1u32, member_wait_ms: 60000u32 })?
+
+        // Two strangers wait to be members, which takes all the places there are to wait in.
+        cid.dial(ann, 5u16)?
+        dan.dial(ann, 5u16)?
+        assert relay_drain(host.handle, 1u64, 50u64).is_empty()
+        // A member is let in all the same.
+        bea1.dial(ann, 5u16)?
+        let first = relay_drain(host.handle, 1u64, 200u64)
+        assert first.len() == 1u64 && first[0].kind == .Connected && host.account_of(first[0].peer_id) == bea
+        let old = first[0].peer_id
+        assert relay_drain(bea1.handle, 1u64, 200u64).any({ e => e.kind == .Connected })
+        assert host.stats().refused == 1u32
+
+        // Dialing again: the old peer goes first, then the new one comes, and it is still one peer.
+        bea2.dial(ann, 5u16)?
+        let again = relay_drain(host.handle, 2u64, 200u64)
+        assert again.len() == 2u64 && again[0].kind == .Disconnected && again[0].peer_id == old
+        assert again[1].kind == .Connected && again[1].peer_id != old && host.account_of(again[1].peer_id) == bea
+        assert host.stats().peers == 1u32 && host.peers().len() == 1u64
+        assert relay_drain(bea1.handle, 1u64, 200u64).any({ e => e.kind == .Disconnected })
+        assert relay_drain(bea2.handle, 1u64, 200u64).any({ e => e.kind == .Connected })
+    }
+}
+
+test "what a peer sent before it hung up arrives before it is gone" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-last")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let ann = 76561198000000001u64
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let guest = Session.open(Options { library: player(t.path(), fake, "guest", "account=76561198000000002\n")? })?
+        defer guest.close()
+        host.listen(5u16, ListenOptions {})?
+        guest.dial(ann, 5u16)?
+        let peer = relay_drain(host.handle, 1u64, 200u64)[0].peer_id
+        let _ = relay_drain(guest.handle, 1u64, 200u64)
+        provide { Relay(guest.handle) } {
+            platform.Net.send_reliable(1u32, 0u8, [1u8, 2u8, 3u8])
+            platform.Net.send_unreliable(1u32, 1u8, [4u8])
+        }
+        guest.hang_up()
+        let h = relay_drain(host.handle, 3u64, 200u64)
+        assert h.len() == 3u64
+        assert h[0].kind == .Packet && h[0].data == [1u8, 2u8, 3u8] && h[1].kind == .Packet && h[1].data == [4u8]
+        assert h[2].kind == .Disconnected && h[2].peer_id == peer && host.stats().peers == 0u32
+    }
+}
+
+test "a host that polls Online but not Net for a while loses nothing, and still knows whose each peer was" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-queue")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let (ann, bea) = (76561198000000001u64, 76561198000000002u64)
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let guest = Session.open(Options { library: player(t.path(), fake, "guest", "account=${bea}\n")? })?
+        defer guest.close()
+        host.listen(5u16, ListenOptions {})?
+        guest.dial(ann, 5u16)?
+        pump_online(host.handle, 3u64)
+        let _ = relay_drain(guest.handle, 1u64, 200u64)
+        // More than the host keeps for the game, then gone.
+        let n = 9000u32
+        provide { Relay(guest.handle) } {
+            for i in 0u32..n { platform.Net.send_reliable(1u32, 0u8, [(i & 255u32).to_u8(), ((i >> 8u32) & 255u32).to_u8()]) }
+        }
+        guest.hang_up()
+        pump_online(host.handle, 50u64)
+        let h = relay_drain(host.handle, n.to_u64() + 2u64, 20000u64)
+        assert h.len() == n.to_u64() + 2u64 && h[0].kind == .Connected
+        // Asked while its Connected is handed out, after the connection itself is gone.
+        let peer = h[0].peer_id
+        let in_order = true
+        for i in 0u32..n {
+            let e = h[(i + 1u32).to_u64()]
+            if !(e.kind == .Packet && e.data == [(i & 255u32).to_u8(), ((i >> 8u32) & 255u32).to_u8()]) { in_order = false }
+        }
+        assert in_order
+        let last = h[n.to_u64() + 1u64]
+        assert last.kind == .Disconnected && last.peer_id == peer
+        assert host.stats().dropped == 0u32 && host.stats().queued == 0u32
+    }
+}
+
+test "a host keeps the game's account of a peer until the peer's last event is handed out" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-whose")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let (ann, bea) = (76561198000000001u64, 76561198000000002u64)
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let guest = Session.open(Options { library: player(t.path(), fake, "guest", "account=${bea}\n")? })?
+        defer guest.close()
+        host.listen(5u16, ListenOptions {})?
+        guest.dial(ann, 5u16)?
+        pump_online(host.handle, 3u64)
+        let _ = relay_drain(guest.handle, 1u64, 200u64)
+        provide { Relay(guest.handle) } { platform.Net.send_reliable(1u32, 0u8, [7u8]) }
+        guest.hang_up()
+        pump_online(host.handle, 3u64)
+        let c = relay_drain(host.handle, 1u64, 10u64)
+        assert c.len() == 1u64 && c[0].kind == .Connected && host.account_of(c[0].peer_id) == bea
+        let p = relay_drain(host.handle, 1u64, 10u64)
+        assert p.len() == 1u64 && p[0].kind == .Packet && host.account_of(c[0].peer_id) == bea
+        let d = relay_drain(host.handle, 1u64, 10u64)
+        assert d.len() == 1u64 && d[0].kind == .Disconnected && host.account_of(c[0].peer_id) == bea
+        // Once the next poll has passed it, the peer is nobody.
+        assert relay_drain(host.handle, 1u64, 10u64).is_empty() && host.account_of(c[0].peer_id) == 0u64
+    }
+}
+
+test "messages wait in Steam's buffer past 16 MiB, not in the program" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-bytes")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let ann = 76561198000000001u64
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let guest = Session.open(Options { library: player(t.path(), fake, "guest", "account=76561198000000002\n")? })?
+        defer guest.close()
+        host.listen(5u16, ListenOptions {})?
+        guest.dial(ann, 5u16)?
+        pump_online(host.handle, 3u64)
+        let _ = relay_drain(guest.handle, 1u64, 200u64)
+        let n = 100u64
+        provide { Relay(guest.handle) } {
+            for k in 0u64..n {
+                let big = Vec.filled<u8>(400000u64, 0u8)
+                big[0u64] = k.to_u8()
+                platform.Net.send_reliable(1u32, 0u8, big.view_of())
+            }
+        }
+        pump_online(host.handle, 30u64)
+        let st = host.stats()
+        assert st.queued_bytes > 0u64 && st.queued_bytes <= 33554432u64
+        let h = relay_drain(host.handle, n + 1u64, 2000u64)
+        assert h.len() == n + 1u64 && h[0].kind == .Connected
+        let whole = true
+        for k in 0u64..n { if !(h[k + 1u64].data.len() == 400000u64 && h[k + 1u64].data[0u64] == k.to_u8()) { whole = false } }
+        assert whole && host.stats().queued_bytes == 0u64
+    }
+}
+
+test "what a peer sends without end, or that waits for what never comes, does not stop the others" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-flood")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let ann = 76561198000000001u64
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        // Their reliable messages never come, which only a changed game can do.
+        let one = Session.open(Options { library: player(t.path(), fake, "one", "account=76561198000000011\nlose_reliable=1\n")? })?
+        defer one.close()
+        let two = Session.open(Options { library: player(t.path(), fake, "two", "account=76561198000000012\nlose_reliable=1\n")? })?
+        defer two.close()
+        let flood = Session.open(Options { library: player(t.path(), fake, "flood", "account=76561198000000013\n")? })?
+        defer flood.close()
+        let friend = Session.open(Options { library: player(t.path(), fake, "friend", "account=76561198000000014\n")? })?
+        defer friend.close()
+        host.listen(5u16, ListenOptions {})?
+        for p in [one.handle, two.handle, flood.handle, friend.handle] {
+            if p == one.handle { one.dial(ann, 5u16)? } else if p == two.handle { two.dial(ann, 5u16)? } else if p == flood.handle { flood.dial(ann, 5u16)? } else { friend.dial(ann, 5u16)? }
+            let _ = relay_drain(host.handle, 1u64, 20u64)
+            let _ = relay_drain(p, 1u64, 200u64)
+        }
+        assert host.stats().peers == 4u32
+        // Some that wait for a reliable one. As many as are kept of one peer, and one of another, were just the 16 MiB for everybody.
+        provide { Relay(one.handle) } {
+            platform.Net.send_reliable(1u32, 0u8, [1u8])
+            for _ in 0..32 { platform.Net.send_unreliable(1u32, 0u8, Vec.filled<u8>(524278u64, 7u8)) }
+        }
+        provide { Relay(two.handle) } {
+            platform.Net.send_reliable(1u32, 0u8, [1u8])
+            platform.Net.send_unreliable(1u32, 0u8, [7u8; 320])
+        }
+        let _ = relay_drain(host.handle, 1u64, 20u64)
+        provide { Relay(friend.handle) } { platform.Net.send_reliable(1u32, 0u8, [1u8, 2u8, 3u8]) }
+        let first = relay_drain(host.handle, 1u64, 20u64)
+        assert first.len() == 1u64 && first[0].data == [1u8, 2u8, 3u8].to_vec()
+        assert host.stats().queued_bytes <= 4194304u64 && host.stats().peers == 4u32
+
+        // Small ones, more than there is room for, from a peer that is before the other.
+        provide { Relay(flood.handle) } { for _ in 0..20000 { platform.Net.send_unordered(1u32, 0u8, [9u8]) } }
+        provide { Relay(friend.handle) } { platform.Net.send_reliable(1u32, 0u8, [4u8]) }
+        let next = relay_drain(host.handle, 200u64, 400u64)
+        assert next.any({ e => e.data == [4u8].to_vec() })
+    }
+}
+
+test "lobby events that come often neither push out answers nor fill the queue unseen" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-events")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let (ann, bea) = (76561198000000001u64, 76561198000000002u64)
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=${ann}\n")? })?
+        defer host.close()
+        let busy = Session.open(Options { library: player(t.path(), fake, "busy", "account=${bea}\n")? })?
+        defer busy.close()
+        let lobby = answer(host.handle, provide { Live(host.handle) } { platform.Online.create_lobby(.Public, 8u32)? }).lobby
+        let _ = answer(busy.handle, provide { Live(busy.handle) } { platform.Online.join_lobby(lobby)? })
+        let _ = heard(host.handle, 100u64)
+
+        // An answer waits, then a member changes their data 300 times before the host looks.
+        let asked = provide { Live(host.handle) } { platform.Online.find_lobbies(platform.LobbyQuery {})? }
+        provide { Live(busy.handle) } { for i in 0..300 { let _ = platform.Online.set_member_data(lobby, "x", "${i}")? } }
+        let got = heard(host.handle, 300u64)
+        assert got.any({ e => e.kind == .LobbiesFound && e.request == asked })
+        // Equal ones that wait together are one.
+        assert got.filter({ e => e.kind == .LobbyData && e.account == bea }).len() == 1u64
+
+        // Members coming and going 200 times: those give way, the answer does not, and the drops are counted.
+        let again = provide { Live(host.handle) } { platform.Online.find_lobbies(platform.LobbyQuery {})? }
+        provide { Live(busy.handle) } {
+            for _ in 0..200 {
+                platform.Online.leave_lobby(lobby)
+                let _ = platform.Online.join_lobby(lobby)?
+            }
+        }
+        let later = heard(host.handle, 1000u64)
+        assert later.any({ e => e.kind == .LobbiesFound && e.request == again })
+        assert host.view().dropped_events > 0u32
+    }
+}
+
+test "Steam opens once per library: a second session is refused until the first is closed" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-twice")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let lib = player(t.path(), fake, "one", "account=76561198000000001\n")?
+        let first = Session.open(Options { library: lib.clone() })?
+        let d = open_diag(lib.clone())
+        assert d.code == "steam.already_open"
+        // The first still works.
+        assert provide { Live(first.handle) } { platform.Online.status() }.account == 76561198000000001u64
+        first.close()
+        assert open_code(lib) == "opened"
+    }
+}
+
+test "a kicked account stays refused however many were kicked before it" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-many")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let host = Session.open(Options { library: player(t.path(), fake, "host", "account=76561198000000001\n")? })?
+        defer host.close()
+        host.listen(5u16, ListenOptions {})?
+        for i in 0u64..1100u64 { let _ = host.kick(76561198100000000u64 + i) }
+        assert host.refused(76561198100000000u64) && host.refused(76561198100000000u64 + 1099u64)
+    }
+}

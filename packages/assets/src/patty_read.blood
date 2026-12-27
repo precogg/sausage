@@ -1,0 +1,174 @@
+/// Reads packs from files (ADR 0089). Who opens the file closes it, so that the compiler sees to it:
+///
+///     let file = std.sys.Fs.open("base.patty", .Read)?
+///     defer std.sys.Fs.close_quiet(move file)
+///     let pack = Pack.open(file, "base.patty")?
+///     let bytes = pack.read(file, pack.find("props/crate.png") ?? return, .Quick)?
+namespace assets
+
+/// What `Pack.read` looks at.
+@derive(Copy, Eq)
+pub enum PackTrust {
+    /// For a pack that came with the program: the checksum of each chunk, and the hash of the whole.
+    Quick,
+    /// For a pack that a stranger made: SHA-256 of each chunk before it is unpacked, and of the whole.
+    Full,
+}
+
+/// The pack that fills the file at `path`, which is open as `file`.
+pub fn Pack.open(file: std.os.Fd, path: str, limits: PackLimits = PackLimits {}) -> Pack needs { std.sys.Fs } fails { core.Diagnostic } {
+    let size = std.sys.Fs.size(file) ?? fail unreadable(path)
+    Pack.open_at(file, path, 0u64, size, limits)?
+}
+
+/// The same of a pack that is `len` bytes of a file, from `start` on.
+pub fn Pack.open_at(file: std.os.Fd, path: str, start: u64, len: u64, limits: PackLimits) -> Pack needs { std.sys.Fs } fails { core.Diagnostic } {
+    try {
+        let head = std.sys.Fs.read_exact_at(file, start, std.num.min(len, HEADER_BYTES))?
+        let h = PackHeader.decode(head, len)?
+        h.check_table(limits)?
+        let stored = std.sys.Fs.read_exact_at(file, start + h.toc_offset, h.toc_stored_len)?
+        Pack { start, ..decode_table(h, head, stored, len, limits)? }
+    } catch { std.sys.IoError { .. } => fail unreadable(path), d => fail core.Diagnostic { path: path.clone(), ..d } }
+}
+
+/// The pack at `path`, for who only wants to know what is in it.
+pub fn read_pack(path: str, limits: PackLimits = PackLimits {}) -> Pack needs { std.sys.Fs } fails { core.Diagnostic } {
+    let file = std.sys.Fs.open(path, .Read) ?? fail unreadable(path)
+    defer std.sys.Fs.close_quiet(move file)
+    Pack.open(file, path, limits)?
+}
+
+pub fn unreadable(path: str) -> core.Diagnostic {
+    core.Diagnostic { code: "pack.io_error", path: path.clone(), message: "the pack cannot be read", expected: "a .patty file", fix: "see that it is there, and that you may read it" }
+}
+
+/// The bytes of entry `i`. A tombstone has none.
+pub fn Pack.read(p: Pack, file: std.os.Fd, i: u64, trust: PackTrust) -> Vec<u8> needs { std.sys.Fs } fails { core.Diagnostic } { p.try_read(file, i, trust) ?? fail p.damaged(i) }
+
+/// The same, with a disk that does not read told apart from a pack that is damaged.
+pub fn Pack.try_read(p: Pack, file: std.os.Fd, i: u64, trust: PackTrust) -> Vec<u8> needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let e = p.entry(i)
+    let first = e.chunk_first.to_u64()
+    let end = first + e.chunk_count.to_u64()
+    let out: Vec<u8> = []
+    if p.all_plain(first, end) { out = p.read_plain(file, first, end, e.content.bytes, trust)? } else { for k in first..end { p.read_chunk(file, k, trust, mut out)? } }
+    // A hash that is not that of the bytes could take the place of another asset, where equal ones are kept once.
+    if !e.tombstone && content_of(out) != e.content || trust == .Full && !e.tombstone && std.crypto.sha256(out) != e.sha256 { fail std.Malformed { at: i } }
+    out
+}
+
+priv fn Pack.all_plain(p: Pack, first: u64, end: u64) -> bool { for k in first..end { if p.chunk(k).codec != .Plain { return false } }; true }
+
+/// How many plain chunks are read in one go: 4 MiB.
+priv const RUN_CHUNKS: u64 = 64u64
+
+/// The chunks from `first` to before `end`, which are all plain and hold `bytes` together. It asks for that much memory at once: no two
+/// chunks of a table have the same bytes of the file, so that it is never more than the pack is long. A packed chunk can say that it
+/// holds 64 KiB and be one byte, so those only get memory as they are unpacked.
+priv fn Pack.read_plain(p: Pack, file: std.os.Fd, first: u64, end: u64, bytes: u64, trust: PackTrust) -> Vec<u8> needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    let k = first
+    while k < end {
+        let from = p.chunk(k).at
+        let to = from
+        let next = k
+        while next < end && next < k + RUN_CHUNKS && p.chunk(next).at == to { to += p.chunk(next).stored.to_u64(); next += 1 }
+        let seen = out.len()
+        read_onto(file, p.start + from, to - from, mut out)?
+        while k < next {
+            let c = p.chunk(k)
+            c.check_stored(out.view_range(seen, seen + c.stored.to_u64()), trust)?
+            seen += c.stored.to_u64()
+            k += 1
+        }
+    }
+    out.into_vec()
+}
+
+/// Puts `n` bytes of the file at the end of `out`, from its byte `at` on. A read may give fewer than it was asked for.
+priv fn read_onto(file: std.os.Fd, at: u64, n: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = out.len()
+    while out.len() - start < n {
+        let have = out.len() - start
+        let _ = std.sys.Fs.read_at(file, at + have, n - have, mut out)?
+        if out.len() - start == have { fail std.sys.io(.UnexpectedEof, "") }
+        if out.len() - start > n { fail std.sys.io(.Invalid, "") }
+    }
+}
+
+/// Puts `n` bytes of entry `i` into `out`, from `offset` on, which are all there. Only the chunks that have some of them are read,
+/// and only those are looked at.
+pub fn Pack.read_range(p: Pack, file: std.os.Fd, i: u64, offset: u64, n: u64, trust: PackTrust, mut out: [u8]) needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let e = p.entry(i)
+    let done = 0u64
+    while done < n {
+        let at = offset + done
+        let chunk: Vec<u8> = []
+        p.read_chunk(file, e.chunk_first.to_u64() + at / CHUNK_BYTES, trust, mut chunk)?
+        let from = at % CHUNK_BYTES
+        if from >= chunk.len() { fail std.Malformed { at } }
+        let some = std.num.min(chunk.len() - from, n - done)
+        for k in 0..some { out[done + k] = chunk[from + k] }
+        done += some
+    }
+}
+
+pub fn Pack.damaged(p: Pack, i: u64) -> core.Diagnostic {
+    bad("damaged", p.name(i), "an asset in the pack is not what it was", "${p.entry(i).content.bytes} bytes with the hashes in the table", "others, or none")
+}
+
+/// Puts what chunk `i` holds at the end of `out`.
+priv fn Pack.read_chunk(p: Pack, file: std.os.Fd, i: u64, trust: PackTrust, mut out: Vec<u8>) needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let c = p.chunk(i)
+    let stored = std.sys.Fs.read_exact_at(file, p.start + c.at, c.stored.to_u64())?
+    unpack_chunk(c, stored, trust, mut out)?
+}
+
+/// The same from bytes that were read already.
+pub fn unpack_chunk(c: PackChunk, stored: [u8], trust: PackTrust, mut out: Vec<u8>) fails { std.Malformed } {
+    c.check_stored(stored, trust)?
+    if c.codec == .Plain { out.push_bytes(stored); return }
+    let got = try { lz4.decompress_block_into(stored, c.unpacked.to_u64(), mut out)? } catch { _ => fail std.Malformed { at: 0u64 } }
+    if got != c.unpacked.to_u64() { fail std.Malformed { at: got } }
+}
+
+/// Whether `stored` is what the table says of the chunk. Nothing is unpacked before.
+priv fn PackChunk.check_stored(c: PackChunk, stored: [u8], trust: PackTrust) fails { std.Malformed } {
+    if stored.len() != c.stored.to_u64() || std.hash.crc32c(stored) != c.crc32c { fail std.Malformed { at: 0u64 } }
+    if trust == .Full && std.crypto.sha256(stored) != c.sha256 { fail std.Malformed { at: 0u64 } }
+}
+
+/// Reads the whole pack, and tells what is wrong with it: at most `most` things. The bytes between payloads stand in no table, so
+/// that a digest says nothing of them; here they have to be zero, and nothing may follow the table.
+pub fn Pack.verify(p: Pack, file: std.os.Fd, most: u64 = 20u64) -> Vec<core.Diagnostic> needs { std.sys.Fs } {
+    let out: Vec<core.Diagnostic> = []
+    let last: Option<u32> = .None
+    for i in p.entries_by_chunk() {
+        if out.len() >= most { return out }
+        let first = p.entry(i.to_u64()).chunk_first
+        if last == .Some(first) { continue }
+        last = .Some(first)
+        try { let _ = p.read(file, i.to_u64(), .Full)? } catch { d => out.push(d) }
+    }
+    let end = HEADER_BYTES
+    for i in p.chunks_by_place() {
+        let c = p.chunk(i.to_u64())
+        if out.len() < most { p.check_gap(file, end, c.at, mut out) }
+        end = c.at + c.stored.to_u64()
+    }
+    if out.len() < most { p.check_gap(file, end, p.header.toc_offset, mut out) }
+    let over = p.bytes - p.header.toc_offset - p.header.toc_stored_len
+    if out.len() < most && over > 0 { out.push(bad("padding", "toc_offset", "something follows the table, which should be the last", "nothing", "${over} bytes")) }
+    out
+}
+
+pub fn Pack.check_gap(p: Pack, file: std.os.Fd, from: u64, to: u64, mut out: Vec<core.Diagnostic>) needs { std.sys.Fs } {
+    let at = from
+    while at < to {
+        let len = std.num.min(to - at, BUCKET_ALIGN)
+        let b = try { std.sys.Fs.read_exact_at(file, p.start + at, len)? } catch { std.sys.IoError { path, .. } => { out.push(unreadable(path)); return } }
+        if !zeros(b) { out.push(bad("padding", "byte ${at}", "there is something between two assets", "zeros", "other bytes")); return }
+        at += len
+    }
+}

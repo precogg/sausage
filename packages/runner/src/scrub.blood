@@ -1,0 +1,231 @@
+/// Standing still, going back, and going on from there. All of it is about a `Play` whose `Dvr` has some ticks.
+namespace runner
+
+/// How the game stands still.
+pub struct Scrub {
+    pub on: bool = false
+    /// The tick the game is at.
+    pub at: u64 = 0u64
+    /// The part to save, both ends included. Without them it is from the oldest tick to where the game is.
+    pub first: Option<u64> = .None
+    pub last: Option<u64> = .None
+    /// The newest tick exactly as it was. None when a trap took it away.
+    priv head: Option<Keyframe> = .None
+    /// What the game had asked of the desktop then.
+    priv cursor: sdl3.RawCursorMode = sdl3.RawCursorMode {}
+    /// How loud all was. A game that stands still is silent.
+    priv gain: f32 = 1.0f32
+    /// Said in the strip, such as where a take went.
+    pub said: str = ""
+}
+
+priv fn nothing_kept(why: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "dvr.empty", field: "dvr", message: why.clone(), expected: "some seconds of play that the DVR kept",
+        fix: "let the game run for a second, and start `sausage dev` without `--dvr 0`",
+    }
+}
+
+priv fn hush(p: Play) needs { audio.Raw } { audio.Raw.set_bus_gain(mixer_of(p), platform.AudioBus.Master.index(), 0.0f32) }
+priv fn unhush(p: Play) needs { audio.Raw } { audio.Raw.set_bus_gain(mixer_of(p), platform.AudioBus.Master.index(), p.scrub.gain) }
+priv fn mixer_of(p: Play) -> u64 { std.hot.with_box<Kept, u64>(p.ctx) { k => k.handles.mixer } }
+priv fn window_of(p: Play) -> u64 { std.hot.with_box<Kept, u64>(p.ctx) { k => k.handles.window } }
+
+/// While it stands still, nothing that the game does is news: neither the desktop nor the measurements notice.
+priv fn set_replaying(p: Play, on: bool) needs { std.Unsafe } {
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.replaying = on; k.heard = [] }
+    aim(p.ctx, p.game.tick_count() + 1u64)
+}
+
+/// Puts the game where a checkpoint has it. One of another build gets this one's `on_reload`; the answer is then what came
+/// of it.
+priv fn put_at(mut p: Play, key: Keyframe) -> Option<Keyframe> needs { Raw, host.Raw, host.Outside, sdl3.Raw } fails { core.Diagnostic } {
+    // Also in the same build `on_reload` may run: for a game that a trap stopped, or after ticks that the game went back
+    // from loaded too much (ADR 0071).
+    if !p.enter(.Back(key.clone()))? { return .None }
+    .Some(p.newest_key())
+}
+
+/// Runs the kept ticks after the one the game is at, up to `to`.
+priv fn run_to(mut p: Play, to: u64) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw } fails { core.Diagnostic } {
+    while p.game.tick_count() < to {
+        let (input, pads) = (p.dvr.input(p.game.tick_count() + 1u64), p.dvr.pads(p.game.tick_count() + 1u64))
+        std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => { k.input = input; k.seating.given = pads; k.ticking(p.game.tick_count() + 1u64) } }
+        // Without a device, the game's ticks are the mixer's clock.
+        if p.headless { audio.Raw.skip(mixer_of(p), audio.RATE / 60u32) }
+        begin_seating(p.ctx)
+        begin_kept(p, p.game.tick_count() + 1u64)
+        p.game.tick()?
+        let _ = settle_seating(p.ctx)
+        // The rumble it asked for is of the past.
+        feel(p.ctx)
+        redo_requests(mut p, p.game.tick_count())
+        p.glance()
+    }
+}
+
+/// Puts the game back at a tick that is kept. The mixer is as loud there as it was.
+priv fn go_back(mut p: Play, tick: u64) needs { Raw, sdl3.Raw, host.Raw, host.Outside, audio.Raw } fails { core.Diagnostic } {
+    let i = p.dvr.nearest(tick) ?? fail nothing_kept("tick ${tick} is not kept")
+    let key = p.dvr.keys[i].clone()
+    if put_at(mut p, key)? is .Some(own) { p.dvr.keys[i] = own }
+    p.glance()
+    run_to(mut p, tick)?
+    stand_at(p, tick)
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.heard = [] }
+}
+
+/// The game is at a tick that is kept, also when no tick ran to get there: its frame, pads and seats are of that tick, and a
+/// build that takes over next has them.
+priv fn stand_at(p: Play, tick: u64) { if p.dvr.has(tick) { stand_seating(p.ctx, p.dvr.input(tick), p.dvr.pads(tick), p.dvr.seated(tick)) } }
+
+/// Stops the game at its newest tick, to look around from there.
+priv fn stand_still(mut p: Play) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } fails { core.Diagnostic } {
+    if p.scrub.on { return }
+    if p.dvr.oldest() is .None { fail nothing_kept("there is no past to go to yet") }
+    let head: Option<Keyframe> = .None
+    if !p.game.is_halted() {
+        p.game.checkpoint()?
+        head = .Some(p.newest_key())
+    }
+    let window = [sdl3.RawWindowState {}]
+    sdl3.Raw.window_state(window_of(p), mut window)
+    let buses = [audio.BusView {}; 5]
+    audio.Raw.buses(mixer_of(p), mut buses)
+    p.scrub = Scrub { on: true, at: p.dvr.newest(), head, cursor: window[0].desired, gain: buses[platform.AudioBus.Master.index().to_u64()].gain }
+    set_replaying(p, true)
+    // A game that a trap stopped shows its last good tick.
+    if p.game.is_halted() { go_back(mut p, p.scrub.at)? }
+    hush(p)
+}
+
+/// Shows another tick. One that is not kept becomes the nearest that is.
+priv fn scrub_to(mut p: Play, tick: u64) needs { Raw, sdl3.Raw, host.Raw, host.Outside, audio.Raw } fails { core.Diagnostic } {
+    let to = std.num.clamp(tick, p.dvr.oldest() ?? fail nothing_kept("there is no past to go to"), p.dvr.newest())
+    p.scrub.said = ""
+    if to == p.scrub.at && !p.game.is_halted() { return }
+    let near = p.dvr.nearest(to) ?? 0u64
+    p.panel.wants = to - std.num.min(to, 1u64)
+    // One tick on is one tick, not a second of them.
+    if !p.game.is_halted() && p.scrub.at < to && p.dvr.keys[near].at.tick <= p.scrub.at {
+        p.glance()
+        run_to(mut p, to)?
+        std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.heard = [] }
+    } else {
+        go_back(mut p, to)?
+        hush(p)
+    }
+    p.scrub.at = to
+}
+
+/// Goes on from the newest tick, as if nothing had been.
+priv fn go_on(mut p: Play) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } fails { core.Diagnostic } {
+    if !p.scrub.on { return }
+    let head = p.scrub.head.take()
+    p.scrub.on = false
+    // However that ends, the pause is over.
+    defer set_replaying(p, false)
+    if head is .Some(key) { let _ = put_at(mut p, key)?; stand_at(p, p.dvr.newest()) } else { go_back(mut p, p.dvr.newest())? }
+    sdl3.Raw.set_cursor_mode(window_of(p), [p.scrub.cursor])
+}
+
+/// Goes on from the tick that is shown. What came after it is forgotten.
+priv fn branch(mut p: Play) needs { host.Raw, host.Outside, audio.Raw, std.Unsafe } fails { core.Diagnostic } { branch_from(mut p, .None)? }
+
+/// `branch`, for an edit that was just made at the tick that is shown. `before` is that tick before the edit: a recording that
+/// begins again here begins with it, and the edit is its first request, not a part of its start.
+priv fn branch_from(mut p: Play, move before: Option<Keyframe>) needs { host.Raw, host.Outside, audio.Raw, std.Unsafe } fails { core.Diagnostic } {
+    if !p.scrub.on { return }
+    let at = p.scrub.at
+    unhush(p)
+    p.scrub.on = false
+    p.scrub.head = .None
+    set_replaying(p, false)
+    p.dvr.cut(at)
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.told.cut(at) }
+    p.game.checkpoint()?
+    p.dvr.keep(p.game.last_checkpoint(), loads_of(p.ctx))
+    // A recording goes the new way too, or begins here when it began later.
+    if !p.tape.cut(at) { if move before is .Some(key) { p.tape.record_at(move key) } else { p.tape.record(mut p.game, p.dvr.build, loads_of(p.ctx))? }; p.tape.packs = pack_set_of(p.ctx) }
+}
+
+/// What was saved.
+@derive(std.Json)
+pub struct Exported { pub take: str = "", pub from: u64 = 0u64, pub to: u64 = 0u64 }
+
+/// The part that `from` and `to` mean, given what is kept. Ends in the wrong order are swapped, and one beyond what is kept
+/// moves to where that ends.
+pub fn part_of(d: Dvr, from: Option<u64>, to: Option<u64>) -> (u64, u64) fails { core.Diagnostic } {
+    let oldest = d.oldest() ?? fail nothing_kept("there is nothing to save yet")
+    let (a, b) = (from ?? oldest, to ?? d.newest())
+    if a > b { let c = a; a = b; b = c }
+    if b <= oldest || a >= d.newest() {
+        fail core.Diagnostic {
+            code: "dvr.out_of_range", field: "from", message: "none of these ticks is kept", expected: "ticks between ${oldest} and ${d.newest()}", actual: "${a} to ${b}",
+            fix: "leave out --from and --to for all that is kept, or use --last 5 for the last 5 seconds",
+        }
+    }
+    (std.num.max(a, oldest), std.num.min(b, d.newest()))
+}
+
+/// Saves a part of the past as a take: see docs/decisions/0020-live-timeline-and-rolling-dvr.md. The game runs through it once
+/// more for its states, and is then where it was.
+priv fn export_take(mut p: Play, from: Option<u64>, to: Option<u64>, name: str) -> Exported needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let (first, last) = part_of(p.dvr, from, to)?
+    let live = !p.scrub.on
+    if live && p.game.is_halted() {
+        fail core.Diagnostic { code: "dvr.game_stopped", field: "dvr", message: "the game stopped at a trap, and saving would start it again", fix: "use the take in ${dev_folder(p)}/crashes, which was saved when it stopped, or press F8 in the game first" }
+    }
+    stand_still(mut p)?
+    let was = p.scrub.at
+    // It has to go back whatever happens.
+    let made: Result<Tape, core.Diagnostic> = try { .Ok(run_through(mut p, first, last)?) } catch { d => .Err(d) }
+    if live { go_on(mut p)? } else { p.scrub.at = p.game.tick_count(); scrub_to(mut p, was)?; hush(p) }
+    let tape = match made { .Ok(t) => t, .Err(d) => fail d }
+    let dir = free_folder("${dev_folder(p)}/takes", if name.is_empty() { "tick_${first}_${last}" } else { plain_name(name) })
+    std.sys.Fs.make_dir_all(dir)?
+    tape.write_recorded(dir, tape.to_whole_file(p.title)?)?
+    gather(p.ctx, first + 1u64, last).write(dir)?
+    Exported { take: dir, from: first, to: last }
+}
+
+/// The part as a tape, with its states.
+priv fn run_through(mut p: Play, first: u64, last: u64) -> Tape needs { Raw, sdl3.Raw, host.Raw, host.Outside, audio.Raw } fails { core.Diagnostic } {
+    go_back(mut p, first)?
+    p.game.checkpoint()?
+    let tape = Tape { mode: .Recording, start: p.game.last_checkpoint(), packs: pack_set_of(p.ctx) }
+    // Nobody waits for these ticks to be over.
+    tape.look_closely()
+    while p.game.tick_count() < last {
+        let _ = tape.next_with(p.dvr.input(p.game.tick_count() + 1u64), p.dvr.pads(p.game.tick_count() + 1u64))
+        run_to(mut p, p.game.tick_count() + 1u64)?
+        tell_tape(p.ctx, mut tape)
+        for body in p.dvr.asked_at(p.game.tick_count()) { tape.note(body) }
+        tape.hear(std.hot.with_box_mut<Kept, Vec<platform.HeardCue>>(p.ctx) { mut k => std.mem.take(mut k.heard) })
+        tape.look(p.game)?
+    }
+    tape.end_trace(p.game)?
+    tape
+}
+
+/// The folder of all that `sausage dev` writes.
+priv fn dev_folder(p: Play) -> str { if p.state_file.is_empty() { ".sausage/dev" } else { std.path.parent(p.state_file) ?? "." } }
+
+/// A name that is one folder, whatever was typed.
+pub fn plain_name(name: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(name.trim()) {
+        let fine = b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 95u8 || b == 46u8 && !out.is_empty()
+        out.push(if fine { b } else { 95u8 })
+    }
+    if out.is_empty() { "take" } else { std.text.from_utf8_lossy(out) }
+}
+
+/// A folder that is not there yet. A take is never written over another.
+priv fn free_folder(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let path = "${dir}/${name}"
+    let n = 2u64
+    while is_there(path) { path = "${dir}/${name}_${n}"; n += 1u64 }
+    path
+}
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false } }

@@ -1,0 +1,506 @@
+namespace netlab
+
+/// Two connected nodes, 0 listening and 1 dialing, both having heard so.
+priv fn pair(seed: u64, faults: Faults) -> Network fails { core.Diagnostic } {
+    let n = Network.new(2u32, seed)?
+    n.set_all(faults)?
+    n.connect(1u32, 0u32)?
+    n.advance(10_000_000u64)
+    assert n.poll(0u32).kind == .Connected && n.poll(1u32).kind == .Connected
+    n
+}
+
+/// Everything that arrives at `node` within `ms` milliseconds, a millisecond at a time.
+priv fn drain(mut n: Network, node: u32, ms: u64) -> Vec<platform.NetEvent> {
+    let out = Vec.new<platform.NetEvent>()
+    for _ in 0..ms {
+        loop { let e = n.poll(node); if e.kind == .None { break }; out.push(e) }
+        n.advance(1000u64)
+    }
+    out
+}
+
+priv fn number(i: u64) -> Vec<u8> { [(i >> 8u64).to_u8(), i.to_u8()] }
+priv fn number_of(e: platform.NetEvent) -> u64 { e.data[0].to_u64() << 8u64 | e.data[1].to_u64() }
+
+test "with no faults, Chaos keeps the promises ENet keeps" {
+    let n = Network.new(2u32, 7u64)?
+    n.connect(1u32, 0u32)?
+    let box_id = std.hot.box_new(move n)
+    defer std.hot.box_drop<Network>(box_id)
+    let broken = provide { ChaosPair(box_id) } { check_transport() }
+    assert broken.is_empty()
+}
+
+test "the contract notices a transport that breaks its promises" {
+    // Every datagram lost: nothing ever arrives, and the contract says so rather than passing.
+    let n = Network.new(2u32, 7u64)?
+    n.connect(1u32, 0u32)?
+    n.advance(1000u64)
+    n.set_all(Faults { drop_pct: 100.0f32 })?
+    let box_id = std.hot.box_new(move n)
+    defer std.hot.box_drop<Network>(box_id)
+    let broken = provide { ChaosPair(box_id) } { check_transport(4000u64) }
+    assert broken.len() >= 2 && broken.any({ b => b.contains("reliable packets arrived") })
+}
+
+test "a packet takes half the round trip, and the handshake one and a half" {
+    let n = Network.new(2u32, 1u64)?
+    n.set_all(Faults.link(100.0f32, 0.0f32))?
+    n.connect(1u32, 0u32)?
+    // The dialer cannot send before it has heard it is connected.
+    n.send(1u32, 0u32, 0u8, [1u8], true)
+    assert n.peer_count(1u32) == 0u32 && n.failed_sends(1u32) == 0u64
+    n.advance(99_999u64)
+    assert n.poll(1u32).kind == .None
+    n.advance(1u64)
+    let c = n.poll(1u32)
+    assert c.kind == .Connected && n.peer_count(1u32) == 1u32 && n.peer_count(0u32) == 0u32
+    n.advance(50_000u64)
+    assert n.poll(0u32).kind == .Connected && n.peer_count(0u32) == 1u32
+    n.send(1u32, c.peer_id, 0u8, [9u8], false)
+    n.advance(49_999u64)
+    assert n.poll(0u32).kind == .None
+    n.advance(1u64)
+    let p = n.poll(0u32)
+    assert p.kind == .Packet && p.data == [9u8] && p.peer_id != 0u32
+}
+
+test "a reliable channel hands over each packet once and in order, however bad the link" {
+    let bad = Faults { rtt_ms: 80.0f32, jitter_ms: 30.0f32, drop_pct: 15.0f32, duplicate_pct: 20.0f32, reorder_pct: 20.0f32 }
+    let n = pair(3u64, bad)?
+    let start = n.now_us()
+    for i in 0u64..300u64 {
+        n.send(1u32, 0u32, 0u8, number(i).view_of(), true)
+        n.send(1u32, 0u32, 1u8, number(1000u64 + i).view_of(), true)
+        n.advance(5000u64)
+    }
+    let heard = drain(mut n, 0u32, 20000u64)
+    assert heard.all({ e => e.kind == .Packet })
+    let (zero, one) = ([number_of(e) for e in heard if e.channel == 0u8], [number_of(e) for e in heard if e.channel == 1u8])
+    assert zero == [i for i in 0u64..300u64] && one == [1000u64 + i for i in 0u64..300u64]
+    let s = n.stats(1u32, 0u32)
+    assert s.resent > 60u64 && s.duplicated > 30u64 && s.reordered > 30u64 && s.lost == 0u64
+    assert s.delivered == 600u64 && s.sent == 600u64 && s.wire_bytes > s.sent_bytes + 600u64 * DATAGRAM_OVERHEAD
+    assert n.now_us() > start
+}
+
+test "an unreliable channel loses packets about as often as asked, and drops those that come late or twice" {
+    let n = pair(5u64, Faults { rtt_ms: 60.0f32, jitter_ms: 5.0f32, drop_pct: 20.0f32, duplicate_pct: 10.0f32, reorder_pct: 10.0f32 })?
+    for i in 0u64..2000u64 {
+        n.send(1u32, 0u32, 1u8, number(i).view_of(), false)
+        n.advance(2000u64)
+    }
+    let heard = [number_of(e) for e in drain(mut n, 0u32, 1000u64)]
+    let s = n.stats(1u32, 0u32)
+    assert s.lost > 330u64 && s.lost < 470u64 && s.duplicated > 110u64 && s.duplicated < 210u64 && s.reordered > 110u64
+    // Every datagram that arrived was handed over or dropped, and none came after a later one: ENet's sequencing.
+    assert heard.len() + s.discarded == 2000u64 - s.lost + s.duplicated && s.delivered == heard.len() && s.discarded > s.duplicated
+    for k in 1..heard.len() { assert heard[k] > heard[k - 1u64] }
+}
+
+test "an unreliable packet bigger than a datagram goes reliably, as ENet sends it" {
+    let n = pair(9u64, Faults { rtt_ms: 20.0f32, drop_pct: 20.0f32 })?
+    let big = Vec.filled<u8>(PIECE_BYTES + 1u64, 3u8)
+    for _ in 0..20 { n.send(1u32, 0u32, 1u8, big.view_of(), false) }
+    let heard = drain(mut n, 0u32, 60000u64)
+    assert heard.len() == 20 && heard.all({ e => e.data == big }) && n.stats(1u32, 0u32).lost == 0u64
+}
+
+/// When each packet arrived, and which.
+priv fn arrivals(seed: u64) -> str fails { core.Diagnostic } {
+    let n = pair(seed, Faults { rtt_ms: 100.0f32, jitter_ms: 20.0f32, drop_pct: 10.0f32, duplicate_pct: 5.0f32, reorder_pct: 5.0f32 })?
+    let log = ""
+    for i in 0u64..400u64 {
+        n.send(1u32, 0u32, (i % 2u64).to_u8(), number(i).view_of(), i % 3u64 == 0u64)
+        n.advance(3000u64)
+        loop { let e = n.poll(0u32); if e.kind == .None { break }; log.push("${n.now_us()}:${number_of(e)} ") }
+    }
+    log
+}
+
+test "the same seed gives the same packets at the same times, another seed others" {
+    assert arrivals(11u64)? == arrivals(11u64)? && arrivals(11u64)? != arrivals(12u64)?
+}
+
+test "faults change while it runs, for what is sent from then on, one direction at a time" {
+    let n = pair(2u64, Faults {})?
+    n.send(1u32, 0u32, 0u8, [1u8], false)
+    n.set_faults(1u32, 0u32, Faults.link(200.0f32, 0.0f32))?
+    n.send(1u32, 0u32, 0u8, [2u8], false)
+    n.send(0u32, 0u32, 0u8, [3u8], false)
+    assert n.poll(0u32).data == [1u8] && n.poll(0u32).kind == .None && n.poll(1u32).data == [3u8]
+    n.advance(100_000u64)
+    assert n.poll(0u32).data == [2u8]
+    assert n.faults(1u32, 0u32).rtt_ms == 200.0f32 && n.faults(0u32, 1u32).rtt_ms == 0.0f32
+}
+
+test "a disconnect loses what was on its way, and a reconnect brings new peer ids" {
+    let n = pair(4u64, Faults.link(100.0f32, 0.0f32))?
+    let before = n.view().links
+    n.send(1u32, 0u32, 0u8, [1u8], true)
+    n.advance(10_000u64)
+    n.disconnect(1u32, 0u32)?
+    let (h, g) = (n.poll(0u32), n.poll(1u32))
+    assert h.kind == .Disconnected && g.kind == .Disconnected && h.peer_id == before[1].peer_id && g.peer_id == before[0].peer_id
+    n.advance(1_000_000u64)
+    assert n.poll(0u32).kind == .None && n.peer_count(0u32) == 0u32
+    n.send(1u32, g.peer_id, 0u8, [1u8], true)
+    assert n.failed_sends(1u32) == 1u64
+    n.connect(1u32, 0u32)?
+    n.advance(150_000u64)
+    let (h2, g2) = (n.poll(0u32), n.poll(1u32))
+    assert h2.kind == .Connected && g2.kind == .Connected && h2.peer_id != h.peer_id && g2.peer_id != g.peer_id
+}
+
+test "a link that loses everything ends the connection after ENet's timeout" {
+    let n = pair(6u64, Faults.link(100.0f32, 0.0f32))?
+    n.set_faults(1u32, 0u32, Faults.link(100.0f32, 100.0f32))?
+    n.send(1u32, 0u32, 0u8, [1u8], true)
+    n.advance(TIMEOUT_US - 1_000_000u64)
+    assert n.peer_count(0u32) == 1u32 && n.poll(0u32).kind == .None
+    n.advance(10_000_000u64)
+    assert n.poll(0u32).kind == .Disconnected && n.poll(1u32).kind == .Disconnected && n.peer_count(1u32) == 0u32
+}
+
+test "peer 0 is everyone, and a host tells its guests apart" {
+    let n = Network.new(4u32, 8u64)?
+    for g in 1u32..4u32 { n.connect(g, 0u32)? }
+    n.advance(1000u64)
+    let ids = [n.poll(0u32).peer_id for _ in 0..3]
+    assert ids[0] != ids[1] && ids[1] != ids[2] && ids.all({ i => i != 0u32 }) && n.peer_count(0u32) == 3u32
+    for g in 1u32..4u32 { assert n.poll(g).kind == .Connected }
+    n.send(0u32, 0u32, 1u8, [5u8], true)
+    n.send(0u32, ids[1], 0u8, [6u8], true)
+    assert n.poll(1u32).data == [5u8] && n.poll(2u32).data == [5u8] && n.poll(2u32).data == [6u8] && n.poll(3u32).data == [5u8]
+    // Guests are not linked to each other.
+    n.send(1u32, 99u32, 0u8, [1u8], true)
+    assert n.failed_sends(1u32) == 1u64 && n.poll(2u32).kind == .None
+}
+
+priv fn made(nodes: u32, channels: u32) -> str { try { let _ = Network.new(nodes, 0u64, channels)?; "made" } catch { d => d.field } }
+priv fn code(r: Result<(), core.Diagnostic>) -> str { match r { .Ok(_) => "ok", .Err(d) => d.code.clone() } }
+
+priv fn code_of(f: Faults) -> str {
+    try { let n = Network.new(2u32, 0u64)?; n.set_all(f)?; "set" } catch { d => "${d.code} ${d.field}" }
+}
+
+test "what cannot be says why" {
+    assert code_of(Faults { rtt_ms: std.f32.NAN }) == "netlab.bad_fault rtt_ms"
+    assert code_of(Faults { jitter_ms: -1.0f32 }) == "netlab.bad_fault jitter_ms"
+    assert code_of(Faults { drop_pct: 150.0f32 }) == "netlab.bad_fault drop_pct"
+    assert code_of(Faults { duplicate_pct: std.f32.INFINITY }) == "netlab.bad_fault duplicate_pct"
+    assert code_of(Faults { reorder_pct: -0.5f32 }) == "netlab.bad_fault reorder_pct"
+    assert code_of(Faults.link(100.0f32, 2.0f32)) == "set"
+    assert made(1u32, 2u32) == "nodes" && made(17u32, 2u32) == "nodes" && made(2u32, 0u32) == "channels" && made(16u32, 255u32) == "made"
+    let n = Network.new(3u32, 0u64)?
+    assert code(try n.connect(1u32, 3u32)) == "netlab.bad_node" && code(try n.connect(1u32, 1u32)) == "netlab.bad_node"
+    assert code(try n.disconnect(1u32, 0u32)) == "netlab.not_connected"
+    assert code(try n.connect(1u32, 0u32)) == "ok" && code(try n.connect(1u32, 0u32)) == "netlab.already_connected"
+    assert code(try n.set_faults(0u32, 5u32, Faults {})) == "netlab.bad_node"
+    // A node that is not there hears nothing and sends nothing.
+    assert n.poll(9u32).kind == .None && n.peer_count(9u32) == 0u32
+    n.send(9u32, 0u32, 0u8, [1u8], true)
+}
+
+test "the network shows its links, with the same in JSON" {
+    let n = pair(1u64, Faults.link(100.0f32, 2.0f32))?
+    n.send(1u32, 0u32, 0u8, [1u8, 2u8], true)
+    n.send(0u32, 77u32, 0u8, [1u8], true)
+    let v = n.view()
+    assert v.links.len() == 2 && v.links[1].from == 1u32 && v.links[1].in_flight == 1u64 && v.links[1].stats.sent_bytes == 2u64
+    let text = v.show()
+    assert text.contains("1 -> 0 open") && text.contains("drop 2.0 %") && text.contains("node 0 failed sends 1")
+    assert std.json.decode<NetworkView>(std.json.encode(v))? == v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet_tick(mut n: Network) {
+    n.advance(16_667u64)
+    let _ = n.poll(0u32)
+    let _ = n.peer_count(1u32)
+}
+
+test "a tick with nothing on the way costs no heap" {
+    let n = pair(1u64, Faults.link(100.0f32, 2.0f32))?
+    for _ in 0..100 { quiet_tick(mut n) }
+}
+
+// Review of e71d7f77: each of these failed before packets were scheduled attempt by attempt.
+
+test "a reliable packet lost for a while still comes before the next one on its channel" {
+    let n = pair(21u64, Faults.link(100.0f32, 0.0f32))?
+    n.set_faults(1u32, 0u32, Faults.link(100.0f32, 100.0f32))?
+    n.send(1u32, 0u32, 0u8, [1u8], true)
+    n.advance(50_000u64)
+    n.set_faults(1u32, 0u32, Faults.link(100.0f32, 0.0f32))?
+    n.send(1u32, 0u32, 0u8, [2u8], true)
+    let heard = drain(mut n, 0u32, 20000u64)
+    assert heard.len() == 2 && heard[0].data == [1u8] && heard[1].data == [2u8]
+}
+
+test "nothing arrives before the receiver has heard it is connected" {
+    let n = Network.new(2u32, 22u64)?
+    n.set_all(Faults.link(100.0f32, 0.0f32))?
+    n.connect(1u32, 0u32)?
+    n.advance(100_000u64)
+    let c = n.poll(1u32)
+    assert c.kind == .Connected
+    n.set_all(Faults {})?
+    n.send(1u32, c.peer_id, 0u8, [7u8], true)
+    n.send(1u32, c.peer_id, 1u8, [8u8], false)
+    let first = n.poll(0u32)
+    assert first.kind != .Packet && (first.kind == .Connected || n.peer_count(0u32) == 0u32)
+    let heard = drain(mut n, 0u32, 1000u64)
+    let kinds = Vec.new<platform.NetKind>()
+    if first.kind != .None { kinds.push(first.kind) }
+    for e in heard { kinds.push(e.kind) }
+    // The reliable one is sent again until the listener takes it; an unreliable one that came too soon is gone, as in ENet.
+    assert kinds.len() >= 2 && kinds[0] == .Connected && kinds[1..].all({ k => k == .Packet }) && heard.any({ e => e.data == [7u8] })
+}
+
+test "an unreliable packet that comes late or twice is dropped, and none overtakes the reliable one before it" {
+    let n = pair(23u64, Faults {})?
+    // Late: the first takes 200 ms, the second none.
+    n.set_faults(1u32, 0u32, Faults.link(400.0f32, 0.0f32))?
+    n.send(1u32, 0u32, 1u8, [1u8], false)
+    n.set_faults(1u32, 0u32, Faults {})?
+    n.send(1u32, 0u32, 1u8, [2u8], false)
+    let late = drain(mut n, 0u32, 1000u64)
+    assert late.len() == 1 && late[0].data == [2u8] && n.stats(1u32, 0u32).discarded == 1u64
+    // An unreliable packet waits for the reliable one sent before it on its channel.
+    n.set_faults(1u32, 0u32, Faults.link(400.0f32, 0.0f32))?
+    n.send(1u32, 0u32, 0u8, [3u8], true)
+    n.set_faults(1u32, 0u32, Faults {})?
+    n.send(1u32, 0u32, 0u8, [4u8], false)
+    let held = drain(mut n, 0u32, 1000u64)
+    assert held.len() == 2 && held[0].data == [3u8] && held[1].data == [4u8]
+    // Twice: each comes once.
+    n.set_faults(1u32, 0u32, Faults { duplicate_pct: 100.0f32 })?
+    for i in 0u64..20u64 { n.send(1u32, 0u32, 1u8, number(i).view_of(), false) }
+    let once = drain(mut n, 0u32, 100u64)
+    assert once.len() == 20 && n.stats(1u32, 0u32).duplicated >= 20u64
+}
+
+test "a connection that cannot be made fails for the dialer, after ENet's timeout" {
+    // 200 ms first wait, doubled after each try: tries at 0.2, 0.6, 1.4, 3.0 and 6.2 s, and at 12.6 s it gives up.
+    let n = Network.new(2u32, 24u64)?
+    n.set_all(Faults.link(200.0f32, 100.0f32))?
+    n.connect(1u32, 0u32)?
+    n.advance(12_599_999u64)
+    assert n.poll(1u32).kind == .None && n.poll(0u32).kind == .None && n.stats(1u32, 0u32).resent == 5u64
+    n.advance(1u64)
+    assert n.poll(1u32).kind == .Disconnected && n.poll(0u32).kind == .None && n.peer_count(1u32) == 0u32
+    n.advance(60_000_000u64)
+    assert n.stats(1u32, 0u32).resent == 5u64
+}
+
+test "a link that loses everything ends the connection, also when only unreliable packets go over it" {
+    let n = pair(25u64, Faults.link(100.0f32, 0.0f32))?
+    n.set_all(Faults.link(100.0f32, 100.0f32))?
+    let gone = (false, false)
+    for _ in 0..3600 {
+        n.send(1u32, 0u32, 1u8, [1u8], false)
+        n.send(0u32, 0u32, 1u8, [1u8], false)
+        n.advance(16_667u64)
+        loop { let e = n.poll(0u32); if e.kind == .None { break }; if e.kind == .Disconnected { gone.0 = true } }
+        loop { let e = n.poll(1u32); if e.kind == .None { break }; if e.kind == .Disconnected { gone.1 = true } }
+    }
+    assert gone.0 && gone.1 && n.peer_count(0u32) == 0u32 && n.peer_count(1u32) == 0u32
+}
+
+test "a retry is counted when its time comes, and none after a disconnect" {
+    let n = pair(26u64, Faults.link(200.0f32, 0.0f32))?
+    n.set_faults(1u32, 0u32, Faults.link(200.0f32, 100.0f32))?
+    let before = n.stats(1u32, 0u32)
+    n.send(1u32, 0u32, 0u8, [1u8], true)
+    let sent = n.stats(1u32, 0u32)
+    assert sent.resent == before.resent && sent.wire_bytes == before.wire_bytes + 1u64 + DATAGRAM_OVERHEAD
+    n.advance(1_000_000u64)
+    let tried = n.stats(1u32, 0u32).resent - before.resent
+    assert tried >= 1u64 && tried <= 3u64
+    n.disconnect(1u32, 0u32)?
+    let at_cut = n.stats(1u32, 0u32).resent
+    n.advance(60_000_000u64)
+    assert n.stats(1u32, 0u32).resent == at_cut
+}
+
+test "faults changed while a reliable packet waits act on its next try" {
+    let n = pair(27u64, Faults.link(100.0f32, 0.0f32))?
+    n.set_faults(1u32, 0u32, Faults.link(100.0f32, 100.0f32))?
+    n.send(1u32, 0u32, 0u8, [5u8], true)
+    n.advance(20_000u64)
+    n.set_faults(1u32, 0u32, Faults.link(100.0f32, 0.0f32))?
+    // The first try is lost; the next, after 100 ms, takes 50 ms.
+    n.advance(129_999u64)
+    assert n.poll(0u32).kind == .None
+    n.advance(1u64)
+    let e = n.poll(0u32)
+    assert e.kind == .Packet && e.data == [5u8]
+}
+
+test "an acknowledgement that comes just as the wait ends is in time" {
+    let n = pair(28u64, Faults.link(100.0f32, 0.0f32))?
+    for i in 0u64..50u64 { n.send(1u32, 0u32, 0u8, number(i).view_of(), true); n.advance(16_667u64) }
+    n.advance(1_000_000u64)
+    assert n.stats(1u32, 0u32).resent == 0u64 && n.stats(1u32, 0u32).delivered == 50u64
+}
+
+/// Node 1 sends to 0 over a bad link while node 2 sends to 0 or not; what 0 heard from 1, in order, and the stats of 1 -> 0.
+priv fn heard_from_one(busy_neighbour: bool, poll_every_ms: u64) -> str fails { core.Diagnostic } {
+    let n = Network.new(3u32, 31u64)?
+    n.set_all(Faults { rtt_ms: 80.0f32, jitter_ms: 20.0f32, drop_pct: 10.0f32, duplicate_pct: 5.0f32, reorder_pct: 5.0f32 })?
+    n.connect(1u32, 0u32)?
+    n.connect(2u32, 0u32)?
+    n.advance(5_000_000u64)
+    let ones = 0u32
+    let log = ""
+    for t in 0u64..3000u64 {
+        n.send(1u32, 0u32, (t % 2u64).to_u8(), number(t).view_of(), t % 3u64 == 0u64)
+        if busy_neighbour { n.send(2u32, 0u32, 0u8, number(t).view_of(), t % 2u64 == 0u64) }
+        n.advance(1000u64)
+        if t % poll_every_ms == 0u64 || t == 2999u64 {
+            loop {
+                let e = n.poll(0u32)
+                if e.kind == .None { break }
+                if e.kind == .Connected && ones == 0u32 { ones = e.peer_id }
+                if e.kind == .Packet && e.data.len() == 2 && e.peer_id == 1u32 { log.push("${e.channel}:${number_of(e)} ") }
+            }
+        }
+        let _ = n.poll(1u32)
+        let _ = n.poll(2u32)
+    }
+    let s = n.stats(1u32, 0u32)
+    "${log}| ${s.delivered} ${s.lost} ${s.discarded} ${s.resent} ${s.wire_bytes}"
+}
+
+test "who polls when, and what other links carry, changes nothing a link does" {
+    let base = heard_from_one(false, 1u64)?
+    assert base.len() > 1000 && heard_from_one(false, 37u64)? == base && heard_from_one(true, 1u64)? == base
+}
+
+// Re-check of 2b53cff1: each of these failed before.
+
+test "polling once for each packet does not keep what was read" {
+    let n = pair(41u64, Faults {})?
+    for i in 0u64..3600u64 {
+        n.send(1u32, 0u32, 1u8, number(i).view_of(), false)
+        assert n.poll(0u32).kind == .Packet
+    }
+    assert n.ready[0].len() < 2 && n.heads[0] <= n.ready[0].len()
+}
+
+test "each piece of a big reliable packet is acknowledged" {
+    let n = pair(42u64, Faults {})?
+    let before = n.stats(0u32, 1u32).wire_bytes
+    let size = 50000u64
+    n.send(1u32, 0u32, 0u8, Vec.filled<u8>(size, 1u8).view_of(), true)
+    assert n.poll(0u32).data.len() == size
+    // One datagram of acknowledgements, 8 bytes for each piece after the first.
+    let pieces = (size + platform.MAX_UNORDERED - 1u64) / platform.MAX_UNORDERED
+    assert n.stats(0u32, 1u32).wire_bytes - before == DATAGRAM_OVERHEAD + (pieces - 1u64) * ACK_BYTES
+}
+
+priv fn waiting_of(n: Network, from: u32) -> u64 { n.view().links.fold(0u64) { c, l => if l.from == from { c + l.waiting } else { c } } }
+
+test "the ping waits for the latest acknowledgement, also one of a packet acknowledged already" {
+    let n = pair(43u64, Faults {})?
+    // Acknowledgements take 200 ms back; node 1 tries again after 1, 3, 7 ... 127 ms, and each try is acknowledged.
+    n.set_faults(0u32, 1u32, Faults.link(400.0f32, 0.0f32))?
+    n.send(1u32, 0u32, 0u8, [1u8], true)
+    // The last acknowledgement came at 327 ms: no ping at 700 ms, but one after 827 ms.
+    n.advance(750_000u64)
+    assert waiting_of(n, 1u32) == 0u64
+    n.advance(100_000u64)
+    assert waiting_of(n, 1u32) == 1u64
+}
+
+/// The share of packets that reach node 1, when node 0 sends three together 30 times a second for a minute.
+priv fn share(seed: u64, faults: Faults, unordered: bool) -> f64 fails { core.Diagnostic } {
+    let box_id = std.hot.box_new(pair(seed, faults)?)
+    defer std.hot.box_drop<Network>(box_id)
+    let came = Vec.filled<bool>(5400u64, false)
+    let (sent, into) = (0u64, [0u8; 1180])
+    // Half a second more for the last ones.
+    for tick in 0..3630 {
+        if tick % 2 == 0 && sent < 5400u64 {
+            provide { Chaos(box_id, 0u32) } {
+                for _ in 0..3 {
+                    let data = Vec.filled<u8>(1180u64, 0u8)
+                    data[0] = (sent >> 8u64).to_u8()
+                    data[1] = (sent & 255u64).to_u8()
+                    if unordered { platform.Net.send_unordered(0u32, 1u8, data.view_of()) } else { platform.Net.send_unreliable(0u32, 1u8, data.view_of()) }
+                    sent += 1u64
+                }
+            }
+        }
+        std.hot.with_box_mut<Network, ()>(box_id) { mut n => n.advance(16_667u64) }
+        provide { Chaos(box_id, 1u32) } {
+            loop {
+                let a = platform.Net.receive(mut into)
+                if a.kind == .None { break }
+                came[into[0].to_u64() << 8u64 | into[1].to_u64()] = true
+            }
+        }
+    }
+    came.fold(0.0f64) { c, x => if x { c + 1.0f64 } else { c } } / 5400.0f64
+}
+
+test "of three packets sent together, jitter costs those that keep their order, and none of the unordered" {
+    let faults = Faults { rtt_ms: 100.0f32, jitter_ms: 20.0f32, drop_pct: 2.0f32 }
+    for seed in [1u64, 2u64, 3u64] {
+        let (loose, sequenced) = (share(seed, faults, true)?, share(seed, faults, false)?)
+        assert loose > 0.97f64 && loose < 0.99f64 && sequenced < 0.75f64
+    }
+}
+
+test "an unordered packet does not wait for a reliable one, and comes twice when its datagram does" {
+    let n = pair(5u64, Faults {})?
+    n.set_all(Faults.link(100.0f32, 100.0f32))?
+    n.send(0u32, 0u32, 1u8, [1u8], true)
+    n.set_all(Faults { rtt_ms: 100.0f32, duplicate_pct: 100.0f32 })?
+    n.send(0u32, 0u32, 1u8, [2u8], false)
+    n.send_unordered(0u32, 0u32, 1u8, [3u8])
+    n.advance(60_000u64)
+    assert n.poll(1u32).data == [3u8].to_vec() && n.poll(1u32).data == [3u8].to_vec() && n.poll(1u32).kind == .None
+    let later = drain(mut n, 1u32, 500u64)
+    assert later.len() == 2 && later[0].data == [1u8].to_vec() && later[1].data == [2u8].to_vec()
+}
+
+test "a peer dropped over a bad link still gets what was sent before, and then hears that it is out" {
+    for seed in 1u64..21u64 {
+        let n = pair(seed, Faults { rtt_ms: 60.0f32, jitter_ms: 10.0f32 })?
+        n.set_all(Faults { rtt_ms: 60.0f32, jitter_ms: 10.0f32, drop_pct: 20.0f32 })?
+        for i in 0u64..10u64 { n.send(0u32, 1u32, 0u8, number(i).view_of(), true) }
+        n.send(1u32, 1u32, 0u8, [9u8], true)
+        n.drop_peer(0u32, 1u32)
+        let gone = n.poll(0u32)
+        assert gone.kind == .Disconnected && gone.peer_id == 1u32 && n.peer_count(0u32) == 0u32
+        let heard = drain(mut n, 1u32, 20000u64)
+        assert heard.len() == 11 && heard[10].kind == .Disconnected && n.poll(0u32).kind == .None
+        for i in 0u64..10u64 { assert number_of(heard[i]) == i }
+        // Both can meet again, as others.
+        n.set_all(Faults {})?
+        n.connect(1u32, 0u32)?
+        n.advance(1000u64)
+        assert n.poll(0u32).peer_id == 2u32 && n.poll(1u32).peer_id == 2u32
+    }
+}
+
+test "a peer dropped when nothing gets through times out, and may be dialed again at once" {
+    let n = pair(3u64, Faults {})?
+    n.set_all(Faults.link(20.0f32, 100.0f32))?
+    n.drop_peer(1u32, 1u32)
+    assert n.poll(1u32).kind == .Disconnected
+    n.advance(31_000_000u64)
+    assert n.poll(0u32).kind == .Disconnected && n.peer_count(0u32) == 0u32
+    n.set_all(Faults {})?
+    n.connect(1u32, 0u32)?
+    n.advance(1000u64)
+    assert n.poll(0u32).kind == .Connected && n.poll(1u32).kind == .Connected
+    n.set_all(Faults.link(100.0f32, 0.0f32))?
+    n.drop_peer(1u32, 2u32)
+    n.connect(1u32, 0u32)?
+    let (h, g) = (drain(mut n, 0u32, 400u64), drain(mut n, 1u32, 1u64))
+    assert h.len() == 2 && h[0].kind == .Disconnected && h[1].kind == .Connected && g.len() == 2 && g[1].kind == .Connected
+}

@@ -1,0 +1,403 @@
+namespace jobs
+
+/// A job that counts to `goal`, one for each unit. `held` is something that it has to give back.
+@derive(Eq, std.Json, core.HotState)
+priv struct Dig { pub name: u32 = 0u32, pub at: u32 = 0u32, pub goal: u32 = 0u32, pub held: bool = false }
+priv fn dig(name: u32, goal: u32) -> Dig { Dig { name, goal } }
+
+/// What happened, one letter and a name for each step.
+priv struct Log { pub lines: Vec<str> = [] }
+priv fn Log.text(l: Log) -> str { std.text.join(l.lines, " ") }
+
+/// Up to `most` units in one step.
+priv fn dig_on(mut d: Dig, mut b: WorkBudget, info: StepInfo, most: u64, mut log: Log) -> StepOut {
+    if info.cancelled { log.lines.push("x${d.name}"); d.held = false; return .Cancelled }
+    log.lines.push(if info.superseded { "s${d.name}" } else { "${d.name}" })
+    d.held = true
+    d.at += b.take_up_to(std.num.min(most, (d.goal - d.at).to_u64())).to_u32()
+    if d.at == d.goal { d.held = false; .Done } else { .Working { done: d.at, total: d.goal } }
+}
+priv fn run(mut q: JobQueue<Dig>, units: u64, steps: u32, most: u64) -> str {
+    let (log, b) = (Log {}, WorkBudget.new(core.Limit.at_most(units), steps))
+    q.pump(mut b) { mut d, mut b, info => dig_on(mut d, mut b, info, most, mut log) }
+    assert_whole(q)
+    log.text()
+}
+/// What is wrong with it, which should be nothing.
+priv fn fault<J>(q: JobQueue<J>) -> str { if q.problem() is .Some(d) { d.actual.clone() } else { "" } }
+priv fn assert_whole<J>(q: JobQueue<J>) { assert fault(q) == "" }
+
+priv fn plain(q: JobQueue<Dig>) -> SubmitSpec { SubmitSpec { scope: q.root_scope() } }
+priv fn at(q: JobQueue<Dig>, priority: Priority) -> SubmitSpec { SubmitSpec { priority, ..plain(q) } }
+priv fn keyed(q: JobQueue<Dig>, key: u64) -> SubmitSpec { SubmitSpec { coalesce_key: key, ..plain(q) } }
+
+/// Whether the queue took nothing and gave this job back for this reason.
+priv fn refused(o: SubmitOut<Dig>, reason: FullReason, name: u32) -> bool { match o { .Refused { reason: r, job } => r == reason && job.name == name, _ => false } }
+priv fn duplicate(o: SubmitOut<Dig>, of: JobId, name: u32) -> bool { match o { .Duplicate { existing, job } => existing == of && job.name == name, _ => false } }
+priv fn accepted(o: SubmitOut<Dig>) -> bool { o is .Accepted(_) }
+
+/// As a checkpoint does it, and as a reload that changes the layout does it.
+priv fn packed(q: JobQueue<Dig>) -> JobQueue<Dig> fails { std.Malformed } { core.unpack_state(core.pack_state(q))? }
+priv fn through_text(q: JobQueue<Dig>) -> JobQueue<Dig> fails { std.json.Bad } { std.json.decode(std.json.encode(q))? }
+
+test "jobs of one priority take turns, and a result stays until it is taken" {
+    let q = JobQueue.new_with_root<Dig>(8u32)
+    let a = q.submit(dig(1u32, 4u32), plain(q)).id()
+    let b = q.submit(dig(2u32, 2u32), plain(q)).id()
+    assert q.status(a) is .Pending && a != b && a.valid() && !q.is_idle()
+    assert run(mut q, 6u64, 9u32, 2u64) == "1 2 1" && q.status(a) is .Done && q.status(b) is .Done && q.is_idle() && q.used() == 2u32
+    assert q.take(a) == .Some(Dig { name: 1u32, at: 4u32, goal: 4u32 }) && q.take(a) is .None && q.status(a) is .Unknown && q.used() == 1u32
+    assert q.discard_terminal() == 1u32 && q.used() == 0u32 && q.take(b) is .None
+}
+
+test "the budget ends a pump, by units or by steps, and nothing runs on a budget of nothing" {
+    let q = JobQueue.new_with_root<Dig>(8u32)
+    let a = q.submit(dig(1u32, 100u32), plain(q)).id()
+    assert run(mut q, 0u64, 9u32, 5u64) == "" && run(mut q, 9u64, 0u32, 5u64) == "" && q.status(a) is .Pending
+    assert run(mut q, 12u64, 9u32, 5u64) == "1 1 1" && q.progress(a) == (12u32, 100u32) && q.status(a) is .Started
+    assert run(mut q, 90u64, 2u32, 5u64) == "1 1" && q.progress(a) == (22u32, 100u32)
+}
+
+test "a step that did nothing ends the turn of its job, whatever it says" {
+    let q = JobQueue.new_with_root<Dig>(8u32)
+    let (lazy, busy) = (q.submit(dig(1u32, 9u32), plain(q)).id(), q.submit(dig(2u32, 3u32), plain(q)).id())
+    let (steps, b) = (0u32, WorkBudget.new(.Unlimited, 1000u32))
+    q.pump(mut b) { mut d, mut b, _info =>
+        if d.name == 1u32 { steps += 1u32; .Working { done: 1u32, total: 9u32 } } else { let _ = b.take_up_to(1u64); d.at += 1u32; if d.at == d.goal { .Done } else { .Yielded { done: d.at, total: d.goal } } }
+    }
+    // Once each: the one that lied and the one that said so.
+    assert steps == 1u32 && b.dispatches_used == 2u32 && q.status(lazy) is .Started && q.progress(busy) == (1u32, 3u32) && q.view().yielded == 0u32
+    assert_whole(q)
+}
+
+test "a more urgent job goes first, and one that waits rises, but never as high as Critical" {
+    let q = JobQueue.new_with_root<Dig>(8u32, 0u32, 10u32)
+    for (name, p) in [(1u32, Priority.Background), (2u32, Priority.Normal), (3u32, Priority.Interactive), (4u32, Priority.Critical)] { assert accepted(q.submit(dig(name, 1u32), at(q, p))) }
+    assert run(mut q, 9u64, 9u32, 1u64) == "4 3 2 1"
+    // For ever, as long as something critical is there.
+    let old = q.submit(dig(1u32, 1u32), at(q, .Background)).id()
+    for i in 0u32..200u32 {
+        q.advance_aging()
+        assert accepted(q.submit(dig(100u32 + i, 1u32), at(q, .Critical))) && run(mut q, 1u64, 9u32, 1u64) == "${100u32 + i}"
+        let _ = q.discard_terminal()
+    }
+    // After 20 ticks it is as urgent as something interactive, and it came first.
+    assert accepted(q.submit(dig(2u32, 1u32), at(q, .Interactive))) && run(mut q, 1u64, 9u32, 1u64) == "1" && q.status(old) is .Done
+}
+
+test "waiting lifts by one priority for each so many ticks, and a step begins the wait anew" {
+    let q = JobQueue.new_with_root<Dig>(8u32, 0u32, 10u32)
+    let _ = q.submit(dig(1u32, 9u32), at(q, .Background))
+    for _ in 0..9 { q.advance_aging() }
+    let _ = q.submit(dig(2u32, 9u32), at(q, .Normal))
+    assert run(mut q, 1u64, 1u32, 1u64) == "2"
+    q.advance_aging()
+    // Now it is as urgent, and older.
+    assert run(mut q, 1u64, 1u32, 1u64) == "1" && run(mut q, 2u64, 2u32, 1u64) == "2 2"
+    // Without aging it never comes.
+    let still = JobQueue.new_with_root<Dig>(8u32, 0u32, 0u32)
+    let _ = still.submit(dig(1u32, 9u32), at(still, .Background))
+    let _ = still.submit(dig(2u32, 99u32), at(still, .Normal))
+    for _ in 0..500 { still.advance_aging() }
+    assert run(mut still, 3u64, 9u32, 1u64) == "2 2 2"
+}
+
+test "a full queue refuses and gives the job back, evicts what never began, or grows" {
+    let q = JobQueue.new_with_root<Dig>(3u32)
+    let begun = q.submit(dig(1u32, 9u32), at(q, .Background)).id()
+    assert run(mut q, 1u64, 9u32, 1u64) == "1"
+    let (second, third) = (q.submit(dig(2u32, 9u32), at(q, .Background)).id(), q.submit(dig(3u32, 9u32), at(q, .Background)).id())
+    assert refused(q.submit(dig(4u32, 9u32), plain(q)), .QueueFull, 4u32) && q.used() == 3u32
+    // The one that waited longest and never began. What has begun is not dropped, though it is older.
+    assert accepted(q.submit(dig(5u32, 9u32), SubmitSpec { overflow: .EvictBackground, ..plain(q) })) && q.status(second) is .Unknown && q.status(third) is .Pending && q.status(begun) is .Started
+    assert accepted(q.submit(dig(6u32, 9u32), SubmitSpec { overflow: .EvictBackground, ..plain(q) })) && q.status(third) is .Unknown
+    assert refused(q.submit(dig(7u32, 9u32), SubmitSpec { overflow: .EvictBackground, ..plain(q) }), .QueueFull, 7u32) && q.status(begun) is .Started
+    assert_whole(q)
+    // All that was there is there afterwards, with the same id.
+    let named = q.submit(dig(8u32, 9u32), SubmitSpec { overflow: .Grow, ..keyed(q, 77u64) }).id()
+    assert q.room() == 6u32 && q.used() == 4u32 && q.status(begun) is .Started && q.submit(dig(9u32, 9u32), keyed(q, 77u64)).id() == named
+    assert_whole(q)
+    let t = q.view().totals
+    assert t.accepted == 6u64 && t.refused == 2u64 && t.evicted == 2u64 && t.coalesced == 1u64 && t.cancelled == 0u64
+}
+
+test "a job without a scope that is open is refused, also by default" {
+    let q = JobQueue.new_with_root<Dig>(4u32, 1u32)
+    assert refused(q.submit(dig(1u32, 1u32), SubmitSpec {}), .DeadScope, 1u32)
+    let .Ok(level) = q.open_scope() else { assert false; return }
+    assert q.open_scope() == .Err(.ScopeTableFull) && q.is_scope_alive(level) && q.close_scope(level) && !q.close_scope(level) && !q.is_scope_alive(level)
+    assert refused(q.submit(dig(2u32, 1u32), SubmitSpec { scope: level }), .DeadScope, 2u32) && !q.close_scope(ScopeToken {}) && !q.close_scope(ScopeToken { slot: 99u32, gen: 1u32 })
+    for (r, code) in [(FullReason.QueueFull, "jobs.queue_full"), (FullReason.ScopeTableFull, "jobs.scope_table_full"), (FullReason.DeadScope, "jobs.dead_scope")] {
+        let d = r.problem("state.work")
+        assert d.code == code && d.path == "state.work" && !d.message.is_empty() && !d.expected.is_empty() && !d.fix.is_empty()
+    }
+}
+
+test "a new job with the same key takes the place of one that has not begun" {
+    let q = JobQueue.new_with_root<Dig>(4u32)
+    let a = q.submit(dig(1u32, 5u32), keyed(q, 7u64)).id()
+    let other = q.submit(dig(2u32, 5u32), keyed(q, 8u64)).id()
+    let o = q.submit(dig(3u32, 1u32), keyed(q, 7u64))
+    assert o is .Coalesced(_) && o.id() == a && a != other && q.used() == 2u32
+    assert duplicate(q.submit(dig(4u32, 1u32), SubmitSpec { coalesce: .DropDuplicate, ..keyed(q, 7u64) }), a, 4u32)
+    // It keeps its place in the lane. The key is free again once the job is done, though nobody took it.
+    assert run(mut q, 9u64, 1u32, 9u64) == "3" && q.status(a) is .Done
+    let b = q.submit(dig(5u32, 1u32), keyed(q, 7u64))
+    assert accepted(b) && b.id() != a
+    // The key of another scope is another key.
+    let .Ok(level) = q.open_scope() else { assert false; return }
+    assert accepted(q.submit(dig(6u32, 1u32), SubmitSpec { scope: level, ..keyed(q, 7u64) }))
+    assert_whole(q)
+}
+
+test "a more urgent job with the same key takes the other one along to its lane" {
+    let q = JobQueue.new_with_root<Dig>(4u32)
+    let a = q.submit(dig(1u32, 1u32), SubmitSpec { priority: .Background, ..keyed(q, 7u64) }).id()
+    let _ = q.submit(dig(2u32, 1u32), plain(q))
+    let _ = q.submit(dig(3u32, 1u32), at(q, .Critical))
+    assert q.submit(dig(4u32, 1u32), SubmitSpec { priority: .Critical, ..keyed(q, 7u64) }).id() == a
+    // Never the other way.
+    assert q.submit(dig(5u32, 1u32), SubmitSpec { priority: .Background, ..keyed(q, 7u64) }).id() == a
+    assert run(mut q, 9u64, 9u32, 1u64) == "3 5 2"
+}
+
+test "a job that has begun is not overwritten: the next one waits for it, and there is one next one" {
+    let q = JobQueue.new_with_root<Dig>(3u32)
+    let a = q.submit(dig(1u32, 3u32), SubmitSpec { priority: .Background, ..keyed(q, 7u64) }).id()
+    assert run(mut q, 1u64, 1u32, 1u64) == "1"
+    let b = q.submit(dig(2u32, 1u32), SubmitSpec { priority: .Interactive, ..keyed(q, 7u64) })
+    assert accepted(b) && b.id() != a && q.status(b.id()) is .Pending && q.view().parked == 1u32
+    let c = q.submit(dig(3u32, 1u32), keyed(q, 7u64))
+    assert c is .Coalesced(_) && c.id() == b.id() && q.used() == 2u32
+    assert duplicate(q.submit(dig(4u32, 1u32), SubmitSpec { coalesce: .DropDuplicate, ..keyed(q, 7u64) }), b.id(), 4u32)
+    // The first one goes before a normal job now, or the urgent one behind it would wait for that too.
+    let _ = q.submit(dig(5u32, 1u32), plain(q))
+    assert run(mut q, 9u64, 9u32, 1u64) == "s1 s1 3 5" && q.take(a) is .Some(_) && q.take(b.id()) is .Some(_)
+    assert_whole(q)
+}
+
+test "when the queue is full, the job that has begun is not told of one that was refused" {
+    let q = JobQueue.new_with_root<Dig>(1u32)
+    let _ = q.submit(dig(1u32, 3u32), SubmitSpec { priority: .Background, ..keyed(q, 7u64) })
+    assert run(mut q, 1u64, 1u32, 1u64) == "1"
+    // Not even by one that may push out what never began.
+    for overflow in [OverflowPolicy.Reject, OverflowPolicy.EvictBackground] { assert refused(q.submit(dig(2u32, 1u32), SubmitSpec { overflow, priority: .Critical, ..keyed(q, 7u64) }), .QueueFull, 2u32) }
+    let v = q.view()
+    assert !v.jobs[0].superseded && v.jobs[0].priority is .Background && run(mut q, 1u64, 1u32, 1u64) == "1"
+}
+
+test "a cancelled job that never began is gone at once, and one that has begun gets one last step" {
+    let q = JobQueue.new_with_root<Dig>(4u32)
+    let (a, b) = (q.submit(dig(1u32, 9u32), plain(q)).id(), q.submit(dig(2u32, 9u32), keyed(q, 7u64)).id())
+    assert run(mut q, 1u64, 1u32, 1u64) == "1" && q.cancel(b) && q.status(b) is .Unknown && !q.cancel(b) && !q.cancel(JobId {}) && q.used() == 1u32
+    assert q.cancel(a) && q.cancel(a) && q.status(a) is .Started && q.view().cancelled == 1u32
+    assert run(mut q, 9u64, 9u32, 1u64) == "x1" && q.status(a) is .Unknown && q.used() == 0u32 && q.view().totals.cancelled == 2u64
+}
+
+test "the last step is the last one, whatever it returns" {
+    for out in [StepOut.Working { done: 1u32, total: 2u32 }, StepOut.Yielded { done: 1u32, total: 2u32 }, StepOut.Done, StepOut.Failed(3u32), StepOut.Cancelled] {
+        let q = JobQueue.new_with_root<Dig>(4u32)
+        let a = q.submit(dig(1u32, 9u32), keyed(q, 7u64)).id()
+        let _ = run(mut q, 1u64, 1u32, 1u64)
+        let next = q.submit(dig(2u32, 1u32), keyed(q, 7u64)).id()
+        assert q.cancel(a)
+        let (told, b) = (0u32, WorkBudget.new(.Unlimited, 1u32))
+        q.pump(mut b) { mut d, mut b, info => if info.cancelled && info.superseded && b.try_spend(1u64) { told += d.name }; out }
+        assert told == 1u32 && q.status(a) is .Unknown && q.status(next) is .Pending && run(mut q, 9u64, 9u32, 1u64) == "2"
+    }
+}
+
+test "after a cancel the same key works again, and a job about to end is no duplicate" {
+    let q = JobQueue.new_with_root<Dig>(4u32)
+    let a = q.submit(dig(1u32, 9u32), keyed(q, 7u64)).id()
+    let _ = run(mut q, 1u64, 1u32, 1u64)
+    assert duplicate(q.submit(dig(2u32, 1u32), SubmitSpec { coalesce: .DropDuplicate, ..keyed(q, 7u64) }), a, 2u32) && q.cancel(a)
+    // Else nobody would do the work.
+    let b = q.submit(dig(3u32, 1u32), SubmitSpec { coalesce: .DropDuplicate, ..keyed(q, 7u64) })
+    assert accepted(b) && run(mut q, 9u64, 9u32, 1u64) == "x1 3"
+    // Cancelling the one that waits lets the first go on, as if nobody had come.
+    let c = q.submit(dig(4u32, 3u32), keyed(q, 7u64)).id()
+    let _ = run(mut q, 1u64, 1u32, 1u64)
+    let d = q.submit(dig(5u32, 1u32), keyed(q, 7u64)).id()
+    assert q.cancel(d) && run(mut q, 1u64, 1u32, 1u64) == "4" && accepted(q.submit(dig(6u32, 1u32), keyed(q, 7u64))) && run(mut q, 9u64, 9u32, 1u64) == "s4 6" && q.status(c) is .Done
+}
+
+test "closing a scope ends its jobs, and one that ran does no harm to the scope that comes after" {
+    let q = JobQueue.new_with_root<Dig>(8u32, 1u32)
+    let .Ok(first) = q.open_scope() else { assert false; return }
+    let spec = SubmitSpec { scope: first, coalesce_key: 7u64 }
+    let running = q.submit(dig(1u32, 9u32), spec).id()
+    let result = q.submit(dig(2u32, 0u32), SubmitSpec { scope: first, priority: .Critical }).id()
+    let outside = q.submit(dig(3u32, 1u32), at(q, .Background)).id()
+    let b = WorkBudget.new(.Unlimited, 9u32)
+    assert run(mut q, 1u64, 1u32, 1u64) == "2" && q.status(result) is .Done
+    let .Some(step) = q.begin_step(mut b) else { assert false; return }
+    assert step.info.id == running && step.info.scope == first && q.status(running) is .Running
+    let waits = q.submit(dig(4u32, 1u32), spec).id()
+    assert q.close_scope(first) && q.status(waits) is .Unknown && q.status(result) is .Unknown && q.status(running) is .Running && q.status(outside) is .Pending
+    // The same place in the table of scopes, and the same key.
+    let .Ok(second) = q.open_scope() else { assert false; return }
+    assert second.slot == first.slot && second.gen != first.gen
+    let anew = q.submit(dig(5u32, 2u32), SubmitSpec { scope: second, coalesce_key: 7u64 }).id()
+    assert_whole(q)
+    // It was not told, so what it returns is not the end.
+    let _ = b.take_up_to(1u64)
+    q.end_step(move step, b, .Working { done: 1u32, total: 9u32 })
+    q.finish_pump()
+    assert_whole(q)
+    assert run(mut q, 9u64, 9u32, 1u64) == "5 x1 5 3" && q.status(running) is .Unknown && q.status(anew) is .Done && q.is_scope_alive(second)
+    assert q.view().scopes == 2u32 && q.close_scope(second) && q.used() == 1u32
+}
+
+test "the root scope is always open, and closing it ends what was in it" {
+    let q = JobQueue.new_with_root<Dig>(4u32, 0u32)
+    let (root, a) = (q.root_scope(), q.submit(dig(1u32, 1u32), plain(q)).id())
+    assert q.close_scope(root) && q.status(a) is .Unknown && q.root_scope() != root && !q.is_scope_alive(root) && accepted(q.submit(dig(2u32, 1u32), plain(q)))
+    assert_whole(q)
+}
+
+/// A step that can fail, as one that reads something.
+@derive(Copy, Eq)
+priv struct Broken { pub code: u32 }
+priv fn may_break(mut d: Dig, mut b: WorkBudget) -> StepOut fails { Broken } {
+    if d.name == 2u32 { fail Broken { code: 40u32 + d.name } }
+    let _ = b.take_up_to(1u64)
+    d.at += 1u32
+    if d.at == d.goal { .Done } else { .Working { done: d.at, total: d.goal } }
+}
+priv fn round(mut q: JobQueue<Dig>, mut budget: WorkBudget) fails { Broken } {
+    defer q.finish_pump()
+    while q.begin_step(mut budget) is .Some(a) {
+        let out = try { may_break(mut a.job, mut budget)? } catch { Broken { code } => { q.end_step(move a, budget, .Failed(code)); fail Broken { code } } }
+        q.end_step(move a, budget, out)
+    }
+}
+/// The same without an `end_step` on the way out.
+priv fn careless_round(mut q: JobQueue<Dig>, mut budget: WorkBudget) fails { Broken } {
+    defer q.finish_pump()
+    while q.begin_step(mut budget) is .Some(a) {
+        let out = may_break(mut a.job, mut budget)?
+        q.end_step(move a, budget, out)
+    }
+}
+
+test "a step that fails with `?` leaves a whole queue, and the job has failed" {
+    let q = JobQueue.new_with_root<Dig>(8u32)
+    let (a, b, c) = (q.submit(dig(1u32, 5u32), plain(q)).id(), q.submit(dig(2u32, 5u32), keyed(q, 7u64)).id(), q.submit(dig(3u32, 5u32), plain(q)).id())
+    let budget = WorkBudget.new(.Unlimited)
+    let code = try { round(mut q, mut budget)?; 0u32 } catch { Broken { code } => code }
+    assert code == 42u32 && q.status(b) is .Failed(42u32) && q.status(a) is .Started && q.status(c) is .Pending && q.view().yielded == 0u32
+    assert_whole(q)
+    assert q.take(b) is .None && q.ack_failed(a) is .None && q.ack_failed(b) == .Some(42u32) && q.ack_failed(b) is .None
+    // The rest goes on.
+    budget = WorkBudget.new(.Unlimited)
+    try { round(mut q, mut budget)? } catch { Broken { .. } => { assert false } }
+    assert q.status(a) is .Done && q.status(c) is .Done
+}
+
+test "a step that was never ended counts as abandoned, and lets go of who waits for it" {
+    let q = JobQueue.new_with_root<Dig>(8u32)
+    let b = q.submit(dig(2u32, 5u32), keyed(q, 7u64)).id()
+    let budget = WorkBudget.new(.Unlimited)
+    let failed = try { careless_round(mut q, mut budget)?; false } catch { Broken { .. } => true }
+    assert failed && q.status(b) is .Failed(CODE_ABANDONED) && q.is_idle()
+    assert_whole(q)
+    // The next `begin_step` finds out too, and an `end_step` that comes after it changes nothing.
+    let c = q.submit(dig(3u32, 5u32), keyed(q, 7u64)).id()
+    let .Some(late) = q.begin_step(mut budget) else { assert false; return }
+    let d = q.submit(dig(4u32, 5u32), keyed(q, 7u64)).id()
+    let .Some(now) = q.begin_step(mut budget) else { assert false; return }
+    assert late.info.id == c && now.info.id == d && !now.info.superseded && q.status(c) is .Failed(CODE_ABANDONED)
+    q.end_step(move late, budget, .Done)
+    assert q.status(c) is .Failed(CODE_ABANDONED) && q.status(d) is .Running
+    q.end_step(move now, budget, .Done)
+    q.finish_pump()
+    assert_whole(q)
+    // A cancelled one that is abandoned is just gone: nobody could free it.
+    let e = q.submit(dig(5u32, 5u32), plain(q)).id()
+    let .Some(lost) = q.begin_step(mut budget) else { assert false; return }
+    assert lost.info.id == e && q.cancel(e)
+    q.finish_pump()
+    assert q.status(e) is .Unknown
+    assert_whole(q)
+}
+
+test "a job cancelled in its own step gets one more, but one that ends in it is just gone" {
+    let q = JobQueue.new_with_root<Dig>(8u32)
+    let budget = WorkBudget.new(.Unlimited)
+    let a = q.submit(dig(1u32, 5u32), plain(q)).id()
+    let .Some(s) = q.begin_step(mut budget) else { assert false; return }
+    let _ = budget.take_up_to(1u64)
+    assert q.cancel(a) && !s.info.cancelled
+    q.end_step(move s, budget, .Working { done: 1u32, total: 5u32 })
+    q.finish_pump()
+    assert q.status(a) is .Started && run(mut q, 9u64, 9u32, 1u64) == "x1" && q.used() == 0u32
+    for out in [StepOut.Done, StepOut.Failed(1u32), StepOut.Cancelled] {
+        let b = q.submit(dig(2u32, 5u32), plain(q)).id()
+        let .Some(s) = q.begin_step(mut budget) else { assert false; return }
+        assert q.cancel(b)
+        q.end_step(move s, budget, out)
+        assert q.status(b) is .Unknown && q.used() == 0u32
+        assert_whole(q)
+    }
+}
+
+/// What an effectful step needs.
+priv service Shovel { fn lift(n: u64) -> u64; }
+priv layer Shovel.Small: Shovel { fn lift(n: u64) -> u64 { std.num.min(n, 2u64) } }
+priv fn dig_with_shovel(mut q: JobQueue<Dig>, mut budget: WorkBudget) needs { Shovel } {
+    q.pump(mut budget) { mut d, mut b, _info =>
+        d.at += Shovel.lift(b.take_up_to(3u64)).to_u32()
+        if d.at >= d.goal { .Done } else { .Working { done: d.at, total: d.goal } }
+    }
+}
+test "a step may ask a service" {
+    let q = JobQueue.new_with_root<Dig>(8u32)
+    let a = q.submit(dig(1u32, 6u32), plain(q)).id()
+    let b = WorkBudget.new(.Unlimited)
+    provide { Shovel.Small } { dig_with_shovel(mut q, mut b) }
+    assert q.status(a) is .Done && b.dispatches_used == 3u32
+}
+
+test "the number of a place begins again after its last one, and is never 0" {
+    let q = JobQueue.new_with_root<Dig>(1u32, 0u32)
+    q.slots.push(JobSlot { gen: 0xffff_fffeu32 })
+    q.free = 1u32
+    let ids: Vec<JobId> = []
+    for i in 0u32..4u32 {
+        let id = q.submit(dig(i, 1u32), plain(q)).id()
+        assert q.cancel(id)
+        ids.push(id)
+    }
+    assert [i.gen for i in ids] == [0xffff_fffeu32, 0xffff_ffffu32, 1u32, 2u32].to_vec() && ids.all({ i => q.status(i) is .Unknown })
+    // The same for scopes: the root is the only one here, and closing it opens it again.
+    q.scopes[1].gen = 0xffff_ffffu32
+    q.root.gen = 0xffff_ffffu32
+    assert q.close_scope(q.root_scope()) && q.root_scope() == ScopeToken { slot: 1u32, gen: 1u32 }
+    assert_whole(q)
+}
+
+test "ids of nothing, and ids from elsewhere, are nobody's" {
+    let q = JobQueue.new_with_root<Dig>(4u32)
+    let a = q.submit(dig(1u32, 1u32), plain(q)).id()
+    for id in [JobId {}, JobId { slot: 0u32, gen: 1u32 }, JobId { slot: 9u32, gen: 1u32 }, JobId { slot: a.slot, gen: a.gen + 1u32 }, JobId { slot: a.slot, gen: 0u32 }, JobId { slot: 0xffff_ffffu32, gen: 0xffff_ffffu32 }] {
+        assert q.status(id) is .Unknown && !q.cancel(id) && q.take(id) is .None && q.ack_failed(id) is .None && q.progress(id) == (0u32, 0u32)
+    }
+    assert q.status(a) is .Pending
+}
+
+test "keys that come and go for ever are all found, and nothing is left of those that went" {
+    let q = JobQueue.new_with_root<Dig>(16u32)
+    let live: Vec<(u64, JobId)> = []
+    let r = core.Rng.from_seed(5u64)
+    for round in 1u64..4000u64 {
+        // Keys that end in the same bits, as counters and addresses do.
+        let key = round * 64u64
+        if live.len() == 16 { let k = r.next_u32().to_u64() % 16u64; assert q.cancel(live[k].1); let _ = live.swap_remove(k)? }
+        live.push((key, q.submit(dig(1u32, 1u32), keyed(q, key)).id()))
+        for (key, id) in live { assert q.submit(dig(2u32, 1u32), keyed(q, key)).id() == id }
+        if round % 100u64 == 0u64 { assert_whole(q) }
+    }
+    for (_, id) in live { assert q.cancel(id) }
+    assert q.table.all({ i => i == 0u32 }) && q.used() == 0u32
+}

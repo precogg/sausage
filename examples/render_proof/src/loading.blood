@@ -1,0 +1,201 @@
+/// What loading a scope costs the main thread (ADR 0027).
+///
+///     blood run --release examples/render_proof -- --scope-bench            a line of JSON each
+///     blood run --release examples/render_proof -- --sound-bench FOLDER     the same for each .ogg and .wav in it
+namespace render_proof
+
+/// The main thread's longest stops while a scope loads, in ms.
+@derive(std.Json)
+pub struct ScopeCost {
+    pub name: str = ""
+    /// All files together, and what the loader held at most: read or decoded, and not yet taken.
+    pub file_bytes: u64 = 0u64
+    pub most_ready_bytes: u64 = 0u64
+    /// One `pump` of at most 2 ms and 8 assets, and the frame with it.
+    pub longest_pump_ms: f32 = 0.0f32
+    pub longest_frame_ms: f32 = 0.0f32
+    /// Of the pumps of several passes, for a scope with many pictures.
+    pub median_pump_ms: f32 = 0.0f32
+    pub p99_pump_ms: f32 = 0.0f32
+    pub frames: u32 = 0u32
+    pub load_ms: f32 = 0.0f32
+    /// Of a stream, `open_stream` once it is loaded.
+    pub open_ms: f32 = 0.0f32
+}
+
+/// `w` by `h` pixels of an evening sky with some grain, as a PNG as large as a photo's.
+pub fn evening(w: u32, h: u32) -> Vec<u8> fails { core.Diagnostic } {
+    let pixels = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    let seed = 1u64
+    for y in 0..h {
+        for x in 0..w {
+            seed = (seed * 1_103_515_245u64 + 12_345u64) & 0x7fff_ffffu64
+            let up = y * 200u32 / h
+            for c in [220u32 - up, 90u32 + up / 2u32, 40u32 + up + (x * 8u32 / w)] { pixels.push((c + ((seed >> 16u64) % 5u64).to_u32()).to_u8()) }
+            pixels.push(255u8)
+        }
+    }
+    image.png_encode(image.Image { w, h, pixels }) ?? fail core.Diagnostic { code: "proof.no_picture", message: "the picture could not be made" }
+}
+
+/// So many pictures of a scene, loaded so many times.
+priv const MANY: u64 = 200u64
+priv const PASSES: u64 = 5u64
+
+priv const PANE: [platform.Viewport; 1] = [platform.Viewport { rect: core.Rect { w: 960.0f32, h: 540.0f32 } }]
+
+priv fn ms_since(start: u64) -> f32 { ((std.perf.now_ns() - start).to_f64() / 1.0e6f64).to_f32() }
+
+priv fn step(mut store: assets.AssetStore, mut g: effort.EffortGovernor) needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    provide { platform.TelemetryNoop } {
+        let f = g.begin_frame(.Wall, 0u64)
+        if f.enter(effort.ASSETS, store.wants_pump()) is .Some(e) {
+            let r = store.pump(assets.PumpLimit { time_ns: e.time_ns, items: e.items, bytes: e.bytes, allow_oversized_first: e.allow_oversized_first })
+            f.leave(move e, r.used(), r.copied_bytes, r.uploaded_bytes, r.made_progress())
+        }
+        g.end_frame(move f)
+    }
+}
+
+/// Loads `m` as a game does, one `pump` and one picture a frame, and lets go of it again. With `late` the game begins to take
+/// only when the loader does nothing more. With `by_effort` it asks `packages/effort` what the frame has for that (ADR 0100). How long each `pump` took comes behind `pumps`.
+priv fn scope_cost(name: str, files: sdl3.Loader, m: assets.ScopeManifest, late: bool, by_effort: bool, mut pumps: Vec<f32>) -> ScopeCost needs { sdl3.Raw, std.sys.Fs, platform.Gpu, platform.Render, platform.Audio } fails { core.Diagnostic } {
+    let cost = ScopeCost { name: name.clone() }
+    let store = assets.AssetStore.new()
+    let effort = effort.EffortGovernor.new()
+    provide { sdl3.AssetLoader(files.handle) } {
+        let start = std.perf.now_ns()
+        let id = store.preload(m.scope, m)
+        // Half a second without another one. A thread whose picture does not fit beside those that wait counts as reading.
+        let (still, had) = (0u32, 0u64)
+        while late && still < 100u32 {
+            sdl3.delay_ms(5u32)
+            let has = files.stats().ready_bytes
+            still = if has == had && has > 0u64 { still + 1u32 } else { 0u32 }
+            had = has
+        }
+        cost.most_ready_bytes = files.stats().ready_bytes
+        while store.state(id) == .Loading {
+            let at = std.perf.now_ns()
+            if by_effort { step(mut store, mut effort) } else { let _ = store.pump(assets.PumpLimit { time_ns: .AtMost(2_000_000u64), items: .AtMost(8u64) }) }
+            let took = ms_since(at)
+            pumps.push(took)
+            cost.longest_pump_ms = std.num.max(cost.longest_pump_ms, took)
+            let _ = platform.Render.render_frame(PANE, [], [], [], [], [])
+            cost.longest_frame_ms = std.num.max(cost.longest_frame_ms, ms_since(at))
+            cost.most_ready_bytes = std.num.max(cost.most_ready_bytes, files.stats().ready_bytes)
+            cost.frames += 1u32
+            sdl3.delay_ms(4u32)
+        }
+        cost.load_ms = ms_since(start)
+        if store.state(id) != .Ready { for d in store.batch(id).diagnostics { fail d.clone() } }
+        let _ = store.commit_scope(m.scope)?
+        for key in m.entries {
+            if key.role_of() != .Stream { continue }
+            let at = std.perf.now_ns()
+            let id = store.open_stream(key, platform.StreamDesc {}, platform.StreamPlayback {})
+            cost.open_ms = ms_since(at)
+            platform.Audio.close_stream(id, 0.0f32)
+        }
+        let _ = store.unload_scope(m.scope)
+    }
+    cost
+}
+
+/// Give it a machine with nothing else to do: `flock "$XDG_RUNTIME_DIR/sausage-gpu.lock"` before it, on Linux.
+pub fn scope_bench() -> Vec<ScopeCost> needs { sdl3.Raw, std.sys.Host } fails { core.Diagnostic, std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close() ?? ()
+    let set = cook.Setup { source: "${t.path()}/assets", out: "${t.path()}/out" }
+    std.sys.Fs.make_dir_all(set.source)?
+    let sky = evening(4096u32, 2048u32)?
+    std.sys.Fs.write("${set.source}/sky.png", sky)?
+    // The loader decodes by name, also when the content is the same.
+    for i in 0..20 { std.sys.Fs.write("${set.source}/sky${i}.png", sky)? }
+    let small = evening(512u32, 512u32)?
+    for i in 0..MANY { std.sys.Fs.write("${set.source}/small${i}.png", small)? }
+    let mesh = ball(400u32, 500u32).into_vec()
+    std.sys.Fs.write("${set.source}/ball.mesh", mesh)?
+    if !cook.cook(set)?.ok { fail core.Diagnostic { code: "proof.not_cooked", message: "the pictures could not be cooked" } }
+    let files = sdl3.Loader.open_folder(set.out)?
+    defer files.close()
+    let screen = sdl3.Session.open("scope bench", W, H, true, render.shader_formats())?
+    defer screen.close()
+    let out: Vec<ScopeCost> = []
+    let ears = std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {})
+    defer std.hot.box_drop<platform.AudioProbeState>(ears)
+    provide { sdl3.Gpu(screen.handle) } {
+        let gfx = render.Session.open(render.Look {})?
+        defer gfx.close()
+        provide { render.Live(gfx.handle), platform.AudioProbe(ears) } {
+            let of = assets.ScopeId.new(.Scene, 1u64)
+            let twenty = assets.ScopeManifest.new(of)
+            for i in 0..20 { twenty = twenty.texture("sky${i}.png", true, true) }
+            // The first frames of a program are slow for reasons of their own.
+            for _ in 0..30 { let _ = platform.Render.render_frame(PANE, [], [], [], [], []) }
+            let one = sky.len()
+            for (name, bytes, m, late) in [
+                ("a mesh of 200,901 vertices", mesh.len(), assets.ScopeManifest.new(of).mesh("ball.mesh"), false),
+                ("4096x2048, mipmaps", one, assets.ScopeManifest.new(of).texture("sky.png", true, true), false),
+                ("4096x2048, no mipmaps", one, assets.ScopeManifest.new(of).texture("sky.png", true, false), false),
+                ("4096x2048, not sRGB", one, assets.ScopeManifest.new(of).texture("sky.png", false, true), false),
+                ("20 of 4096x2048, mipmaps", one * 20, twenty.clone(), false),
+                ("20 of 4096x2048, mipmaps, all decoded before the first pump", one * 20, twenty, true),
+            ] { out.push(ScopeCost { file_bytes: bytes, ..scope_cost(name, files, m, late, false, mut [])? }) }
+            let many = assets.ScopeManifest.new(of)
+            for i in 0..MANY { many = many.texture("small${i}.png", true, true) }
+            for (name, late, by_effort) in [
+                ("200 of 512x512, all decoded before the first pump", true, false),
+                ("200 of 512x512", false, false),
+                ("200 of 512x512, all decoded before the first pump, as effort has it for play", true, true),
+                ("200 of 512x512, as effort has it for play", false, true),
+            ] {
+                let pumps: Vec<f32> = []
+                let cost = ScopeCost {}
+                for _ in 0..PASSES { cost = scope_cost(name, files, many.clone(), late, by_effort, mut pumps)? }
+                pumps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                let n = pumps.len()
+                out.push(ScopeCost { file_bytes: small.len() * MANY, frames: n.to_u32(), longest_pump_ms: pumps[n - 1u64], median_pump_ms: pumps[n / 2u64], p99_pump_ms: pumps[n * 99u64 / 100u64], ..cost })
+            }
+        }
+    }
+    out
+}
+
+/// Each sound of `folder` alone in a scope: decoded by `load_sound`, and then by the loader. An OGG also as a stream.
+pub fn sound_bench(folder: str) -> Vec<ScopeCost> needs { sdl3.Raw, audio.Raw, std.sys.Host } fails { core.Diagnostic, std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close() ?? ()
+    let set = cook.Setup { source: folder.clone(), out: "${t.path()}/out" }
+    if !cook.cook(set)?.ok { fail core.Diagnostic { code: "proof.not_cooked", message: "the sounds could not be cooked" } }
+    let screen = sdl3.Session.open("sound bench", W, H, true, render.shader_formats())?
+    defer screen.close()
+    let out: Vec<ScopeCost> = []
+    provide { sdl3.Gpu(screen.handle) } {
+        let gfx = render.Session.open(render.Look {})?
+        defer gfx.close()
+        provide { render.Live(gfx.handle) } {
+            for _ in 0..30 { let _ = platform.Render.render_frame(PANE, [], [], [], [], []) }
+            for ahead in [false, true] {
+                let files = sdl3.Loader.open_folder(set.out)?
+                defer files.close()
+                if ahead { files.decode_sounds_with(audio.sound_decoder()) }
+                for e in std.sys.Fs.list(folder)? {
+                    let name = e.name.clone()
+                    if !name.ends_with(".ogg") && !name.ends_with(".wav") { continue }
+                    let m = audio.Mixer.open(.Offline)
+                    defer m.close()
+                    let of = assets.ScopeId.new(.Scene, 1u64)
+                    let file_bytes = std.sys.Fs.read("${folder}/${name}")?.len()
+                    provide { audio.Live(m.handle) } {
+                        out.push(ScopeCost { file_bytes, ..scope_cost("${name}, decoded ${if ahead { "by the loader" } else { "by load_sound" }}", files, assets.ScopeManifest.new(of).sound(name), false, false, mut [])? })
+                        if name.ends_with(".ogg") {
+                            out.push(ScopeCost { file_bytes, ..scope_cost("${name}, a stream checked ${if ahead { "by the loader" } else { "when it is opened" }}", files, assets.ScopeManifest.new(of).stream(name), false, false, mut [])? })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

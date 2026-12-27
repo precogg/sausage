@@ -1,0 +1,409 @@
+namespace cli
+
+@derive(std.Json)
+pub struct ToolCheck {
+    pub name: str = ""
+    pub required: bool = true
+    pub ok: bool = false
+    pub version: str = ""
+    /// What to do about it.
+    @std.Json(omit_empty: true) pub fix: str = ""
+}
+
+@derive(std.Json)
+priv struct DoctorReport {
+    pub ok: bool = false
+    pub tools: Vec<ToolCheck> = []
+}
+
+@derive(std.Json)
+pub struct CommandReport {
+    pub ok: bool = false
+    pub verb: str = ""
+    pub exit_code: u8 = 0u8
+    pub stdout: str = ""
+    pub stderr: str = ""
+    /// What `sausage test --max-allocs` measured.
+    @std.Json(omit_empty: true) pub allocs: Option<AllocsTold> = .None
+}
+
+@derive(std.Json)
+priv struct GuideReport {
+    pub ok: bool = true
+    pub topic: str = ""
+    pub content: str = ""
+}
+
+priv fn out_str(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("sausage: stdout write failed") }
+}
+
+pub fn out_line(s: str) needs { std.sys.Stdio } {
+    out_str("${s}\n")
+}
+
+priv fn first_line(s: str) -> str {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    for i in 0..n {
+        if trimmed.byte(i) == 10u8 || trimmed.byte(i) == 13u8 {
+            return trimmed[0..i].clone()
+        }
+    }
+    trimmed.clone()
+}
+
+/// A Blood that went by a pin hands this to all that it starts: to a program under `blood run`, and to the tests. Any `blood`
+/// below it then goes by no pin, and is the machine's default version.
+priv const PIN_USED: str = "BLOOD_TOOLCHAIN_ACTIVE"
+
+/// This program's environment, for one that may start Blood, less what would keep that from going by the pin of its folder.
+/// What is not text cannot be passed on in this way.
+pub fn plain_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let (key, value) = try { (e.key.to_str()?, e.value.to_str()?) } catch { std.Malformed { .. } => continue }
+        if key != PIN_USED { env.push("${key}=${value}") }
+    }
+    env
+}
+
+/// `blood` as somebody would start it in a shell in `dir`.
+pub fn blood_command(move args: Vec<str>, dir: str = "") -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("blood")
+    cmd.args = args
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(plain_env())
+    cmd
+}
+
+priv fn probe_tool(name: str, arg: str, required: bool) -> ToolCheck needs { std.sys.Process, std.sys.Env } {
+    let cmd = if name == "blood" { blood_command([]) } else { std.sys.command(name) }
+    cmd.args.push(arg.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let ver = first_line(if out.stdout.trim().len() > 0 { out.stdout } else { out.stderr })
+        ToolCheck { name: name.clone(), required, ok: true, version: move ver }
+    } catch {
+        std.sys.IoError { .. } => ToolCheck { name: name.clone(), required, ok: false, version: "missing" },
+        std.sys.Nonzero { output } => ToolCheck { name: name.clone(), required, ok: false, version: first_line(output.stderr) },
+    }
+}
+
+priv fn run_doctor(json_out: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let vulkan = start_vulkan()
+    let tools = Vec.new<ToolCheck>()
+    tools.push(probe_tool("blood", "--version", true))
+    tools.push(probe_tool("clang", "--version", true))
+    tools.push(probe_tool("cmake", "--version", true))
+    tools.push(probe_tool("ninja", "--version", false))
+    tools.push(probe_tool("bun", "--version", false))
+    tools.push(probe_tool("ffmpeg", "-version", false))
+    tools.push(probe_tool("git", "--version", true))
+    if end_vulkan(move vulkan) is .Some(t) { tools.push(t) }
+
+    let all_ok = true
+    for t in tools {
+        if t.required && !t.ok { all_ok = false }
+    }
+    let report = DoctorReport { ok: all_ok, tools: move tools }
+    if json_out {
+        out_line(std.json.encode(report))
+    } else {
+        for t in report.tools {
+            let tag = if t.ok { "[ok]" } else if t.required { "[MISSING]" } else { "[optional]" }
+            out_line("${tag} ${t.name}: ${t.version}")
+            if !t.fix.is_empty() { out_line("  fix: ${t.fix}") }
+        }
+    }
+    if all_ok { 0u8 } else { 3u8 }
+}
+
+/// Runs `blood` and keeps what it says.
+pub fn run_blood(verb: str, move args: Vec<str>) -> CommandReport needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } { run_blood_in("", verb, move args)? }
+
+/// The same in the folder of a workspace, as Blood takes the one it is started in.
+pub fn run_blood_in(dir: str, verb: str, move args: Vec<str>) -> CommandReport needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    let out = try { std.sys.Process.run_status(blood_command(move args, dir))? } catch { e => fail core.Diagnostic {
+        code: "cli.tool_missing", path: e.path, message: "failed to launch 'blood'",
+        fix: "install Blood and put it on PATH; it gets the version that workspace.blood names by itself",
+    } }
+    let ok = out.status == .Code { code: 0u8 }
+    CommandReport { ok, verb: verb.clone(), exit_code: if ok { 0u8 } else { 1u8 }, stdout: out.stdout, stderr: out.stderr }
+}
+
+/// The Blood that builds in this folder, as "0.0.23 (#304e45c1, store vintage #ce5d0f30)": two builds of one version differ too.
+pub fn blood_version() -> str needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    let said = first_line(run_blood("--version", ["--version"].to_vec())?.stdout)
+    said.strip_prefix("blood ") ?? said
+}
+
+/// Passes on what the command said, and returns its exit code.
+pub fn emit_report(r: CommandReport, json_out: bool) -> u8 needs { std.sys.Stdio } {
+    if json_out {
+        out_line(std.json.encode(r))
+    } else {
+        if r.stdout.len() > 0 { out_str(r.stdout) }
+        if r.stderr.len() > 0 { std.sys.Stdio.eprintln(r.stderr) }
+    }
+    r.exit_code
+}
+
+priv fn run_blood_subcmd(verb: str, move args: Vec<str>, json_out: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    try { emit_report(run_blood(verb, move args)?, json_out) } catch { d => { emit_diag(d, json_out); 3u8 } }
+}
+
+pub fn emit_diag(d: core.Diagnostic, json_out: bool) needs { std.sys.Stdio } {
+    if json_out {
+        out_line(std.json.encode(d))
+    } else {
+        std.sys.Stdio.eprintln(d.format_human())
+    }
+}
+
+priv fn diag_with_code(move d: core.Diagnostic, code: str) -> core.Diagnostic {
+    core.Diagnostic { code: code.clone(), ..d }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let json_out = false
+        let pos = Vec.new<str>()
+        let filter = ""
+        let engine_override = ""
+        let rest = Vec.new<str>()
+        let i = 0u64
+        while i < raw_args.len() {
+            let a = raw_args[i]
+            if a == "--" {
+                for r in raw_args[(i + 1)..] { rest.push(r.clone()) }
+                break
+            } else if a == "x" && pos.is_empty() && !(i + 1 < raw_args.len() && is_help(raw_args[i + 1])) {
+                // All that follows is for `sausage x` and the game's own command.
+                return run_command(raw_args[(i + 1)..], json_out, engine_override)
+            } else if a == "--json" {
+                json_out = true
+            } else if a == "-k" && i + 1 < raw_args.len() {
+                i += 1
+                filter = raw_args[i].clone()
+            } else if a == "--engine" && i + 1 < raw_args.len() {
+                i += 1
+                engine_override = raw_args[i].clone()
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1
+        }
+
+        if pos.is_empty() || pos[0] == "--help" || pos[0] == "-h" {
+            let text = guide_text("overview") ?? ""
+            if json_out {
+                out_line(std.json.encode(GuideReport { ok: true, topic: "overview", content: move text }))
+            } else {
+                out_line(text)
+            }
+            return 0u8
+        }
+
+        // `sausage help dev` and `sausage dev --help` say the same.
+        let asked = pos.len() > 1 && (pos[0] == "help" || pos[1..].any({ a => is_help(a) }))
+        if pos[0] == "help" && pos.len() > 1 { pos = pos[1..].to_vec() }
+        if asked && verb_help(pos[0]) is .Some(text) {
+            if json_out { out_line(std.json.encode(GuideReport { ok: true, topic: pos[0].clone(), content: move text })) } else { out_line(text) }
+            return 0u8
+        }
+        if pos[0] == "editor" { pos = try { let words = ["dev"].to_vec(); for a in editor_args(pos[1..])? { words.push(a.clone()) }; words } catch { d => { emit_diag(d, json_out); return 2u8 } } }
+        if pos[0] == "help" { pos = ["guide"].to_vec() } else if asked && find_topic(pos[0]) is .Some(topic) { pos = ["guide", topic].to_vec() }
+        let verb = pos[0].clone()
+        if no_such_option(verb, pos[1..]) is .Some(d) { emit_diag(d, json_out); return 2u8 }
+        if verb == "doctor" {
+            return run_doctor(json_out)
+        } else if verb == "sync" {
+            let dir = if pos.len() > 1 { pos[1].clone() } else { "." }
+            return try {
+                let root = resolve_engine_root(dir, engine_override)?
+                let rep = sync_project(dir, root)?
+                if json_out {
+                    out_line(std.json.encode(rep))
+                } else {
+                    out_line("synced ${rep.packages.len()} packages from ${rep.engine_root} (copied=${rep.copied}, unchanged=${rep.unchanged}, removed=${rep.removed})")
+                    for w in rep.warnings { std.sys.Stdio.eprintln(w.format_human()) }
+                }
+                0u8
+            } catch {
+                core.Diagnostic { code, severity, path, field, message, expected, actual, did_you_mean, fix } => {
+                    emit_diag(core.Diagnostic { code, severity, path, field, message, expected, actual, did_you_mean, fix }, json_out)
+                    2u8
+                },
+                std.sys.IoError { path, .. } => {
+                    emit_diag(core.Diagnostic { code: "sync.io_error", path, message: "failed during sausage sync" }, json_out)
+                    1u8
+                },
+            }
+        } else if verb == "guide" {
+            let word = if pos.len() > 1 { pos[1].clone() } else { "overview" }
+            let topic = find_topic(word) ?? word.clone()
+            if guide_text(topic) is .Some(text) {
+                if json_out {
+                    out_line(std.json.encode(GuideReport { ok: true, topic, content: move text }))
+                } else {
+                    out_line(text)
+                }
+                return 0u8
+            } else {
+                emit_diag(unknown_topic(word), json_out)
+                return 2u8
+            }
+        } else if verb == "check" {
+            if maybe_auto_sync(engine_override, json_out) is .Some(rc) { return rc }
+            let r = try { run_blood("check", ["check"].to_vec())? } catch { d => { emit_diag(d, json_out); return 3u8 } }
+            if r.ok && file_exists("sausage.toml") {
+                let project = try { load_project(".")? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+                let warnings = try { check_ship(project)? } catch { d => { emit_diag(d, json_out); return 1u8 } }
+                try {
+                    check_reloaded(project)?
+                    let rules = rule_packages(".", project.rules ?? [])?
+                    check_clocks(".", rules)?
+                    if no_rules_found(project, rules) is .Some(d) { warnings.push(d) }
+                } catch { d => { emit_diag(d, json_out); return 1u8 } }
+                // One report stays one line of JSON.
+                for d in warnings { r.stderr = "${r.stderr}${d.format_human()}\n" }
+            } else if r.ok && file_exists("packages/core/package.blood") {
+                // This is the engine.
+                try { check_ring_0(".")? } catch { d => { emit_diag(d, json_out); return 1u8 } }
+            }
+            return emit_report(r, json_out)
+        } else if verb == "test" {
+            let gate = try { parse_gate_args(pos[1..])? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            if maybe_auto_sync(engine_override, json_out) is .Some(rc) { return rc }
+            if file_exists("sausage.toml") {
+                try { cook_all(project_cook_setup(".", resolve_engine_root(".", engine_override)?)?)? } catch { d => { emit_diag(d, json_out); return 1u8 } }
+            }
+            let args = Vec.new<str>()
+            args.push("test")
+            if filter.len() > 0 {
+                args.push("-k")
+                args.push(filter)
+            }
+            if gate.most is .None { return run_blood_subcmd("test", move args, json_out) }
+            // The allocations are counted in the game itself, so there has to be one.
+            let project = try { load_project(".")? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            let setup = try { project_cook_setup(".", resolve_engine_root(".", engine_override)?)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            let tests = try { run_blood("test", args)? } catch { d => { emit_diag(d, json_out); return 3u8 } }
+            return run_test_gate(project, setup, gate, move tests, json_out)
+        } else if verb == "cook" {
+            // The engine cooks its own shaders where there is no game.
+            let engine = try { resolve_engine_root(".", engine_override)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            let setup = try { project_cook_setup(".", engine, false)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            return run_cook(setup, pos[1..], json_out, engine)
+        } else if verb == "edit" {
+            return run_edit(pos[1..], json_out, engine_override)
+        } else if verb == "font" {
+            return run_font(pos[1..], json_out)
+        } else if verb == "pack" && !(pos.len() > 1 && pos[1] == "plan") {
+            return run_pack(pos[1..], json_out)
+        } else if verb == "build" || verb == "run" || verb == "dev" || verb == "loop" || verb == "ask" || verb == "look" || verb == "dvr" || verb == "perf" || verb == "audio" || verb == "request" || verb == "pad" || verb == "host" || verb == "pack" {
+            let project = try { load_project(".")? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            let args = pos[1..]
+            if verb == "loop" && !is_loop_run(args) { return run_loop(project, args, json_out) }
+            if verb == "look" { return run_look(project, args, json_out) }
+            if verb == "dvr" { return run_dvr(project, args, json_out) }
+            if verb == "audio" { return run_audio(project, args, json_out) }
+            if verb == "perf" { return run_perf(project, args, json_out) }
+            if verb == "ask" { return run_ask(project, args, json_out) }
+            if verb == "request" { return run_request(project, args, json_out) }
+            if verb == "pad" { return run_pad(project, args, json_out) }
+            if verb == "host" { return run_host(project, args, json_out) }
+            if verb == "dev" && is_stop(args) { return run_stop(project, args, json_out) }
+            // Before anything is built.
+            if verb == "pack" { try { check_plan_args(args[1..])? } catch { d => { emit_diag(d, json_out); return 2u8 } } }
+            if maybe_auto_sync(engine_override, json_out) is .Some(rc) { return rc }
+            let engine = try { resolve_engine_root(".", engine_override)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            let setup = try { project_cook_setup(".", engine, true, verb != "dev")? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+            if verb == "loop" { return run_loop_run(project, setup, args, json_out) }
+            if verb == "pack" { return run_pack_plan(project, setup, json_out) }
+            if verb == "build" { return run_build(project, setup, args, json_out) }
+            if verb == "run" { return run_run(project, setup, args, rest.view_of(), json_out) }
+            return run_dev(project, engine, setup, args, json_out)
+        } else if verb == "tape" {
+            // `timeline`, `perf` and `diff` read takes anywhere; `video` builds and renders the game headlessly.
+            if pos.len() > 1 && pos[1] == "video" {
+                let project = try { load_project(".")? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+                if maybe_auto_sync(engine_override, json_out) is .Some(rc) { return rc }
+                let setup = try {
+                    let engine = resolve_engine_root(".", engine_override)?
+                    cook.Setup { schema: refresh_schema(project, engine)?, ..cook_setup(".", engine) }
+                } catch { d => { emit_diag(d, json_out); return 2u8 } }
+                return run_tape_video(project, setup, pos[2..], json_out)
+            }
+            if pos.len() > 1 && pos[1] == "diff" { return run_tape_diff(pos[2..], json_out) }
+            return run_tape(pos[1..], json_out)
+        } else if verb == "new" {
+            if pos.len() < 2 {
+                emit_diag(core.Diagnostic {
+                    code: "cli.missing_arg",
+                    message: "sausage new requires a target directory path",
+                    expected: "sausage new <path>",
+                    fix: "run e.g. 'sausage new my-game --engine ../sausage'",
+                }, json_out)
+                return 2u8
+            }
+            let target = pos[1].clone()
+            return try {
+                let rep = scaffold_project(target, resolve_engine_root(target, engine_override)?)?
+                if json_out {
+                    out_line(std.json.encode(rep))
+                } else {
+                    out_line("created ${rep.name} in ${rep.path}. Next: cd ${rep.path} && sausage run")
+                }
+                0u8
+            } catch {
+                core.Diagnostic { code, severity, path, field, message, expected, actual, did_you_mean, fix } => {
+                    emit_diag(core.Diagnostic { code, severity, path, field, message, expected, actual, did_you_mean, fix }, json_out)
+                    2u8
+                },
+                std.sys.IoError { path, .. } => {
+                    emit_diag(core.Diagnostic {
+                        code: "cli.io_error",
+                        path,
+                        message: "failed to scaffold project",
+                    }, json_out)
+                    1u8
+                },
+            }
+        } else {
+            let d = unknown_verb(verb)
+            let own = try { load_project(".")?.dev.commands.any({ c => c.name == verb }) } catch { core.Diagnostic { .. } => false }
+            if own { d = core.Diagnostic { did_you_mean: "x ${verb}", fix: "run `sausage x ${verb}`", ..d } }
+            emit_diag(d, json_out)
+            return 2u8
+        }
+    }
+}
+
+priv fn maybe_auto_sync(engine_override: str, json_out: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let has_manifest = try {
+        let _ = std.sys.Fs.lstat("sausage.toml")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !has_manifest { return .None }
+    try {
+        let root = resolve_engine_root(".", engine_override)?
+        // The other warnings are those of the verbs that they concern. After this one Blood itself may stop at a package.lock of
+        // the other version, and that does not say what to do.
+        for w in sync_project(".", root)?.warnings { if w.code == OTHER_TOOLCHAIN { std.sys.Stdio.eprintln(w.format_human()) } }
+        .None
+    } catch {
+        core.Diagnostic { code, severity, path, field, message, expected, actual, did_you_mean, fix } => {
+            emit_diag(core.Diagnostic { code, severity, path, field, message, expected, actual, did_you_mean, fix }, json_out)
+            .Some(2u8)
+        },
+        std.sys.IoError { path, .. } => {
+            emit_diag(core.Diagnostic { code: "sync.io_error", path, message: "auto-sync failed before running blood" }, json_out)
+            .Some(1u8)
+        },
+    }
+}

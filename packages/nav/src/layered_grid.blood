@@ -1,0 +1,705 @@
+/// Floors above each other in one map of cells: storeys, bridges, stairs and what is under them. See ADR 0082.
+namespace nav
+
+/// Cells above each other in one column, at most.
+pub const MOST_LAYERS: u32 = 32u32
+/// Instead of an area: there is no ground here.
+priv const NO_GROUND: u8 = 255u8
+priv const PAGE: u64 = 1024u64
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Columns of cells, each with ground at up to `layers` heights. There is no ground at all to begin with.
+///
+/// A layer is no storey, only the place in a column: the first is the lowest. Whether somebody can step from one cell to the next is
+/// said by their heights alone, whatever layers they are of. So a ramp is cells that rise by no more than the body climbs, and it may
+/// begin in one layer and end in another. The next cell above in a column is the ceiling of the one below it, also when it is blocked. Ground has no
+/// thickness, so a low beam is a blocked cell as high as its underside.
+///
+/// A body is what it is on a `NavGrid`: a square of whole cells. Its place is named by the lowest column of the square and by the
+/// layer of its middle cell. It can be where all columns have ground at most a climb above or below that of the middle, not
+/// blocked and not closed to it, with room for its `height`. Where a column has several, the nearest in height counts.
+///
+/// Memory is taken in squares of 32 by 32 cells of one layer, when the first of them gets ground.
+@derive(std.Json, core.HotState)
+pub struct LayeredNavGrid {
+    priv frame: GridFrame = GridFrame {}
+    priv layers: u32 = 0u32
+    priv diagonals: bool = true
+    /// For each chunk and layer one more than the number of its page, or 0.
+    priv pages: Vec<u32> = []
+    priv area: Vec<u8> = []
+    priv flags: Vec<u32> = []
+    priv elevation: Vec<f32> = []
+    priv used: Vec<u32> = []
+    priv version: NavVersion = NavVersion {}
+    priv chunks: Vec<NavVersion> = []
+}
+
+/// `origin` is the corner with the lowest x and z.
+pub fn LayeredNavGrid.new(width: u32, height: u32, layers: u32, cell_size: f32, origin: core.V2) -> LayeredNavGrid fails { core.Diagnostic } {
+    if layers == 0u32 || layers > MOST_LAYERS {
+        fail core.Diagnostic {
+            code: "nav.bad_layers", field: "layers", message: "a column cannot have ${layers} layers", expected: "1 to ${MOST_LAYERS}", actual: "${layers}",
+            fix: "count how many floors are above each other at the worst place",
+        }
+    }
+    let columns = width.to_u64() * height.to_u64()
+    if columns == 0 || columns > MOST_CELLS / layers.to_u64() {
+        fail core.Diagnostic {
+            code: "nav.bad_size", field: "width, height", message: "a grid cannot have ${width} by ${height} columns of ${layers} cells",
+            expected: "1 to ${MOST_CELLS} cells in all", actual: "${width} by ${height} by ${layers}", fix: "use larger cells, or a grid for each part of the world",
+        }
+    }
+    // The size of a cell and the origin are bound by the same rules as in a flat grid; both ends are asked.
+    let _ = NavGrid.new(1u32, 1u32, cell_size, origin)?
+    let frame = GridFrame { width, height, cell: cell_size, origin }
+    let _ = NavGrid.new(1u32, 1u32, cell_size, middle(frame, width - 1u32, height - 1u32, 0u32))?
+    LayeredNavGrid {
+        frame, layers, pages: Vec.filled<u32>(chunks_in(width) * chunks_in(height) * layers.to_u64(), 0u32), used: Vec.filled<u32>(AREAS.to_u64(), 0u32),
+        chunks: Vec.filled<NavVersion>(chunks_in(width) * chunks_in(height), NavVersion {}),
+    }
+}
+pub fn LayeredNavGrid.width(g: LayeredNavGrid) -> u32 { g.frame.width }
+pub fn LayeredNavGrid.height(g: LayeredNavGrid) -> u32 { g.frame.height }
+pub fn LayeredNavGrid.layers(g: LayeredNavGrid) -> u32 { g.layers }
+pub fn LayeredNavGrid.cell_size(g: LayeredNavGrid) -> f32 { g.frame.cell }
+pub fn LayeredNavGrid.origin(g: LayeredNavGrid) -> core.V2 { g.frame.origin }
+pub fn LayeredNavGrid.version(g: LayeredNavGrid) -> NavVersion { g.version }
+/// The version that last changed a cell in the columns of this chunk, in any layer.
+pub fn LayeredNavGrid.chunk_version(g: LayeredNavGrid, x: u32, y: u32) -> Option<NavVersion> {
+    if x.to_u64() >= chunks_in(g.frame.width) || y.to_u64() >= chunks_in(g.frame.height) { return .None }
+    .Some(g.chunks[y.to_u64() * chunks_in(g.frame.width) + x.to_u64()])
+}
+/// As in `NavGrid.set_diagonals`.
+pub fn LayeredNavGrid.set_diagonals(mut g: LayeredNavGrid, on: bool) {
+    if g.diagonals == on { return }
+    g.diagonals = on
+    g.version = g.version.next()
+    let now = g.version
+    for v in mut g.chunks { v = now }
+}
+
+// -------- cells --------
+
+@inline
+priv fn page_at(g: LayeredNavGrid, x: u32, y: u32, layer: u32) -> u64 {
+    ((y / CHUNK).to_u64() * chunks_in(g.frame.width) + (x / CHUNK).to_u64()) * g.layers.to_u64() + layer.to_u64()
+}
+@inline
+priv fn in_page(x: u32, y: u32) -> u64 { ((y % CHUNK) * CHUNK + x % CHUNK).to_u64() }
+/// Where a cell is kept, or `NOWHERE` when there is no ground. Only for one that the grid has room for.
+@inline
+priv fn kept_at(g: LayeredNavGrid, x: u32, y: u32, layer: u32) -> u64 {
+    let page = g.pages[page_at(g, x, y, layer)]
+    if page == 0u32 { return NOWHERE }
+    let i = (page - 1u32).to_u64() * PAGE + in_page(x, y)
+    if g.area[i] == NO_GROUND { NOWHERE } else { i }
+}
+/// `.None` where there is no ground.
+pub fn LayeredNavGrid.cell(g: LayeredNavGrid, x: u32, y: u32, layer: u32) -> Option<NavCell> {
+    if x >= g.frame.width || y >= g.frame.height || layer >= g.layers { return .None }
+    let i = kept_at(g, x, y, layer)
+    if i == NOWHERE { return .None }
+    .Some(NavCell { area_id: g.area[i], flags: g.flags[i], elevation: g.elevation[i] })
+}
+/// The middle of a cell's ground. `.None` where there is none.
+pub fn LayeredNavGrid.center_of(g: LayeredNavGrid, x: u32, y: u32, layer: u32) -> Option<core.V3> {
+    let .Some(c) = g.cell(x, y, layer) else { return .None }
+    let at = middle(g.frame, x, y, 1u32)
+    .Some(core.V3 { x: at.x, y: c.elevation, z: at.y })
+}
+/// The cell that somebody at this position stands on, or would fall on: of its column the one nearest in height that is no more than `climb` above or
+/// below, and else the highest that is below. So a position between two floors is over the lower one. `.None` when there is none.
+pub fn LayeredNavGrid.cell_at(g: LayeredNavGrid, pos: core.V3, climb: f32) -> Option<(u32, u32, u32)> {
+    if !pos.is_finite() || !(climb >= 0.0f32) { return .None }
+    let .Some((x, y)) = around(g.frame, core.V2 { x: pos.x, y: pos.z }, 1u32, 0u32) else { return .None }
+    let layer = floor_under(g, x, y, pos.y, climb)
+    if layer == NO_NODE { .None } else { .Some((x, y, layer)) }
+}
+priv fn floor_under(g: LayeredNavGrid, x: u32, y: u32, height: f32, climb: f32) -> u32 {
+    let (layer, best, off) = (g.layers, NO_NODE, std.f32.INFINITY)
+    while layer > 0u32 {
+        layer -= 1u32
+        let i = kept_at(g, x, y, layer)
+        if i == NOWHERE { continue }
+        let d = std.f32.abs(g.elevation[i] - height)
+        // From the highest down, so they come nearer and then go away again. Equally near ones: the lower.
+        if d > climb && g.elevation[i] > height { continue }
+        if best == NO_NODE || d <= off && d <= climb { best = layer; off = d }
+        if g.elevation[i] <= height { break }
+    }
+    best
+}
+
+/// Each of these counts at once, for the next query. What the grid has no room for, no area, and ground that is not above that of the layers
+/// below it and below that of the ones above it is refused, and then nothing changes. A change to what is there already is none.
+pub fn LayeredNavGrid.set_cell(mut g: LayeredNavGrid, x: u32, y: u32, layer: u32, area_id: u8, flags: u32, elevation: f32) fails { core.Diagnostic } {
+    g.set_rect(x, y, layer, 1u32, 1u32, area_id, flags, elevation)?
+}
+/// Ground for `width` by `height` cells from `x`, `y` on, all at one height.
+pub fn LayeredNavGrid.set_rect(mut g: LayeredNavGrid, x: u32, y: u32, layer: u32, width: u32, height: u32, area_id: u8, flags: u32, elevation: f32) fails { core.Diagnostic } {
+    if !std.f32.is_finite(elevation) {
+        fail core.Diagnostic {
+            code: "nav.bad_elevation", path: cell_path(x, y, layer), field: "elevation", message: "ground cannot be ${elevation} high", expected: "a finite height",
+            actual: "${elevation}", fix: "to take ground away, use remove_rect",
+        }
+    }
+    check_area(area_id, x, y, layer)?
+    check_cells(g, x, y, layer, width, height)?
+    for cy in y..y + height { for cx in x..x + width { check_stack(g, cx, cy, layer, elevation)? } }
+    write_cells(mut g, x, y, layer, width, height, .Some(NavCell { area_id, flags, elevation }))
+}
+/// Another area where there is ground, such as mud after rain.
+pub fn LayeredNavGrid.set_area(mut g: LayeredNavGrid, x: u32, y: u32, layer: u32, area_id: u8) fails { core.Diagnostic } {
+    check_area(area_id, x, y, layer)?
+    let c = ground_of(g, x, y, layer)?
+    write_cells(mut g, x, y, layer, 1u32, 1u32, .Some(NavCell { area_id, ..c }))
+}
+/// Other flags where there is ground, such as a door that shuts.
+pub fn LayeredNavGrid.set_flags(mut g: LayeredNavGrid, x: u32, y: u32, layer: u32, flags: u32) fails { core.Diagnostic } {
+    let c = ground_of(g, x, y, layer)?
+    write_cells(mut g, x, y, layer, 1u32, 1u32, .Some(NavCell { flags, ..c }))
+}
+/// Takes ground away, such as a bridge that falls. It is no ceiling either then.
+pub fn LayeredNavGrid.remove_rect(mut g: LayeredNavGrid, x: u32, y: u32, layer: u32, width: u32, height: u32) fails { core.Diagnostic } {
+    check_cells(g, x, y, layer, width, height)?
+    write_cells(mut g, x, y, layer, width, height, .None)
+}
+
+priv fn cell_path(x: u32, y: u32, layer: u32) -> str { "cells[${x},${y},${layer}]" }
+priv fn check_area(area_id: u8, x: u32, y: u32, layer: u32) fails { core.Diagnostic } {
+    if area_id.to_u32() < AREAS { return }
+    fail core.Diagnostic {
+        code: "nav.bad_area", path: cell_path(x, y, layer), field: "area_id", message: "there is no area ${area_id}", expected: "0 to 31", actual: "${area_id}",
+        fix: "areas are the bits of a mask; keep finer kinds of ground in the cell's flags",
+    }
+}
+priv fn check_cells(g: LayeredNavGrid, x: u32, y: u32, layer: u32, width: u32, height: u32) fails { core.Diagnostic } {
+    let (x1, y1) = (x.to_u64() + width.to_u64(), y.to_u64() + height.to_u64())
+    if x1 <= g.frame.width.to_u64() && y1 <= g.frame.height.to_u64() && layer < g.layers { return }
+    fail core.Diagnostic {
+        code: "nav.not_on_grid", path: cell_path(x, y, layer), message: "${width} by ${height} cells from ${x}, ${y} in layer ${layer} are not all on the grid",
+        expected: "within ${g.frame.width} by ${g.frame.height}, and a layer below ${g.layers}", actual: "up to ${x1}, ${y1} in layer ${layer}",
+        fix: "ask LayeredNavGrid.cell_at for the cell of a position",
+    }
+}
+priv fn check_stack(g: LayeredNavGrid, x: u32, y: u32, layer: u32, elevation: f32) fails { core.Diagnostic } {
+    for other in 0u32..g.layers {
+        let i = kept_at(g, x, y, other)
+        if i == NOWHERE || other == layer { continue }
+        let there = g.elevation[i]
+        if other < layer && there < elevation || other > layer && there > elevation { continue }
+        fail core.Diagnostic {
+            code: "nav.bad_stack", path: cell_path(x, y, layer), field: "elevation", message: "layer ${layer} cannot be at ${elevation} with layer ${other} at ${there}",
+            expected: if other < layer { "above ${there}" } else { "below ${there}" }, actual: "${elevation}",
+            fix: "number the layers of a column from the lowest up, or move or remove layer ${other} first",
+        }
+    }
+}
+priv fn ground_of(g: LayeredNavGrid, x: u32, y: u32, layer: u32) -> NavCell fails { core.Diagnostic } {
+    check_cells(g, x, y, layer, 1u32, 1u32)?
+    let .Some(c) = g.cell(x, y, layer) else {
+        fail core.Diagnostic {
+            code: "nav.no_ground", path: cell_path(x, y, layer), message: "there is no ground at ${x}, ${y} in layer ${layer}", expected: "a cell with ground",
+            actual: "none", fix: "make it with set_cell",
+        }
+    }
+    c
+}
+/// All of these have been checked.
+priv fn write_cells(mut g: LayeredNavGrid, x: u32, y: u32, layer: u32, width: u32, height: u32, to: Option<NavCell>) {
+    if width == 0u32 || height == 0u32 { return }
+    let any = false
+    for cy in y..y + height {
+        for cx in x..x + width {
+            if g.cell(cx, cy, layer) == to { continue }
+            any = true
+            let page = page_at(g, cx, cy, layer)
+            if g.pages[page] == 0u32 {
+                for _ in 0..PAGE { g.area.push(NO_GROUND); g.flags.push(0u32); g.elevation.push(0.0f32) }
+                g.pages[page] = (g.area.len() / PAGE).to_u32()
+            }
+            let i = (g.pages[page] - 1u32).to_u64() * PAGE + in_page(cx, cy)
+            if g.area[i] != NO_GROUND { g.used[g.area[i].to_u64()] -= 1u32 }
+            if to is .Some(c) {
+                g.used[c.area_id.to_u64()] += 1u32
+                g.area[i] = c.area_id
+                g.flags[i] = c.flags
+                g.elevation[i] = c.elevation
+            } else { g.area[i] = NO_GROUND }
+        }
+    }
+    if !any { return }
+    g.version = g.version.next()
+    let across = chunks_in(g.frame.width)
+    for cy in y / CHUNK..(y + height - 1u32) / CHUNK + 1u32 { for cx in x / CHUNK..(x + width - 1u32) / CHUNK + 1u32 { g.chunks[cy.to_u64() * across + cx.to_u64()] = g.version } }
+}
+
+// -------- bodies and places --------
+
+/// A body, and how much room it needs above the ground.
+@derive(Copy)
+priv struct CellWalker {
+    body: Body
+    tall: f32
+    /// Two floors that it fits on are so far apart that it cannot step to both. Then none has to be chosen from.
+    sure: bool
+}
+priv fn walker(b: Body, p: AgentProfile) -> CellWalker { CellWalker { body: b, tall: p.height, sure: p.height > p.max_climb * 2.01f32 } }
+
+/// Ground that somebody can stand on. The layer is `NO_NODE` when there is none.
+@derive(Copy)
+priv struct Footing {
+    layer: u32 = 0xffff_ffffu32
+    area: u32 = 0u32
+    height: f32 = 0.0f32
+    ceiling: f32 = 0.0f32
+}
+priv fn admits(g: LayeredNavGrid, i: u64, ceiling: f32, w: CellWalker) -> bool {
+    g.flags[i] & FLAG_BLOCKED == 0u32 && (w.body.allowed >> g.area[i].to_u32()) & 1u32 == 1u32 && ceiling - g.elevation[i] >= w.tall
+}
+priv fn cell_ground_at(g: LayeredNavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> Footing {
+    let i = kept_at(g, x, y, layer)
+    if i == NOWHERE { return Footing {} }
+    let (ceiling, above) = (std.f32.INFINITY, layer + 1u32)
+    while above < g.layers {
+        let a = kept_at(g, x, y, above)
+        if a != NOWHERE { ceiling = g.elevation[a]; break }
+        above += 1u32
+    }
+    if admits(g, i, ceiling, w) { Footing { layer, area: g.area[i].to_u32(), height: g.elevation[i], ceiling } } else { Footing {} }
+}
+/// The ground of a column that is nearest in height to `from`, of that which the body can be on with a part of it on `from`: not more than a climb away,
+/// and with room for it under the lower of both ceilings and above the higher ground.
+priv fn ground_near(g: LayeredNavGrid, x: u32, y: u32, from: Footing, w: CellWalker) -> Footing {
+    let (best, off, ceiling, layer) = (Footing {}, 0.0f32, std.f32.INFINITY, g.layers)
+    while layer > 0u32 {
+        layer -= 1u32
+        let i = kept_at(g, x, y, layer)
+        if i == NOWHERE { continue }
+        let height = g.elevation[i]
+        let d = std.f32.abs(height - from.height)
+        // Equally near ones: the lower.
+        if d <= w.body.climb && (best.layer == NO_NODE || d <= off) && admits(g, i, ceiling, w) && std.num.min(ceiling, from.ceiling) - std.num.max(height, from.height) >= w.tall {
+            best = Footing { layer, area: g.area[i].to_u32(), height, ceiling }
+            off = d
+        }
+        ceiling = height
+        if height < from.height - w.body.climb { break }
+    }
+    best
+}
+/// The ground that somebody steps to from `from` in the column `fx`, `fy`: nearest to it, and it nearest to that. So each step can be gone back.
+@inline
+priv fn ground_beside(g: LayeredNavGrid, fx: u32, fy: u32, from: Footing, x: u32, y: u32, w: CellWalker) -> Footing {
+    let to = ground_near(g, x, y, from, w)
+    if w.sure || to.layer == NO_NODE { return to }
+    if ground_near(g, fx, fy, to, w).layer == from.layer { to } else { Footing {} }
+}
+/// Whether all of the body has ground, when that of its middle is `mid`. `x`, `y` is its lowest column.
+priv fn all_stand(g: LayeredNavGrid, x: u32, y: u32, mid: Footing, w: CellWalker) -> bool {
+    let (size, half) = (w.body.size, w.body.half)
+    if size == 1u32 { return true }
+    for dy in 0u32..size { for dx in 0u32..size { if (dx != half || dy != half) && ground_near(g, x + dx, y + dy, mid, w).layer == NO_NODE { return false } } }
+    true
+}
+/// The ground under the middle of the body when it is in this place, if it can be.
+priv fn ground_in(g: LayeredNavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> Footing {
+    let (size, half) = (w.body.size, w.body.half)
+    if x.to_u64() + size.to_u64() > g.frame.width.to_u64() || y.to_u64() + size.to_u64() > g.frame.height.to_u64() || layer >= g.layers { return Footing {} }
+    let mid = cell_ground_at(g, x + half, y + half, layer, w)
+    if mid.layer == NO_NODE || all_stand(g, x, y, mid, w) { mid } else { Footing {} }
+}
+
+/// Which way somebody can step, and to which layer: a bit for each of the eight ways, and from bit 8 on five for each layer. A diagonal step
+/// is there only when both ways around its corner are, and lead to the same place.
+priv fn layered_steps(g: LayeredNavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> u64 {
+    let half = w.body.half
+    let here = cell_ground_at(g, x + half, y + half, layer, w)
+    if here.layer == NO_NODE { return 0u64 }
+    let (beside, out) = ([Footing {}; 4], 0u64)
+    for side in 0..4 {
+        let d = side * 2
+        let to = stepped(g, x, y, here, d, w)
+        if to.layer == NO_NODE || !fits_after(g, x, y, d, to, w) { continue }
+        beside[side] = to
+        out = with_step(out, d, to.layer)
+    }
+    if !g.diagonals { return out }
+    for corner in 0..4 {
+        let (one, two, d) = (beside[corner], beside[(corner + 1) % 4], corner * 2 + 1)
+        if one.layer == NO_NODE || two.layer == NO_NODE { continue }
+        let to = stepped(g, x, y, here, d, w)
+        if to.layer == NO_NODE { continue }
+        let ((ax, ay), (bx, by)) = (moved(x, y, d - 1), moved(x, y, (d + 1) % 8))
+        // From the one beside it the way goes on as from the other: along the side that is not yet gone.
+        if stepped(g, ax, ay, one, (d + 1) % 8, w).layer != to.layer || stepped(g, bx, by, two, d - 1, w).layer != to.layer { continue }
+        if fits_after(g, x, y, d, to, w) { out = with_step(out, d, to.layer) }
+    }
+    out
+}
+@inline
+priv fn moved(x: u32, y: u32, d: u64) -> (u32, u32) { ((x.to_i64() + WAY_X[d]).to_u32(), (y.to_i64() + WAY_Y[d]).to_u32()) }
+@inline
+priv fn with_step(steps: u64, d: u64, layer: u32) -> u64 { steps | (1u64 << d) | (layer.to_u64() << (8 + d * 5)) }
+@inline
+priv fn step_layer(steps: u64, d: u64) -> u32 { ((steps >> (8 + d * 5)) & 31u64).to_u32() }
+/// Where the middle of the body comes to stand, if it can go there. Whether the rest of it fits is for `fits_after`.
+priv fn stepped(g: LayeredNavGrid, x: u32, y: u32, from: Footing, d: u64, w: CellWalker) -> Footing {
+    let (nx, ny, size, half) = (x.to_i64() + WAY_X[d], y.to_i64() + WAY_Y[d], w.body.size.to_i64(), w.body.half)
+    if nx < 0i64 || ny < 0i64 || nx + size > g.frame.width.to_i64() || ny + size > g.frame.height.to_i64() { return Footing {} }
+    ground_beside(g, x + half, y + half, from, nx.to_u32() + half, ny.to_u32() + half, w)
+}
+@inline
+priv fn fits_after(g: LayeredNavGrid, x: u32, y: u32, d: u64, to: Footing, w: CellWalker) -> bool {
+    let (nx, ny) = moved(x, y, d)
+    all_stand(g, nx, ny, to, w)
+}
+
+// -------- any map of cells --------
+
+/// What a search has to know of a map of cells with one or more layers. A place is a column and a layer, and is numbered
+/// layer by layer, row by row.
+pub trait CellMap {
+    priv fn frame(g: Self) -> GridFrame
+    priv fn layer_count(g: Self) -> u32
+    priv fn has_diagonals(g: Self) -> bool
+    priv fn now(g: Self) -> NavVersion
+    priv fn chunk_now(g: Self, x: u32, y: u32) -> NavVersion
+    priv fn walker_of(g: Self, p: AgentProfile) -> Option<CellWalker>
+    /// Whether the body can be there. The place must be one that the map has room for.
+    priv fn stands(g: Self, x: u32, y: u32, layer: u32, w: CellWalker) -> bool
+    /// Only for a place where the body can be. As `layered_steps` puts it.
+    priv fn steps(g: Self, x: u32, y: u32, layer: u32, w: CellWalker) -> u64
+    /// The multiplier of its middle cell in 256ths, and how high that is.
+    priv fn multiplier(g: Self, x: u32, y: u32, layer: u32, w: CellWalker) -> u32
+    priv fn ground_height(g: Self, x: u32, y: u32, layer: u32, w: CellWalker) -> f32
+    /// The layer that somebody at this place and height is on or over, as in `LayeredNavGrid.cell_at`, or `NO_NODE`.
+    priv fn layer_under(g: Self, x: u32, y: u32, height: f32, w: CellWalker) -> u32
+}
+impl CellMap for NavGrid {
+    fn frame(g: NavGrid) -> GridFrame { g.frame }
+    fn layer_count(g: NavGrid) -> u32 { 1u32 }
+    fn has_diagonals(g: NavGrid) -> bool { g.diagonals }
+    fn now(g: NavGrid) -> NavVersion { g.version }
+    fn chunk_now(g: NavGrid, x: u32, y: u32) -> NavVersion { g.chunk_version(x, y) ?? NavVersion { n: 0u32 } }
+    fn walker_of(g: NavGrid, p: AgentProfile) -> Option<CellWalker> { if body_of(g, p) is .Some(b) { .Some(walker(b, p)) } else { .None } }
+    fn stands(g: NavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> bool { fits(g, index(g.frame, x, y), w.body) }
+    fn steps(g: NavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> u64 { steps_from(g, x, y, w.body).to_u64() }
+    fn multiplier(g: NavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> u32 { w.body.costs[g.area[middle_cell(g, index(g.frame, x, y), w.body)].to_u64()] }
+    fn ground_height(g: NavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> f32 { g.elevation[middle_cell(g, index(g.frame, x, y), w.body)] }
+    // It has no layers to choose from, so it does not look at the height, as `NavGrid.find_path` does not know of one.
+    fn layer_under(g: NavGrid, x: u32, y: u32, height: f32, w: CellWalker) -> u32 { 0u32 }
+}
+impl CellMap for LayeredNavGrid {
+    fn frame(g: LayeredNavGrid) -> GridFrame { g.frame }
+    fn layer_count(g: LayeredNavGrid) -> u32 { g.layers }
+    fn has_diagonals(g: LayeredNavGrid) -> bool { g.diagonals }
+    fn now(g: LayeredNavGrid) -> NavVersion { g.version }
+    fn chunk_now(g: LayeredNavGrid, x: u32, y: u32) -> NavVersion { g.chunk_version(x, y) ?? NavVersion { n: 0u32 } }
+    fn walker_of(g: LayeredNavGrid, p: AgentProfile) -> Option<CellWalker> { if body_for(g.frame.cell, g.used, true, p) is .Some(b) { .Some(walker(b, p)) } else { .None } }
+    fn stands(g: LayeredNavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> bool { ground_in(g, x, y, layer, w).layer != NO_NODE }
+    fn steps(g: LayeredNavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> u64 { layered_steps(g, x, y, layer, w) }
+    fn multiplier(g: LayeredNavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> u32 { w.body.costs[g.area[kept_at(g, x + w.body.half, y + w.body.half, layer)].to_u64()] }
+    fn ground_height(g: LayeredNavGrid, x: u32, y: u32, layer: u32, w: CellWalker) -> f32 { g.elevation[kept_at(g, x + w.body.half, y + w.body.half, layer)] }
+    fn layer_under(g: LayeredNavGrid, x: u32, y: u32, height: f32, w: CellWalker) -> u32 {
+        let half = w.body.half
+        if x + half >= g.frame.width || y + half >= g.frame.height { return NO_NODE }
+        floor_under(g, x + half, y + half, height, w.body.climb)
+    }
+}
+
+/// A column and a layer.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Place {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub layer: u32 = 0u32
+}
+/// The place of somebody at this position, as `place_of` of a flat grid finds it: the nearest of those around it where the body fits, less
+/// than a cell away. In each column only the floor under the position is looked at, never one below that.
+priv fn place_at_height<G: CellMap>(g: G, pos: core.V3, w: CellWalker) -> Option<Place> {
+    if !pos.is_finite() { return .None }
+    let f = CellMap.frame(g)
+    for nth in 0u32..4u32 {
+        let .Some((x, y)) = around(f, core.V2 { x: pos.x, y: pos.z }, w.body.size, nth) else { continue }
+        let layer = CellMap.layer_under(g, x, y, pos.y, w)
+        if layer != NO_NODE { if CellMap.stands(g, x, y, layer, w) { return .Some(Place { x, y, layer }) } }
+    }
+    .None
+}
+priv fn place_middle_of<G: CellMap>(g: G, p: Place, w: CellWalker) -> core.V3 {
+    let at = middle(CellMap.frame(g), p.x, p.y, w.body.size)
+    core.V3 { x: at.x, y: CellMap.ground_height(g, p.x, p.y, p.layer, w), z: at.y }
+}
+/// `settled_at` of a flat grid for any map: as near to `pos` as the body can be in this place, on its ground.
+priv fn settled_on<G: CellMap>(g: G, pos: core.V3, p: Place, w: CellWalker) -> core.V3 {
+    let (f, flat) = (CellMap.frame(g), core.V2 { x: pos.x, y: pos.z })
+    let ((px, py), size) = (in_cells(f, flat, w.body.size), w.body.size.to_f64())
+    let slack = std.num.max(size * 0.5f64 - w.body.radius, 0.0f64)
+    let (dx, dy) = (std.num.clamp(px - p.x.to_f64(), -1.0f64, 1.0f64), std.num.clamp(py - p.y.to_f64(), -1.0f64, 1.0f64))
+    let steps = (CellMap.steps(g, p.x, p.y, p.layer, w) & 255u64).to_u32()
+    let (wx, wy) = (if dx < 0.0f64 { 4u64 } else { 0u64 }, if dy < 0.0f64 { 6u64 } else { 2u64 })
+    if std.f64.abs(dx) > slack && !has_step(steps, wx) { dx = std.num.clamp(dx, -slack, slack) }
+    if std.f64.abs(dy) > slack && !has_step(steps, wy) { dy = std.num.clamp(dy, -slack, slack) }
+    if std.f64.abs(dx) > slack && std.f64.abs(dy) > slack {
+        let corner = if wx == 0 { if wy == 2 { 1u64 } else { 7u64 } } else if wy == 2 { 3u64 } else { 5u64 }
+        if !has_step(steps, corner) { dx = std.num.clamp(dx, -slack, slack); dy = std.num.clamp(dy, -slack, slack) }
+    }
+    let (at, cell) = (place_middle_of(g, p, w), f.cell.to_f64())
+    if dx == px - p.x.to_f64() && dy == py - p.y.to_f64() { return core.V3 { x: pos.x, y: at.y, z: pos.z } }
+    core.V3 { x: (at.x.to_f64() + dx * cell).to_f32(), y: at.y, z: (at.z.to_f64() + dy * cell).to_f32() }
+}
+
+/// A part of a map to search in, with a number for each place in it.
+@derive(Copy)
+priv struct Part { x0: u32, y0: u32, width: u32, height: u32, layers: u32 }
+priv fn whole<G: CellMap>(g: G) -> Part { let f = CellMap.frame(g); Part { x0: 0u32, y0: 0u32, width: f.width, height: f.height, layers: CellMap.layer_count(g) } }
+priv fn cells_of(p: Part) -> u32 { p.width * p.height * p.layers }
+@inline
+priv fn node_in(p: Part, at: Place) -> u32 { (at.layer * p.height + (at.y - p.y0)) * p.width + (at.x - p.x0) }
+@inline
+priv fn place_in_part(p: Part, node: u32) -> Place {
+    let row = node / p.width
+    Place { x: p.x0 + node % p.width, y: p.y0 + row % p.height, layer: row / p.height }
+}
+@inline
+priv fn is_in(p: Part, x: i64, y: i64) -> bool { x >= p.x0.to_i64() && y >= p.y0.to_i64() && x < p.x0.to_i64() + p.width.to_i64() && y < p.y0.to_i64() + p.height.to_i64() }
+/// What a search goes to, and what it needs to say how much is left at least.
+@derive(Copy)
+priv struct Aim {
+    to: Place
+    height: f32
+    diagonals: bool
+    least: u64
+    /// For each metre up or down, as a step goes no further up than a climb. 0 on a map with one layer, which is searched as `NavGrid.find_path` does.
+    by_height: f64
+}
+priv fn aim_at<G: CellMap>(g: G, w: CellWalker, to: Place) -> Aim {
+    // A hair less than it is, for how heights are rounded.
+    let by_height = if CellMap.layer_count(g) == 1u32 { 0.0f64 } else { (STRAIGHT * 2 * w.body.least).to_f64() * 0.9999f64 / std.num.max(w.body.climb.to_f64(), 0.000001f64) }
+    Aim { to, height: CellMap.ground_height(g, to.x, to.y, to.layer, w), diagonals: CellMap.has_diagonals(g), least: w.body.least, by_height }
+}
+/// What the way there costs at least. Being right under the goal is not being near it.
+@inline
+priv fn left_to(a: Aim, from: Place, height: f32) -> u64 {
+    let flat = free_cost(apart(from.x, a.to.x), apart(from.y, a.to.y), a.diagonals, a.least)
+    if a.by_height == 0.0f64 { return flat }
+    std.num.max(flat, std.num.min(std.f64.abs(height.to_f64() - a.height.to_f64()) * a.by_height, 1.0e15f64).to_u64())
+}
+priv fn left_from<G: CellMap>(g: G, w: CellWalker, a: Aim, p: Place) -> u64 { left_to(a, p, if a.by_height == 0.0f64 { 0.0f32 } else { CellMap.ground_height(g, p.x, p.y, p.layer, w) }) }
+
+/// A* from one place towards another, without leaving this part of the map. True when it got there; the search is then in `s`, and else
+/// it has seen all that can be reached, or `max_nodes`. Only with room for the part in `s`.
+priv fn search_part<G: CellMap>(g: G, w: CellWalker, part: Part, from: Place, to: Place, mut s: QueryScratch) -> bool {
+    let aim = aim_at(g, w, to)
+    if !s.begin(cells_of(part)) { return false }
+    let _ = s.offer(node_in(part, from), 0u64, left_from(g, w, aim, from), NO_NODE, 0u32)
+    while s.take() is .Some(node) {
+        let at = place_in_part(part, node)
+        if at == to { return true }
+        let (steps, cost, mine) = (CellMap.steps(g, at.x, at.y, at.layer, w), s.cost(node), CellMap.multiplier(g, at.x, at.y, at.layer, w))
+        for d in 0..8 {
+            if (steps >> d) & 1u64 == 0u64 { continue }
+            let (nx, ny) = (at.x.to_i64() + WAY_X[d], at.y.to_i64() + WAY_Y[d])
+            if !is_in(part, nx, ny) { continue }
+            let n = Place { x: nx.to_u32(), y: ny.to_u32(), layer: step_layer(steps, d) }
+            let _ = s.offer(node_in(part, n), cost + step_cost(mine, CellMap.multiplier(g, n.x, n.y, n.layer, w), d), left_from(g, w, aim, n), node, d.to_u32())
+        }
+    }
+    false
+}
+
+// -------- questions --------
+
+/// The nearest position at most `reach` away where the body fits: over the place where `pos` is, or the middle of another. For a goal that may be inside
+/// of something. In each column only the floor under `pos` is looked at, so it finds none through a ceiling. `.None` for a bad position, reach or
+/// profile too.
+pub fn LayeredNavGrid.find_nearest(g: LayeredNavGrid, pos: core.V3, reach: f32, profile: AgentProfile) -> Option<core.V3> {
+    let .Some(w) = CellMap.walker_of(g, profile) else { return .None }
+    if !pos.is_finite() || !(reach >= 0.0f32) { return .None }
+    let (flat, size) = (core.V2 { x: pos.x, y: pos.z }, w.body.size)
+    let ((px, py), cell) = (in_cells(g.frame, flat, size), g.frame.cell.to_f64())
+    let far = reach.to_f64() / cell
+    let ((x0, x1), (y0, y1)) = (cells_within(px, far, g.frame.width), cells_within(py, far, g.frame.height))
+    let best = far * far
+    let found: Option<core.V3> = .None
+    if around(g.frame, flat, size, 0u32) is .Some((x, y)) {
+        // Right here it need not be the middle of the place.
+        let layer = CellMap.layer_under(g, x, y, pos.y, w)
+        if layer != NO_NODE {
+            if CellMap.stands(g, x, y, layer, w) {
+                let at = settled_on(g, pos, Place { x, y, layer }, w)
+                let d = away(pos, at, cell)
+                if d <= best { best = d; found = .Some(at) }
+            }
+        }
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = (x.to_f64() - px, y.to_f64() - py)
+            if dx * dx + dy * dy > best { continue }
+            let layer = CellMap.layer_under(g, x, y, pos.y, w)
+            if layer == NO_NODE { continue }
+            let up = (CellMap.ground_height(g, x, y, layer, w).to_f64() - pos.y.to_f64()) / cell
+            let d = dx * dx + dy * dy + up * up
+            if d > best || d == best && found.is_some() { continue }
+            if CellMap.stands(g, x, y, layer, w) { best = d; found = .Some(place_middle_of(g, Place { x, y, layer }, w)) }
+        }
+    }
+    found
+}
+priv fn away(a: core.V3, b: core.V3, cell: f64) -> f64 {
+    let (x, y, z) = ((a.x.to_f64() - b.x.to_f64()) / cell, (a.y.to_f64() - b.y.to_f64()) / cell, (a.z.to_f64() - b.z.to_f64()) / cell)
+    x * x + y * y + z * z
+}
+
+/// The cheapest way for this body, by A* over all cells. As `NavGrid.find_path`, with positions in the world: the height of `start` and `goal` says
+/// which floor they are on, as in `cell_at`. A position in `out` is on the ground, at each turn and at each change of the layer; between two of
+/// them the way follows the ground.
+///
+/// `scratch` needs a node for each cell of each layer. `HpaGraph.find_path` needs much less.
+pub fn LayeredNavGrid.find_path(g: LayeredNavGrid, start: core.V3, goal: core.V3, profile: AgentProfile, mut scratch: QueryScratch, mut out: [core.V3]) -> (QueryStatus, u32) {
+    let part = whole(g)
+    if !scratch.begin(cells_of(part)) { return (.OutOfScratch, 0u32) }
+    let .Some(w) = CellMap.walker_of(g, profile) else { return (.InvalidProfile, 0u32) }
+    let .Some(from) = place_at_height(g, start, w) else { return (.InvalidStart, 0u32) }
+    let .Some(to) = place_at_height(g, goal, w) else { return (.InvalidGoal, 0u32) }
+    let found = search_part(g, w, part, from, to, mut scratch)
+    let end = if found { node_in(part, to) } else { scratch.nearest() }
+    let _ = scratch.trace(end)
+    let last = if found { settled_on(g, goal, to, w) } else { place_middle_of(g, place_in_part(part, end), w) }
+    let count = turns(g, w, part, scratch, found, start, end, last, mut out)
+    if count > out.len() { return (.Partial, out.len().to_u32()) }
+    let status: QueryStatus = if found { .Found } else if place_in_part(part, end) == from && !scratch.stats().limited { .Unreachable } else { .Partial }
+    (status, count.to_u32())
+}
+/// The start, the places where the way to `end` turns or changes its layer, and `last`. Returns how many there are, also those that `out`
+/// has no room for.
+priv fn turns<G: CellMap>(g: G, w: CellWalker, part: Part, s: QueryScratch, found: bool, start: core.V3, end: u32, last: core.V3, mut out: [core.V3]) -> u64 {
+    let (n, at) = (1u64, end)
+    if s.parent(end) != NO_NODE || found && !is_over(last, start) { n += 1 }
+    while s.parent(at) != NO_NODE {
+        let before = s.parent(at)
+        if is_turn(part, s, before, at) { n += 1 }
+        at = before
+    }
+    if out.len() > 0 { out[0] = start }
+    if n == 1 { return n }
+    let i = n - 1
+    if i < out.len() { out[i] = last }
+    at = end
+    while s.parent(at) != NO_NODE {
+        let before = s.parent(at)
+        if is_turn(part, s, before, at) {
+            i -= 1
+            if i < out.len() { out[i] = place_middle_of(g, place_in_part(part, before), w) }
+        }
+        at = before
+    }
+    n
+}
+/// Who is there already need not go to the ground below their feet.
+priv fn is_over(a: core.V3, b: core.V3) -> bool { a.x == b.x && a.z == b.z }
+priv fn is_turn(part: Part, s: QueryScratch, before: u32, at: u32) -> bool {
+    s.parent(before) != NO_NODE && (s.via(before) != s.via(at) || place_in_part(part, before).layer != place_in_part(part, at).layer)
+}
+
+// -------- to look at --------
+
+@derive(Copy, std.Json)
+pub struct LayerView {
+    /// Cells with ground, and how many of those are blocked.
+    pub cells: u32 = 0u32
+    pub blocked: u32 = 0u32
+    pub lowest: f32 = 0.0f32
+    pub highest: f32 = 0.0f32
+}
+@derive(std.Json)
+pub struct LayeredGridView {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub cell_size: f32 = 0.0f32
+    pub origin: core.V2 = core.V2 {}
+    pub diagonals: bool = true
+    pub version: u32 = 0u32
+    /// Squares of 32 by 32 cells that memory was taken for.
+    pub pages: u64 = 0u64
+    pub layers: Vec<LayerView> = []
+    pub areas: Vec<AreaCount> = []
+}
+pub fn LayeredNavGrid.view(g: LayeredNavGrid) -> LayeredGridView {
+    let v = LayeredGridView {
+        width: g.frame.width, height: g.frame.height, cell_size: g.frame.cell, origin: g.frame.origin, diagonals: g.diagonals, version: g.version.n,
+        pages: g.area.len() / PAGE, areas: [AreaCount { area_id: a.to_u8(), cells: g.used[a] } for a in 0..g.used.len() if g.used[a] > 0u32],
+    }
+    for layer in 0u32..g.layers {
+        let l = LayerView {}
+        for y in 0u32..g.frame.height {
+            for x in 0u32..g.frame.width {
+                let i = kept_at(g, x, y, layer)
+                if i == NOWHERE { continue }
+                l.lowest = if l.cells == 0u32 { g.elevation[i] } else { std.num.min(l.lowest, g.elevation[i]) }
+                l.highest = if l.cells == 0u32 { g.elevation[i] } else { std.num.max(l.highest, g.elevation[i]) }
+                l.cells += 1u32
+                if g.flags[i] & FLAG_BLOCKED != 0u32 { l.blocked += 1u32 }
+            }
+        }
+        v.layers.push(l)
+    }
+    v
+}
+/// As JSON.
+pub fn LayeredNavGrid.inspect(g: LayeredNavGrid) -> str { std.json.encode(g.view()) }
+/// One line for the grid and one for each layer.
+pub fn LayeredNavGrid.inspect_text(g: LayeredNavGrid) -> str {
+    let v = g.view()
+    let out = "${v.width} by ${v.height} columns of ${v.cell_size}, ${v.areas.len()} areas, version ${v.version}"
+    for i in 0..v.layers.len() { let l = v.layers[i]; out.push("\nlayer ${i}: ${l.cells} cells, ${l.blocked} blocked, ${l.lowest} to ${l.highest} high") }
+    out
+}
+/// A sign for each of these cells of one layer, the row with the highest y first: as `NavGrid.map_text`, and a space where there is no ground.
+pub fn LayeredNavGrid.map_text(g: LayeredNavGrid, layer: u32, x: u32, y: u32, width: u32, height: u32) -> str {
+    let (out, (x1, y1)) = ("", ends(g.frame, x, y, width, height))
+    let cy = y1
+    while cy > y {
+        cy -= 1u32
+        for cx in x..x1 {
+            if g.cell(cx, cy, layer) is .Some(c) {
+                let a = c.area_id.to_u64()
+                out.push(if c.flags & FLAG_BLOCKED != 0u32 { "#" } else { ".123456789abcdefghijklmnopqrstuv"[a..a + 1] })
+            } else { out.push(" ") }
+        }
+        if cy > y { out.push("\n") }
+    }
+    out
+}
+/// The edges of the ground, at its height, added to `out`: a line at each side of an open cell where somebody who climbs so high cannot go
+/// on. It does not look at how much room there is above.
+pub fn LayeredNavGrid.debug_lines(g: LayeredNavGrid, max_climb: f32, color: core.Color, mut out: Vec<geo.LineSegment>) {
+    for layer in 0u32..g.layers {
+        for y in 0u32..g.frame.height {
+            for x in 0u32..g.frame.width {
+                let i = kept_at(g, x, y, layer)
+                if i == NOWHERE { continue }
+                if g.flags[i] & FLAG_BLOCKED != 0u32 { continue }
+                let h = g.elevation[i]
+                for d in [0u64, 2u64, 4u64, 6u64] {
+                    if goes_on(g, x.to_i64() + WAY_X[d], y.to_i64() + WAY_Y[d], h, max_climb) { continue }
+                    // The corner that comes first when going around, and the next one.
+                    let (ax, ay) = (if d == 0 || d == 2 { x + 1u32 } else { x }, if d == 2 || d == 4 { y + 1u32 } else { y })
+                    let (bx, by) = (if d == 0 || d == 6 { x + 1u32 } else { x }, if d == 0 || d == 2 { y + 1u32 } else { y })
+                    out.push(geo.LineSegment { a: corner_of(g.frame, h, ax, ay), b: corner_of(g.frame, h, bx, by), color })
+                }
+            }
+        }
+    }
+}
+priv fn goes_on(g: LayeredNavGrid, x: i64, y: i64, height: f32, climb: f32) -> bool {
+    if x < 0i64 || y < 0i64 || x >= g.frame.width.to_i64() || y >= g.frame.height.to_i64() { return false }
+    for layer in 0u32..g.layers {
+        let i = kept_at(g, x.to_u32(), y.to_u32(), layer)
+        if i != NOWHERE { if g.flags[i] & FLAG_BLOCKED == 0u32 && std.f32.abs(g.elevation[i] - height) <= climb { return true } }
+    }
+    false
+}

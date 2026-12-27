@@ -1,0 +1,108 @@
+/// Reading the state of the game, now or after a tick that the DVR keeps, for the state panel and for `sausage dvr state` and
+/// `sausage dvr diff`. Nothing here changes the game: see docs/decisions/0085-state-inspector.md.
+namespace runner
+
+/// The tick of the state there is: after a trap, that of the last checkpoint.
+pub fn Play.state_tick(p: Play) -> u64 needs { host.Raw } { if p.game.is_halted() { p.game.last_checkpoint().tick } else { p.game.tick_count() } }
+
+/// The state after a tick that is kept, as JSON. The game is afterwards exactly as it was, and has not noticed: a tick that is
+/// not at hand is run again from the checkpoint before it, and then the game goes back to a checkpoint of now. Where that
+/// would take another instance of the game, whose `on_reload` may change the state (ADR 0071), it is refused. So it is where a
+/// tick on the way heard something over a link that the game did not keep, as it would go another way without it. What a
+/// session of `netcode` hears is kept, and its ticks run again in silence (ADR 0086).
+pub fn Play.state_after(mut p: Play, tick: u64) -> str needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } fails { core.Diagnostic } {
+    if tick == p.state_tick() { return p.game.inspect()? }
+    let oldest = p.dvr.oldest() ?? fail nothing_kept("the state of tick ${tick} is not kept")
+    let newest = p.dvr.newest()
+    if tick < oldest || tick > newest {
+        let near = std.num.clamp(tick, oldest, newest)
+        fail core.Diagnostic {
+            code: "dvr.out_of_range", path: "${tick}", field: "tick", message: "the state after tick ${tick} is not kept", expected: "ticks between ${oldest} and ${newest}", actual: "${tick}",
+            did_you_mean: "${near}", fix: "take a tick that is kept; `sausage dev --dvr SECONDS` keeps more of them",
+        }
+    }
+    if tick == newest && p.scrub.on { if p.scrub.head is .Some(h) { return h.at.text.clone() } }
+    let key = p.dvr.keys[p.dvr.nearest(tick) ?? fail nothing_kept("tick ${tick} is not kept")].clone()
+    if key.at.tick == tick { return key.at.text.clone() }
+    if p.game.is_halted() {
+        fail core.Diagnostic { code: "dvr.game_stopped", path: "${tick}", field: "tick", message: "the game stopped at a trap, and tick ${tick} would have to run again", expected: "tick ${key.at.tick}, whose state is at hand", actual: "${tick}", did_you_mean: "${key.at.tick}", fix: "press F8 in the game or fix the code first, or look into the crash take" }
+    }
+    let full = std.hot.with_box<Kept, bool>(p.ctx) { k => k.over_limit() }
+    if full || key.build != p.dvr.build || key.loads != loads_of(p.ctx) {
+        let why = if key.build != p.dvr.build { "other code played it, before the last reload" } else { "the game has loaded assets since then, and would load them again" }
+        fail core.Diagnostic {
+            code: "dvr.not_repeatable", path: "${tick}", field: "tick", message: "tick ${tick} cannot be run again without a trace: ${why}", expected: "tick ${key.at.tick}, whose state is at hand, or a later one", actual: "${tick}",
+            did_you_mean: "${key.at.tick}", fix: "look at tick ${key.at.tick}, or go to tick ${tick} on the timeline (F8)",
+        }
+    }
+    if connected_module(p.ctx) is .Some(name) {
+        fail core.Diagnostic {
+            code: "dvr.not_repeatable", path: "${tick}", field: "tick", message: "tick ${tick} cannot be run again without a trace: the module '${name}' has a connection open, and does not ask whether a tick runs again, so that packets would be taken and sent a second time",
+            expected: "tick ${key.at.tick}, whose state is at hand, or no open connection in the module '${name}'", actual: "${tick}", did_you_mean: "${key.at.tick}", fix: "look at tick ${key.at.tick}",
+        }
+    }
+    if p.dvr.not_kept(key.at.tick + 1u64, tick) is .Some((heard, link)) {
+        fail core.Diagnostic {
+            code: "dvr.not_repeatable", path: "${tick}", field: "tick", message: "tick ${tick} cannot be run again without a trace: tick ${heard} heard something over link ${link} that the game did not keep",
+            expected: "tick ${key.at.tick}, whose state is at hand, or ticks whose bytes `Keeper.keep_tick(${link}, ..)` kept", actual: "${tick}", did_you_mean: "${key.at.tick}",
+            fix: "look at tick ${key.at.tick}; to read the others, keep what a tick hears, as netcode does",
+        }
+    }
+    let live = !p.scrub.on
+    if live { stand_still(mut p)? }
+    let at = p.scrub.at
+    p.game.checkpoint()?
+    let here = p.newest_key()
+    let got: Result<str, core.Diagnostic> = try { go_back(mut p, tick)?; .Ok(p.game.inspect()?) } catch { d => .Err(d) }
+    if live { go_on(mut p)? } else {
+        let _ = put_at(mut p, here)?
+        stand_at(p, at)
+        std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.heard = [] }
+    }
+    match got { .Ok(text) => text, .Err(d) => fail d }
+}
+
+/// What the game told, for `sausage dvr timeline`, in a file beside `c.path` with a record on each line. `c.message` is an
+/// `observe.TimelineFilter` as JSON, and `c.last` asks for the last ticks. Nothing runs again for it: what a tick told is kept
+/// from the time it ran, also by a game that stopped at a trap.
+pub fn Play.read_told(p: Play, c: Command) -> str needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let newest = p.dvr.newest()
+    let f = try { std.json.decode<observe.TimelineFilter>(if c.message.is_empty() { "{}" } else { c.message })? } catch { std.json.Bad { .. } => fail core.Diagnostic {
+        code: "dvr.bad_filter", path: "records", field: "message", message: "this is not a filter for the timeline", expected: "an observe.TimelineFilter as JSON", actual: c.message.clone(), fix: "use `sausage dvr timeline`, of the same version as `sausage dev`",
+    } }
+    if c.last is .Some(n) { f.from = newest + 1u64 - std.num.min(newest, n) }
+    if f.at is .Some(tick) && tick > newest {
+        fail core.Diagnostic {
+            code: "dvr.out_of_range", path: "${tick}", field: "tick", message: "tick ${tick} has not been played yet", expected: "a tick up to ${newest}", actual: "${tick}", did_you_mean: "${newest}", fix: "take a tick that was played",
+        }
+    }
+    let found = std.hot.with_box<Kept, Vec<observe.TimelineRecord>>(p.ctx) { k => k.told.pick(f) }
+    let file = "${c.path}.0.json"
+    write_now(file, observe.to_lines<observe.TimelineRecord>(found))?
+    ",\"at\":[${newest}],\"files\":${std.json.encode([file].to_vec())}"
+}
+
+/// The states that a command asks for, each in a file of its own beside `c.path`, whose names the event `state` has: they may be
+/// larger than a line should be. With `message` "diff" these are the tick to compare with and the tick to look at, else only that.
+/// Without ticks it is the one that is shown now, and to compare with the one before it.
+pub fn Play.read_states(mut p: Play, c: Command) -> str needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let now = p.state_tick()
+    let to = c.to ?? now
+    let ticks = [to].to_vec()
+    match c.message {
+        "" => (),
+        "diff" => ticks = [c.from ?? (to - std.num.min(to, c.last ?? 1u64)), to].to_vec(),
+        _ => fail core.unknown_field("state", c.message, ["diff"]),
+    }
+    // All of them first, so that a refusal leaves no file behind.
+    let texts: Vec<str> = []
+    for t in ticks { texts.push(p.state_after(t)?) }
+    let files: Vec<str> = []
+    for i in 0u64..ticks.len() {
+        let text = texts[i].clone()
+        let file = "${c.path}.${i}.json"
+        write_now(file, if text.is_empty() { "null" } else { text })?
+        files.push(file)
+    }
+    ",\"at\":${std.json.encode(ticks)},\"files\":${std.json.encode(files)},\"now\":${now},\"held\":${p.scrub.on},\"halted\":${p.game.is_halted()}"
+}

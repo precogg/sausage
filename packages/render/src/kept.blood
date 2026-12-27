@@ -1,0 +1,596 @@
+/// Meshes and poses that stay on the GPU (ADR 0047). Each pane draws the parts of a set that are in its view and at the right
+/// distance, and each shadow map those that can throw a shadow into it.
+namespace render
+
+/// Rows of joints, one for each pose.
+@derive(Copy)
+priv struct PoseTable {
+    /// None once it is released.
+    buffer: platform.BufferId = platform.BufferId {}
+    bytes: u32 = 0u32
+    row_joints: u32 = 0u32
+    rows: u32 = 0u32
+    /// The farthest that any joint of any row takes the origin, and the most that it stretches anything.
+    lean: f32 = 0.0f32
+    stretch: f32 = 1.0f32
+}
+
+@derive(Copy)
+priv struct Part {
+    mesh: u32 = 0u32
+    material: u32 = 0u32
+    first: u32 = 0u32
+    count: u32 = 0u32
+    near: f32 = 0.0f32
+    far: f32 = 0.0f32
+    /// Around all its meshes, in every pose of the table.
+    ball: core.V4 = core.V4 {}
+    /// The largest scale in it, and the largest `first_joint`.
+    scale: f32 = 0.0f32
+    joint: u32 = 0u32
+}
+
+priv struct KeptSet {
+    /// None once it is released.
+    buffer: platform.BufferId = platform.BufferId {}
+    bytes: u32 = 0u32
+    poses: u32 = 0u32
+    parts: Vec<Part> = []
+    /// How many meshes, each of which a draw with `live` needs a value for.
+    meshes: u32 = 0u32
+}
+
+/// Values of the meshes of a set in one frame (ADR 0060), in `Renderer.lives[buffer]`: those that draws of `kept` with
+/// this `live` share. `moves` is where in `KeptDraws.moves` the farthest move of each part of the set begins.
+@derive(Copy)
+priv struct LiveSlot { kept: u32 = 0u32, live: u32 = 0u32, buffer: u64 = 0, moves: u64 = 0 }
+
+/// A part that one pane has at the right distance: of which of the frame's draws, and whether it is in view.
+@derive(Copy)
+priv struct Near { reach: f32, draw: u32 = 0u32, part: u32 = 0u32, seen: bool = false }
+
+pub struct KeptDraws {
+    pub draws: Vec<platform.DrawKept> = []
+    /// For each of them the words of `Draw` in shaders/mesh.part.saus.wgsl, without and with joints.
+    pub words: Vec<[platform.Words; 2]> = []
+    pub parts: Vec<Near> = []
+    /// Where each pane's begin in `parts`. One more says where the last ends.
+    pub panes: Vec<u64> = []
+    /// For each draw, 1 + the one of `slots` with the values of its meshes, or 0 for none.
+    pub live: Vec<u32> = []
+    pub slots: Vec<LiveSlot> = []
+    /// Which of `Renderer.lives` a slot of this frame has.
+    pub taken: Vec<bool> = []
+    pub moves: Vec<f32> = []
+}
+
+pub fn KeptDraws.clear(mut k: KeptDraws) {
+    k.draws.clear()
+    k.words.clear()
+    k.parts.clear()
+    k.panes.clear()
+    k.live.clear()
+    k.slots.clear()
+    k.taken.clear()
+    k.moves.clear()
+}
+
+priv const KEPT_BYTES: u64 = 92
+priv const LIVE_BYTES: u64 = 28
+priv const JOINT_BYTES: u64 = 48
+/// Of one buffer.
+priv const MOST_BYTES: u64 = 0x8000_0000
+/// A pose at the very start of its row could fall just short of it, as few times are exact in a float.
+priv const ROW_ROOM: f32 = 0.001f32
+
+/// As they lie on the GPU.
+pub fn kept_bytes(meshes: [platform.KeptMesh]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(meshes.len() * KEPT_BYTES)
+    for d in meshes {
+        for x in [d.phase, d.delay, d.pos_x, d.pos_y, d.pos_z, d.rot_x, d.rot_y, d.rot_z, d.rot_w, d.scale, d.stretch_x, d.stretch_y, d.stretch_z] { out.push_u32_le(std.f32.to_bits(x)) }
+        for x in [d.first_joint, d.tint, d.inst_0, d.inst_1, d.inst_2, d.inst_3] { out.push_u32_le(x) }
+        for x in [d.param_0, d.param_1, d.param_2, d.param_3] { out.push_u32_le(std.f32.to_bits(x)) }
+    }
+    out
+}
+
+pub fn pose_bytes(joints: [platform.JointMatrix]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(joints.len() * JOINT_BYTES)
+    for j in joints { for x in [j.xx, j.xy, j.xz, j.xo, j.yx, j.yy, j.yz, j.yo, j.zx, j.zy, j.zz, j.zo] { out.push_u32_le(std.f32.to_bits(x)) } }
+    out
+}
+
+priv fn bad_kept(field: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "kept.bad", field: field.clone(), path: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: fix.clone() }
+}
+
+pub fn Renderer.keep_poses(mut r: Renderer, joints: [platform.JointMatrix], row_joints: u32) -> platform.PosesId needs { platform.Gpu } fails { core.Diagnostic } {
+    if row_joints == 0u32 || joints.is_empty() || joints.len() % row_joints.to_u64() != 0 {
+        fail bad_kept("joints", "the joints are not a whole number of rows", "a multiple of row_joints, which is ${row_joints}", "${joints.len()} joints", "give every row a matrix for each of its joints")
+    }
+    if joints.len() * JOINT_BYTES >= MOST_BYTES { fail bad_kept("joints", "there are too many", "less than ${MOST_BYTES / JOINT_BYTES}", "${joints.len()}", "keep fewer rows, or several tables") }
+    let table = PoseTable { row_joints, rows: (joints.len() / row_joints.to_u64()).to_u32(), bytes: (joints.len() * JOINT_BYTES).to_u32(), stretch: 0.0f32 }
+    for i in 0..joints.len() {
+        let j = joints[i]
+        let (lean, stretch) = (core.V3.new(j.xo, j.yo, j.zo).len(), stretch_of(j))
+        if !(lean < MANY && stretch < MANY) {
+            fail bad_kept("joints[${i}]", "a matrix has a value that is no number or far too large", "less than ${MANY}", "${std.num.max(lean, stretch)}", "look for a division by 0 in the pose of row ${i / row_joints.to_u64()}")
+        }
+        table.lean = std.num.max(table.lean, lean)
+        table.stretch = std.num.max(table.stretch, stretch)
+    }
+    table.buffer = r.device.buffer(platform.BufferDesc { bytes: table.bytes, usage: platform.BUF_STORAGE }, pose_bytes(joints).view_of())?
+    r.poses.push(table)
+    platform.PosesId { raw: r.poses.len().to_u32() }
+}
+
+/// No direction gets longer than this makes it: the smaller of two bounds, each safe also for a sheared joint. The second is
+/// exact for one that only scales along its axes.
+priv fn stretch_of(j: platform.JointMatrix) -> f32 {
+    let squares = j.xx * j.xx + j.xy * j.xy + j.xz * j.xz + j.yx * j.yx + j.yy * j.yy + j.yz * j.yz + j.zx * j.zx + j.zy * j.zy + j.zz * j.zz
+    let (xx, xy, xz) = (std.f32.abs(j.xx), std.f32.abs(j.xy), std.f32.abs(j.xz))
+    let (yx, yy, yz) = (std.f32.abs(j.yx), std.f32.abs(j.yy), std.f32.abs(j.yz))
+    let (zx, zy, zz) = (std.f32.abs(j.zx), std.f32.abs(j.zy), std.f32.abs(j.zz))
+    let column = std.num.max(std.num.max(xx + yx + zx, xy + yy + zy), xz + yz + zz)
+    let row = std.num.max(std.num.max(xx + xy + xz, yx + yy + yz), zx + zy + zz)
+    std.f32.sqrt(std.num.min(squares, column * row))
+}
+
+/// The table in place `raw - 1`.
+priv fn Renderer.pose_table(r: Renderer, raw: u32) -> PoseTable fails { core.Diagnostic } {
+    let i = raw.to_u64()
+    if i > 0 && i <= r.poses.len() && r.poses[i - 1].buffer.valid() { return r.poses[i - 1] }
+    fail gone("poses", raw, i > 0 && i <= r.poses.len(), "keep_poses")
+}
+
+pub fn Renderer.keep_meshes(mut r: Renderer, meshes: [platform.KeptMesh], parts: [platform.KeptPart], poses: platform.PosesId) -> platform.KeptId needs { platform.Gpu } fails { core.Diagnostic } {
+    if meshes.is_empty() || parts.is_empty() { fail bad_kept("parts", "there is nothing to keep", "at least one mesh and one part", "${meshes.len()} meshes in ${parts.len()} parts", "leave the call out when there is nothing") }
+    if meshes.len() * KEPT_BYTES >= MOST_BYTES { fail bad_kept("meshes", "there are too many", "less than ${MOST_BYTES / KEPT_BYTES}", "${meshes.len()}", "keep several sets") }
+    let table = if poses.valid() { r.pose_table(poses.raw)? } else { PoseTable {} }
+    let set = KeptSet { poses: poses.raw, bytes: (meshes.len() * KEPT_BYTES).to_u32(), meshes: meshes.len().to_u32() }
+    for i in 0..parts.len() { set.parts.push(r.part_of(i, parts[i], meshes, table)?) }
+    set.buffer = r.device.buffer(platform.BufferDesc { bytes: set.bytes, usage: platform.BUF_VERTEX }, kept_bytes(meshes).view_of())?
+    r.kept.push(move set)
+    platform.KeptId { raw: r.kept.len().to_u32() }
+}
+
+/// Sees that a part can be drawn, and finds how much room it takes.
+priv fn Renderer.part_of(r: Renderer, i: u64, p: platform.KeptPart, meshes: [platform.KeptMesh], table: PoseTable) -> Part fails { core.Diagnostic } {
+    if p.first.to_u64() + p.count.to_u64() > meshes.len() {
+        fail bad_kept("parts[${i}]", "the part reaches past the last mesh", "first + count up to ${meshes.len()}", "${p.first} + ${p.count}", "count `first` in meshes, from the start of the set")
+    }
+    if !(p.near >= 0.0f32 && p.far >= 0.0f32 && (p.far == 0.0f32 || p.far > p.near)) {
+        fail bad_kept("parts[${i}].far", "the part shows at no distance", "more than near, which is ${p.near}, or 0 for no limit", "${p.far}", "swap them if they are the wrong way round")
+    }
+    let m = r.mesh(p.mesh)?
+    if m.shapes > 0u32 { fail bad_kept("parts[${i}].mesh", "a mesh with shape keys cannot be kept: their weights are given to each draw of the list", "a mesh without shape keys", "mesh ${p.mesh} with ${m.shapes}", "bake the shape with geo.MeshBuilder.shaped and keep that, or draw it with render_frame") }
+    r.solid_material(p.material, "parts[${i}].material")?
+    let out = Part { mesh: p.mesh, material: p.material, first: p.first, count: p.count, near: p.near, far: p.far }
+    let (low, high) = (core.V3.new(3.0e38f32, 3.0e38f32, 3.0e38f32), core.V3.new(-3.0e38f32, -3.0e38f32, -3.0e38f32))
+    let (from, to) = (p.first.to_u64(), p.first.to_u64() + p.count.to_u64())
+    for k in from..to {
+        let d = meshes[k]
+        let at = kept_middle(m, d)
+        if !(at.is_finite() && std.f32.is_finite(size_of(d)) && std.f32.is_finite(d.phase) && std.f32.is_finite(d.delay)) {
+            fail bad_kept("meshes[${k}]", "a mesh is at no place that is a number, or its scale, stretch, phase or delay is none", "finite numbers", std.json.encode(d), "look for a division by 0 where it is made")
+        }
+        if m.joints > 0u32 && d.first_joint.to_u64() + m.joints.to_u64() > table.row_joints.to_u64() {
+            fail if table.row_joints == 0u32 { bad_kept("poses", "the mesh of parts[${i}] has joints, and there are no poses for them", "an id from keep_poses", "none", "keep the poses first, and give their id") } else {
+                bad_kept("meshes[${k}].first_joint", "the joints of the mesh do not fit in a row of poses", "first_joint + ${m.joints} up to ${table.row_joints}", "${d.first_joint}", "count first_joint from the start of a row, and leave the choice of the row to the clip")
+            }
+        }
+        low = low.min(at)
+        high = high.max(at)
+        out.scale = std.num.max(out.scale, size_of(d))
+        out.joint = std.num.max(out.joint, d.first_joint)
+    }
+    if p.count == 0u32 { return out }
+    let middle = low.add(high).scale(0.5f32)
+    let one = if m.joints > 0u32 { table.lean + table.stretch * (m.middle.len() + m.radius) } else { m.radius }
+    for k in from..to { out.ball.w = std.num.max(out.ball.w, kept_middle(m, meshes[k]).sub(middle).len() + one * size_of(meshes[k])) }
+    out.ball = core.V4 { x: middle.x, y: middle.y, z: middle.z, w: out.ball.w }
+    if !(middle.is_finite() && std.f32.is_finite(out.ball.w)) { fail bad_kept("parts[${i}]", "the part is too large to measure", "places and scales far below 1e38", "${out.ball.w}", "look for a scale that is not in metres") }
+    out
+}
+
+/// The most that a mesh is made larger along any axis.
+priv fn size_of(d: platform.KeptMesh) -> f32 { std.f32.abs(d.scale) * largest_stretch(d.stretch_x, d.stretch_y, d.stretch_z) }
+
+pub fn largest_stretch(x: f32, y: f32, z: f32) -> f32 { std.num.max(std.f32.abs(x), std.num.max(std.f32.abs(y), std.f32.abs(z))) }
+
+/// What the ball of a part is built around. A figure's is where it stands: its joints take it from there.
+priv fn kept_middle(m: Mesh, d: platform.KeptMesh) -> core.V3 {
+    let at = core.V3.new(d.pos_x, d.pos_y, d.pos_z)
+    let turned = core.Quat.new(d.rot_x, d.rot_y, d.rot_z, d.rot_w).rotate(m.middle.mul(core.V3.new(d.stretch_x, d.stretch_y, d.stretch_z))).scale(d.scale)
+    // Also where the turn does not count, it has to be a number.
+    if m.joints > 0u32 && turned.is_finite() { at } else { at.add(turned) }
+}
+
+/// Fails unless the material is there and solid.
+priv fn Renderer.solid_material(r: Renderer, raw: u32, field: str) fails { core.Diagnostic } {
+    let i = raw.to_u64()
+    if i == 0 || i > r.materials.len() || r.materials[i - 1] is .None { fail gone("material", raw, i > 0 && i <= r.materials.len(), "add_material") }
+    if r.materials[i - 1] is .Some(m) && see_through(m.flags) {
+        fail bad_kept(field, "a see-through material cannot be kept: such meshes are sorted by distance in each frame", "a material without MAT_TRANSPARENT and MAT_ADDITIVE", "material ${raw}", "draw these with render_frame, or make the material solid")
+    }
+}
+
+/// A mesh that a live set names cannot be replaced with one that has shape keys, as `part_of` would not keep it.
+pub fn Renderer.refuse_keys_in_kept(r: Renderer, raw: u32, shapes: u32) fails { core.Diagnostic } {
+    for i in 0..r.kept.len() {
+        if !r.kept[i].buffer.valid() { continue }
+        for k in 0..r.kept[i].parts.len() {
+            if r.kept[i].parts[k].mesh == raw { fail bad_kept("mesh", "a mesh with shape keys cannot be kept, and kept set ${i + 1} names this one: their weights are given to each draw of the list", "a mesh without shape keys", "mesh ${raw} with ${shapes}", "bake the shape with geo.MeshBuilder.shaped, or release the kept set first") }
+        }
+    }
+}
+
+/// Parts that have a mesh which has been replaced get room for the new one. Where in the ball a mesh is, is not known any more,
+/// so it only ever grows.
+pub fn Renderer.widen_parts(mut r: Renderer, raw: u32, old: Mesh, made: Mesh) {
+    let more = made.middle.sub(old.middle).len() + std.num.max(made.radius - old.radius, 0.0f32)
+    for i in 0..r.kept.len() {
+        let poses = r.kept[i].poses.to_u64()
+        let stretch = if poses > 0 { std.num.max(r.poses[poses - 1].stretch, 1.0f32) } else { 1.0f32 }
+        // One that had no joints has a ball without room for poses.
+        let lean = if made.joints > 0u32 && old.joints == 0u32 && poses > 0 { r.poses[poses - 1].lean + stretch * (made.middle.len() + made.radius) } else { 0.0f32 }
+        for k in 0..r.kept[i].parts.len() { if r.kept[i].parts[k].mesh == raw { r.kept[i].parts[k].ball.w += r.kept[i].parts[k].scale * (more * stretch + lean) } }
+    }
+}
+
+pub fn Renderer.release_poses(mut r: Renderer, id: platform.PosesId) needs { platform.Gpu } fails { core.Diagnostic } {
+    r.device.release_buffer(r.pose_table(id.raw)?.buffer)
+    // What it stretched stays, for the balls of sets that still name it.
+    r.poses[id.raw.to_u64() - 1].buffer = platform.BufferId {}
+}
+
+/// The place of a live set.
+priv fn Renderer.kept_at(r: Renderer, raw: u32) -> u64 fails { core.Diagnostic } {
+    let i = raw.to_u64()
+    if i > 0 && i <= r.kept.len() && r.kept[i - 1].buffer.valid() { return i - 1 }
+    fail gone("kept", raw, i > 0 && i <= r.kept.len(), "keep_meshes")
+}
+
+pub fn Renderer.release_kept(mut r: Renderer, id: platform.KeptId) needs { platform.Gpu } fails { core.Diagnostic } {
+    let i = r.kept_at(id.raw)?
+    r.device.release_buffer(r.kept[i].buffer)
+    r.kept[i] = KeptSet {}
+}
+
+// -------- in a frame --------
+
+/// What the game wants to see of its sets in the next frame.
+pub fn Renderer.set_kept(mut r: Renderer, draws: [platform.DrawKept]) {
+    r.kept_draws.clear()
+    r.kept_refused = 0u32
+    for i in 0..draws.len() {
+        try { r.kept_draws.draws.push(r.checked_draw(i, draws[i])?) } catch { e => {
+            r.kept_refused += 1u32
+            // The first one tells the most.
+            if r.kept_refused == 1u32 { r.error = .Some(e) }
+        } }
+    }
+}
+
+/// The values that draws with a `live` take for their meshes in the next frame (ADR 0060). They are looked at when it is drawn.
+pub fn Renderer.set_kept_live(mut r: Renderer, values: [platform.KeptLive]) { refill(mut r.kept_live, values) }
+
+/// The same draw, with the counts that were left to us.
+priv fn Renderer.checked_draw(r: Renderer, i: u64, asked: platform.DrawKept) -> platform.DrawKept fails { core.Diagnostic } {
+    let d = asked
+    let set = r.kept_at(d.kept)?
+    let parts = r.kept[set].parts.len().to_u32()
+    if d.first_part.to_u64() + d.part_count.to_u64() > parts.to_u64() || d.first_part >= parts {
+        fail bad_kept("draws[${i}].first_part", "the set does not have these parts", "first_part + part_count up to ${parts}", "${d.first_part} + ${d.part_count}", "count parts as they were given to keep_meshes")
+    }
+    if d.part_count == 0u32 { d.part_count = parts - d.first_part }
+    if d.material != 0u32 { r.solid_material(d.material, "draws[${i}].material")? }
+    if r.kept[set].poses == 0u32 { return d }
+    let table = r.pose_table(r.kept[set].poses)?
+    d.clip = checked_clip("draws[${i}].clip", d.clip, table.rows)?
+    d.before = checked_clip("draws[${i}].before", d.before, table.rows)?
+    if !std.f32.is_finite(d.delay_scale) { fail bad_kept("draws[${i}].delay_scale", "it is not a number", "a finite number", "${d.delay_scale}", "use 1 for delays in seconds") }
+    if !(d.fade >= 0.0f32 && std.f32.is_finite(d.fade)) { fail bad_kept("draws[${i}].fade", "it is no length of time", "0 seconds or more", "${d.fade}", "use 0 to change at once") }
+    d
+}
+
+priv fn checked_clip(field: str, c: platform.PoseClip, rows: u32) -> platform.PoseClip fails { core.Diagnostic } {
+    if c.first_row >= rows || c.first_row.to_u64() + c.rows.to_u64() > rows.to_u64() {
+        fail bad_kept(field, "the table does not have these rows", "first_row + rows up to ${rows}", "${c.first_row} + ${c.rows}", "count rows of the table that the set was kept with")
+    }
+    if !(std.f32.is_finite(c.rate) && std.f32.is_finite(c.seconds) && std.f32.is_finite(c.rate * c.seconds)) {
+        fail bad_kept(field, "its rate or its seconds are not a number", "finite numbers", "rate ${c.rate}, seconds ${c.seconds}", "look for a division by 0 where the time is made")
+    }
+    platform.PoseClip { rows: if c.rows == 0u32 { rows - c.first_row } else { c.rows }, ..c }
+}
+
+/// How many rows a clip has played. One that loops is brought near 0, where a float is exact.
+priv fn played(c: platform.PoseClip) -> f32 {
+    // Without a table there is nothing to play.
+    if c.rows == 0u32 { return 0.0f32 }
+    let at = c.seconds * c.rate + ROW_ROOM
+    if c.once != 0u32 { at } else { at - std.f32.floor(at / c.rows.to_f32()) * c.rows.to_f32() }
+}
+
+/// The words of `Draw` in shaders/mesh.part.saus.wgsl. What a mesh has of its own is 0 here: see `Renderer.words_of`.
+priv fn push_draws(mut g: gpu.Graph, d: platform.DrawKept, skinned: bool, row_joints: u32) -> platform.Words {
+    let at = g.data.len()
+    for x in [if skinned { 1u32 } else { 0u32 }, row_joints, d.clip.once, d.before.once, d.inst_0, d.inst_1, d.inst_2, d.inst_3, d.clip.first_row, d.clip.rows, d.before.first_row, d.before.rows] { g.data.push(x) }
+    for x in [played(d.clip), d.clip.rate, played(d.before), d.before.rate, d.clip.seconds, d.delay_scale, d.fade, 0.0f32] { g.push(x) }
+    for _ in DRAW_PASS_WORD + 1..DRAW_WORDS { g.data.push(0u32) }
+    g.since(at)
+}
+
+/// What a camera sees: ahead of `near`, before `far`, and between four planes through the eye.
+@derive(Copy)
+priv struct Sight { eye: core.V3, axes: platform.ViewAxes, near: f32, far: f32, wide: f32, high: f32, wide_len: f32, high_len: f32 }
+
+priv fn sight_of(v: platform.Viewport) -> Sight {
+    let c = v.camera
+    let high = std.f32.tan(c.fov_deg * 0.5f32 * PI / 180.0f32)
+    let wide = high * v.rect.w / v.rect.h
+    Sight { eye: c.eye(), axes: c.axes() ?? platform.ViewAxes {}, near: c.near, far: c.far, wide, high, wide_len: std.f32.sqrt(1.0f32 + wide * wide), high_len: std.f32.sqrt(1.0f32 + high * high) }
+}
+
+/// Whether a ball reaches into the view. `to` is where its middle is from the eye.
+priv fn Sight.sees(s: Sight, to: core.V3, reach: f32) -> bool {
+    let ahead = to.dot(s.axes.forward)
+    ahead + reach >= s.near && ahead - reach <= s.far
+        && std.f32.abs(to.dot(s.axes.right)) - ahead * s.wide <= reach * s.wide_len
+        && std.f32.abs(to.dot(s.axes.up)) - ahead * s.high <= reach * s.high_len
+}
+
+/// Finds for each pane the parts it draws, and sends the values of meshes that have their own. The panes are there, and
+/// nothing is drawn yet.
+pub fn Renderer.prepare_kept(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    r.stats.skipped_kept = r.kept_refused
+    if r.kept_draws.draws.is_empty() { return r.count_held() }
+    for i in 0..r.kept_draws.draws.len() {
+        let d = r.kept_draws.draws[i]
+        // A set or a table can be released after it was asked for.
+        let row_joints = r.row_joints_of(d.kept)
+        r.kept_draws.words.push([push_draws(mut r.graph, d, false, 0u32), push_draws(mut r.graph, d, true, row_joints)])
+        r.kept_draws.live.push(if d.live == 0u32 || !r.kept[d.kept.to_u64() - 1].buffer.valid() { 0u32 } else { r.live_slot(i, d)? })
+    }
+    for p in 0..r.panes.len() {
+        r.kept_draws.panes.push(r.kept_draws.parts.len())
+        let sight = sight_of(r.panes[p].seen)
+        for i in 0..r.kept_draws.draws.len() { r.find_parts(i, sight) }
+    }
+    r.kept_draws.panes.push(r.kept_draws.parts.len())
+    r.count_held()
+}
+
+priv fn Renderer.count_held(mut r: Renderer) {
+    r.stats.kept_live_held = 0u32
+    for l in r.lives { r.stats.kept_live_held += l.bytes }
+}
+
+/// Which of this frame's slots has the values of a draw's meshes: an earlier draw's, or one filled now. 0 when they cannot be
+/// had, which leaves the draw out and tells why.
+priv fn Renderer.live_slot(mut r: Renderer, draw: u64, d: platform.DrawKept) -> u32 needs { platform.Gpu } fails { core.Diagnostic } {
+    for k in 0..r.kept_draws.slots.len() { if r.kept_draws.slots[k].kept == d.kept && r.kept_draws.slots[k].live == d.live { return k.to_u32() + 1u32 } }
+    let set = d.kept.to_u64() - 1
+    let (from, count) = (d.live.to_u64() - 1, r.kept[set].meshes.to_u64())
+    let bad = try { r.check_live(draw, from, count)?; false } catch { e => {
+        r.stats.skipped_kept += 1u32
+        if r.error is .None { r.error = .Some(e) }
+        true
+    } }
+    if bad { return 0u32 }
+    let slot = r.kept_draws.slots.len()
+    let bytes = (count * LIVE_BYTES).to_u32()
+    let buffer = r.fit_live(bytes)?
+    let at = r.graph.data.len()
+    for i in from..from + count {
+        let v = r.kept_live[i]
+        for x in [v.move_x, v.move_y, v.move_z, v.param_0, v.param_1, v.param_2, v.param_3] { r.graph.push(x) }
+    }
+    r.graph.write(r.lives[buffer].buffer, r.graph.since(at))
+    r.stats.kept_live += count.to_u32()
+    r.stats.kept_live_bytes += bytes
+    // How far each part moves at most, for its bounds.
+    r.kept_draws.slots.push(LiveSlot { kept: d.kept, live: d.live, buffer, moves: r.kept_draws.moves.len() })
+    for p in r.kept[set].parts {
+        let most = 0.0f32
+        for i in from + p.first.to_u64()..from + p.first.to_u64() + p.count.to_u64() {
+            let v = r.kept_live[i]
+            most = std.num.max(most, v.move_x * v.move_x + v.move_y * v.move_y + v.move_z * v.move_z)
+        }
+        r.kept_draws.moves.push(std.f32.sqrt(most))
+    }
+    (slot + 1).to_u32()
+}
+
+/// One of `lives` that no slot of this frame has and that holds `bytes`: the smallest, so that sets drawn in another order
+/// find the same ones. When none does, the largest of those that are free is made as large, or else a new one is made.
+priv fn Renderer.fit_live(mut r: Renderer, bytes: u32) -> u64 needs { platform.Gpu } fails { core.Diagnostic } {
+    while r.kept_draws.taken.len() < r.lives.len() { r.kept_draws.taken.push(false) }
+    let none = r.lives.len()
+    let (best, spare) = (none, none)
+    for i in 0..none {
+        if r.kept_draws.taken[i] { continue }
+        let held = r.lives[i].bytes
+        if held >= bytes && (best == none || held < r.lives[best].bytes) { best = i }
+        if held < bytes && (spare == none || held > r.lives[spare].bytes) { spare = i }
+    }
+    if best == none {
+        let made = Stream { buffer: r.device.buffer(platform.BufferDesc { bytes, usage: platform.BUF_VERTEX }, [])?, bytes }
+        if spare == none {
+            r.lives.push(made)
+            r.kept_draws.taken.push(false)
+        } else {
+            r.device.release_buffer(r.lives[spare].buffer)
+            r.lives[spare] = made
+            best = spare
+        }
+    }
+    r.kept_draws.taken[best] = true
+    best
+}
+
+/// Fails unless the list of this frame has a value that is a number for each mesh of the set, from `from` on.
+priv fn Renderer.check_live(r: Renderer, draw: u64, from: u64, count: u64) fails { core.Diagnostic } {
+    if from + count > r.kept_live.len() {
+        fail bad_kept("draws[${draw}].live", "the values of this frame end before the last mesh of the set", "live - 1 + ${count} up to ${r.kept_live.len()}, the values given to set_frame_kept_live", "${from + 1}", "give a value for every mesh of the set, in its order, and call set_frame_kept_live in every frame that draws it")
+    }
+    for i in from..from + count {
+        let v = r.kept_live[i]
+        // One by one: numbers that are each finite can have a sum that is not. A move must also have a length.
+        let none = no_number(v.move_x) || no_number(v.move_y) || no_number(v.move_z)
+            || no_number(v.param_0) || no_number(v.param_1) || no_number(v.param_2) || no_number(v.param_3)
+        if none || no_number(v.move_x * v.move_x + v.move_y * v.move_y + v.move_z * v.move_z) {
+            fail bad_kept("live[${i}]", "a value of mesh ${i - from} is no number or far too large", "finite numbers, moves of metres", std.json.encode(v), "look for a division by 0 where it is worked out")
+        }
+    }
+}
+
+/// Of the poses that a set has, or 0.
+priv fn Renderer.row_joints_of(r: Renderer, kept: u32) -> u32 {
+    let poses = r.kept[kept.to_u64() - 1].poses.to_u64()
+    if poses > 0 && r.poses[poses - 1].buffer.valid() { r.poses[poses - 1].row_joints } else { 0u32 }
+}
+
+priv fn Renderer.find_parts(mut r: Renderer, draw: u64, sight: Sight) {
+    let d = r.kept_draws.draws[draw]
+    let set = d.kept.to_u64() - 1
+    if !r.kept[set].buffer.valid() {
+        r.stats.skipped_kept += 1u32
+        return
+    }
+    let row_joints = r.row_joints_of(d.kept)
+    let (checked, good) = (0u32, false)
+    let live = r.kept_draws.live[draw]
+    if d.live != 0u32 && live == 0u32 { return }
+    for k in d.first_part..d.first_part + d.part_count {
+        let p = r.kept[set].parts[k.to_u64()]
+        // Distance by where the meshes rest, also when they move (ADR 0060): levels that border each other show one.
+        let to = core.V3.new(p.ball.x, p.ball.y, p.ball.z).sub(sight.eye)
+        let away = to.len_sq()
+        if away < p.near * p.near || (p.far > 0.0f32 && away >= p.far * p.far) {
+            r.stats.kept_culled += 1u32
+            continue
+        }
+        let material = if d.material != 0u32 { d.material } else { p.material }
+        if material != checked {
+            checked = material
+            good = r.can_draw(material.to_u64() - 1)
+        }
+        let fits = if r.meshes[p.mesh.to_u64() - 1] is .Some(m) { m.joints == 0u32 || p.joint + m.joints <= row_joints } else { false }
+        if !good || !fits {
+            r.stats.skipped_kept += 1u32
+            continue
+        }
+        // A DrawKept may override the part material, including its displacement.
+        let reach = p.ball.w + padding_of(r, material)
+        if live > 0u32 { reach += r.kept_draws.moves[r.kept_draws.slots[live.to_u64() - 1].moves + k.to_u64()] }
+        let seen = sight.sees(to, reach)
+        if seen {
+            r.stats.kept_parts += 1u32
+            r.stats.kept_meshes += p.count
+        } else { r.stats.kept_culled += 1u32 }
+        r.kept_draws.parts.push(Near { reach, draw: draw.to_u32(), part: k, seen })
+    }
+}
+
+/// Which of the parts near a pane to draw.
+@derive(Copy)
+priv enum Which {
+    InView
+    /// Those whose shadow the cascade shows.
+    Casting(u64)
+}
+
+/// Draws a pane's kept meshes. Parts that lie next to each other in a set, and are alike, share a draw call.
+pub fn Renderer.draw_kept(mut r: Renderer, what: MeshPass, pane: u64, which: Which, view: platform.Words, maps: Maps) {
+    if r.kept_draws.panes.is_empty() { return }
+    let to_sun = (r.frame_light ?? r.light).to_sun
+    let (run, of) = (Run {}, 0u32)
+    for i in r.kept_draws.panes[pane]..r.kept_draws.panes[pane + 1] {
+        let n = r.kept_draws.parts[i]
+        let d = r.kept_draws.draws[n.draw.to_u64()]
+        let p = r.kept[d.kept.to_u64() - 1].parts[n.part.to_u64()]
+        let wanted = match which {
+            .InView => n.seen,
+            .Casting(k) => d.no_shadow == 0u32 && r.panes[pane].cascades.sees(k, to_sun, core.V4 { w: n.reach, ..p.ball }),
+        }
+        if !wanted || p.count == 0u32 { continue }
+        let next = Run { mesh: p.mesh.to_u64() - 1, material: (if d.material != 0u32 { d.material } else { p.material }).to_u64() - 1, first: p.first, count: p.count }
+        if run.count > 0u32 && of == n.draw && next.mesh == run.mesh && next.material == run.material && next.first == run.first + run.count {
+            run.count += next.count
+            continue
+        }
+        r.draw_kept_run(what, run, of, view, maps)
+        run = next
+        of = n.draw
+    }
+    r.draw_kept_run(what, run, of, view, maps)
+}
+
+pub fn Renderer.draw_kept_run(mut r: Renderer, what: MeshPass, run: Run, draw: u32, view: platform.Words, maps: Maps) {
+    if run.count == 0u32 { return }
+    let set = r.kept_draws.draws[draw.to_u64()].kept.to_u64() - 1
+    let poses = r.kept[set].poses.to_u64()
+    // The shader binds joints also when there are none.
+    let joints = if poses > 0 && r.poses[poses - 1].buffer.valid() { r.poses[poses - 1].buffer } else { r.streams[JOINTS].buffer }
+    let slot = r.kept_draws.live[draw.to_u64()].to_u64()
+    let live = if slot > 0 { r.lives[r.kept_draws.slots[slot - 1].buffer].buffer } else { r.zeros.buffer }
+    r.draw_run(what, run, Source { instances: r.kept[set].buffer, joints, live, words: r.kept_draws.words[draw.to_u64()], shaped: false }, view, maps)
+}
+
+// -------- for tools --------
+
+/// Each part in view in a color of its own, from the one with number `from` on.
+pub fn Renderer.draw_kept_batches(mut r: Renderer, pane: u64, from: u64, view: platform.Words, maps: Maps) {
+    if r.kept_draws.panes.is_empty() { return }
+    let begin = r.kept_draws.panes[pane]
+    for i in begin..r.kept_draws.panes[pane + 1] {
+        let n = r.kept_draws.parts[i]
+        if !n.seen { continue }
+        let d = r.kept_draws.draws[n.draw.to_u64()]
+        let p = r.kept[d.kept.to_u64() - 1].parts[n.part.to_u64()]
+        let color = push_batch_color(mut r.graph, from + i - begin)
+        r.draw_kept_run(.Batch(color), Run { mesh: p.mesh.to_u64() - 1, material: (if d.material != 0u32 { d.material } else { p.material }).to_u64() - 1, first: p.first, count: p.count }, n.draw, view, maps)
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct KeptPartView { pub mesh: u32 = 0u32, pub material: u32 = 0u32, pub count: u32 = 0u32, pub near: f32 = 0.0f32, pub far: f32 = 0.0f32, pub x: f32 = 0.0f32, pub y: f32 = 0.0f32, pub z: f32 = 0.0f32, pub rest_reach: f32 = 0.0f32, pub reach: f32 = 0.0f32 }
+@derive(std.Json)
+pub struct KeptView { pub id: u32 = 0u32, pub poses: u32 = 0u32, pub bytes: u32 = 0u32, pub parts: Vec<KeptPartView> = [] }
+
+pub fn Renderer.kept_views(r: Renderer) -> Vec<KeptView> {
+    let out: Vec<KeptView> = []
+    for i in 0..r.kept.len() {
+        if !r.kept[i].buffer.valid() { continue }
+        let v = KeptView { id: i.to_u32() + 1u32, poses: r.kept[i].poses, bytes: r.kept[i].bytes }
+        for p in r.kept[i].parts { v.parts.push(KeptPartView { mesh: p.mesh, material: p.material, count: p.count, near: p.near, far: p.far, x: p.ball.x, y: p.ball.y, z: p.ball.z, rest_reach: p.ball.w, reach: p.ball.w + padding_of(r, p.material) }) }
+        out.push(move v)
+    }
+    out
+}
+
+priv fn padding_of(r: Renderer, material: u32) -> f32 {
+    if r.material_at(slot_of(material)) is .Some(m) { m.pad_bounds } else { 0.0f32 }
+}
+
+/// For a debug overlay. Cyan is the rest sphere, yellow includes the material's displacement.
+pub fn KeptPartView.bounds_lines(p: KeptPartView, mut lines: Vec<platform.DebugLine>) {
+    let at = core.V3.new(p.x, p.y, p.z)
+    ball_lines(mut lines, at, p.rest_reach, core.Color.rgb(0.0f32, 1.0f32, 1.0f32))
+    if p.reach != p.rest_reach { ball_lines(mut lines, at, p.reach, core.Color.rgb(1.0f32, 1.0f32, 0.0f32)) }
+}
+
+/// Three circles about the axes of the world.
+priv fn ball_lines(mut lines: Vec<platform.DebugLine>, at: core.V3, radius: f32, c: core.Color) {
+    for axis in 0..3 {
+        let a = core.V3 {}
+        for i in 0..33 {
+            let angle = i.to_f32() * (PI / 16.0f32)
+            let (u, v) = (radius * std.f32.cos(angle), radius * std.f32.sin(angle))
+            let b = at.add(if axis == 0 { core.V3.new(0.0f32, u, v) } else if axis == 1 { core.V3.new(u, 0.0f32, v) } else { core.V3.new(u, v, 0.0f32) })
+            if i > 0 { lines.push(platform.DebugLine { ax: a.x, ay: a.y, az: a.z, bx: b.x, by: b.y, bz: b.z, r: c.r, g: c.g, b: c.b }) }
+            a = b
+        }
+    }
+}

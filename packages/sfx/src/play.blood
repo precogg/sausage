@@ -1,0 +1,450 @@
+/// Playing cues, and the tick.
+namespace sfx
+
+/// How long what gives way takes to go.
+priv const STEAL_FADE: f32 = 0.02f32
+priv const CHANGE_FADE: f32 = 0.05f32
+
+@derive(Copy, Eq)
+pub struct PlayOpts {
+    /// Times what the cue says.
+    pub gain: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    /// Where it is, for a cue with `spatial`; and for others, -1 left to 1 right.
+    pub pos: core.V3 = core.V3 {}
+    pub pan: f32 = 0.0f32
+}
+
+@derive(Eq)
+pub enum ParamValue { Number { v: f32 }, Tag { v: str } }
+
+/// What a play is told about the moment: `Param.tag("surface", "metal")`, `Param.number("speed", 0.7)`. Names of at most 23
+/// bytes take no memory.
+@derive(Eq)
+pub struct Param {
+    pub name: str
+    pub value: ParamValue
+}
+pub fn Param.number(name: str, v: f32) -> Param { Param { name: name.clone(), value: .Number { v } } }
+pub fn Param.tag(name: str, v: str) -> Param { Param { name: name.clone(), value: .Tag { v: v.clone() } } }
+
+/// Plays a cue. Not valid when it gave way: to its cooldown, to its own other plays, or because there is no place left; or
+/// when nothing in it was to sound.
+pub fn Bank.play(mut b: Bank, cue: CueId, opts: PlayOpts, params: [Param]) -> PlayHandle needs { platform.Audio } {
+    let c = cue.raw.to_u64()
+    if c == 0 || c > b.cues.len() {
+        b.state.refused += 1u32
+        if b.problem is .None { b.problem = .Some(core.Diagnostic { code: "sfx.unknown_cue", field: "cue", message: "this is no cue of the bank", expected: "an id from add_cue", actual: "${c}", fix: "keep the id that add_cue or cue returned" }) }
+        return PlayHandle {}
+    }
+    c -= 1
+    for (field, x) in [("gain", opts.gain), ("pitch", opts.pitch), ("pan", opts.pan), ("pos.x", opts.pos.x), ("pos.y", opts.pos.y), ("pos.z", opts.pos.z)] {
+        if !std.f32.is_finite(x) { b.not_finite(field, x); return PlayHandle {} }
+    }
+    if b.state.cues[c].wait.is_positive() { b.state.cues[c].cooldown_drops += 1u32; return PlayHandle {} }
+    if !b.make_way(cue) { b.state.cues[c].rejects += 1u32; return PlayHandle {} }
+    let p = 0u64
+    while p < b.state.plays.len() && b.state.plays[p].cue != 0u32 { p += 1 }
+    if p == b.state.plays.len() { b.state.full += 1u32; return PlayHandle {} }
+
+    b.state.serial += 1u64
+    // Dice of its own, so that how one play is rolled does not hang on how many layers the others had.
+    let dice = b.state.dice.fork(b.state.serial)
+    let gen = if b.state.plays[p].gen == 4294967295u32 { 1u32 } else { b.state.plays[p].gen + 1u32 }
+    let (pitches, gains) = (b.cues[c].def.pitch, b.cues[c].def.gain)
+    let (roll_pitch, roll_gain) = (dice.range_f32(pitches.min, pitches.max), dice.range_f32(gains.min, gains.max))
+    b.state.plays[p].gen = gen
+    b.state.plays[p].cue = cue.raw
+    b.state.plays[p].serial = b.state.serial
+    b.state.plays[p].voices = 0u32
+    b.state.plays[p].dirty = false
+    b.state.plays[p].moved = false
+    b.state.plays[p].roll_gain = roll_gain
+    b.state.plays[p].roll_pitch = roll_pitch
+    b.state.plays[p].gain = roll_gain * opts.gain
+    b.state.plays[p].pitch = roll_pitch * opts.pitch
+    b.state.plays[p].pan = opts.pan
+    b.state.plays[p].pos = opts.pos
+    b.state.plays[p].params.clear()
+    for x in params { b.take_param(p, x) }
+    b.pick(p, 0u64, mut dice)
+    if b.state.plays[p].voices == 0u32 { b.free_play(p); return PlayHandle {} }
+    b.state.cues[c].played += 1u32
+    b.state.cues[c].wait = b.cues[c].def.cooldown
+    PlayHandle { index: p.to_u32(), gen }
+}
+
+/// `play` with nothing to say about it.
+pub fn Bank.fire(mut b: Bank, cue: CueId) -> PlayHandle needs { platform.Audio } { b.play(cue, PlayOpts {}, []) }
+
+/// False when the cue sounds as often as it may, and none of its plays gives way.
+priv fn Bank.make_way(mut b: Bank, cue: CueId) -> bool needs { platform.Audio } {
+    let c = cue.raw.to_u64() - 1
+    let (most, steal) = (b.cues[c].def.max_polyphony, b.cues[c].def.steal)
+    if most == 0u32 { return true }
+    let (count, least, level) = (0u32, 0u64, 0.0f32)
+    for p in 0..b.state.plays.len() {
+        if b.state.plays[p].cue != cue.raw { continue }
+        let loud = if steal == .Quietest { b.loudness(p) } else { 0.0f32 }
+        if count == 0u32 || loud < level || loud == level && b.state.plays[p].serial < b.state.plays[least].serial { least = p; level = loud }
+        count += 1u32
+    }
+    if count < most { return true }
+    if steal == .Reject { return false }
+    b.end_play(least, STEAL_FADE)
+    b.state.cues[c].steals += 1u32
+    true
+}
+
+/// The gain of the loudest voice of a play.
+priv fn Bank.loudness(b: Bank, p: u64) -> f32 {
+    let most = 0.0f32
+    for v in b.state.voices { if v.play.to_u64() == p + 1 { most = std.num.max(most, if v.node == LOOSE { v.gain } else { b.shape(p, v.node.to_u64()).gain }) } }
+    most
+}
+
+/// Checks a parameter and keeps it, if the cue reads it.
+priv fn Bank.take_param(mut b: Bank, p: u64, x: Param) {
+    let id = number_of(b.params, x.name)
+    if id == 0u32 {
+        b.state.refused += 1u32
+        if b.problem is .None { b.problem = .Some(name_error("sfx.unknown_param", "param", "no cue reads a parameter '${x.name}'", b.params, x.name, "name it in a bind or a switch of the cue")) }
+        return
+    }
+    let c = b.state.plays[p].cue.to_u64() - 1
+    let slot = b.state.plays[p].params.get(id)
+    slot.id = id
+    let (reads, fits) = (false, false)
+    match x.value {
+        .Number { v } => {
+            if !std.f32.is_finite(v) { b.not_finite(x.name, v); return }
+            for n in b.cues[c].nodes { for bind in n.binds { if bind.param == id { fits = true } }; if n.kind == .Switch && n.param == id { reads = true } }
+            slot.value = v
+        },
+        .Tag { v } => {
+            slot.tag = number_of(b.tags, v)
+            for n in b.cues[c].nodes {
+                if n.kind == .Switch && n.param == id { reads = true; if n.tags.contains(slot.tag) { fits = true } }
+            }
+        },
+    }
+    // Another cue may read it.
+    if !reads && !fits { return }
+    if fits { let _ = b.state.plays[p].params.put(slot); return }
+    b.state.refused += 1u32
+    if b.problem is .Some(_) { return }
+    let tags: Vec<str> = []
+    for n in b.cues[c].nodes { if n.kind == .Switch && n.param == id { for t in n.tags { tags.push(b.tags[t.to_u64() - 1].clone()) } } }
+    let actual = match x.value { .Number { v } => "${v}", .Tag { v } => v.clone() }
+    let d = name_error("sfx.unknown_switch", x.name, "the cue '${b.cues[c].name}' has no case for this ${x.name}, so its default plays", tags, actual, "add the case, or pass one of these")
+    b.problem = .Some(core.Diagnostic { severity: "warning", path: b.cues[c].name.clone(), ..d })
+}
+
+/// Goes down from a node and starts what is to sound.
+pub fn Bank.pick(mut b: Bank, p: u64, node: u64, mut dice: core.Rng) needs { platform.Audio } {
+    let c = b.state.plays[p].cue.to_u64() - 1
+    let count = b.cues[c].nodes[node].below.len()
+    match b.cues[c].nodes[node].kind {
+        .Single => { b.add_voice(p, node); return },
+        .Layer => { for i in 0..count { b.pick(p, b.cues[c].nodes[node].below[i].to_u64(), mut dice) }; return },
+        _ => (),
+    }
+    let i = match b.cues[c].nodes[node].kind {
+        .Shuffle => draw(mut b.state.cues[c].nodes[node], mut dice),
+        .Switch => {
+            let tag = b.state.plays[p].params.get(b.cues[c].nodes[node].param).tag
+            let at = b.cues[c].nodes[node].other
+            if tag != 0u32 { for k in 0..count { if b.cues[c].nodes[node].tags[k] == tag { at = k } } }
+            at
+        },
+        _ => {
+            let reset = b.cues[c].nodes[node].reset
+            let turn = if reset.is_positive() && b.state.cues[c].nodes[node].idle.subticks >= reset.subticks { 0u32 } else { b.state.cues[c].nodes[node].turn }
+            b.state.cues[c].nodes[node].turn = (turn + 1u32) % count.to_u32()
+            b.state.cues[c].nodes[node].idle = time.SimTime {}
+            turn.to_u64()
+        },
+    }
+    b.pick(p, b.cues[c].nodes[node].below[i].to_u64(), mut dice)
+}
+
+priv fn swap(mut v: Vec<u32>, i: u64, k: u64) {
+    let x = v[i]
+    v[i] = v[k]
+    v[k] = x
+}
+
+/// The next out of the bag. An empty one is filled and shaken (Fisher and Yates), and what came last is not first.
+priv fn draw(mut s: NodeState, mut dice: core.Rng) -> u64 {
+    let n = s.bag.len()
+    if s.turn.to_u64() >= n {
+        s.turn = 0u32
+        let i = n - 1
+        while i > 0 {
+            let k = dice.range_i32(0i32, i.to_i32() + 1i32).to_u64()
+            swap(mut s.bag, i, k)
+            i -= 1
+        }
+        if n > 1 && s.bag[0] + 1u32 == s.last {
+            let k = dice.range_i32(1i32, n.to_i32()).to_u64()
+            swap(mut s.bag, 0u64, k)
+        }
+    }
+    let got = s.bag[s.turn.to_u64()]
+    s.turn += 1u32
+    s.last = got + 1u32
+    got.to_u64()
+}
+
+@derive(Copy)
+priv struct Shaped {
+    pub gain: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    pub delay: time.SimTime = time.SimTime {}
+    pub on: bool = true
+}
+
+/// What all nodes from this one up to the root, and their binds, make of a play now.
+priv fn Bank.shape(b: Bank, p: u64, node: u64) -> Shaped {
+    let c = b.state.plays[p].cue.to_u64() - 1
+    let out = Shaped { gain: b.state.plays[p].gain, pitch: b.state.plays[p].pitch }
+    let at = node.to_u32()
+    while at != LOOSE {
+        let n = b.cues[c].nodes[at.to_u64()]
+        out.gain *= n.gain
+        out.pitch *= n.pitch
+        out.delay = out.delay.add(n.delay)
+        for i in 0..n.binds.len() {
+            let y = n.binds[i].curve.sample(b.state.plays[p].params.get(n.binds[i].param).value)
+            match n.binds[i].to {
+                .Gain => out.gain *= std.num.max(y, 0.0f32),
+                .Pitch => out.pitch *= y,
+                .Delay => out.delay = out.delay.add(time.SimTime { subticks: (std.num.clamp(y, 0.0f32, 3600.0f32) * time.SUBTICKS_PER_SEC.to_f32()).to_i64() }),
+                .Enable => out.on = out.on && y > 0.5f32,
+            }
+        }
+        at = n.parent
+    }
+    // A loop that is off goes on in silence, so that it is in step when it comes back.
+    if !out.on && b.cues[c].def.looping { out.gain = 0.0f32; out.on = true }
+    out
+}
+
+priv fn Bank.add_voice(mut b: Bank, p: u64, node: u64) needs { platform.Audio } {
+    let s = b.shape(p, node)
+    if !s.on { return }
+    let v = 0u64
+    while v < b.state.voices.len() && b.state.voices[v].play != 0u32 { v += 1 }
+    if v == b.state.voices.len() { b.state.full += 1u32; return }
+    b.state.voices[v] = VoiceState { play: p.to_u32() + 1u32, node: node.to_u32(), delay: s.delay }
+    b.state.plays[p].voices += 1u32
+    if !s.delay.is_positive() { b.start_voice(v) }
+}
+
+priv fn Bank.start_voice(mut b: Bank, v: u64) needs { platform.Audio } {
+    let p = b.state.voices[v].play.to_u64() - 1
+    let c = b.state.plays[p].cue.to_u64() - 1
+    let node = b.state.voices[v].node.to_u64()
+    let s = b.shape(p, node)
+    let sound = platform.SoundId { raw: b.cues[c].nodes[node].sound }
+    let d = b.cues[c].def
+    let pos = b.state.plays[p].pos
+    let id = platform.Audio.play(platform.AudioCue {
+        sound: sound.raw, bus: b.cues[c].bus, gain: s.gain, pitch: s.pitch, pan: b.state.plays[p].pan, looping: if d.looping { 1u32 } else { 0u32 }, priority: d.priority,
+        fade_in: d.fade_in.to_secs(), x: pos.x, y: pos.y, z: pos.z, near: d.spatial.near, far: d.spatial.far,
+    })
+    if !id.valid() { b.state.refused += 1u32; b.drop_voice(v); return }
+    b.state.voices[v].id = id.raw
+    b.state.voices[v].gain = s.gain
+    b.state.voices[v].pitch = s.pitch
+    b.state.voices[v].left = platform.Audio.seconds(sound)
+}
+
+pub fn Bank.drop_voice(mut b: Bank, v: u64) {
+    let p = b.state.voices[v].play.to_u64() - 1
+    b.state.voices[v] = VoiceState {}
+    b.state.plays[p].voices -= 1u32
+}
+pub fn Bank.end_voice(mut b: Bank, v: u64, fade: f32) needs { platform.Audio } {
+    if b.state.voices[v].id != 0u32 { platform.Audio.stop(platform.VoiceId { raw: b.state.voices[v].id }, fade) }
+    b.drop_voice(v)
+}
+/// Its handle is old from now on: the next play in this place gets another number.
+pub fn Bank.free_play(mut b: Bank, p: u64) { b.state.plays[p].cue = 0u32 }
+priv fn Bank.end_play(mut b: Bank, p: u64, fade: f32) needs { platform.Audio } {
+    for v in 0..b.state.voices.len() { if b.state.voices[v].play.to_u64() == p + 1 { b.end_voice(v, fade) } }
+    b.free_play(p)
+}
+
+// -------- while it plays --------
+
+priv fn Bank.find(b: Bank, h: PlayHandle) -> Option<u64> {
+    let p = h.index.to_u64()
+    if h.gen != 0u32 && p < b.state.plays.len() && b.state.plays[p].gen == h.gen && b.state.plays[p].cue != 0u32 { .Some(p) } else { .None }
+}
+/// Counted in ticks, not asked from the sound device, so that every run gives the same answer.
+pub fn Bank.is_playing(b: Bank, h: PlayHandle) -> bool { b.find(h) is .Some(_) }
+
+/// Changes a parameter of what plays. Its voices hear of all changes together, in the next `tick`. A `Switch` and a delay
+/// were decided at the start. False when it is over, or when there is no such parameter.
+pub fn Bank.set_param(mut b: Bank, h: PlayHandle, name: str, value: f32) -> bool {
+    let .Some(p) = b.find(h) else { return false }
+    let id = number_of(b.params, name)
+    if id != 0u32 && std.f32.is_finite(value) && b.state.plays[p].params.get(id).id == id {
+        if b.state.plays[p].params.get(id).value != value {
+            let _ = b.state.plays[p].params.put(ParamSlot { value, ..b.state.plays[p].params.get(id) })
+            b.state.plays[p].dirty = true
+        }
+        return true
+    }
+    let before = b.state.refused
+    b.take_param(p, Param.number(name, value))
+    b.state.plays[p].dirty = true
+    b.state.refused == before
+}
+/// Times what the cue says, as in `PlayOpts`.
+pub fn Bank.set_gain(mut b: Bank, h: PlayHandle, gain: f32) -> bool {
+    let .Some(p) = b.find(h) else { return false }
+    if !std.f32.is_finite(gain) { b.not_finite("gain", gain); return false }
+    b.state.plays[p].gain = b.state.plays[p].roll_gain * gain
+    b.state.plays[p].dirty = true
+    true
+}
+pub fn Bank.set_pitch(mut b: Bank, h: PlayHandle, pitch: f32) -> bool {
+    let .Some(p) = b.find(h) else { return false }
+    if !std.f32.is_finite(pitch) { b.not_finite("pitch", pitch); return false }
+    b.state.plays[p].pitch = b.state.plays[p].roll_pitch * pitch
+    b.state.plays[p].dirty = true
+    true
+}
+pub fn Bank.move_to(mut b: Bank, h: PlayHandle, pos: core.V3) -> bool {
+    let .Some(p) = b.find(h) else { return false }
+    if !pos.is_finite() { b.not_finite("pos", 0.0f32 / 0.0f32); return false }
+    if b.state.plays[p].pos != pos {
+        b.state.plays[p].pos = pos
+        b.state.plays[p].moved = true
+    }
+    true
+}
+
+/// Ends it, over the cue's `fade_out`. What still waits is not played.
+pub fn Bank.stop(mut b: Bank, h: PlayHandle) -> bool needs { platform.Audio } {
+    let .Some(p) = b.find(h) else { return false }
+    b.end_play(p, b.cues[b.state.plays[p].cue.to_u64() - 1].def.fade_out.to_secs())
+    true
+}
+pub fn Bank.stop_all(mut b: Bank, fade: time.SimTime) needs { platform.Audio } {
+    for p in 0..b.state.plays.len() { if b.state.plays[p].cue != 0u32 { b.end_play(p, fade.max(time.SimTime {}).to_secs()) } }
+}
+
+/// One tick, after `clocks.step` and before the tick's plays.
+pub fn Bank.tick(mut b: Bank, clocks: time.ClockTree) needs { platform.Audio } {
+    let real = clocks.step_of(.REAL).dt
+    let seconds = real.to_secs()
+    for c in 0..b.cues.len() {
+        let dt = clocks.step_of(b.cues[c].def.clock).dt
+        b.state.cues[c].wait = b.state.cues[c].wait.sub(dt).max(time.SimTime {})
+        for n in mut b.state.cues[c].nodes { n.idle = n.idle.add(dt) }
+    }
+    for v in 0..b.state.voices.len() {
+        let s = b.state.voices[v]
+        if s.play == 0u32 { continue }
+        let p = s.play.to_u64() - 1
+        let c = b.state.plays[p].cue.to_u64() - 1
+        if s.id == 0u32 {
+            b.state.voices[v].delay = s.delay.sub(clocks.step_of(b.cues[c].def.clock).dt)
+            if !b.state.voices[v].delay.is_positive() { b.start_voice(v) }
+        } else if !b.cues[c].def.looping || s.node == LOOSE {
+            // The device goes on whatever the clocks of the game do.
+            b.state.voices[v].left = s.left - seconds * s.pitch
+            // Ticks do not add up to the last bit.
+            if b.state.voices[v].left <= 0.0001f32 { b.drop_voice(v) }
+        }
+        if b.state.plays[p].voices == 0u32 { b.free_play(p) }
+    }
+    b.tell_voices(seconds)
+    b.tell_buses(clocks)
+}
+
+/// All that changed since the last tick, in one call.
+priv fn Bank.tell_voices(mut b: Bank, seconds: f32) needs { platform.Audio } {
+    b.changes.clear()
+    for v in 0..b.state.voices.len() {
+        let s = b.state.voices[v]
+        if s.play == 0u32 || s.id == 0u32 { continue }
+        let p = s.play.to_u64() - 1
+        let change = platform.VoiceChange { voice: s.id, seconds }
+        if b.state.plays[p].dirty && s.node != LOOSE {
+            let now = b.shape(p, s.node.to_u64())
+            // One that plays once was let in at the start, and now only its gain counts.
+            if now.gain != s.gain { change.flags = change.flags | platform.VOICE_GAIN; change.gain = now.gain }
+            if now.pitch != s.pitch { change.flags = change.flags | platform.VOICE_PITCH; change.pitch = now.pitch }
+            b.state.voices[v].gain = now.gain
+            b.state.voices[v].pitch = now.pitch
+        }
+        if b.state.plays[p].moved {
+            let pos = b.state.plays[p].pos
+            change.flags = change.flags | platform.VOICE_PLACE
+            change.x = pos.x
+            change.y = pos.y
+            change.z = pos.z
+        }
+        if change.flags != 0u32 { b.changes.push(change) }
+    }
+    for p in mut b.state.plays { p.dirty = false; p.moved = false }
+    if b.changes.len() > 0 { platform.Audio.adjust(b.changes) }
+}
+
+/// Keep headroom for subsequent attenuation. Clamp the final product once after all active mixes.
+priv fn scaled(x: f32, factor: f32, level: f32) -> f32 {
+    std.num.min(1.0e30f32, x * (1.0f32 - level + factor * level))
+}
+
+pub fn Bank.targets(b: Bank) -> platform.BusMixDesc {
+    let out = platform.BusMixDesc {}
+    for k in 0..b.mixes.len() {
+        let level = std.num.clamp(b.mixes[k].snapshot.ease.apply(mix_level(b.state.mixes[k])), 0.0f32, 1.0f32)
+        if level == 0.0f32 { continue }
+        for i in 0..16 {
+            let t = b.mixes[k].targets.buses[i]
+            if (t == platform.BusMixTarget {}) { continue }
+            let m = out.buses[i]
+            m.gain = scaled(m.gain, t.gain, level)
+            m.reverb_wet_scale = scaled(m.reverb_wet_scale, t.reverb_wet_scale, level)
+            for j in 0..2 { m.sends[j] = scaled(m.sends[j], t.sends[j], level) }
+            if t.lowpass_hz < 20000.0f32 {
+                let hz = if level == 1.0f32 { t.lowpass_hz }
+                    else { (20000.0f64 * power_of_2(log_2(t.lowpass_hz.to_f64() / 20000.0f64) * level.to_f64())).to_f32() }
+                m.lowpass_hz = std.num.min(m.lowpass_hz, hz)
+            }
+            out.buses[i] = m
+        }
+    }
+    for i in 0..16 {
+        let t = out.buses[i]
+        out.buses[i].gain = std.num.min(t.gain, MAX_GAIN)
+        out.buses[i].reverb_wet_scale = std.num.min(t.reverb_wet_scale, MAX_GAIN)
+        for j in 0..2 { out.buses[i].sends[j] = std.num.min(t.sends[j], MAX_GAIN) }
+    }
+    out
+}
+
+priv fn Bank.tell_buses(mut b: Bank, clocks: time.ClockTree) needs { platform.Audio } {
+    for i in 0..b.mixes.len() {
+        let m = b.state.mixes[i]
+        b.state.mixes[i].at = m.at.add(clocks.step_of(b.mixes[i].snapshot.clock).dt).min(m.len)
+    }
+    for i in 0..16 {
+        let s = b.state.buses[i]
+        if s.dirty || b.tell_all && s.ours {
+            platform.Audio.set_bus_gain(platform.AudioBus.from_index(i.to_u32()), s.volume)
+            b.state.buses[i].dirty = false
+        }
+    }
+    let targets = b.targets()
+    if targets != b.last_mix || b.tell_all && !b.mixes.is_empty() {
+        platform.Audio.apply_bus_mix(targets)
+        b.last_mix = targets
+    }
+    b.tell_all = false
+}

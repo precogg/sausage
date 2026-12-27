@@ -1,0 +1,715 @@
+/// What the changes of a request make of a scene's file (ADR 0093). It is all worked out on the text, which nobody has written yet:
+///
+///     let d = edit.Draft.new(document, texts, envelope)?
+///     while d.next()? is .Look { d.see(as_it_would_be(d.file, d.text)?) }
+///     // Now `d.file` has to become `d.text`, and `d.doc` is the scene as it is then.
+///
+/// Where a thing is, and how large, is only known from the whole scene, so an operation that goes by an earlier one of the same
+/// batch asks for another look at it. One that does not goes on, so a batch of placements needs a single look.
+namespace edit
+
+@derive(Copy, Eq)
+pub enum Next {
+    /// `see` a document in which `file` has `text`, and go on.
+    Look
+    Done
+}
+priv enum Step {
+    Do { op: Mutation }
+    /// Back to where it was in the scene, on whatever it is now.
+    KeepWorld { path: str, world: core.Transform }
+    /// On top of `on`. `middle`: over the middle of it.
+    Stand { path: str, on: str, at: Option<core.V3>, relative: bool, middle: bool }
+}
+
+pub struct Draft {
+    /// The scene as of the last look.
+    pub doc: Document
+    /// The one file that changes, as in assets/, and what it is to have. Empty while nothing changes.
+    pub file: str
+    pub text: str
+    pub placed_keys: Vec<str>
+    pub warnings: Vec<core.Diagnostic>
+    /// Of every `.scene.toml` of the scene, as it is on the disk.
+    pub texts: Map<str, str>
+    pub target: EditTarget
+    pub in_batch: bool
+    /// `text`, read.
+    pub said: toml.Value
+    /// Which op of the request each one is from. The next one is the last.
+    pub steps: Vec<(u64, Step)>
+    pub op: u64
+    /// Not in `text` yet: changes to what is there, and new placements.
+    pub patches: Vec<(u64, scene.TomlPatch)>
+    pub blocks: Vec<str>
+    /// The paths that were changed since the last look. What is under them or on them may be another thing or place by now.
+    pub stale: Set<str>
+    pub all_stale: bool
+    pub dirty: bool
+    pub names: Option<Set<str>>
+    pub work: u64
+}
+/// Things that are looked at again, in all looks of a request.
+priv const MOST_WORK: u64 = 3_000_000u64
+
+/// `d` was resolved with `keep_provenance`, and `texts` has each of its `.scene.toml` files.
+pub fn Draft.new(move d: Document, move texts: Map<str, str>, e: Envelope) -> Draft fails { core.Diagnostic } {
+    let ops: Vec<Mutation> = match e.op { .Mutate { op } => [op.clone()], .Batch { ops, .. } => ops.clone(), _ => fail wrong("not_a_change", "op", "this changes no scene", "a change", "something else", "answer it with edit.answer") }
+    let steps: Vec<(u64, Step)> = []
+    for k in 0..ops.len() { let i = ops.len() - 1 - k; steps.push((i, Step.Do { op: ops[i].clone() })) }
+    Draft {
+        doc: move d, file: "", text: "", placed_keys: [], warnings: [], texts: move texts, target: e.target, in_batch: e.op is .Batch, said: .Table([]), steps: move steps, op: 0u64, patches: [], blocks: [],
+        stale: Set.new<str>(), all_stale: false, dirty: false, names: .None, work: 0u64,
+    }
+}
+
+/// Goes on until it needs a look at the scene with `text`, or is done.
+///
+/// | Code | What |
+/// |---|---|
+/// | `edit.unknown_path`, `edit.which_path`, `edit.removed_path` | as for a question |
+/// | `edit.many_files` | the changes of one request would be in two files |
+/// | `edit.no_target` | the scene is in a model, which nothing writes to |
+/// | `edit.socket_locked` | it is exactly at a socket, so a place of its own does not count |
+/// | `edit.on_a_joint` | only a pose says where it is in the scene |
+/// | `edit.bad_key`, `edit.key_taken` | a name that cannot be used, or is somebody's |
+/// | `edit.no_size`, `edit.stands_on_itself` | nothing can stand on this |
+/// | `edit.has_children` | something is on what would go |
+/// | `edit.not_said`, `edit.not_an_override` | the file says nothing there that could be taken away |
+/// | `edit.not_here` | the file has the thing from another one |
+/// | `edit.is_a_part`, `edit.other_scene`, `edit.parent_cycle`, `edit.unknown_socket`, `edit.cannot_detach` | it cannot be put there |
+/// | `edit.is_a_scene`, `edit.has_a_mistake` | this cannot be done with a whole scene, or not with what does not resolve |
+/// | `edit.too_much_work` | the request needs more looks at the scene than one should |
+/// | `scene.*` | a field or value that no file can have |
+pub fn Draft.next(mut d: Draft) -> Next fails { core.Diagnostic } {
+    loop {
+        let (i, step) = d.steps.pop() ?? break
+        d.op = i
+        let done = try { d.run(step)? } catch { e => fail d.told(i, e) }
+        if done { continue }
+        d.steps.push((i, move step))
+        return d.look()?
+    }
+    if d.dirty { d.look()? } else { .Done }
+}
+priv fn Draft.look(mut d: Draft) -> Next fails { core.Diagnostic } {
+    d.flush()?
+    d.work += d.doc.scene.entries.len() + 100
+    if d.work > MOST_WORK { fail wrong("too_much_work", "ops", "each of these changes goes by the one before it, and the scene is large", "at most ${MOST_WORK} things to look at again", "${d.work} or more", "send them in several requests") }
+    .Look
+}
+/// The scene with `text` in `file`.
+pub fn Draft.see(mut d: Draft, move now: Document) { d.doc = move now; d.stale.clear(); d.all_stale = false; d.dirty = false }
+
+/// What the changes did to the scene: what is new, another thing or somewhere else, and what is gone.
+pub fn moved_between(old: scene.ResolvedScene, new: scene.ResolvedScene) -> (Vec<MovedEntry>, Vec<str>) {
+    let c = scene.SceneDelta {}
+    scene.diff(old, new, mut c)
+    let at = c.added.clone()
+    for x in c.changed { at.push(x.now) }
+    at.sort()
+    let gone = Set.new<u64>()
+    for k in c.removed { let _ = gone.insert(k.raw) }
+    ([MovedEntry { path: new.entries[i].path.clone(), world: new.entries[i].world } for i in at], [e.path.clone() for e in old.entries if gone.contains(e.key.raw)])
+}
+
+/// Of one of several, so that the caller finds it again.
+priv fn Draft.told(d: Draft, i: u64, e: core.Diagnostic) -> core.Diagnostic {
+    if !d.in_batch { return e.clone() }
+    if e.code.starts_with("edit.") { core.Diagnostic { field: if e.field.is_empty() { "ops[${i}]" } else { "ops[${i}].${e.field}" }, ..e.clone() } } else { core.Diagnostic { message: "ops[${i}]: ${e.message}", ..e.clone() } }
+}
+
+// -------- the text --------
+
+priv fn Draft.set_text(mut d: Draft, text: str) fails { core.Diagnostic } {
+    let plain_text = core.unmarked(text)
+    d.said = try { toml.parse(plain_text)? } catch { e => fail core.Diagnostic { path: d.file.clone(), ..wrong("bad_toml", "line ${e.line}, column ${e.col}", e.msg, "TOML", "", "correct that line in a text editor first") } }
+    d.text = text.clone()
+}
+/// Puts all that waits into `text`. When it does not go in, the op at fault is told.
+priv fn Draft.flush(mut d: Draft) fails { core.Diagnostic } {
+    let waiting = std.mem.take(mut d.patches)
+    let blocks = std.mem.take(mut d.blocks)
+    if waiting.is_empty() && blocks.is_empty() { return }
+    d.names = .None
+    let all = [p.1.clone() for p in waiting]
+    let text = try { scene.patch_toml(d.text, all)? } catch { _ => {
+        let one = d.text.clone()
+        for (i, p) in waiting { one = try { scene.patch_toml(one, [p.clone()])? } catch { e => fail d.told(i, core.Diagnostic { path: d.file.clone(), ..e }) } }
+        one
+    } }
+    if !blocks.is_empty() {
+        let end = line_end(core.unmarked(text))
+        let out = std.bytes.Bytes.new()
+        out.push_str(text)
+        if !core.unmarked(text).is_empty() && !text.ends_with("\n") { out.push_str(end) }
+        for b in blocks {
+            if !core.unmarked(std.text.from_utf8_lossy(out.view_of())).trim().is_empty() && !ends_blank(out) { out.push_str(end) }
+            out.push_str(with_end("${b.trim()}\n", end))
+        }
+        text = std.text.from_utf8_lossy(out.view_of())
+    }
+    d.set_text(text)?
+}
+/// Whether the last line is an empty one.
+priv fn ends_blank(b: std.bytes.Bytes) -> bool { let t = b.view_of(); let n = t.len(); (n > 1 && t[n - 1] == '\n' && t[n - 2] == '\n') || (n > 2 && t[n - 1] == '\n' && t[n - 2] == '\r' && t[n - 3] == '\n') }
+priv fn Draft.use_file(mut d: Draft, file: str) fails { core.Diagnostic } {
+    if d.file == file { return }
+    if !d.file.is_empty() { fail wrong("many_files", "", "this change is in another file than the one before it, and one request writes one file", d.file, file, "send the changes to ${file} in a request of their own") }
+    if !d.texts.contains(file) { fail core.Diagnostic { path: file.clone(), ..wrong("no_target", "", "the text of this file is not known", "a .scene.toml of the scene", file, "run it again") } }
+    let text = d.texts.get(file) ?? ""
+    d.file = file.clone()
+    d.set_text(text)?
+}
+priv fn Draft.put(mut d: Draft, p: scene.TomlPatch) { d.patches.push((d.op, p.clone())) }
+/// `path` is another thing from now on, or somewhere else.
+priv fn Draft.mark(mut d: Draft, path: str, t: scene.SourceTarget) {
+    d.dirty = true
+    let _ = d.stale.insert(path.clone())
+    if t.uses > 1u32 { d.all_stale = true }
+}
+
+/// What a file says there. Fields are found however they are spelled.
+priv fn dig(v: toml.Value, keys: [str]) -> Option<toml.Value> {
+    if keys.is_empty() { return .Some(v.clone()) }
+    let .Table { entries } = v else { return .None }
+    let i = entries.find_index({ e => e.key == keys[0] }) ?? entries.find_index({ e => plain(e.key) == plain(keys[0]) })?
+    dig(entries[i].value, keys[1..])
+}
+priv fn path_in(table: str) -> Vec<str> { try { toml.parse_path(table)? } catch { toml.Error { .. } => [table.clone()] } }
+priv fn Draft.says(d: Draft, table: str, key: str) -> Option<toml.Value> { let keys = path_in(table); if !key.is_empty() { keys.push(key.clone()) }; dig(d.said, keys) }
+/// The degrees that the file has for a thing, so that those that are written are close to them.
+priv fn Draft.turn_in(d: Draft, table: str) -> Option<core.V3> {
+    match d.says(table, "turn")? {
+        .Array { items } => { let n = [as_number(x)? for x in items]; if n.len() == 3 { .Some(core.V3.new(n[0], n[1], n[2])) } else { .None } },
+        v => .Some(core.V3.new(0.0f32, as_number(v)?, 0.0f32)),
+    }
+}
+priv fn as_number(v: toml.Value) -> Option<f32> { match v { .Int { v: n } => .Some(n.to_f64().to_f32()), .Float { v: n } => .Some(n.to_f32()), _ => .None } }
+priv fn joined(table: str, keys: [str]) -> str { if keys.is_empty() { table.clone() } else if table.is_empty() { dotted(keys) } else { "${table}.${dotted(keys)}" } }
+priv fn take_table(table: str) -> scene.TomlPatch { let keys = path_in(table); let n = keys.len() - 1; scene.TomlPatch.remove(dotted(keys.view_of()[..n]), keys[n]) }
+
+// -------- things --------
+
+/// `path` itself, or a part of it, or in it.
+priv fn is_in(path: str, root: str) -> bool { path == root || path.starts_with("${root}.") }
+priv fn without_last(path: str) -> str { let all = path.split("."); let _ = all.pop() ?? ""; std.text.join(all, ".") }
+/// Which scene of the scene a thing is in: what is before its key. Empty for the open one.
+priv fn Draft.scene_of(d: Draft, i: u64) -> str {
+    let at = d.doc.scene.entries[i].path.clone()
+    loop { let up = without_last(at); if up.is_empty() || d.doc.scene.by_key(scene.InstanceKey.of(up)).is_none() { return up }; at = up }
+}
+priv fn Draft.is_part(d: Draft, i: u64) -> bool { let up = without_last(d.doc.scene.entries[i].path); !up.is_empty() && d.doc.scene.by_key(scene.InstanceKey.of(up)).is_some() }
+priv fn Draft.parent_at(d: Draft, i: u64) -> Option<u64> { d.doc.scene.by_key(d.doc.scene.entries[i].parent?) }
+/// Whether thing `i` is on `on`, at any depth.
+priv fn Draft.is_on(d: Draft, i: u64, on: u64) -> bool { let at = d.parent_at(i); while at is .Some(k) { if k == on { return true }; at = d.parent_at(k) }; false }
+priv fn Draft.is_posed(d: Draft, i: u64) -> bool { let at = Option.Some(i); while at is .Some(k) { if d.doc.scene.entries[k].attach_joint != scene.NO_JOINT { return true }; at = d.parent_at(k) }; false }
+/// Around a thing and its parts, or around all that is in a scene.
+priv fn Draft.box_of(d: Draft, root: str) -> Option<core.Aabb> {
+    let out: Option<core.Aabb> = .None
+    for e in d.doc.scene.entries { if is_in(e.path, root) && bounds_of(e, d.doc.sizes) is .Some(b) { out = .Some(if out is .Some(a) { core.Aabb { min: a.min.min(b.min), max: a.max.max(b.max) } } else { b }) } }
+    out
+}
+
+/// What a path of a request leads to.
+priv enum Where {
+    /// Something before it was changed: look first.
+    Later
+    Thing { at: u64 }
+    /// A whole scene in the scene, by its place in `scenes`.
+    Whole { at: u64 }
+    /// A table of the open scene's file whose thing does not resolve, or a scene in it that is not in `scenes`.
+    Table { table: str, nested: bool, is_scene: bool }
+}
+priv fn Draft.locate(d: Draft, path: str, field: str) -> Where fails { core.Diagnostic } {
+    if d.all_stale { return .Later }
+    if d.doc.scene.by_key(scene.InstanceKey.of(path)) is .Some(i) { return if d.dirty && d.is_stale(i) { .Later } else { .Thing { at: i } } }
+    if d.doc.scene.scenes.find_index({ s => s.path == path }) is .Some(k) { return if d.dirty && d.is_moved(path) { .Later } else { .Whole { at: k } } }
+    if d.dirty { return .Later }
+    if d.table_of(path)? is .Some(t) { return t }
+    .Thing { at: try { d.doc.find(path)? } catch { e => fail core.Diagnostic { field: field.clone(), ..e } } }
+}
+priv fn Draft.is_stale(d: Draft, i: u64) -> bool {
+    let at = Option.Some(i)
+    while at is .Some(k) { if d.is_moved(d.doc.scene.entries[k].path) { return true }; at = d.parent_at(k) }
+    false
+}
+/// Whether it, or what it is a part of or in, was changed since the last look.
+priv fn Draft.is_moved(d: Draft, path: str) -> bool { let head = path.clone(); while !head.is_empty() { if d.stale.contains(head) { return true }; head = without_last(head) }; false }
+/// A thing that is there and right. None: look first.
+priv fn Draft.find(d: Draft, path: str, field: str) -> Option<u64> fails { core.Diagnostic } {
+    match d.locate(path, field)? {
+        .Later => .None, .Thing { at } => .Some(at),
+        .Table { is_scene, .. } => fail if is_scene { is_a_scene(d.doc.name, path, field) } else { wrong("has_a_mistake", field, "something is wrong with this thing, so nobody knows where it is", "a thing without a mistake", path, "mend it first: set and clear change what the file says about it, and delete takes it out") },
+        .Whole => fail is_a_scene(d.doc.name, path, field),
+    }
+}
+priv fn is_a_scene(name: str, path: str, field: str) -> core.Diagnostic { wrong("is_a_scene", field, "this is a whole scene in ${name}, and not one thing", "a thing", path, "move, set and delete take a whole scene; for this, name one of its things: ${path}.KEY") }
+
+/// What has a place that can change: a thing, or a whole scene in the scene.
+priv struct Mover { path: str, world: core.Transform, targets: Vec<scene.SourceTarget>, thing: Option<u64> }
+/// None: look first.
+priv fn Draft.body(d: Draft, path: str, field: str) -> Option<Mover> fails { core.Diagnostic } {
+    if d.locate(path, field)? is .Whole { at } { let s = d.doc.scene.scenes[at]; return .Some(Mover { path: s.path.clone(), world: s.world, targets: s.targets.clone(), thing: .None }) }
+    let .Some(i) = d.find(path, field)? else { return .None }
+    let e = d.doc.scene.entries[i]
+    .Some(Mover { path: e.path.clone(), world: e.world, targets: e.targets.clone(), thing: .Some(i) })
+}
+/// Whether `path` goes along when `other` is moved: it is in it, a part of it or on it, at any depth.
+priv fn Draft.goes_with(d: Draft, path: str, other: str) -> bool {
+    if is_in(path, other) { return true }
+    let at: Option<u64> = if d.doc.scene.by_key(scene.InstanceKey.of(path)) is .Some(i) { d.parent_at(i) } else { .None }
+    while at is .Some(k) { if is_in(d.doc.scene.entries[k].path, other) { return true }; at = d.parent_at(k) }
+    false
+}
+/// The table that the open scene's file has for a path.
+priv fn Draft.table_of(d: Draft, path: str) -> Option<Where> fails { core.Diagnostic } {
+    let name = d.doc.name.clone()
+    let text = if d.file == name { d.text.clone() } else { d.texts.get(name) ?? return .None }
+    let all = if d.file == name { d.said.clone() } else { let t = core.unmarked(text); try { toml.parse(t)? } catch { toml.Error { .. } => return .None } }
+    let keys = path.split(".")
+    let under: Vec<str> = []
+    let from = 1u64
+    if dig_named(all, "placements", keys[0]) { under = ["placements", keys[0].clone()] } else if dig_named(all, "subscenes", keys[0]) {
+        if keys.len() == 1 { return .Some(.Table { table: dotted(["subscenes", keys[0].clone()]), nested: false, is_scene: true }) }
+        // The longest name that is there. What is left of the path is a part.
+        let n = keys.len()
+        while n > 1 && under.is_empty() {
+            let way = ["subscenes", keys[0].clone(), "overrides", std.text.join(keys.view_of()[1..n].to_vec(), ".")]
+            if dig(all, way) is .Some(_) { under = way.to_vec(); from = n } else { n -= 1 }
+        }
+    }
+    if under.is_empty() { return .None }
+    for i in from..keys.len() {
+        if i > from { under.push("overrides") }
+        under.push("parts")
+        under.push(keys[i].clone())
+    }
+    if dig(all, under) is .None { return .None }
+    .Some(.Table { table: dotted(under), nested: from < keys.len(), is_scene: false })
+}
+/// Whether the table has this very name in it. Names that an author made up are not spelled in other ways.
+priv fn dig_named(all: toml.Value, table: str, key: str) -> bool { if dig(all, [table.clone()]) is .Some(.Table { entries }) { entries.any({ e => e.key == key }) } else { false } }
+
+/// The table that is to change for a thing.
+priv fn Draft.target_of(mut d: Draft, i: u64) -> scene.SourceTarget fails { core.Diagnostic } { let all = d.doc.scene.entries[i].targets.clone(); d.target_in(all)? }
+priv fn Draft.target_in(mut d: Draft, all: [scene.SourceTarget]) -> scene.SourceTarget fails { core.Diagnostic } {
+    if all.is_empty() { fail wrong("no_target", "", "this scene is in a model, and nothing writes to a model", "a thing of a .scene.toml", d.doc.name, "put the model into a scene of its own with [subscenes.KEY], and change it there") }
+    let t = if d.target == .SourceFile { all[all.len() - 1].clone() } else { all[0].clone() }
+    d.use_file(t.file)?
+    t
+}
+priv fn Draft.check_free(d: Draft, i: u64, field: str) fails { core.Diagnostic } {
+    let e = d.doc.scene.entries[i]
+    if e.attach_socket.is_empty() || e.snap != .Socket { return }
+    let on = if d.parent_at(i) is .Some(k) { d.doc.scene.entries[k].path.clone() } else { "" }
+    fail wrong("socket_locked", field, "${e.path} is exactly at the socket '${e.attach_socket}' of ${on}, so a place or turn of its own does not count", "a thing on no socket, or with snap = \"relative\"", "snap = \"socket\"", "set its field snap to \"relative\" first, or take it off with reparent")
+}
+
+// -------- one step --------
+
+/// False: it has done nothing yet, and needs a look first.
+priv fn Draft.run(mut d: Draft, step: Step) -> bool fails { core.Diagnostic } {
+    match step {
+        .KeepWorld { path, world } => d.keep_world(path, world)?,
+        .Stand { path, on, at, relative, middle } => d.stand(path, on, at, relative, middle)?,
+        .Do { op } => match op {
+            .Place => d.place_new(op)?, .Move => d.move_all(op)?, .SetField { path, field, value_toml } => d.set_field(path, field, value_toml)?, .ClearOverride { path, field } => d.clear(path, field)?,
+            .Delete { paths, children } => d.delete(paths, children)?, .Duplicate { paths, offset, include_children } => d.duplicate(paths, offset, include_children)?,
+            .Reparent { path, parent, attach, snap, keep_world } => d.reparent(path, parent, attach, snap, keep_world)?,
+        },
+    }
+}
+priv fn Draft.then(mut d: Draft, step: Step) { d.steps.push((d.op, step.clone())) }
+
+/// The same for what is moved, with whole scenes too: their paths.
+priv fn Draft.bodies(d: Draft, paths: [str], without_carried: bool) -> Option<Vec<str>> fails { core.Diagnostic } {
+    let all: Vec<str> = []
+    for k in 0..paths.len() { let b = d.body(paths[k], "paths[${k}]")?; let .Some(x) = b else { return .None }; if !all.contains(x.path) { all.push(x.path.clone()) } }
+    if !without_carried { return .Some(all) }
+    .Some([p.clone() for p in all if !all.any({ o => o != p && d.goes_with(p, o) })])
+}
+/// Every thing of `paths` once, without those that go along because another one of them is under them. None: look first.
+priv fn Draft.find_all(d: Draft, paths: [str], without_carried: bool) -> Option<Vec<u64>> fails { core.Diagnostic } {
+    let all: Vec<u64> = []
+    for k in 0..paths.len() { let i = d.find(paths[k], if paths.len() == 1 { "paths" } else { "paths[${k}]" })?; let .Some(at) = i else { return .None }; if !all.contains(at) { all.push(at) } }
+    if !without_carried { return .Some(all) }
+    .Some([i for i in all if !all.any({ o => d.is_on(i, o) })])
+}
+
+priv fn Draft.move_all(mut d: Draft, op: Mutation) -> bool fails { core.Diagnostic } {
+    let .Move { paths, at, turn, scale, stand_on, space, relative } = op else { return true }
+    if at.is_none() && turn.is_none() && scale.is_none() && stand_on.is_empty() { fail missing_field("at", "where to", "one or more of at, turn, scale and stand_on") }
+    if paths.is_empty() { fail missing_field("paths", "which things", "a path, or a list of paths") }
+    if !stand_on.is_empty() && space == .Local { fail wrong("bad_value", "space", "what stands on something has its place in the scene", "world", "local", "take space out") }
+    if paths.len() > 1 {
+        let .Some(all) = d.bodies(paths, relative)? else { return false }
+        if all.len() > 1 && at.is_some() && !relative { fail wrong("one_place", "at", "${all.len()} things cannot be in one place", "one path, or relative: true", "${all.len()} paths", "move them by the same way with relative, or each in a change of its own") }
+        for k in 0..all.len() { d.then(.Do { op: .Move { paths: [all[all.len() - 1 - k].clone()], at, turn, scale, stand_on: stand_on.clone(), space, relative } }) }
+        return true
+    }
+    if stand_on.is_empty() { return d.move_one(paths[0], at, turn, scale, space, relative)? }
+    // How high it is may change with its turn.
+    if (turn.is_some() || scale.is_some()) && !d.move_one(paths[0], .None, turn, scale, space, relative)? { return false }
+    d.then(.Stand { path: paths[0].clone(), on: stand_on.clone(), at, relative, middle: false })
+    true
+}
+/// The turn from `base` that is `want` in the scene. `given` are its degrees, when somebody has just written them.
+priv fn turn_from(base: core.Transform, want: core.Quat, given: Option<core.V3>, near: core.V3) -> core.V3 {
+    if given is .Some(g) && std.f32.abs(base.rot.dot(core.Quat {})) > 0.9999999f32 { return g }
+    scene.degrees_of(base.rot.inverse().mul(want), near)
+}
+priv fn Draft.move_one(mut d: Draft, path: str, at: Option<core.V3>, turn: Option<core.V3>, scale: Option<core.V3>, space: Space, relative: bool) -> bool fails { core.Diagnostic } {
+    let .Some(b) = d.body(path, "paths")? else { return false }
+    let (own, world) = (b.path.clone(), b.world)
+    // A scene in the scene is on nothing.
+    if b.thing is .Some(i) && (at.is_some() || turn.is_some()) {
+        d.check_free(i, if at.is_some() { "at" } else { "turn" })?
+        if space == .World && d.is_posed(i) { fail wrong("on_a_joint", "space", "${own} moves with a joint, so only a pose says where it is in the scene", "local", "world", "write space: \"local\", and count from what it is on") }
+    }
+    let t = d.target_in(b.targets)?
+    let now = place_from(t.base, world)
+    let near = d.turn_in(t.table) ?? now.turn
+    if at is .Some(p) {
+        let to = if space == .Local { if relative { now.at.add(scene.turned(now.turn).rotate(p)) } else { p } } else { t.base.unapply_point(if relative { world.pos.add(p) } else { p }) }
+        if !to.is_finite() { fail wrong("bad_value", "at", "this is too far away for a number of a file", "a place in the scene", told(p), "use smaller numbers") }
+        d.put(scene.TomlPatch.at(t.table, to))
+    }
+    if turn is .Some(g) {
+        let q = scene.turned(g)
+        d.put(scene.TomlPatch.turn(t.table, if space == .Local { if relative { scene.degrees_of(scene.turned(now.turn).mul(q), near) } else { g } } else if relative { turn_from(t.base, q.mul(world.rot.normalized()), .None, near) } else { turn_from(t.base, q, .Some(g), near) }))
+    }
+    if scale is .Some(s) { d.put(scene.TomlPatch.scale(t.table, if relative { now.scale.mul(s) } else { s })) }
+    d.mark(own, t)
+    true
+}
+priv fn Draft.keep_world(mut d: Draft, path: str, world: core.Transform) -> bool fails { core.Diagnostic } {
+    let .Some(i) = d.find(path, "path")? else { return false }
+    let t = d.target_of(i)?
+    let (now, to) = (place_from(t.base, d.doc.scene.entries[i].world), place_from(t.base, world))
+    d.put(scene.TomlPatch.at(t.table, to.at))
+    let turn = scene.degrees_of(t.base.rot.inverse().mul(world.rot.normalized()), d.turn_in(t.table) ?? core.V3 {})
+    if d.says(t.table, "turn").is_some() || std.num.max(std.f32.abs(turn.x), std.num.max(std.f32.abs(turn.y), std.f32.abs(turn.z))) >= 0.005f32 { d.put(scene.TomlPatch.turn(t.table, turn)) }
+    if now.scale.distance(to.scale) >= 0.0005f32 { d.put(scene.TomlPatch.scale(t.table, to.scale)) }
+    d.mark(path, t)
+    true
+}
+priv fn Draft.stand(mut d: Draft, path: str, on: str, at: Option<core.V3>, relative: bool, middle: bool) -> bool fails { core.Diagnostic } {
+    let .Some(b) = d.body(path, "paths")? else { return false }
+    let .Some(k) = d.find(on, "stand_on")? else { return false }
+    let (own, under) = (b.path.clone(), d.doc.scene.entries[k].path.clone())
+    if d.goes_with(under, own) { fail wrong("stands_on_itself", "stand_on", "${under} goes along with ${own}, so it is never on top of it", "a thing that is not on it", on, "name another thing") }
+    let .Some(below) = d.box_of(under) else { fail wrong("no_size", "stand_on", "${under} has no size, so it has no top", "a thing with a mesh, a collider or an area", on, "give the place with at") }
+    let pos = b.world.pos
+    // What has no size stands on its own point.
+    let mine = d.box_of(own) ?? core.Aabb { min: pos, max: pos }
+    let to = core.V3.new(pos.x, pos.y + below.max.y - mine.min.y, pos.z)
+    if at is .Some(p) { to.x = if relative { pos.x + p.x } else { p.x }; to.z = if relative { pos.z + p.z } else { p.z } } else if middle { to.x += below.center().x - mine.center().x; to.z += below.center().z - mine.center().z }
+    let by = to.sub(pos)
+    if mine.min.x + by.x > below.max.x || mine.max.x + by.x < below.min.x || mine.min.z + by.z > below.max.z || mine.max.z + by.z < below.min.z {
+        d.warnings.push(core.Diagnostic { severity: "warning", path: d.doc.name.clone(), ..wrong("not_above", "at", "${own} is as high as the top of ${under}, but not above it", "x from ${below.min.x} to ${below.max.x}, z from ${below.min.z} to ${below.max.z}", "x ${to.x}, z ${to.z}", "give an at that is over it") })
+    }
+    d.move_one(path, .Some(to), .None, .None, .World, false)?
+}
+
+/// Fields that are right in the table of a thing. All others are in the `overrides` of a part.
+priv const OWN: [str; 10] = ["bp", "variant", "params", "parent", "attach", "snap", "at", "turn", "scale", "remove"]
+priv fn field_path(field: str) -> Vec<str> fails { core.Diagnostic } {
+    let keys = try { toml.parse_path(field)? } catch { toml.Error { msg, .. } => fail wrong("bad_value", "field", "this is no name of a field: ${msg}", "names with dots between them, such as light.range", field, "write it as in a file") }
+    if keys.is_empty() || keys.any({ k => k.is_empty() }) { fail wrong("bad_value", "field", "this is no name of a field", "names with dots between them, such as light.range", field, "write it as in a file") }
+    keys
+}
+priv fn Draft.set_field(mut d: Draft, path: str, field: str, value_toml: str) -> bool fails { core.Diagnostic } {
+    let keys = field_path(field)?
+    let first = plain(keys[0])
+    let is_own = OWN.any({ o => o == first })
+    let (table, nested, own, t) = ("", false, path.clone(), scene.SourceTarget {})
+    match d.locate(path, "path")? {
+        .Later => return false,
+        .Thing { at: i } => {
+            if first is "at" | "turn" { d.check_free(i, "field")? }
+            if d.is_part(i) && first is "parent" { fail is_a_part(d.doc.scene.entries[i].path) }
+            t = d.target_of(i)?
+            own = d.doc.scene.entries[i].path.clone()
+            table = t.table.clone()
+            nested = t.nested_overrides
+        },
+        .Whole { at: k } => { let all = d.doc.scene.scenes[k].targets.clone(); t = d.target_in(all)?; table = t.table.clone() },
+        .Table { table: x, nested: n, is_scene } => { d.use_file(d.doc.name.clone())?; table = x.clone(); nested = n && !is_scene },
+    }
+    let way: Vec<str> = if nested && !is_own { ["overrides"] } else { [] }
+    for k in 0..keys.len() - 1 { way.push(keys[k].clone()) }
+    d.put(scene.TomlPatch.set(joined(table, way), keys[keys.len() - 1], value_toml))
+    d.mark(own, t)
+    true
+}
+priv fn is_a_part(path: str) -> core.Diagnostic { wrong("is_a_part", "path", "${path} is a part of its blueprint, which says what it is on", "a thing that was placed", path, "name the thing that it is a part of, or change the blueprint") }
+
+priv fn Draft.clear(mut d: Draft, path: str, field: str) -> bool fails { core.Diagnostic } {
+    let (table, nested, own, t, kind) = ("", false, path.clone(), scene.SourceTarget {}, scene.TargetKind.SubsceneOverride)
+    match d.locate(path, "path")? {
+        .Later => return false,
+        .Thing { at: i } => { t = d.target_of(i)?; own = d.doc.scene.entries[i].path.clone(); table = t.table.clone(); nested = t.nested_overrides; kind = t.kind },
+        .Whole { at: k } => { let all = d.doc.scene.scenes[k].targets.clone(); t = d.target_in(all)?; table = t.table.clone(); kind = t.kind },
+        .Table { table: x, nested: n, is_scene } => { d.use_file(d.doc.name.clone())?; table = x.clone(); nested = n; if is_scene || (x.starts_with("placements.") && !n) { kind = .Placement } },
+    }
+    let now = d.says(table, "")
+    if field.is_empty() {
+        if kind == .Placement { fail wrong("not_an_override", "field", "[${table}] is where ${own} is from, and no change to it", "a field, or a thing from another file", "nothing", "name the field, or use delete to take it all away") }
+        if now.is_none() { fail wrong("not_said", "path", "${d.file} says nothing about ${own}", "a thing that it changes", path, "there is nothing to do") }
+        d.put(take_table(table))
+    } else {
+        let keys = field_path(field)?
+        let way: Vec<str> = if nested && !OWN.any({ o => o == plain(keys[0]) }) { ["overrides"] } else { [] }
+        for k in keys { way.push(k.clone()) }
+        let short = !(now is .Some(.Table)) && now.is_some() && way.len() == 1 && plain(way[0]) is "bp" | "scene"
+        if short || dig(now ?? .Table([]), way) is .None {
+            let there: Vec<str> = if now is .Some(.Table { entries }) { [e.key.clone() for e in entries] } else { [] }
+            let near = core.suggest_closest(field, there) ?? ""
+            fail core.Diagnostic { did_you_mean: near.clone(), ..wrong("not_said", "field", "[${table}] of ${d.file} does not say this", if there.is_empty() { "a field that it says; it says nothing" } else { std.text.join(there, ", ") }, field, if near.is_empty() { "ask inspect where the value is from" } else { "write ${near}" }) }
+        }
+        let last = way.pop() ?? ""
+        d.put(scene.TomlPatch.remove(joined(table, way), last))
+    }
+    d.mark(own, t)
+    true
+}
+
+// -------- new ones --------
+
+priv fn Draft.name_set(d: Draft) -> Set<str> {
+    let out = Set.new<str>()
+    for table in ["placements", "subscenes"] { if dig(d.said, [table.clone()]) is .Some(.Table { entries }) { for e in entries { let _ = out.insert(e.key.clone()) } } }
+    out
+}
+priv fn good_key(key: str) -> bool { key.len() > 0 && key.len() <= 64 && std.bytes.of_str(key).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' }) }
+/// `crate_3` for a crate, where there are two.
+priv fn free_name(taken: Set<str>, like: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(like) { if out.len() < 50 { out.push_byte(if good_key(std.text.from_utf8_lossy([b])) { b } else { '_' }) } }
+    let stem = std.text.from_utf8_lossy(out.view_of())
+    // Without its own number.
+    let cut = stem.len()
+    while cut > 0 && std.bytes.of_str(stem)[cut - 1] >= '0' && std.bytes.of_str(stem)[cut - 1] <= '9' { cut -= 1 }
+    if cut > 1 && cut < stem.len() && std.bytes.of_str(stem)[cut - 1] == '_' { stem = stem[..cut - 1].clone() }
+    if stem.is_empty() { stem = "thing" }
+    let n = 1u64
+    while taken.contains("${stem}_${n}") { n += 1 }
+    "${stem}_${n}"
+}
+priv fn Draft.free_up(mut d: Draft, key: str) { let all = std.mem.replace(mut d.names, .None) ?? d.name_set(); let _ = all.remove(key); d.names = .Some(move all) }
+priv fn Draft.new_name(mut d: Draft, key: str, like: str) -> str fails { core.Diagnostic } {
+    let all = std.mem.replace(mut d.names, .None) ?? d.name_set()
+    if !key.is_empty() && !good_key(key) { let near = free_name(all, key); fail core.Diagnostic { did_you_mean: near.clone(), ..wrong("bad_key", "key", "this name cannot be used", "1 to 64 letters, digits, _ or -", shortened(key), "write ${near}, or leave key out") } }
+    if all.contains(key) { let near = free_name(all, key); fail core.Diagnostic { did_you_mean: near.clone(), ..wrong("key_taken", "key", "${d.file} has a thing or a scene of this name already", "a name that nobody has", key, "write ${near}, or leave key out") } }
+    let name = if key.is_empty() { free_name(all, like) } else { key.clone() }
+    let _ = all.insert(name.clone())
+    d.names = .Some(move all)
+    name
+}
+
+priv fn Draft.place_new(mut d: Draft, op: Mutation) -> bool fails { core.Diagnostic } {
+    let .Place { key, bp, variant, at, turn, scale, parent, attach, snap, stand_on, params, data, fields } = op else { return true }
+    if !d.doc.name.ends_with(".scene.toml") { fail wrong("no_target", "", "this scene is in a model, and nothing writes to a model", "a .scene.toml", d.doc.name, "put the model into a scene of its own with [subscenes.KEY], and place things there") }
+    d.use_file(d.doc.name.clone())?
+    let locked = !attach.is_empty() && snap == .Socket
+    if locked && ((at is .Some(p) && p != core.V3.zero()) || turn != core.V3.zero() || !stand_on.is_empty()) {
+        fail wrong("socket_locked", if !stand_on.is_empty() { "stand_on" } else if turn != core.V3.zero() { "turn" } else { "at" }, "it goes exactly to the socket '${attach}' of ${parent}, so a place or turn of its own does not count", "no at and turn, or snap: \"relative\"", "snap: \"socket\"", "write snap: \"relative\", or take it out")
+    }
+    let made = if bp.is_empty() { "" } else { try { assets.plain_name(bp)? } catch { e => fail core.Diagnostic { code: "edit.bad_value", field: "bp", ..e } } }
+    if made.ends_with(".bp.toml") { made = made[..made.len() - ".bp.toml".len()].clone() }
+    let name = d.new_name(key, if !made.is_empty() { std.path.file_name(made) ?? made.clone() } else if !fields.is_empty() { fields[0].key.split(".")[0].clone() } else { "thing" })?
+    let table = dotted(["placements", name.clone()])
+    let all: Vec<scene.TomlPatch> = []
+    if !made.is_empty() { all.push(scene.TomlPatch.set(table, "bp", toml.format_toml_string(made))) }
+    for (field, value) in [("variant", variant.clone()), ("parent", parent.clone()), ("attach", attach.clone())] { if !value.is_empty() { all.push(scene.TomlPatch.set(table, field, toml.format_toml_string(value))) } }
+    if !attach.is_empty() && snap == .Relative { all.push(scene.TomlPatch.set(table, "snap", "\"relative\"")) }
+    if at is .Some(p) && !locked { all.push(scene.TomlPatch.at(table, p)) }
+    if turn != core.V3.zero() { all.push(scene.TomlPatch.turn(table, turn)) }
+    if scale != core.V3.one() { all.push(scene.TomlPatch.scale(table, scale)) }
+    for v in params { all.push(scene.TomlPatch.set(joined(table, ["params"]), v.key, v.value_toml)) }
+    for v in data { all.push(scene.TomlPatch.set(joined(table, ["data"]), v.key, v.value_toml)) }
+    for v in fields { let keys = field_path(v.key)?; let last = keys.pop() ?? ""; all.push(scene.TomlPatch.set(joined(table, keys), last, v.value_toml)) }
+    // As the engine writes a scene. What no file can have is refused here, where the op is known.
+    let text = scene.patch_toml("", all)?
+    d.blocks.push(block_of(try { scene.Scene.from_toml(text, d.file)? } catch { e => fail without_line(e) }, made)?)
+    d.placed_keys.push(name.clone())
+    d.mark(name, scene.SourceTarget {})
+    if !parent.is_empty() { d.mark(parent, scene.SourceTarget {}) }
+    if !stand_on.is_empty() { d.then(.Stand { path: name.clone(), on: stand_on.clone(), at, relative: false, middle: at.is_none() }) }
+    true
+}
+
+/// A scene of one placement, with the name of its blueprint as short as somebody wrote it.
+priv fn block_of(s: scene.Scene, bp: str) -> str fails { core.Diagnostic } { let text = s.to_toml(); if bp.is_empty() { text } else { scene.patch_toml(text, [scene.TomlPatch.set(dotted(["placements", s.placements[0].key.clone()]), "bp", toml.format_toml_string(bp))])? } }
+/// The line would be one of a text that nobody can see.
+priv fn without_line(e: core.Diagnostic) -> core.Diagnostic {
+    let end = e.message.find(": ") ?? 0
+    core.Diagnostic { message: if e.message.starts_with("line ") && end > 0 { e.message[end + 2..].clone() } else { e.message.clone() }, ..e.clone() }
+}
+
+priv fn Draft.duplicate(mut d: Draft, paths: [str], offset: core.V3, include_children: bool) -> bool fails { core.Diagnostic } {
+    let .Some(all) = d.find_all(paths, include_children)? else { return false }
+    for i in all {
+        let t = d.target_of(i)?
+        let (own, world) = (d.doc.scene.entries[i].path.clone(), d.doc.scene.entries[i].world)
+        if t.kind != .Placement || d.is_part(i) {
+            let last = d.doc.scene.entries[i].targets
+            fail wrong("not_here", "paths", "${own} is not placed in ${t.file}, which only changes it", "a thing that this file places", "[${t.table}]", if d.is_part(i) { "name the thing that it is a part of" } else if last[last.len() - 1].kind == .Placement { "use target source to have it twice in ${last[last.len() - 1].file}, or place another one of its blueprint" } else { "place another one of its blueprint" })
+        }
+        let far = offset != core.V3.zero()
+        if far { d.check_free(i, "offset")?; if d.is_posed(i) { fail wrong("on_a_joint", "offset", "${own} moves with a joint, so only a pose says where it is in the scene", "0, 0, 0", told(offset), "give offset 0, 0, 0, and move the new one with space: \"local\"") } }
+        let around = d.scene_of(i)
+        // What is on it, each with its new name. Those of other files are not part of it.
+        let family: Vec<(u64, str)> = [(i, d.new_name("", key_of(own))?)]
+        if include_children {
+            for k in 0..d.doc.scene.entries.len() {
+                if k == i || !d.is_on(k, i) || d.is_part(k) { continue }
+                let e = d.doc.scene.entries[k]
+                if e.targets.is_empty() || e.targets[e.targets.len() - 1].kind != .Placement || e.targets[e.targets.len() - 1].file != d.file || d.scene_of(k) != around { continue }
+                let like = key_of(e.path)
+                family.push((k, d.new_name("", like)?))
+            }
+        }
+        for (k, name) in family {
+            let key = key_of(d.doc.scene.entries[k].path)
+            let now = dig(d.said, ["placements", key.clone()]) ?? fail wrong("not_here", "paths", "${d.file} does not have ${key} any more", "a thing that it places", key, "make the copy before the change to it")
+            let s = try { scene.Scene.from_toml("placements = ${scene.toml_text(.Table([toml.Entry { key: name.clone(), value: now.clone() }]))}", d.file)? } catch { e => fail without_line(e) }
+            if k == i { if far { s.placements[0].at = .Is(rounded_place(t.base.unapply_point(world.pos.add(offset)))) } } else {
+                // On the new one of what it was on, or on the same part of that.
+                let on = s.placements[0].parent.clone()
+                for (o, new) in family { let was = key_of(d.doc.scene.entries[o].path); if is_in(on, was) { s.placements[0].parent = "${new}${on[was.len()..]}" } }
+            }
+            let bp = if dig(now, ["bp"]) is .Some(.Str { v: said }) { said.clone() } else if now is .Str { v: said } { said.clone() } else { "" }
+            d.blocks.push(block_of(s, bp)?)
+            let path = if around.is_empty() { name.clone() } else { "${around}.${name}" }
+            d.placed_keys.push(path.clone())
+            d.mark(path, t)
+        }
+        if d.parent_at(i) is .Some(p) { let on = d.doc.scene.entries[p].path.clone(); d.mark(on, t) }
+    }
+    true
+}
+priv fn key_of(path: str) -> str { let all = path.split("."); all[all.len() - 1].clone() }
+/// To a millimetre, as `TomlPatch.at` writes it.
+priv fn rounded_place(p: core.V3) -> core.V3 { core.V3.new(milli(p.x), milli(p.y), milli(p.z)) }
+priv fn milli(x: f32) -> f32 { (std.f64.floor(x.to_f64() * 1000.0f64 + 0.5f64) / 1000.0f64).to_f32() }
+
+// -------- those that go, and what they are on --------
+
+priv struct Root { path: str = "", thing: Option<u64> = .None, table: str = "", whole: Vec<scene.SourceTarget> = [] }
+priv fn Draft.delete(mut d: Draft, paths: [str], children: DeleteChildren) -> bool fails { core.Diagnostic } {
+    let roots: Vec<Root> = []
+    for k in 0..paths.len() {
+        let r = match d.locate(paths[k], if paths.len() == 1 { "paths" } else { "paths[${k}]" })? { .Later => return false, .Thing { at: i } => Root { path: d.doc.scene.entries[i].path.clone(), thing: .Some(i) }, .Whole { at: s } => Root { path: paths[k].clone(), whole: d.doc.scene.scenes[s].targets.clone() }, .Table { table, .. } => Root { path: paths[k].clone(), table: table.clone() } }
+        if !roots.any({ o => o.path == r.path }) { roots.push(r) }
+    }
+    // Whether anything on them was changed before is only seen by looking.
+    if d.dirty && children != .Refuse { return false }
+    let off: Vec<u64> = []
+    let n = 0u64
+    while n < roots.len() {
+        for k in 0..d.doc.scene.entries.len() {
+            let on = d.parent_at(k) ?? continue
+            let (own, under) = (d.doc.scene.entries[k].path.clone(), d.doc.scene.entries[on].path.clone())
+            if !is_in(under, roots[n].path) || is_in(own, roots[n].path) || roots.any({ r => is_in(own, r.path) }) || off.contains(k) { continue }
+            match children {
+                .Refuse => {
+                    let some = [e.path.clone() for e in d.doc.scene.entries if e.parent is .Some(p) && d.doc.scene.by_key(p) is .Some(j) && is_in(d.doc.scene.entries[j].path, roots[n].path) && !is_in(e.path, roots[n].path)]
+                    fail wrong("has_children", "children", "${std.text.join(some.view_of()[..std.num.min(some.len(), 8)].to_vec(), ", ")} ${if some.len() == 1 { "is" } else { "are" }} on ${roots[n].path}", "nothing on it, or what becomes of it", "${some.len()} on it", "write children: \"cascade\" to take it away too, or \"unparent\" to leave it where it is")
+                },
+                .Cascade => roots.push(Root { path: own, thing: .Some(k) }), .Unparent => off.push(k),
+            }
+        }
+        n += 1
+    }
+    for k in off { d.take_off(k, true)? }
+    for r in roots {
+        if !r.whole.is_empty() {
+            let t = d.target_in(r.whole)?
+            d.mark(r.path, t)
+            if t.kind == .Placement { d.put(take_table(t.table)); d.free_up(key_of(r.path)); continue }
+            // Another file has it. What this one says about its place, and about what is in it, would then be about nothing.
+            if d.says(t.table, "") is .Some(.Table { entries }) { for e in entries { if plain(e.key) != "remove" { d.put(scene.TomlPatch.remove(t.table, e.key)) } } }
+            let keys = path_in(t.table)
+            let last = keys.pop() ?? ""
+            if d.says(dotted(keys), "") is .Some(.Table { entries }) { for e in entries { if e.key.starts_with("${last}.") { d.put(scene.TomlPatch.remove(dotted(keys), e.key)) } } }
+            d.put(scene.TomlPatch.set(t.table, "remove", "true"))
+            continue
+        }
+        let .Some(i) = r.thing else { d.use_file(d.doc.name.clone())?; d.put(take_table(r.table)); d.mark(r.path, scene.SourceTarget {}); continue }
+        let t = d.target_of(i)?
+        if t.kind == .Placement { d.put(take_table(t.table)); d.mark(r.path, t); d.free_up(key_of(r.path)); continue }
+        let now = d.says(t.table, "")
+        // What is on a thing goes with it, when the same scene has both. Whatever else was said about it would then be about nothing.
+        let carried = !d.is_part(i) && d.parent_at(i) is .Some(p) && roots.any({ o => o.thing is .Some(q) && !d.is_part(q) && is_in(d.doc.scene.entries[p].path, o.path) && d.scene_of(q) == d.scene_of(i) })
+        if carried { if now.is_some() { d.put(take_table(t.table)) } } else {
+            d.put(scene.TomlPatch.set(t.table, "remove", "true"))
+            match now { .Some(.Table { entries }) => { for e in entries { if plain(e.key) != "remove" { d.put(scene.TomlPatch.remove(t.table, e.key)) } } }, .Some(_) => d.put(scene.TomlPatch.remove(t.table, "bp")), .None => {} }
+        }
+        d.mark(r.path, t)
+    }
+    true
+}
+
+/// Who besides `t` says something about a field of a thing.
+priv fn Draft.said_below(d: Draft, i: u64, t: scene.SourceTarget, field: str) -> str {
+    for p in d.doc.scene.entries[i].provenance { if p.field == field { for o in p.chain { if o.file != t.file || o.table != t.table { return o.label() } } } }
+    ""
+}
+/// Off whatever it is on.
+priv fn Draft.take_off(mut d: Draft, i: u64, keep_world: bool) fails { core.Diagnostic } {
+    let (own, world) = (d.doc.scene.entries[i].path.clone(), d.doc.scene.entries[i].world)
+    if d.is_part(i) { fail is_a_part(own) }
+    let t = d.target_of(i)?
+    let by = d.said_below(i, t, "parent")
+    if !by.is_empty() { fail wrong("cannot_detach", "parent", "${by} says what ${own} is on, and ${t.file} can only name another thing", "a thing that this file put there", by, "use target source to change it there, for all who have that scene, or give another parent") }
+    for field in ["parent", "attach", "snap"] { if d.says(t.table, field).is_some() { d.put(scene.TomlPatch.remove(t.table, field)) } }
+    d.mark(own, t)
+    if !keep_world { return }
+    if d.is_posed(i) { d.warnings.push(place_lost(d.doc.name, own)) }
+    d.then(.KeepWorld { path: own, world })
+}
+priv fn place_lost(file: str, path: str) -> core.Diagnostic { core.Diagnostic { severity: "warning", path: file.clone(), ..wrong("place_lost", "keep_world", "${path} moves with a joint, and only a pose says where that is, so it cannot stay where it was", "a thing on no joint", path, "look at it, and move it") } }
+
+priv fn Draft.reparent(mut d: Draft, path: str, parent: str, attach: str, snap: scene.SnapMode, keep_world: bool) -> bool fails { core.Diagnostic } {
+    let .Some(i) = d.find(path, "path")? else { return false }
+    let (own, world) = (d.doc.scene.entries[i].path.clone(), d.doc.scene.entries[i].world)
+    if d.is_part(i) { fail is_a_part(own) }
+    if parent.is_empty() {
+        if d.doc.scene.entries[i].parent.is_none() { d.warnings.push(core.Diagnostic { severity: "warning", path: d.doc.name.clone(), ..wrong("nothing_to_do", "parent", "${own} is on nothing already", "a parent, or a thing that is on another one", path, "name the thing that it is to be on") }); return true }
+        d.take_off(i, keep_world)?
+        return true
+    }
+    let .Some(k) = d.find(parent, "parent")? else { return false }
+    let on = d.doc.scene.entries[k].clone()
+    if i == k || is_in(on.path, own) || d.is_on(k, i) { fail wrong("parent_cycle", "parent", "${on.path} is on ${own} itself, or is a part of it", "a thing that does not lead back to ${own}", parent, "name another thing, or put ${on.path} on something else first") }
+    let around = d.scene_of(i)
+    if !around.is_empty() && !on.path.starts_with("${around}.") { fail wrong("other_scene", "parent", "${own} is in the scene '${around}', whose things can only be on each other", "a thing of ${around}", on.path, "name one of ${around}, or place another one in ${d.doc.name}") }
+    let t = d.target_of(i)?
+    let joint = false
+    if !attach.is_empty() {
+        let names = [s.name.clone() for s in on.sockets]
+        let .Some(s) = on.sockets.find_index({ s => s.name == attach }) else {
+            let near = core.suggest_closest(attach, names) ?? ""
+            fail core.Diagnostic { did_you_mean: near.clone(), ..wrong("unknown_socket", "attach", "${on.path} has no socket of this name", if names.is_empty() { "nothing: it has no sockets" } else { std.text.join(names, ", ") }, attach, if near.is_empty() { "take attach out, to put it at the origin of ${on.path}" } else { "write ${near}" }) }
+        }
+        joint = on.sockets[s].joint != scene.NO_JOINT
+    }
+    let locked = !attach.is_empty() && snap == .Socket
+    d.put(scene.TomlPatch.set(t.table, "parent", toml.format_toml_string(if around.is_empty() { on.path.clone() } else { on.path[around.len() + 1..].clone() })))
+    if !attach.is_empty() { d.put(scene.TomlPatch.set(t.table, "attach", toml.format_toml_string(attach))) } else {
+        let by = d.said_below(i, t, "attach")
+        if !by.is_empty() { fail wrong("cannot_detach", "attach", "${by} puts ${own} at a socket, and ${t.file} can only name another one", "a socket of ${on.path}", "none", "use target source to change it there, or name a socket with attach") }
+        if d.says(t.table, "attach").is_some() { d.put(scene.TomlPatch.remove(t.table, "attach")) }
+    }
+    if !attach.is_empty() && (d.says(t.table, "snap").is_some() || d.doc.scene.entries[i].snap != snap) { d.put(scene.TomlPatch.set(t.table, "snap", if snap == .Relative { "\"relative\"" } else { "\"socket\"" })) } else if attach.is_empty() && d.says(t.table, "snap").is_some() { d.put(scene.TomlPatch.remove(t.table, "snap")) }
+    let posed = joint || d.is_posed(k)
+    // At a socket these do not count, and from a joint they would mean something else.
+    if locked || (posed && keep_world) { for field in ["at", "turn"] { if d.says(t.table, field).is_some() { d.put(scene.TomlPatch.remove(t.table, field)) } } }
+    if posed && keep_world && !locked { d.warnings.push(place_lost(d.doc.name, own)) }
+    d.mark(own, t)
+    d.mark(on.path, t)
+    if keep_world && !locked && !posed { d.then(.KeepWorld { path: own, world }) }
+    true
+}

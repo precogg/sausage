@@ -1,0 +1,468 @@
+/// The packs of a program that `sausage build` made (ADR 0089, section 1.6): in the folder `<name>.packs/` beside it, or one pack at
+/// its end. `boot` comes first. It has the catalog, which says which others there are and what each file has to be, so that a
+/// program never reads the packs of another build.
+///
+/// What is missing or damaged is told when the packs are opened, as `content.missing_pack`, `content.damaged_pack` or
+/// `content.build_mismatch`. What the payloads hold is seen when an asset is read. An optional pack of another build, or
+/// one without its patch, stops nothing: it is left out, as one that is not there, and `pack_problems` says so.
+namespace assets
+
+pub const PACK_ENDING: str = ".patty"
+pub const PACKS_ENDING: str = ".packs"
+/// What `sausage build` adds to the name of a program, and of the folder of its packs, until both are whole. The packs take their
+/// place first and the program last.
+pub const NEXT_ENDING: str = ".next"
+
+/// Which build a program is. The catalog in its boot pack has the same id.
+@derive(Eq, std.Json)
+pub struct OwnBuild {
+    pub game_id: str = ""
+    /// 32 hexadecimal digits. Empty: `sausage build` did not make the program.
+    pub build_id: str = ""
+    /// The folder of packs beside the program, by the name it was built with. Empty: the program has its pack in itself, and looks nowhere else.
+    pub packs: str = ""
+}
+
+/// A pack whose file stays open for as long as a generation reads from it.
+pub struct OpenPack {
+    pub mount: u64
+    pub path: str
+    pub pack: Pack
+    /// A `std.hot` box with the `std.os.Fd`, as a list cannot hold one.
+    priv file: u64
+    /// For the pack of a mod. All that is read from it is compared with its SHA-256, as for one that came later.
+    pub stranger: Option<Stranger> = .None
+    pub later: bool = false
+}
+priv fn OpenPack.origin(p: OpenPack) -> Origin { if p.stranger is .Some(_) { .Mod } else if p.later { .Later } else { .Game } }
+priv fn OpenPack.trust(p: OpenPack) -> PackTrust { if p.origin() == .Game { .Quick } else { .Full } }
+
+pub fn OpenPack.read(p: OpenPack, entry: u64) -> Result<Vec<u8>, platform.AssetError> needs { std.sys.Fs } {
+    let trust = p.trust()
+    std.hot.with_box<std.os.Fd, Result<Vec<u8>, platform.AssetError>>(p.file) { file =>
+        try { .Ok(p.pack.try_read(file, entry, trust)?) } catch { std.Malformed { .. } => .Err(.Corrupt), std.sys.IoError { .. } => .Err(.IoError) }
+    }
+}
+pub fn OpenPack.read_range(p: OpenPack, entry: u64, offset: u64, n: u64, mut out: [u8]) -> Result<u64, platform.AssetError> needs { std.sys.Fs } {
+    let file = std.hot.box_take<std.os.Fd>(p.file)
+    defer std.hot.box_put<std.os.Fd>(p.file, move file)
+    try { p.pack.read_range(file, entry, offset, n, p.trust(), mut out)?; .Ok(n) } catch { std.Malformed { .. } => .Err(.Corrupt), std.sys.IoError { .. } => .Err(.IoError) }
+}
+priv fn OpenPack.close(p: OpenPack) needs { std.sys.Fs } { close_boxed(p.file) }
+pub fn OpenPack.mounted(p: OpenPack) -> Mount { Mount { id: p.mount, pack_id: p.pack.meta.id.clone(), path: p.path.clone(), start: p.pack.start, bytes: p.pack.bytes, head: p.pack.header.encode(), origin: p.origin() } }
+
+/// What a program knows of its packs. `folder` is empty when its one pack is in itself.
+pub struct Shipped { pub folder: str, pub catalog: Catalog }
+
+/// The assets that `sausage build` made for this very program, with the optional packs that came later, and over them the mods of the
+/// player if the game takes any.
+pub fn Library.open_own(mods: ModSource = ModSource {}, later: LaterPacks = LaterPacks {}) -> Library needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    // A link to the program has no packs beside it.
+    let path = std.sys.Process.self_path() ?? ""
+    Library.open_shipped(own_build(), std.sys.Fs.resolve(path) ?? path, mods, later)?
+}
+
+/// The same for the program at `path`, which is build `own`.
+pub fn Library.open_shipped(own: OwnBuild, path: str, mods: ModSource = ModSource {}, later: LaterPacks = LaterPacks {}) -> Library needs { std.sys.Fs } fails { core.Diagnostic } {
+    if own.build_id.is_empty() {
+        fail core.Diagnostic {
+            code: "assets.no_pack", path: path.clone(), message: "this program has no assets", expected: "a program from `sausage build` or `sausage run`",
+            fix: "build it with `sausage build`; plain `blood build` leaves the assets out",
+        }
+    }
+    let l = Library { later: LaterState { folder: later.folder.clone() } }
+    let host = try { l.open_packs(own, path)? } catch { d => { l.close(); fail d } }
+    l.begin_mods(mods, host)
+    l.take_mods()
+    l
+}
+
+/// Closes the files of all packs. Nothing can be read from them after it.
+pub fn Library.close(mut l: Library) needs { std.sys.Fs } {
+    for p in l.packs { p.close() }
+    l.packs = []
+    l.staged = .None
+    l.now = VfsGeneration {}
+}
+
+/// Closes the packs that no generation reads from any more.
+pub fn Library.close_unused(mut l: Library) needs { std.sys.Fs } {
+    let used = [m.id for m in l.now.mounts]
+    if l.staged is .Some(g) { for m in g.mounts { used.push(m.id) } }
+    for p in l.packs { if !used.contains(p.mount) { p.close() } }
+    l.packs.retain { p => used.contains(p.mount) }
+}
+
+/// Opens boot, and all that its catalog names. Those that it opened are in `l` also when it fails. Returns what the game says to mods.
+priv fn Library.open_packs(mut l: Library, own: OwnBuild, program: str) -> ModHost needs { std.sys.Fs } fails { core.Diagnostic } {
+    if own.packs.is_empty() {
+        l.last_mount += 1
+        l.packs.push(open_embedded(program, l.last_mount)?)
+        let c = read_catalog(l.packs[0], own, program)?
+        l.now = l.stacked(1u64, c, [])
+        let host = ModHost.of(c, [])
+        l.shipped = .Some(Shipped { folder: "", catalog: c })
+        return host
+    }
+    let folder = find_packs(own, program)?
+    let boot = pack_path(folder, BOOT_PACK)
+    if !there(boot) { fail missing_pack(BOOT_PACK, boot) }
+    l.last_mount += 1
+    l.packs.push(open_pack_file(BOOT_PACK, boot, l.last_mount)?)
+    let c = read_catalog(l.packs[0], own, program)?
+    let host = ModHost.of(c, [])
+    let held = l.open_there(c, folder, [], host.cosmetic_only, true)?
+    l.now = l.stacked(1u64, c, held)
+    l.close_unused()
+    host = ModHost.of(c, held)
+    l.shipped = .Some(Shipped { folder, catalog: c })
+    host
+}
+
+/// Where the file of a pack of the catalog is.
+@derive(Copy, Eq)
+pub enum Spot {
+    Nowhere,
+    /// Beside the program.
+    Beside,
+    /// In the folder of `LaterPacks`.
+    Later,
+}
+
+/// Opens all packs of the catalog that are there to use and are not open yet, and says which that are, with those in `kept`, which are
+/// open whatever became of their files. Only one beside the program can make it fail, and an optional one not by being of another
+/// build or without its patch: a store brings a game and its packs one after the other. A start looks at all of a file that nobody
+/// has looked at; in the game that is up to who brought it.
+priv fn Library.open_there(mut l: Library, c: Catalog, folder: str, kept: Vec<str>, cosmetic: [str], starts: bool) -> Vec<str> needs { std.sys.Fs } fails { core.Diagnostic } {
+    let spots: Vec<Spot> = []
+    for x in c.packs { spots.push(l.spot_of(c, x, folder, cosmetic, starts)) }
+    let others: Vec<PackProblem> = []
+    loop {
+        let held = packs_there(c, folder, kept, spots)?
+        let bad: Option<u64> = .None
+        for i in 0..c.packs.len() {
+            let x = c.packs[i]
+            if bad is .Some(_) || !held.contains(x.id) || l.is_open(x.id) { continue }
+            if spots[i] == .Later { try { l.open_later(LaterPack.of(x))? } catch { d => { l.later.note(x.id, d); bad = .Some(i) } }; continue }
+            try { l.open_listed(x, folder)? } catch { d => {
+                if d.code != OTHER_BUILD || !c.may_come_later(x.id) { fail d }
+                others.push(PackProblem { pack_id: x.id.clone(), what: left_out(c, x, d.path, "the pack ${d.actual}") })
+                bad = .Some(i)
+            } }
+        }
+        let .Some(i) = bad else {
+            // Only now, as a pack of another build has other patches. Without one it would be the game of another day.
+            let Some(k) = c.packs.find_index({ x => x.install == .Patch && !held.contains(x.id) && held.contains(x.patches) }) else { l.tell_others(c, held, others); return held }
+            let patch = c.packs[k]
+            let i = c.packs.find_index({ x => x.id == patch.patches }) ?? 0u64
+            let x = c.packs[i]
+            if l.later.held.contains(patch.id) { if !l.later.held.contains(x.id) { l.later.held.push(x.id.clone()) } }
+            // In the player's folder it may be on its way, and who brings it knows that. Nor is it told twice.
+            else if (spots[i] == .Beside || starts || l.later.others.contains(x.id)) && !others.any({ p => p.pack_id == patch.id }) && LaterPack.of(patch).other_build_in(l.later.folder) is .None {
+                others.push(PackProblem { pack_id: x.id.clone(), what: unpatched(c, x, patch, if spots[i] == .Beside { pack_path(folder, patch.id) } else { "${l.later.folder}/${patch.later_file()}" }) })
+            }
+            spots[i] = .Nowhere
+            continue
+        }
+        // Without it, and without those that need it. The right one may be in the player's folder.
+        spots[i] = if spots[i] == .Beside { l.spot_later(c, c.packs[i], starts) } else { .Nowhere }
+    }
+}
+/// Tells of the packs that are here, but only as another build has them, or without a patch. `others` are those that were found.
+priv fn Library.tell_others(mut l: Library, c: Catalog, held: Vec<str>, others: Vec<PackProblem>) needs { std.sys.Fs } {
+    let now: Vec<PackProblem> = []
+    for x in c.packs {
+        // One that the game reads stays until the session with others ends.
+        if held.contains(x.id) || !c.may_come_later(x.id) || l.later.hold && l.has_pack(x.id) { continue }
+        if others.find({ p => p.pack_id == x.id }) is .Some(p) { now.push(p) }
+        else if LaterPack.of(x).other_build_in(l.later.folder) is .Some(name) { now.push(PackProblem { pack_id: x.id.clone(), what: left_out(c, x, "${l.later.folder}/${name}", "a pack of another build, by its name") }) }
+        // What waits for the end of a session was not looked at.
+        else if l.later.held.contains(x.id) && l.later.others.contains(x.id) { for p in l.later.problems { if p.pack_id == x.id && p.asks_update() { now.push(p.clone()) } } }
+    }
+    l.later.others = [p.pack_id.clone() for p in now]
+    // It is no problem any more once the right one is there.
+    l.later.problems.retain { p => !p.asks_update() || now.contains(p) }
+    for p in now { l.later.note(p.pack_id, p.what) }
+}
+/// Whether a pack of the game is open, and its files are what they should be.
+priv fn Library.is_open(l: Library, id: str) -> bool { l.packs.any({ p => p.stranger is .None && p.pack.meta.id == id && !l.mods.lost.contains(p.mount) }) }
+
+priv fn Library.spot_of(mut l: Library, c: Catalog, x: CatalogPack, folder: str, cosmetic: [str], starts: bool) -> Spot needs { std.sys.Fs } {
+    let at: Spot = if there(pack_path(folder, x.id)) { .Beside } else { l.spot_later(c, x, starts) }
+    // It would come in the middle of a session. One that is open stays.
+    if at != .Nowhere && l.later.hold && !starts && !l.is_open(x.id) && c.may_come_later(x.id) && !x.all_cosmetic(cosmetic) { l.later.held.push(x.id.clone()); return .Nowhere }
+    at
+}
+/// What a patch has is not in the catalog.
+priv fn CatalogPack.all_cosmetic(x: CatalogPack, cosmetic: [str]) -> bool { !x.optional_assets.is_empty() && x.optional_assets.all({ n => any_pattern(cosmetic, file_of(n)) }) }
+
+priv fn Library.spot_later(mut l: Library, c: Catalog, x: CatalogPack, starts: bool) -> Spot needs { std.sys.Fs } {
+    if l.later.folder.is_empty() || !c.may_come_later(x.id) { return .Nowhere }
+    let p = LaterPack.of(x)
+    match p.look(l.later.folder) { .Missing => return .Nowhere, .Whole => return .Later, .Unseen => () }
+    if !starts { return .Nowhere }
+    match p.look_at_all(l.later.folder) {
+        .Whole => .Later,
+        .Unread(d) => { l.later.note(x.id, d); .Nowhere },
+        .Bad(d) => {
+            let gone = remove_later("${l.later.folder}/${p.file}")
+            l.later.note(x.id, core.Diagnostic { code: "content.bad_later_pack", severity: "warning", message: "a pack that came later is not what it should be, so ${if gone { "it was thrown away" } else { "nothing is read from it" }} (${d.message})", fix: "get the pack again", ..d })
+            .Nowhere
+        },
+    }
+}
+priv fn LaterPack.of(x: CatalogPack) -> LaterPack { LaterPack { id: x.id.clone(), file: x.later_file(), bytes: x.total_bytes, digest: x.pack_digest.clone() } }
+
+/// Opens one that was looked at.
+priv fn Library.open_later(mut l: Library, p: LaterPack) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let path = "${l.later.folder}/${p.file}"
+    let file = open_boxed(path) ?? fail unreadable(path)
+    let found = std.hot.with_box<std.os.Fd, Result<Pack, core.Diagnostic>>(file) { f => try {
+        // What is open is the file that was looked at, and no other that has its name since.
+        let (named, now) = (std.sys.Fs.stat(path) ?? fail unreadable(path), std.sys.Fs.stat_fd(f) ?? fail unreadable(path))
+        if named.kind != .File || named.file_id() != now.file_id() { fail unreadable(path) }
+        .Ok(p.open(f, path)?)
+    } catch { d => .Err(d) } }
+    match found {
+        .Ok(pack) => { l.last_mount += 1; l.packs.push(OpenPack { mount: l.last_mount, path, pack: move pack, file, later: true }) },
+        .Err(d) => { close_boxed(file); p.forget_whole(l.later.folder); fail d },
+    }
+}
+
+/// A pack that came later gave something else than the catalog says, or nothing at all.
+pub fn Library.lose_later(mut l: Library, id: str, name: str) needs { std.sys.Fs } {
+    if l.shipped is .Some(s) { if s.catalog.packs.find({ p => p.id == id }) is .Some(x) { LaterPack.of(x).forget_whole(l.later.folder) } }
+    l.later.lost.push(id.clone())
+    l.later.note(id, core.Diagnostic {
+        code: "content.gone_bad", severity: "warning", path: l.later.folder.clone(), field: name.clone(), message: "the pack ${id} cannot be read any more, or was changed while the game ran, so the game goes on without it", expected: "the bytes that the catalog names", actual: "others, or none",
+        fix: "get the pack again",
+    })
+}
+
+/// Opens a pack of the catalog, which has to be the very one that it names.
+priv fn Library.open_listed(mut l: Library, x: CatalogPack, folder: str) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let path = pack_path(folder, x.id)
+    l.last_mount += 1
+    let p = open_pack_file(x.id, path, l.last_mount)?
+    let (digest, bytes) = (digest_text(p.pack.digest), p.pack.bytes)
+    if digest != x.pack_digest { p.close(); fail other_build(path, "the pack ${x.id} belongs to another build of the game", x.pack_digest, digest) }
+    l.packs.push(move p)
+    if bytes != x.total_bytes { fail damaged_pack(x.id, path, core.Diagnostic { field: "total_bytes", message: "it has another size", expected: "${x.total_bytes} bytes", actual: "${bytes}" }) }
+}
+
+/// Generation `id`: boot and the packs `held` of the catalog, which are open.
+priv fn Library.stacked(l: Library, id: u64, c: Catalog, held: Vec<str>) -> VfsGeneration {
+    let mounts: Vec<Mount> = []
+    let packs: Vec<Pack> = []
+    for id in stack_order(c.packs) {
+        if id != BOOT_PACK && !held.contains(id) { continue }
+        // The last one opened, when a pack went and came back.
+        let at: Option<u64> = .None
+        for i in 0..l.packs.len() { if l.packs[i].stranger is .None && l.packs[i].pack.meta.id == id { at = .Some(i) } }
+        if at is .Some(i) { mounts.push(l.packs[i].mounted()); packs.push(l.packs[i].pack.clone()) }
+    }
+    let away = Map.new<str, str>()
+    for x in c.packs { if !held.contains(x.id) { for n in x.optional_assets { if !away.contains_str(n) { away.insert(n.clone(), x.id.clone()) } } } }
+    VfsGeneration.of_packs(id, move mounts, packs, move away)
+}
+
+/// `Library.stage` for the packs of a program. A pack that is open stays, whatever became of its file, unless a game may do without
+/// it: nobody is thrown out of a game because a store replaces its files.
+pub fn Library.stage_packs(mut l: Library) -> bool needs { std.sys.Fs } fails { core.Diagnostic } {
+    let .Some(s) = l.shipped.clone() else { return false }
+    let had = [m.pack_id.clone() for m in l.now.mounts if !m.is_mod()]
+    let held: Vec<str> = []
+    // Of a pack that is lost there may be a good file again. Else the next generation is without it.
+    let lost = l.now.mounts.any({ m => m.origin == .Later && l.mods.lost.contains(m.id) })
+    if !s.folder.is_empty() {
+        let kept = [x.id.clone() for x in s.catalog.packs if x.install != .Optional && l.now.mounts.any({ m => m.origin == .Game && m.pack_id == x.id })]
+        held = try { l.open_there(s.catalog, s.folder, kept, s.catalog.cosmetic_only, false)? } catch { d => { l.close_unused(); fail d } }
+    }
+    if held.len() + 1 == had.len() && held.all({ id => had.contains(id) }) && !lost && !l.mods_moved() { l.close_unused(); return false }
+    l.staged = .Some(l.with_mods(l.stacked(l.now.id + 1, s.catalog, held), .Some(ModHost.of(s.catalog, held))))
+    l.close_unused()
+    true
+}
+
+/// Which packs of the catalog there are to open, where `spots[i]` is the place of the file of `packs[i]`. A pack that may be missing
+/// takes its patches with it, and those that need it. Those in `open` are there whatever the folder has. That the patch of an optional
+/// pack is missing is for the caller to see.
+priv fn packs_there(c: Catalog, folder: str, open: Vec<str>, spots: [Spot]) -> Vec<str> fails { core.Diagnostic } {
+    let absent: Vec<str> = []
+    for i in 0..c.packs.len() { if !open.contains(c.packs[i].id) && spots[i] == .Nowhere { absent.push(c.packs[i].id.clone()) } }
+    // What a pack needs may stand after it.
+    let known = 0u64
+    let gone: Vec<str> = []
+    loop {
+        for i in 0..c.packs.len() {
+            let x = c.packs[i]
+            if gone.contains(x.id) { continue }
+            let without = gone.contains(x.patches) || x.depends.any({ d => gone.contains(d) })
+            if x.install == .Optional && absent.contains(x.id) || without { gone.push(x.id.clone()) }
+        }
+        if gone.len() == known { break }
+        known = gone.len()
+    }
+    for x in c.packs { if absent.contains(x.id) && !gone.contains(x.id) && !c.may_come_later(x.id) { fail missing_pack(x.id, pack_path(folder, x.id)) } }
+    [x.id.clone() for x in c.packs if !gone.contains(x.id) && !absent.contains(x.id)]
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn pack_path(folder: str, id: str) -> str { "${folder}/${id}${PACK_ENDING}" }
+
+/// The first of the places where the packs of a program can be that is there.
+priv fn find_packs(own: OwnBuild, program: str) -> str needs { std.sys.Fs } fails { core.Diagnostic } {
+    let all = pack_folders(program, own.packs, std.path.host_flavor(), std.os.target())
+    for folder in all { if there(folder) { return folder.clone() } }
+    fail core.Diagnostic {
+        code: "content.missing_pack", path: all[0].clone(), message: "the files of the game are not beside its program", expected: "the folder ${std.path.file_name(all[0]) ?? own.packs}, as it was built", actual: "no such folder",
+        fix: "move the program and this folder together, or install the game again",
+    }
+}
+
+/// Where the packs of the program at `program` can be, the best place first: in the bundle of an app, or beside the program by the
+/// name that it has now, and by the one it was built with.
+pub fn pack_folders(program: str, built: str, flavor: std.path.PathFlavor, os: std.os.Os) -> Vec<str> {
+    let here = std.path.parent_in(flavor, program) ?? "."
+    let above = std.path.parent_in(flavor, here) ?? ""
+    let out: Vec<str> = []
+    if os is .MacOs && (std.path.file_name_in(flavor, here) ?? "") == "MacOS" && (std.path.file_name_in(flavor, above) ?? "") == "Contents" { out.push("${above}/Resources/packs") }
+    let name = std.path.file_name_in(flavor, program) ?? ""
+    let beside = packs_name(name)
+    if !name.is_empty() { out.push(std.path.join_in(flavor, here, beside)) }
+    if !built.is_empty() && built != beside { out.push(std.path.join_in(flavor, here, built)) }
+    out
+}
+
+/// The name of the folder beside a program: `game.packs` for `game` and `game.exe`.
+pub fn packs_name(program: str) -> str { "${if std.text.ascii_lower_str(program).ends_with(".exe") { program[0..program.len() - 4].clone() } else { program.clone() }}${PACKS_ENDING}" }
+
+/// The file at `path`, open and in a box: see `OpenPack.file`.
+priv fn open_boxed(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .Read) ?? return .None
+    match std.hot.try_box_new<std.os.Fd>(move file) { .Ok(h) => .Some(h), .Err(file) => { std.sys.Fs.close_quiet(move file); .None } }
+}
+priv fn close_boxed(file: u64) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.hot.box_into_inner<std.os.Fd>(file)) }
+
+/// The pack that fills the file at `path`.
+priv fn open_pack_file(id: str, path: str, mount: u64) -> OpenPack needs { std.sys.Fs } fails { core.Diagnostic } {
+    let file = open_boxed(path) ?? fail damaged_pack(id, path, unreadable(path))
+    let found = std.hot.with_box<std.os.Fd, Result<Pack, core.Diagnostic>>(file) { f => try { .Ok(Pack.open(f, path)?) } catch { d => .Err(d) } }
+    match found {
+        .Ok(pack) => {
+            if pack.meta.id == id { return OpenPack { mount, path: path.clone(), pack: move pack, file } }
+            close_boxed(file)
+            fail damaged_pack(id, path, core.Diagnostic { field: "id", message: "it is another pack", expected: id.clone(), actual: shown(pack.meta.id) })
+        },
+        .Err(d) => { close_boxed(file); fail damaged_pack(id, path, d) },
+    }
+}
+
+// --- one file ---
+
+priv const TAIL: u64 = 32u64
+priv const TAIL_MAGIC: str = "PATYTAIL"
+
+/// What follows a pack at the end of a program: where it starts, how long it is, the checksum of its header, and that it is one.
+priv fn tail_of(start: u64, len: u64, head: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(start)
+    out.push_u64_le(len)
+    out.push_u32_le(std.hash.crc32c(head))
+    out.push_u32_le(0u32)
+    out.push_bytes(TAIL_MAGIC)
+    out
+}
+
+/// Puts the pack at `pack` at the end of the program at `program`, from the next page on. Returns how many bytes that took.
+pub fn embed_pack(program: str, pack: str) -> u64 needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let from = std.sys.Fs.open(pack, .Read)?
+    defer std.sys.Fs.close_quiet(move from)
+    let p = Pack.open(from, pack)?
+    let out = std.sys.Fs.open(program, .Append)?
+    defer std.sys.Fs.close_quiet(move out)
+    let end = std.sys.Fs.size(out)?
+    let start = up_to(end, PAGE)
+    pad(out, start - end)?
+    let at = 0u64
+    while at < p.bytes {
+        let len = std.num.min(p.bytes - at, BUCKET_ALIGN)
+        std.sys.Fs.write_all(out, std.sys.Fs.read_exact_at(from, at, len)?)?
+        at += len
+    }
+    std.sys.Fs.write_all(out, tail_of(start, p.bytes, p.header.encode()))?
+    start - end + p.bytes + TAIL
+}
+
+/// The pack at the end of the program at `path`.
+priv fn open_embedded(path: str, mount: u64) -> OpenPack needs { std.sys.Fs } fails { core.Diagnostic } {
+    let file = open_boxed(path) ?? fail no_embedded(path)
+    let found = std.hot.with_box<std.os.Fd, Result<Pack, core.Diagnostic>>(file) { f => try { .Ok(embedded_in(f, path)?) } catch { std.sys.IoError { .. } => .Err(no_embedded(path)), d => .Err(d) } }
+    match found { .Ok(pack) => OpenPack { mount, path: path.clone(), pack: move pack, file }, .Err(d) => { close_boxed(file); fail d } }
+}
+priv fn embedded_in(file: std.os.Fd, path: str) -> Pack needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let size = std.sys.Fs.size(file)?
+    if size < TAIL { fail no_embedded(path) }
+    let tail = std.sys.Fs.read_exact_at(file, size - TAIL, TAIL)?
+    if !same(tail.view_of()[24..], TAIL_MAGIC) { fail no_embedded(path) }
+    let (start, len) = (std.bytes.load_u64_le(tail, 0u64), std.bytes.load_u64_le(tail, 8u64))
+    // In this order nothing can overflow.
+    if start % PAGE != 0 || start > size - TAIL || len != size - TAIL - start || len < HEADER_BYTES { fail no_embedded(path) }
+    if !same(tail, tail_of(start, len, std.sys.Fs.read_exact_at(file, start, HEADER_BYTES)?)) { fail no_embedded(path) }
+    let pack = try { Pack.open_at(file, path, start, len, PackLimits {})? } catch { d => fail damaged_pack(BOOT_PACK, path, d) }
+    if pack.meta.id != BOOT_PACK { fail no_embedded(path) }
+    pack
+}
+
+// --- what is wrong ---
+
+/// The catalog of the boot pack, seen to be that of this program.
+priv fn read_catalog(boot: OpenPack, own: OwnBuild, program: str) -> Catalog needs { std.sys.Fs } fails { core.Diagnostic } {
+    let c = try {
+        let i = boot.pack.catalog() ?? fail bad_catalog("", "the pack has no catalog", CATALOG, "nothing")
+        match boot.read(i) { .Ok(bytes) => Catalog.decode(bytes)?, .Err(_) => fail boot.pack.damaged(i) }
+    } catch { d => fail damaged_pack(BOOT_PACK, boot.path, d) }
+    if c.game_id != own.game_id { fail other_build(boot.path, "these are the files of another game", own.game_id, shown(c.game_id)) }
+    if c.build_id != own.build_id {
+        let d = other_build(boot.path, "the program and its files are from two builds of the game", own.build_id, shown(c.build_id))
+        if there("${program}${NEXT_ENDING}") {
+            d.message = "the game is being updated, or an update was interrupted: its files are new, and the program is still the old one"
+            d.fix = "wait until the update is done, and start the game again; when none is running, build it again, or install the game again"
+        }
+        fail d
+    }
+    if own.packs.is_empty() && !c.packs.is_empty() { fail damaged_pack(BOOT_PACK, boot.path, bad_catalog("packs", "the program has only one pack in it, and this one names others", "none", "${c.packs.len()}")) }
+    c
+}
+
+priv fn no_embedded(path: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "content.damaged_pack", path: path.clone(), message: "the assets at the end of the program are gone or damaged", expected: "the program as `sausage build --single-file` made it", actual: "another end",
+        fix: "install the game again; whoever builds it: `strip` and signing change the end of a file, so build with packs beside the program for them",
+    }
+}
+priv fn missing_pack(id: str, path: str) -> core.Diagnostic {
+    core.Diagnostic { code: MISSING, path: path.clone(), message: "a file of the game is missing: ${id}${PACK_ENDING}", expected: "all files that came with the game", actual: "no such file", fix: "install the game again, or let the store check its files" }
+}
+priv fn damaged_pack(id: str, path: str, why: core.Diagnostic) -> core.Diagnostic {
+    core.Diagnostic { code: "content.damaged_pack", path: path.clone(), message: "a file of the game is damaged: ${id}${PACK_ENDING} (${why.code}${if why.code.is_empty() { "" } else { ": " }}${why.message})", fix: "install the game again, or let the store check its files", ..why.clone() }
+}
+priv const OTHER_BUILD: str = "content.build_mismatch"
+priv const MISSING: str = "content.missing_pack"
+/// For an optional pack `x` that is here without its patch `p`, which has to be at `path`.
+priv fn unpatched(c: Catalog, x: CatalogPack, p: CatalogPack, path: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: MISSING, severity: "warning", path: path.clone(), field: x.id.clone(), message: "the pack ${x.id} is here, but its patch ${p.id} is not, so the game goes on without both",
+        expected: "the pack ${p.pack_digest} of build ${c.build_id}", actual: "no such file", fix: "when an update is running, let it end; otherwise get the patch, or let the store check the files of the game",
+    }
+}
+/// For an optional pack. A pack does not name its build, as it stays the same until its own assets change.
+priv fn left_out(c: Catalog, x: CatalogPack, path: str, found: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: OTHER_BUILD, severity: "warning", path: path.clone(), field: x.id.clone(), message: "the pack ${x.id} is here, but from another build of the game, so the game goes on without it",
+        expected: "the pack ${x.pack_digest} of build ${c.build_id}", actual: found.clone(), fix: "when an update is running, let it end; otherwise update the pack and the game to one version, or let the store check their files",
+    }
+}
+priv fn other_build(path: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: OTHER_BUILD, path: path.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: "when an update is running, wait until it is done; otherwise install the game again, so that all of its files are of one version" }
+}

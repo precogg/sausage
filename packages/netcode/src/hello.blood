@@ -1,0 +1,572 @@
+/// The first words of a guest and a host, as bytes (ADR 0079, section 10), and the guest's side of them:
+///
+///     let talk = netcode.GuestTalk.open(plan, netcode.JoinOptions { content: 7u64, files: platform.sim_files(), code: "ABCD", name: "Ana", ticket: saved })?
+///     talk.ask(0u32, wish)                    // for each player on this machine; may come before the connection
+///     talk.connected(mut out)                 // on `Connected`: the hello
+///     talk.take(packet)                       // each packet on `CHANNEL_TALK`: the welcome, the seats, or why not
+///     talk.step(mut out)                      // once a tick: what was asked since then goes out together
+///     talk.disconnected()                     // on `Disconnected`
+///     // send each of `out` reliably on `CHANNEL_TALK`, and empty it
+///
+/// `out` holds messages for the host. `members.blood` is the other side. One `GuestTalk` is for one connection: to come back,
+/// open another with the `ticket()` of this one.
+///
+/// A guest whose code was loaded anew opens another one for a connection that is still open, and calls `connected_anew` instead of
+/// `connected`: the host knows the member by its connection, and answers with a welcome and its seats.
+///
+/// Every message of the handshake, the host's too, begins with the same 6 bytes in any version: "SNET" and the wire version.
+/// So each side can tell a stranger from another version, whatever comes after them.
+///
+/// A hello is always `HELLO_BYTES` long, filled up with zeros, and no answer is longer than that: a host cannot be used to send
+/// somebody more than what it was asked with. One of another version gets those 6 bytes and nothing else.
+namespace netcode
+
+/// One more whenever anything on the wire changes, except the first 6 bytes, which never do.
+///
+/// 3: a hello has the digest and the marks of the files that count for the rules, and one length (files.blood).
+pub const WIRE_VERSION: u32 = 3u32
+/// Of each hello, and the most of an answer to one.
+pub const HELLO_BYTES: u32 = PACKET_BYTES
+/// How long a guest waits for a host that says nothing. The welcome tells: the first for any host, the second for one that runs
+/// under `sausage dev`, which stands still while a person looks at a trap (ADR 0086).
+pub const HOST_SILENCE_S: u32 = 10u32
+pub const DEV_SILENCE_S: u32 = 3600u32
+pub const TICKET_BYTES: u32 = 16u32
+/// Of the name of a guest.
+pub const MAX_NAME_BYTES: u32 = 64u32
+/// Of the code that a guest has to know.
+pub const MAX_CODE_BYTES: u32 = 64u32
+/// Of the words with a refusal.
+pub const MAX_WORDS_BYTES: u32 = 256u32
+
+// Tags on `CHANNEL_TALK`, after the handshake. "S", which begins a handshake, is 83; `TAG_STATE` and `TAG_INPUT` are 1 and 2.
+/// Guest to host: which players want a seat, and which no longer do.
+pub const TALK_ASK: u32 = 16u32
+/// Host to guest: which seats its players have.
+pub const TALK_SEATS: u32 = 17u32
+/// Both ways: a message of the game's own.
+pub const TALK_SAY: u32 = 18u32
+
+/// In `Refusal.kind`: every kind agrees.
+priv const NO_KIND: u32 = 255u32
+
+/// Why a host sends a guest away.
+@derive(Copy, Eq, std.Json)
+pub enum RefusalCode {
+    Version
+    Schema
+    Content
+    /// `Guest.files_differ` says which.
+    Files
+    Code
+    /// Used, wrong or expired. Which one is not said.
+    Ticket
+    Full
+    /// The game did not want this member. Before a welcome: the host has no turn for this machine now, and it may try again soon.
+    Refused
+    Kicked
+    /// The host ended the session.
+    HostLeft
+}
+
+/// The code of its `core.Diagnostic`.
+pub fn RefusalCode.name(c: RefusalCode) -> str {
+    match c {
+        .Version => "netcode.wire_version", .Schema => "netcode.schema_differs", .Content => "netcode.content_differs", .Files => "netcode.files_differ",
+        .Code => "netcode.wrong_code", .Ticket => "netcode.bad_ticket", .Full => "netcode.full",
+        .Refused => "netcode.refused", .Kicked => "netcode.kicked", .HostLeft => "netcode.host_left",
+    }
+}
+
+priv const REFUSAL_CODES: [RefusalCode; 10] = [.Version, .Schema, .Content, .Files, .Code, .Ticket, .Full, .Refused, .Kicked, .HostLeft]
+/// 0 on the wire is a welcome.
+priv fn refusal_number(c: RefusalCode) -> u32 {
+    for i in 0u64..REFUSAL_CODES.len() { if REFUSAL_CODES[i] == c { return i.to_u32() + 1u32 } }
+    0u32
+}
+
+/// What the two sides compare.
+priv struct Edition {
+    schema: u64
+    content: u64
+    kinds: Vec<u32>
+    names: Vec<str>
+    files: platform.SimFiles = platform.SimFiles {}
+    /// Of the first `MOST_PACKS` in `files`.
+    marks: Vec<u32> = []
+}
+priv fn edition_of(plan: Plan, content: u64, files: platform.SimFiles) -> Edition {
+    let e = Edition { schema: plan.hash, content, kinds: [k.hash for k in plan.kinds], names: [k.name.clone() for k in plan.kinds] }
+    set_files(mut e, files)
+    e
+}
+
+/// Not for a log: it has a ticket and a code.
+priv struct Hello {
+    schema: u64 = 0u64
+    content: u64 = 0u64
+    /// Of its files, with a mark for each pack and mod, the lowest first. `more_packs` when there are more than `MOST_PACKS`.
+    digest: [u8; 32] = [0u8; 32]
+    marks: Vec<u32> = []
+    more_packs: bool = false
+    kinds: Vec<u32> = []
+    code: str = ""
+    name: str = ""
+    ticket: Vec<u8> = []
+}
+priv fn hello_of(e: Edition) -> Hello {
+    Hello { schema: e.schema, content: e.content, digest: e.files.digest, marks: e.marks.clone(), more_packs: e.files.packs.len() > e.marks.len(), kinds: e.kinds.clone() }
+}
+
+/// Not for a log: it has a ticket.
+priv struct Welcome { member: u32 = 0u32, tick: u32 = 0u32, patience_s: u32 = HOST_SILENCE_S, inputs_from: u32 = 0u32, ticket: Vec<u8> = [] }
+
+/// Why the host said no, with what it compared.
+@derive(Eq, std.Json)
+priv struct Refusal {
+    code: RefusalCode = .Refused
+    /// Of what differs: a version, a kind's hash, the schema's when every kind agrees, `content`, or the first 8 bytes of the files'
+    /// digest. For `Full` the host's is how many machines it takes.
+    host: u64 = 0u64
+    guest: u64 = 0u64
+    /// The first kind that differs, and what the host calls it.
+    kind: u32 = NO_KIND
+    kind_name: str = ""
+    /// The game's own.
+    words: str = ""
+    /// Only for `Files`.
+    packs: HostPacks = HostPacks {}
+}
+
+priv enum HelloSeen { Stranger, Broken, OtherVersion(u32), Fine(Hello) }
+priv enum AnswerSeen { Stranger, Broken, Welcomed(Welcome), Refused(Refusal) }
+
+/// Text of another machine, or for it: no control characters, and no longer than that.
+priv fn tame(text: str, most: u32) -> str { platform.clean_text(std.bytes.of_str(text).view_of(), most.to_u64()) }
+
+/// Equal or not in the same time, wherever they differ: how long it took would tell a guesser how much was right.
+priv fn same_secret(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let off = 0u8
+    for i in 0u64..a.len() { off = off | (a[i] ^ b[i]) }
+    off == 0u8
+}
+
+priv fn put_head(mut w: BitWriter) {
+    w.put_bytes([83u8, 78u8, 69u8, 84u8])
+    w.put(WIRE_VERSION, 16u32)
+}
+/// The version of whoever wrote it. `.None` for what does not begin as a handshake does.
+priv fn head_of(data: [u8]) -> Option<u32> {
+    if data.len() < 6u64 || data[0] != 83u8 || data[1] != 78u8 || data[2] != 69u8 || data[3] != 84u8 { return .None }
+    .Some(data[4].to_u32() | data[5].to_u32() << 8u32)
+}
+/// A reader after the first 6 bytes.
+priv fn after_head(data: [u8]) -> BitReader {
+    let r = BitReader.new()
+    let _ = r.get(data, 32u32)
+    let _ = r.get(data, 16u32)
+    r
+}
+priv fn message_of(w: BitWriter) -> Vec<u8> { w.bytes().to_vec() }
+
+priv fn write_hello(h: Hello) -> Vec<u8> {
+    let w = BitWriter.sized(HELLO_BYTES.to_u64())
+    put_head(mut w)
+    w.put_u64(h.schema)
+    w.put_u64(h.content)
+    w.put_bytes(h.digest)
+    w.put(h.marks.len().to_u32(), 8u32)
+    for m in h.marks { w.put(m, 32u32) }
+    w.put(if h.more_packs { 1u32 } else { 0u32 }, 8u32)
+    w.put(h.kinds.len().to_u32(), 8u32)
+    for k in h.kinds { w.put(k, 32u32) }
+    w.put_text(h.code)
+    w.put_text(h.name)
+    w.put(h.ticket.len().to_u32(), 8u32)
+    w.put_bytes(h.ticket)
+    let out = message_of(w)
+    while out.len() < HELLO_BYTES.to_u64() { out.push(0u8) }
+    out
+}
+
+priv fn read_ticket(mut r: BitReader, data: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(TICKET_BYTES.to_u64(), 0u8)
+    r.get_bytes(data, mut out)
+    out
+}
+
+/// Of another version only the version is read.
+priv fn read_hello(data: [u8]) -> HelloSeen {
+    let .Some(version) = head_of(data) else { return .Stranger }
+    if version != WIRE_VERSION { return .OtherVersion(version) }
+    if data.len() != HELLO_BYTES.to_u64() { return .Broken }
+    let r = after_head(data)
+    let h = Hello { schema: r.get_u64(data), content: r.get_u64(data) }
+    r.get_bytes(data, mut h.digest)
+    for _ in 0u32..r.get_upto(data, 8u32, MOST_PACKS) { h.marks.push(r.get(data, 32u32)) }
+    h.more_packs = r.get_upto(data, 8u32, 1u32) == 1u32
+    for _ in 0u32..r.get_upto(data, 8u32, MAX_KINDS) { h.kinds.push(r.get(data, 32u32)) }
+    h.code = r.get_text(data, MAX_CODE_BYTES)
+    h.name = tame(r.get_text(data, MAX_NAME_BYTES), MAX_NAME_BYTES)
+    let length = r.get(data, 8u32)
+    if length == TICKET_BYTES { h.ticket = read_ticket(mut r, data) } else if length != 0u32 { r.refuse() }
+    while r.left(data) >= 8u64 { let _ = r.get_upto(data, 8u32, 0u32) }
+    if r.done(data) { .Fine(move h) } else { .Broken }
+}
+
+priv fn write_welcome(member: u32, tick: u32, patience_s: u32, inputs_from: u32, ticket: [u8]) -> Vec<u8> {
+    let w = BitWriter.sized(HELLO_BYTES.to_u64())
+    put_head(mut w)
+    w.put(0u32, 8u32)
+    w.put(member, 32u32)
+    w.put(tick, 32u32)
+    w.put(patience_s, 16u32)
+    w.put(inputs_from, 16u32)
+    w.put_bytes(ticket)
+    message_of(w)
+}
+
+/// To a guest of another version only the first 6 bytes, which it understands: its hello may be as short as that.
+priv fn write_refusal(f: Refusal) -> Vec<u8> {
+    let w = BitWriter.sized(HELLO_BYTES.to_u64())
+    put_head(mut w)
+    if f.code == .Version { return message_of(w) }
+    w.put(refusal_number(f.code), 8u32)
+    w.put_u64(f.host)
+    w.put_u64(f.guest)
+    w.put(f.kind, 8u32)
+    w.put_text(tame(f.kind_name, MAX_NAME_BYTES))
+    w.put_text(tame(f.words, MAX_WORDS_BYTES))
+    if f.code == .Files { put_packs(mut w, f.packs) }
+    message_of(w)
+}
+
+/// A host of another version cannot take this guest, whatever else it says: so the first 6 bytes are answer enough.
+priv fn read_answer(data: [u8]) -> AnswerSeen {
+    let .Some(version) = head_of(data) else { return .Stranger }
+    if version != WIRE_VERSION { return .Refused(Refusal { code: .Version, host: version.to_u64(), guest: WIRE_VERSION.to_u64() }) }
+    let r = after_head(data)
+    let number = r.get_upto(data, 8u32, REFUSAL_CODES.len().to_u32())
+    if !r.fine() { return .Broken }
+    if number == 0u32 {
+        let w = Welcome { member: r.get(data, 32u32), tick: r.get(data, 32u32), patience_s: r.get_upto(data, 16u32, DEV_SILENCE_S), inputs_from: r.get(data, 16u32), ticket: read_ticket(mut r, data) }
+        return if r.done(data) && w.member != 0u32 && w.patience_s != 0u32 { .Welcomed(move w) } else { .Broken }
+    }
+    let f = Refusal { code: REFUSAL_CODES[number.to_u64() - 1u64], host: r.get_u64(data), guest: r.get_u64(data), kind: r.get(data, 8u32) }
+    f.kind_name = tame(r.get_text(data, MAX_NAME_BYTES), MAX_NAME_BYTES)
+    f.words = tame(r.get_text(data, MAX_WORDS_BYTES), MAX_WORDS_BYTES)
+    if f.code == .Files { f.packs = get_packs(mut r, data) }
+    if r.done(data) { .Refused(move f) } else { .Broken }
+}
+
+/// What the two do not agree on, in the order of what a person should mend first. `.None` when they can play together, but for their
+/// files: those are compared after the code (`compare_files`), as the answer has names in it.
+priv fn compare_editions(host: Edition, h: Hello) -> Option<Refusal> {
+    if h.schema != host.schema || h.kinds != host.kinds {
+        for i in 0u64..std.num.max(h.kinds.len(), host.kinds.len()) {
+            let mine = if i < host.kinds.len() { host.kinds[i].to_u64() } else { 0u64 }
+            let theirs = if i < h.kinds.len() { h.kinds[i].to_u64() } else { 0u64 }
+            if mine == theirs && i < h.kinds.len() && i < host.kinds.len() { continue }
+            return .Some(Refusal { code: .Schema, host: mine, guest: theirs, kind: i.to_u32(), kind_name: if i < host.names.len() { host.names[i].clone() } else { "" } })
+        }
+        return .Some(Refusal { code: .Schema, host: host.schema, guest: h.schema })
+    }
+    if h.content != host.content { return .Some(Refusal { code: .Content, host: host.content, guest: h.content }) }
+    .None
+}
+
+/// What a guest shows for it, in `Guest.problem`.
+priv fn refusal_problem(f: Refusal, mine: Edition) -> core.Diagnostic {
+    let d = core.Diagnostic { code: f.code.name() }
+    let same_build = "start the same build of the game on both machines"
+    match f.code {
+        .Version => {
+            let older = f.guest < f.host
+            d.field = "wire_version"
+            d.message = "the host speaks another version of netcode, and this machine has the ${if older { "older" } else { "newer" }} one"
+            d.expected = "version ${f.host}, as the host has"
+            d.actual = "version ${f.guest}"
+            d.fix = if older { "update the game on this machine" } else { "update the game on the host's machine" }
+        },
+        .Schema => {
+            d.fix = same_build
+            if f.kind == NO_KIND {
+                d.field = "command"
+                d.message = "the command or a rate (`hz`, `send_every`, `commands`) is not the host's"
+                d.expected = "schema ${hex(f.host, 16u64)}, as the host has"
+                d.actual = "schema ${hex(f.guest, 16u64)}"
+            } else {
+                let i = f.kind.to_u64()
+                let name = if i < mine.names.len() { mine.names[i].clone() } else { f.kind_name.clone() }
+                d.path = "kinds.${name}"
+                d.field = "kinds"
+                d.message = "kind ${i} of the schema is not the host's"
+                d.expected = if f.kind_name.is_empty() { "no such kind, as the host has" } else { "'${f.kind_name}' ${hex(f.host, 8u64)}, as the host has" }
+                d.actual = if i < mine.names.len() { "'${name}' ${hex(f.guest, 8u64)}" } else { "no such kind" }
+            }
+        },
+        .Content => {
+            d.field = "content"
+            d.message = "the game's build is not the host's"
+            d.expected = "content ${f.host}, as the host has"
+            d.actual = "content ${f.guest}"
+            d.fix = same_build
+        },
+        .Files => { d.path = "files"; d.field = "files"; tell_files(files_differ(f.packs, mine), f, mut d) },
+        .Code => { d.field = "code"; d.message = "that is not the code of this session"; d.expected = "the host's code"; d.actual = "another one"; d.fix = "ask the host for the code and type it again" },
+        .Ticket => { d.field = "ticket"; d.message = "the ticket brings nobody back: it was used, has expired, or was never given"; d.expected = "the ticket of the last welcome, in time"; d.actual = "another one"; d.fix = "join without a ticket, as a new member" },
+        .Full => { d.message = "the session is full"; d.expected = "a free place among ${f.host} machines"; d.actual = "none"; d.fix = "try again when somebody has left" },
+        .Refused => { d.message = "the host did not let this machine in"; d.fix = "ask the host" },
+        .Kicked => { d.message = "the host removed this machine"; d.fix = "ask the host" },
+        .HostLeft => { d.message = "the host ended the session"; d.fix = "join another session" },
+    }
+    if !f.words.is_empty() { d.message = f.words.clone() }
+    d
+}
+
+priv fn check_code(code: str) -> str fails { core.Diagnostic } {
+    let out = code.trim().clone()
+    if out.len() <= MAX_CODE_BYTES.to_u64() { return out }
+    fail core.Diagnostic {
+        code: "netcode.bad_option", path: "code", field: "code", message: "the code is too long",
+        expected: "at most ${MAX_CODE_BYTES} bytes", actual: "${out.len()} bytes", fix: "use a shorter code",
+    }
+}
+
+// -------- the guest's side --------
+
+/// What a guest joins with. It has the code and maybe a ticket, so it does not go into JSON.
+pub struct JoinOptions {
+    /// One number for the game's build. The host's has to be the same.
+    pub content: u64 = 0u64
+    /// What the game reads, with the mods: `platform.sim_files()`. The host's have to be the same.
+    pub files: platform.SimFiles = platform.SimFiles {}
+    /// Spaces around it do not count.
+    pub code: str = ""
+    /// Control characters are left out, and what is over `MAX_NAME_BYTES`.
+    pub name: str = ""
+    /// Of an earlier `GuestTalk.ticket`, to come back as the same member. Empty to join as a new one.
+    pub ticket: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv enum Wanted { Nothing, Seat(u32), NoSeat }
+
+@derive(Copy, Eq, std.Json)
+pub enum GuestHeard {
+    /// Not of this part: a message of the game's, for the caller to read.
+    Other
+    /// The first word of the host: this machine is a member now.
+    Welcomed
+    /// `seat` gives others.
+    Seated
+    /// It is over, and `problem` says why.
+    Refused
+    /// Unreadable, or not in its place. Nothing changed.
+    Broken
+    /// It came after the end, or it was for the last self of a guest that began anew.
+    Ignored
+}
+
+/// The guest's side of the handshake and of its seats. The ticket and the code are in it: `view` is what a log may have.
+pub struct GuestTalk {
+    priv edition: Edition
+    priv code: str
+    priv name: str
+    priv ticket: Vec<u8>
+    priv said_hello: bool = false
+    /// The connection was there before this one, and what comes may be for its last self.
+    priv anew: bool = false
+    priv inputs_from: u32 = 0u32
+    priv member: Option<u32> = .None
+    priv tick: u32 = 0u32
+    priv patience_s: u32 = HOST_SILENCE_S
+    priv seats: [Option<u32>; 4] = [.None; 4]
+    priv wanted: [Wanted; 4] = [.Nothing; 4]
+    priv problem: Option<core.Diagnostic> = .None
+    priv differs: Option<FilesDiffer> = .None
+}
+
+/// Refuses a code that is too long and a ticket that is none (`netcode.bad_option`).
+pub fn GuestTalk.open(plan: Plan, move options: JoinOptions) -> GuestTalk fails { core.Diagnostic } {
+    let code = check_code(options.code)?
+    let length = options.ticket.len()
+    if length != 0u64 && length != TICKET_BYTES.to_u64() {
+        fail core.Diagnostic {
+            code: "netcode.bad_option", path: "ticket", field: "ticket", message: "that is no ticket",
+            expected: "the ${TICKET_BYTES} bytes of an earlier welcome, or none", actual: "${length} bytes", fix: "leave it empty to join as a new member",
+        }
+    }
+    GuestTalk { edition: edition_of(plan, options.content, options.files), code, name: tame(options.name, MAX_NAME_BYTES), ticket: options.ticket.clone() }
+}
+
+/// The transport is connected: says hello, once.
+pub fn GuestTalk.connected(mut g: GuestTalk, mut out: Vec<Vec<u8>>) {
+    if g.said_hello || g.problem.is_some() { return }
+    g.said_hello = true
+    out.push(write_hello(Hello { code: g.code.clone(), name: g.name.clone(), ticket: g.ticket.clone(), ..hello_of(g.edition) }))
+}
+
+/// The same over a connection that this machine has had for a while, maybe as a member: its game was loaded anew. The host knows
+/// it by the connection, and welcomes it again as who it is.
+pub fn GuestTalk.connected_anew(mut g: GuestTalk, mut out: Vec<Vec<u8>>) {
+    g.anew = true
+    g.connected(mut out)
+}
+
+/// The transport lost the host. After a welcome that means that the host left, as its own word for it can get lost.
+pub fn GuestTalk.disconnected(mut g: GuestTalk) {
+    if g.member.is_none() { g.silent(); return }
+    g.end(core.Diagnostic { code: "netcode.host_left", message: "the connection to the host ended", fix: "join again with the ticket, if the host is still there" })
+}
+
+/// Nothing came from the host for too long: the caller has the clock.
+pub fn GuestTalk.silent(mut g: GuestTalk) {
+    g.end(core.Diagnostic { code: "netcode.host_silent", message: "the host does not answer", fix: "check the address and the network, and join again" })
+}
+
+/// The first reason counts.
+priv fn GuestTalk.end(mut g: GuestTalk, move why: core.Diagnostic) { if g.problem.is_none() { g.problem = .Some(move why) } }
+
+/// The guest itself ends it.
+priv fn end_talk(mut g: GuestTalk, move why: core.Diagnostic) { g.end(move why) }
+
+/// A player on this machine wants a seat. `wish` is a number of the game's own. Before the welcome it waits, and it goes out
+/// with the next `step`: those asked for between two steps reach the host's tick together. False for a `local` above 3, and
+/// when it is over.
+pub fn GuestTalk.ask(mut g: GuestTalk, local: u32, wish: u32) -> bool { g.want(local, .Seat(wish)) }
+/// The player gives up its seat, or no longer waits for one.
+pub fn GuestTalk.unask(mut g: GuestTalk, local: u32) -> bool { g.want(local, .NoSeat) }
+priv fn GuestTalk.want(mut g: GuestTalk, local: u32, wanted: Wanted) -> bool {
+    if local >= MAX_LOCALS || g.problem.is_some() { return false }
+    g.wanted[local.to_u64()] = wanted
+    true
+}
+
+/// Once a tick.
+pub fn GuestTalk.step(mut g: GuestTalk, mut out: Vec<Vec<u8>>) {
+    if g.member.is_none() || g.problem.is_some() || g.wanted == [Wanted.Nothing; 4] { return }
+    out.push(write_asks(g.wanted))
+    g.wanted = [.Nothing; 4]
+}
+
+/// A packet on `CHANNEL_TALK`.
+pub fn GuestTalk.take(mut g: GuestTalk, data: [u8]) -> GuestHeard {
+    if g.problem.is_some() { return .Ignored }
+    match read_answer(data) {
+        .Broken => .Broken,
+        .Refused(f) => {
+            if !g.said_hello { return .Broken }
+            // What it is worth nothing for from now on.
+            if f.code is .Ticket | .Refused | .Kicked | .HostLeft { g.ticket = [] }
+            if f.code == .Files { g.differs = .Some(files_differ(f.packs, g.edition)) }
+            g.end(refusal_problem(f, g.edition))
+            .Refused
+        },
+        .Welcomed(w) => {
+            // One that began anew before its first welcome came gets that one too. The last one counts.
+            if !g.said_hello || (g.member.is_some() && !g.anew) { return .Broken }
+            g.seats = [.None; 4]
+            g.inputs_from = w.inputs_from
+            g.member = .Some(w.member)
+            g.tick = w.tick
+            g.patience_s = w.patience_s
+            g.ticket = w.ticket.clone()
+            .Welcomed
+        },
+        .Stranger => {
+            // What the host said to this member is for the game, whichever build of it hears it. All else was for the last guest.
+            if g.member.is_none() { return if !g.anew { .Broken } else if !data.is_empty() && data[0].to_u32() == TALK_SAY { .Other } else { .Ignored } }
+            if data.is_empty() || data[0].to_u32() != TALK_SEATS { return .Other }
+            let .Some(seats) = read_seats(data) else { return .Broken }
+            g.seats = seats
+            .Seated
+        },
+    }
+}
+
+/// This machine's number, once there was a welcome.
+pub fn GuestTalk.member(g: GuestTalk) -> Option<u32> { g.member }
+/// The host's whole tick when it wrote the welcome.
+pub fn GuestTalk.welcome_tick(g: GuestTalk) -> u32 { g.tick }
+/// For how many seconds the host may say nothing before it is `silent`.
+pub fn GuestTalk.patience_s(g: GuestTalk) -> u32 { g.patience_s }
+/// The seat of a player on this machine.
+pub fn GuestTalk.seat(g: GuestTalk, local: u32) -> Option<u32> { if local < MAX_LOCALS { g.seats[local.to_u64()] } else { .None } }
+/// What brings this machine back to its seats, once: keep it where nobody else reads it, and take it anew after each welcome.
+/// Empty when there is none.
+pub fn GuestTalk.ticket(g: GuestTalk) -> Vec<u8> { g.ticket.clone() }
+/// Why it is over. `.None` while it is not.
+pub fn GuestTalk.problem(g: GuestTalk) -> Option<core.Diagnostic> { g.problem.clone() }
+/// For `netcode.files_differ`: which packs and mods, for a screen that says what to do.
+pub fn GuestTalk.files_differ(g: GuestTalk) -> Option<FilesDiffer> { g.differs.clone() }
+
+/// What a log or an agent may see: no ticket and no code.
+@derive(std.Json)
+pub struct GuestTalkView {
+    pub name: str = ""
+    pub member: Option<u32> = .None
+    pub welcome_tick: u32 = 0u32
+    pub has_ticket: bool = false
+    /// By `local`.
+    pub seats: Vec<Option<u32>> = []
+    pub problem: Option<core.Diagnostic> = .None
+    /// With `netcode.files_differ`.
+    pub files_differ: Option<FilesDiffer> = .None
+}
+pub fn GuestTalk.view(g: GuestTalk) -> GuestTalkView {
+    GuestTalkView { name: g.name.clone(), member: g.member, welcome_tick: g.tick, has_ticket: !g.ticket.is_empty(), seats: [s for s in g.seats], problem: g.problem.clone(), files_differ: g.differs.clone() }
+}
+pub fn GuestTalkView.show(v: GuestTalkView) -> str {
+    let out = if v.member is .Some(m) { "member ${m} '${v.name}', welcomed at tick ${v.welcome_tick}" } else { "'${v.name}', not welcomed" }
+    for i in 0u64..v.seats.len() { if v.seats[i] is .Some(s) { out.push(", player ${i} in seat ${s}") } }
+    if v.problem is .Some(d) { out.push("\n${d.format_human()}") }
+    if v.files_differ is .Some(f) { out.push("\n${f.show()}") }
+    out
+}
+
+// -------- the messages after the handshake --------
+
+priv fn write_asks(wanted: [Wanted; 4]) -> Vec<u8> {
+    let w = BitWriter.sized(32u64)
+    w.put(TALK_ASK, 8u32)
+    for one in wanted {
+        match one {
+            .Nothing => w.put(0u32, 2u32),
+            .Seat(wish) => { w.put(1u32, 2u32); w.put(wish, 32u32) },
+            .NoSeat => w.put(2u32, 2u32),
+        }
+    }
+    message_of(w)
+}
+
+/// `.None` for a broken one, and for one that says nothing.
+priv fn read_asks(data: [u8]) -> Option<[Wanted; 4]> {
+    let r = BitReader.new()
+    let out: [Wanted; 4] = [.Nothing; 4]
+    if r.get(data, 8u32) != TALK_ASK { return .None }
+    for i in 0u64..4u64 {
+        let what = r.get_upto(data, 2u32, 2u32)
+        if what == 1u32 { out[i] = .Seat(r.get(data, 32u32)) } else if what == 2u32 { out[i] = .NoSeat }
+    }
+    if r.done(data) && out != [Wanted.Nothing; 4] { .Some(out) } else { .None }
+}
+
+priv fn write_seats(seats: [Option<u32>; 4]) -> Vec<u8> {
+    let w = BitWriter.sized(32u64)
+    w.put(TALK_SEATS, 8u32)
+    for one in seats {
+        w.put_flag(one.is_some())
+        if one is .Some(seat) { w.put(seat, 32u32) }
+    }
+    message_of(w)
+}
+
+priv fn read_seats(data: [u8]) -> Option<[Option<u32>; 4]> {
+    let r = BitReader.new()
+    let out: [Option<u32>; 4] = [.None; 4]
+    if r.get(data, 8u32) != TALK_SEATS { return .None }
+    for i in 0u64..4u64 { if r.get_flag(data) { out[i] = .Some(r.get(data, 32u32)) } }
+    if r.done(data) { .Some(out) } else { .None }
+}

@@ -1,0 +1,649 @@
+namespace runner
+
+// A game that seats its pads itself (ADR 0072): game.c built with SEATS, with pads that `sausage pad` plugs in.
+
+/// What game.c with SEATS tells of its seats: the last byte of the fingerprint of each seat's pad, which is the number
+/// `sausage pad` gave it, and whether the seat lost that pad.
+@derive(std.Json)
+priv struct SeatsOf { x: u64 = 0u64, ticks: u64 = 0u64, seats: Vec<u64> = [], lost: Vec<u64> = [], calls: u64 = 0u64, keys: u64 = 0u64 }
+priv fn seats_of(p: Play) -> SeatsOf needs { host.Raw } fails { core.Diagnostic, std.json.Bad } { std.json.decode(p.game.inspect()?)? }
+priv fn seated_as(p: Play, seats: [u64; 4], lost: [u64; 4]) -> bool needs { host.Raw } fails { core.Diagnostic, std.json.Bad } {
+    let s = seats_of(p)?
+    s.seats == seats.to_vec() && s.lost == lost.to_vec()
+}
+
+priv fn use_pad(mut p: Play, window: sdl3.Session, message: str, id: u64) needs { sdl3.Raw } fails { core.Diagnostic } { p.injected.act(window, Command { cmd: "pad", message: message.clone(), id })? }
+priv fn hold_pad(mut p: Play, window: sdl3.Session, id: u64, buttons: Vec<str>) needs { sdl3.Raw } fails { core.Diagnostic } { p.injected.act(window, Command { cmd: "pad", message: "hold", id, buttons: buttons.clone() })? }
+priv fn polled(window: sdl3.Session) -> [platform.RawPadState; 8] needs { sdl3.Raw } {
+    let out = [platform.RawPadState {}; 8]
+    let _ = window.poll_raw_pads(mut out)
+    out
+}
+/// Ticks as `play` runs them: the window's pads are polled for each, and the window keeps its size.
+priv fn play_pads(mut p: Play, window: sdl3.Session, n: u64) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    for _ in 0u64..n { p.tick(platform.InputFrame { view_w: 640u32, view_h: 360u32 }, polled(window))? }
+}
+/// The `device_id` that the window gives pad `n` now; 0 when it is out.
+priv fn device_of(window: sdl3.Session, n: u64) -> u32 needs { sdl3.Raw } {
+    for x in polled(window) { if x.connected != 0u32 && x.device_fingerprint == injected_fingerprint(n) { return x.device_id } }
+    0u32
+}
+priv fn own(p: Play) -> bool { std.hot.with_box<Kept, bool>(p.ctx) { k => k.seating.own } }
+priv fn played(p: Play) -> platform.InputFrame { std.hot.with_box<Kept, platform.InputFrame>(p.ctx) { k => k.seating.frame } }
+priv fn rumble_of(p: Play) -> [u32; 4] { std.hot.with_box<Kept, [u32; 4]>(p.ctx) { k => k.seating.rumble_pads } }
+/// Where a rumble of every seat goes now, by `device_id`.
+priv fn shaken(window: sdl3.Session) -> [u32; 4] needs { sdl3.Raw } {
+    provide { sdl3.Haptics(window.handle) } { platform.Haptics.set_rumble([platform.RumbleState { low: 0.5f32 }; 4]) }
+    let h = window.haptics_stats()
+    [h.seat0, h.seat1, h.seat2, h.seat3]
+}
+priv fn window_frame(window: sdl3.Session) -> platform.InputFrame needs { sdl3.Raw } { provide { sdl3.Input(window.handle) } { platform.Input.poll() } }
+/// Ticks with the window's own frames, as `play` has them.
+priv fn play_window(mut p: Play, window: sdl3.Session, n: u64) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    for _ in 0u64..n {
+        let f = window_frame(window)
+        f.view_w = 640u32
+        f.view_h = 360u32
+        p.tick(f, polled(window))?
+    }
+}
+/// The pads once the window has heard what a pad did.
+priv fn settled(window: sdl3.Session) -> [platform.RawPadState; 8] needs { sdl3.Raw } {
+    let _ = polled(window)
+    polled(window)
+}
+priv fn east_at(p: Play, tick: u64) -> bool { p.dvr.pads(tick).pads.any({ x => x.buttons & platform.BTN_EAST != 0u32 }) }
+priv fn given_now(p: Play) -> Pads { std.hot.with_box<Kept, Pads>(p.ctx) { k => k.seating.given } }
+
+priv enum SeatPart { Unplug, Take, Rewind, Reload, Step, Window, First, Switch, Commit, Paused, Again }
+
+/// Lets the build `first` play a tick, and goes on with one of the tests.
+priv fn with_seats(first: str, part: SeatPart, builds: str) needs { Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let window = sdl3.Session.open_without_gpu("test", 64u32, 64u32)?
+    defer window.close()
+    let world = jolt.World.open()
+    defer world.close()
+    let mixer = audio.Mixer.open(.Offline)
+    defer mixer.close()
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    let said = std.hot.box_new<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.hot.box_drop<std.bytes.Bytes>(said)
+    let ctx = std.hot.box_new(Kept { handles: Handles { window: window.handle, world: world.handle, mixer: mixer.handle }, told: Told.new(Raw.telemetry(), observe.Channels {}, 360u64) })
+    defer std.hot.box_drop<Kept>(ctx)
+    provide { gpu.Probe(probe), Going(world.handle, mixer.handle, ctx), std.sys.MemFs, Said(said) } {
+        let view = render.Session.open(render.Look {})?
+        defer view.close()
+        std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.handles.view = view.handle }
+        provide { render.Live(view.handle) } {
+            let p = Play { game: host.Session.empty(table(ctx), "of the tests"), ctx, state_file: "dev/state.json", headless: true, dvr: Dvr.new(300u64, 60u64) }
+            std.hot.with_box_mut<Kept, ()>(ctx) { mut k => k.input = wide(1u64) }
+            if part is .First {
+                use_pad(mut p, window, "plug", 1u64)?
+                use_pad(mut p, window, "plug", 2u64)?
+            }
+            let loaded = p.load("${builds}/${first}")
+            if !loaded.ok { fail loaded.diagnostics[0].clone() }
+            match part {
+                .Unplug => seats_unplug(mut p, window)?,
+                .Take => seats_take(mut p, window)?,
+                .Rewind => seats_rewind(mut p, window)?,
+                .Reload => seats_reload(mut p, window, builds)?,
+                .Step => seats_step(mut p, window)?,
+                .Window => seats_window(mut p, window, said, view, world, mixer)?,
+                .First => seats_first(mut p, window)?,
+                .Switch => seats_switch(mut p, window, builds)?,
+                .Commit => seats_commit(mut p, window, builds)?,
+                .Paused => seats_paused(mut p, window, view, world, mixer)?,
+                .Again => seats_again(mut p, window, view)?,
+            }
+            p.injected.unplug_all()
+            p.game.close()
+        }
+    }
+}
+
+priv fn seats_unplug(mut p: Play, window: sdl3.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    assert own(p)
+    use_pad(mut p, window, "plug", 1u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    play_pads(mut p, window, 2u64)?
+    let (one, two) = (device_of(window, 1u64), device_of(window, 2u64))
+    assert one != 0u32 && two != 0u32 && seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])?
+    // Rumble goes where the game's seats say, and the window leaves the pads out of its frames.
+    assert rumble_of(p) == [one, two, 0u32, 0u32] && shaken(window) == [one, two, 0u32, 0u32]
+    hold_pad(mut p, window, 2u64, ["south"].to_vec())?
+    play_pads(mut p, window, 1u64)?
+    assert played(p).seats[1].buttons & platform.BTN_SOUTH != 0u32 && played(p).seats[1].active != 0u32
+    assert window_frame(window).seats[1].active == 0u32
+    hold_pad(mut p, window, 2u64, [])?
+
+    // Seat 1's pad goes out: the seat is absent, and waits for it.
+    use_pad(mut p, window, "unplug", 2u64)?
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64, 1u64, 0u64, 0u64])? && played(p).seats[1].active == 0u32 && rumble_of(p) == [one, 0u32, 0u32, 0u32]
+    // A spare takes a seat that nobody had, not the one that waits.
+    use_pad(mut p, window, "plug", 3u64)?
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 3u64, 0u64], [0u64, 1u64, 0u64, 0u64])?
+    // Back in, it has its seat again, under a new device_id.
+    use_pad(mut p, window, "plug", 2u64)?
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 3u64, 0u64], [0u64; 4])? && device_of(window, 2u64) != two
+    assert rumble_of(p) == [one, device_of(window, 2u64), device_of(window, 3u64), 0u32]
+    // Two out, and back in the other order: each pad has its own seat, whatever slot it has now.
+    use_pad(mut p, window, "unplug", 1u64)?
+    use_pad(mut p, window, "unplug", 2u64)?
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 3u64, 0u64], [1u64, 1u64, 0u64, 0u64])?
+    use_pad(mut p, window, "plug", 2u64)?
+    use_pad(mut p, window, "plug", 1u64)?
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 3u64, 0u64], [0u64; 4])?
+    let now = [device_of(window, 1u64), device_of(window, 2u64), device_of(window, 3u64), 0u32]
+    assert rumble_of(p) == now && shaken(window) == now
+
+    // What state.json says.
+    let v = std.hot.with_box<Kept, PadsView>(p.ctx) { k => pads_view(k, p.injected) }
+    assert v.seated_by == "game" && v.given == "live" && v.tick.len() == 3 && v.injected.len() == 3
+    assert [s.injected for s in v.seats] == [1u64, 2u64, 3u64, 0u64].to_vec() && [s.rumble_pad for s in v.seats] == now.to_vec()
+    assert std.json.encode(v).contains("\"seated_by\":\"game\"")
+}
+test "a game that seats its pads: one goes out and comes back, a spare, and two back in the other order" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Unplug, dir.path())?
+    }
+}
+
+priv fn seats_take(mut p: Play, window: sdl3.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed, std.json.Bad } {
+    use_pad(mut p, window, "plug", 1u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    play_pads(mut p, window, 3u64)?
+    let from = p.game.tick_count()
+    hold_pad(mut p, window, 1u64, ["east"].to_vec())?
+    play_pads(mut p, window, 5u64)?
+    use_pad(mut p, window, "unplug", 2u64)?
+    play_pads(mut p, window, 5u64)?
+    use_pad(mut p, window, "plug", 3u64)?
+    play_pads(mut p, window, 5u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    play_pads(mut p, window, 5u64)?
+    let (to, end) = (p.game.tick_count(), state(p)?)
+    let made = export_take(mut p, .Some(from), .Some(to), "unplug")?
+    let text = std.sys.Fs.read_text("${made.take}/take.json")?
+    let file: TakeFile = std.json.decode(text)?
+    // The pads are in it once for each change: not much more than a take of the window's seats.
+    assert file.input.len() == 4 && file.input.all({ h => h.pads is .Some(_) }) && std.json.encode(file.input).len() < 4096
+    assert Tape.from_file(file)?.view().ticks == 20u64
+
+    // Played with none of its pads in: the take's pads, and the same end. Pad 4 came instead, and its seat rumbles.
+    p.injected.unplug_all()
+    use_pad(mut p, window, "plug", 4u64)?
+    play_pads(mut p, window, 1u64)?
+    let live = [0u32, 0u32, 0u32, device_of(window, 4u64)]
+    assert live[3] != 0u32 && shaken(window) == live
+    p.fetch(made.take)?
+    p.set_tape(.Looping)?
+    // The GPU of this test takes no pictures.
+    p.pictures = ""
+    play_pads(mut p, window, 20u64)?
+    assert state(p)? == end && seated_as(p, [1u64, 2u64, 3u64, 0u64], [0u64; 4])?
+    // Rumble stays where it was, from the first tick of the loop on: a loop's pads are of the past.
+    assert std.hot.with_box<Kept, str>(p.ctx) { k => pads_view(k, p.injected).given } == "again" && shaken(window) == live
+    p.set_tape(.Off)?
+    p.set_tape(.Looping)?
+    p.pictures = ""
+    play_pads(mut p, window, 1u64)?
+    assert shaken(window) == live
+
+    // A take of before seating has no pads: the game is given its frames as they were seated, and plays it.
+    for h in mut file.input { h.pads = .None }
+    std.sys.Fs.make_dir_all("dev/takes/old")?
+    std.sys.Fs.write_atomic("dev/takes/old/take.json", std.bytes.of_str(std.json.encode(file)))?
+    assert !std.sys.Fs.read_text("dev/takes/old/take.json")?.contains("\"pads\"")
+    p.set_tape(.Off)?
+    p.fetch("dev/takes/old")?
+    p.set_tape(.Looping)?
+    p.pictures = ""
+    play_pads(mut p, window, 20u64)?
+    assert p.game.tick_count() == to && !std.hot.with_box<Kept, bool>(p.ctx) { k => k.seating.given.raw }
+    p.set_tape(.Off)?
+}
+test "a take with a pad that goes out plays the same, and one of before seating plays too" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Take, dir.path())?
+    }
+}
+
+priv fn seats_rewind(mut p: Play, window: sdl3.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    use_pad(mut p, window, "plug", 1u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    play_pads(mut p, window, 3u64)?
+    let (before, was) = (p.game.tick_count(), state(p)?)
+    use_pad(mut p, window, "plug", 3u64)?
+    play_pads(mut p, window, 3u64)?
+    use_pad(mut p, window, "unplug", 2u64)?
+    play_pads(mut p, window, 3u64)?
+    let (after, is) = (p.game.tick_count(), state(p)?)
+    let live = shaken(window)
+    assert live == [device_of(window, 1u64), 0u32, device_of(window, 3u64), 0u32]
+    // A part of the past saved as a take: the game is at its newest tick again, with its pads and seats.
+    let (head_pads, head_frame) = (given_now(p), played(p))
+    let _ = export_take(mut p, .Some(before), .Some(before + 2u64), "part")?
+    assert given_now(p) == head_pads && given_now(p) == p.dvr.pads(after) && played(p).seats == head_frame.seats && rumble_of(p) == live && shaken(window) == live
+
+    // Back before the unplug, and before pad 3: the seats as they were.
+    stand_still(mut p)?
+    // A tick that has a checkpoint is gone to without running one: its pads and its seats all the same.
+    let key = p.dvr.keys[0].at.tick
+    assert key < before && p.dvr.pads(key) != p.dvr.pads(after)
+    scrub_to(mut p, key)?
+    let (at_key, seated_then) = (given_now(p), p.dvr.seated(key) ?? platform.Seated {})
+    assert at_key == p.dvr.pads(key) && played(p).seats == seated_then.frame.seats && rumble_of(p) == seated_then.rumble_pads && seated_then.rumble_pads[0] != 0u32
+    scrub_to(mut p, before)?
+    assert state(p)? == was && seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])?
+    // Ticks that run again leave the rumble with the pads that are in now.
+    scrub_to(mut p, before + 2u64)?
+    assert shaken(window) == live && rumble_of(p)[1] != 0u32
+    scrub_to(mut p, after)?
+    assert state(p)? == is && seated_as(p, [1u64, 2u64, 3u64, 0u64], [0u64, 1u64, 0u64, 0u64])?
+    // On from before the unplug, with the pads that are in now: pad 2 is gone, and pad 3 sits down.
+    scrub_to(mut p, before)?
+    branch(mut p)?
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 3u64, 0u64], [0u64, 1u64, 0u64, 0u64])? && shaken(window) == live
+}
+test "rewound across an unplug, the seats are as they were, and rumble stays with the pads that are in" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Rewind, dir.path())?
+    }
+}
+
+priv fn seats_reload(mut p: Play, window: sdl3.Session, builds: str) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    use_pad(mut p, window, "plug", 1u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    play_pads(mut p, window, 2u64)?
+    use_pad(mut p, window, "unplug", 2u64)?
+    play_pads(mut p, window, 1u64)?
+    // A new build while seat 1 waits: nobody loses a seat, and the seat still waits.
+    assert p.load("${builds}/seats2.so").ok && own(p)
+    assert seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64, 1u64, 0u64, 0u64])?
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64, 1u64, 0u64, 0u64])?
+    // A refused build leaves the seating to the game that goes on.
+    hold_pad(mut p, window, 1u64, ["south"].to_vec())?
+    assert !p.load("${builds}/a.so").ok && own(p) && window_frame(window).seats[0].buttons == 0u32
+    hold_pad(mut p, window, 1u64, [])?
+    // Pad 2 is back just before a build takes over: its first tick has it.
+    use_pad(mut p, window, "plug", 2u64)?
+    assert p.load("${builds}/seats4.so").ok && seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])?
+    let s = seats_of(p)?
+    assert s.calls == s.ticks && rumble_of(p) == [device_of(window, 1u64), device_of(window, 2u64), 0u32, 0u32]
+    play_pads(mut p, window, 1u64)?
+    assert seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])?
+    // A trap while pad 2 is out, and the fix: from the last checkpoint on, with the pads each tick had.
+    use_pad(mut p, window, "unplug", 2u64)?
+    play_pads(mut p, window, 1u64)?
+    let trapped = try { p.tick(platform.InputFrame { view_w: 666u32 }, polled(window))?; "" } catch { std.sys.IoError { .. } => "sys.io", d => d.code }
+    assert trapped == "hot.trap" && p.game.is_halted()
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input = wide(1u64) }
+    assert p.load("${builds}/seats3.so").ok && !p.game.is_halted() && own(p)
+    assert seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64, 1u64, 0u64, 0u64])?
+}
+test "a new build, a refused one, or the fix of a trap while a pad is out: nobody loses a seat" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Reload, dir.path())?
+    }
+}
+
+priv fn seats_step(mut p: Play, window: sdl3.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    use_pad(mut p, window, "plug", 1u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    hold_pad(mut p, window, 1u64, ["south", "move-left"].to_vec())?
+    play_pads(mut p, window, 2u64)?
+    let n = p.dvr.newest()
+    let had = p.dvr.pads(n)
+    assert had.raw && had.pads[0].buttons != 0u32
+    // `sausage request --step`: the pads that were in, at rest.
+    let _ = p.request(Command { cmd: "request", request: "s3", step: 3u64 })?
+    assert p.dvr.newest() == n + 3u64 && seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])?
+    let then = p.dvr.pads(n + 3u64)
+    assert then.raw && then.pads == platform.pads_at_rest(had.pads) && then.pads[0].device_id == had.pads[0].device_id && then.pads[0].buttons == 0u32
+}
+test "steps of a request have the pads that were in, at rest" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Step, dir.path())?
+    }
+}
+
+priv fn refused_pad(mut j: Injection, window: sdl3.Session, c: Command) -> core.Diagnostic needs { sdl3.Raw } { try { j.act(window, c)?; core.Diagnostic {} } catch { d => d } }
+
+priv fn seats_window(mut p: Play, window: sdl3.Session, said: u64, view: render.Session, world: jolt.World, mixer: audio.Mixer) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.Malformed } {
+    // A game that says nothing: the window seats the pads as before, and nothing of them is kept.
+    assert !own(p)
+    use_pad(mut p, window, "plug", 1u64)?
+    hold_pad(mut p, window, 1u64, ["south"].to_vec())?
+    play_pads(mut p, window, 3u64)?
+    assert window_frame(window).seats[0].buttons & platform.BTN_SOUTH != 0u32
+    assert !p.dvr.pads(p.dvr.newest()).raw && rumble_of(p) == [0u32; 4]
+    let v = std.hot.with_box<Kept, PadsView>(p.ctx) { k => pads_view(k, p.injected) }
+    assert v.seated_by == "window" && v.seats.all({ s => s.rumble_pad == 0u32 }) && v.injected.len() == 1
+    let made = export_take(mut p, .Some(1u64), .Some(p.game.tick_count()), "window")?
+    assert !std.sys.Fs.read_text("${made.take}/take.json")?.contains("\"pads\"")
+
+    // The pad command, as stdin brings it.
+    std.sys.Fs.make_dir_all("dev")?
+    let f = Frames { input: wide(1u64) }
+    f.backlog = [Command { cmd: "pad", message: "plug", id: 3u64, family: "ps", request: "r5" }].to_vec()
+    let _ = heard(said)
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(polled(window)), ticks: 1u64 }, "", window, view, world, mixer)?
+    let out = heard(said)
+    assert out.contains("{\"event\":\"pad\",\"injected\":[{\"pad\":1,") && out.contains("\"pad\":3,") && out.contains("\"PlayStation\"") && out.contains("\"request\":\"r5\"")
+    f.backlog = [Command { cmd: "pad", message: "plug", id: 9u64, request: "r6" }].to_vec()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(polled(window)), ticks: 0u64, second: true }, "", window, view, world, mixer)?
+    let refused = heard(said)
+    assert refused.contains("\"of\":\"pad\",\"diagnostic\":{\"code\":\"pad.bad_number\"") && refused.contains("\"request\":\"r6\"")
+    assert std.sys.Fs.read_text("dev/state.json")?.contains("\"pads\":{\"seated_by\":\"window\"")
+
+    // And the host command: the state file has it before the answer does.
+    f.backlog = [Command { cmd: "host", message: "switch", request: "r7" }].to_vec()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(polled(window)), ticks: 0u64 }, "", window, view, world, mixer)?
+    let told = heard(said)
+    assert told.contains("{\"event\":\"host\",\"host\":{\"form_factor\":\"Handheld\",\"confirm_button\":\"East\"") && told.contains("\"request\":\"r7\"")
+    assert std.sys.Fs.read_text("dev/state.json")?.contains("\"host\":{\"form_factor\":\"Handheld\"")
+    f.backlog = [Command { cmd: "host", message: "swich", request: "r8" }].to_vec()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(polled(window)), ticks: 0u64 }, "", window, view, world, mixer)?
+    assert heard(said).contains("\"of\":\"host\",\"diagnostic\":{\"code\":\"host.unknown_preset\"") && window.host_facts().emulated
+    f.backlog = [Command { cmd: "host", message: "off", request: "r9" }].to_vec()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(polled(window)), ticks: 0u64 }, "", window, view, world, mixer)?
+    assert heard(said).contains("\"emulated\":false") && !window.host_facts().emulated
+
+    // What it refuses.
+    let j = Injection {}
+    let d = refused_pad(mut j, window, Command { cmd: "pad", message: "plg", id: 1u64 })
+    assert d.code == "pad.unknown_action" && d.did_you_mean == "plug" && d.actual == "plg"
+    assert refused_pad(mut j, window, Command { cmd: "pad", message: "plug" }).code == "pad.bad_number"
+    let family = refused_pad(mut j, window, Command { cmd: "pad", message: "plug", id: 1u64, family: "xbx" })
+    assert family.code == "pad.unknown_family" && family.did_you_mean == "xbox"
+    assert refused_pad(mut j, window, Command { cmd: "pad", message: "unplug", id: 2u64 }).code == "pad.not_plugged"
+    assert refused_pad(mut j, window, Command { cmd: "pad", message: "hold", id: 2u64 }).code == "pad.not_plugged"
+    assert refused_pad(mut j, window, Command { cmd: "pad", message: "tpa", id: 2u64 }).did_you_mean == "tap"
+    j.act(window, Command { cmd: "pad", message: "plug", id: 2u64, family: "Steam Deck" })?
+    assert refused_pad(mut j, window, Command { cmd: "pad", message: "plug", id: 2u64 }).code == "pad.plugged_already"
+    let nothing = refused_pad(mut j, window, Command { cmd: "pad", message: "tap", id: 2u64 })
+    assert nothing.code == "pad.nothing_to_tap" && nothing.fix.contains("tap 2")
+    let button = refused_pad(mut j, window, Command { cmd: "pad", message: "hold", id: 2u64, buttons: ["sout"].to_vec() })
+    assert button.code == "pad.unknown_button" && button.did_you_mean == "south" && button.fix != ""
+    j.act(window, Command { cmd: "pad", message: "hold", id: 2u64, buttons: ["A", "back", "move_left"].to_vec() })?
+    let seen = j.view()
+    assert seen.len() == 1 && seen[0].pad == 2u64 && seen[0].family == .SteamDeck && seen[0].fingerprint == injected_fingerprint(2u64) && seen[0].held.len() == 3
+    j.unplug_all()
+    assert j.view().is_empty()
+}
+test "a game that says nothing keeps the window's seats, and the pad command says what it refuses" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("a.so", .Window, dir.path())?
+    }
+}
+
+priv fn seats_first(mut p: Play, window: sdl3.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    // The first tick of the first build seats the pads that were in before it, with the keyboard alone on seat 0.
+    let s = seats_of(p)?
+    assert own(p) && s.ticks == 1u64 && s.calls == 1u64 && s.keys == 1u64
+    assert seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])?
+    let both = [device_of(window, 1u64), device_of(window, 2u64), 0u32, 0u32]
+    assert rumble_of(p) == both && shaken(window) == both && p.dvr.pads(p.dvr.newest()).raw
+    play_pads(mut p, window, 2u64)?
+    let later = seats_of(p)?
+    assert later.calls == later.ticks && later.ticks == 3u64
+}
+test "the first tick of a game that seats its pads has the pads that are in" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .First, dir.path())?
+    }
+}
+
+priv fn seats_switch(mut p: Play, window: sdl3.Session, builds: str) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    // The window seats pad 1, which holds south.
+    assert !own(p)
+    use_pad(mut p, window, "plug", 1u64)?
+    hold_pad(mut p, window, 1u64, ["south"].to_vec())?
+    play_window(mut p, window, 2u64)?
+    let seated = p.dvr.input(p.dvr.newest()).seats[0]
+    assert seated.family != .KeyboardMouse && seated.buttons & platform.BTN_SOUTH != 0u32
+    // A build that seats them takes over: its first tick has the keyboard alone on seat 0, and the pad apart.
+    assert p.load("${builds}/seats.so").ok && own(p)
+    let s = seats_of(p)?
+    assert s.calls == 1u64 && s.keys == 1u64 && seated_as(p, [1u64, 0u64, 0u64, 0u64], [0u64; 4])?
+    let first = p.dvr.input(p.dvr.newest())
+    assert first.seats[0].buttons == 0u32 && first.seats[1].active == 0u32 && p.dvr.pads(p.dvr.newest()).raw
+    play_window(mut p, window, 1u64)?
+    // And one that does not: its first tick has the pad on seat 0, as the window seats it from then on.
+    assert p.load("${builds}/window_seats2.so").ok && !own(p)
+    let back = p.dvr.input(p.dvr.newest()).seats[0]
+    assert back.active != 0u32 && back.family == seated.family && back.buttons & platform.BTN_SOUTH != 0u32 && !p.dvr.pads(p.dvr.newest()).raw
+    play_window(mut p, window, 1u64)?
+    assert p.dvr.input(p.dvr.newest()).seats[0].family == back.family
+    hold_pad(mut p, window, 1u64, [])?
+}
+test "a build that seats its pads takes over from one that does not, and back: each first tick is seated its way" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("window_seats.so", .Switch, dir.path())?
+    }
+}
+
+priv fn wide_input(p: Play, w: u32) { std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input.view_w = w } }
+
+priv fn seats_commit(mut p: Play, window: sdl3.Session, builds: str) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    use_pad(mut p, window, "plug", 1u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    play_pads(mut p, window, 1u64)?
+    let both = [device_of(window, 1u64), device_of(window, 2u64), 0u32, 0u32]
+    assert seats_of(p)?.ticks % 2u64 == 0u64 && rumble_of(p) == both && shaken(window) == both
+    let frame = played(p)
+    // Request steps whose first swaps the rumble of seats 0 and 1, and whose second traps: all is undone, rumble too.
+    wide_input(p, 668u32)
+    let r = p.request(Command { cmd: "request", request: "swap", step: 2u64 })?
+    assert r.fields.contains("\"undone\":true") && r.fields.contains("hot.trap")
+    assert rumble_of(p) == both && shaken(window) == both && played(p).seats == frame.seats
+    // One that only swaps: the swap counts, as the steps ran.
+    wide_input(p, 667u32)
+    let ok = p.request(Command { cmd: "request", request: "swap", step: 1u64 })?
+    assert ok.fields.contains("\"ok\":true") && rumble_of(p) == [both[1], both[0], 0u32, 0u32] && shaken(window) == [both[1], both[0], 0u32, 0u32]
+    go_on(mut p)?
+    play_pads(mut p, window, 1u64)?
+    assert rumble_of(p) == both && shaken(window) == both
+    // A tick that says where rumble goes, and traps: what it said does not count.
+    if seats_of(p)?.ticks % 2u64 == 0u64 { play_pads(mut p, window, 1u64)? }
+    let frame_before = played(p)
+    let trapped = try { p.tick(platform.InputFrame { view_w: 668u32 }, polled(window))?; "" } catch { std.sys.IoError { .. } => "sys.io", d => d.code }
+    assert trapped == "hot.trap" && p.game.is_halted()
+    assert rumble_of(p) == both && shaken(window) == both && played(p).seats == frame_before.seats
+    // A build that is refused leaves it all too.
+    assert !p.load("${builds}/a.so").ok && rumble_of(p) == both && shaken(window) == both
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input = wide(1u64) }
+    assert p.load("${builds}/seats2.so").ok && !p.game.is_halted() && rumble_of(p) == both && shaken(window) == both
+}
+test "what a tick says of its seats counts once it ran: not after a trap, a refused build, or a request that was undone" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Commit, dir.path())?
+    }
+}
+
+priv fn seats_paused(mut p: Play, window: sdl3.Session, view: render.Session, world: jolt.World, mixer: audio.Mixer) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all("dev")?
+    use_pad(mut p, window, "plug", 1u64)?
+    let f = Frames { input: wide(1u64) }
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), ticks: 2u64 }, "", window, view, world, mixer)?
+    // South goes down while the game stands still, and comes up in the first frame after it.
+    stand_still(mut p)?
+    hold_pad(mut p, window, 1u64, ["south"].to_vec())?
+    let down = settled(window)
+    assert down.any({ x => x.buttons & platform.BTN_SOUTH != 0u32 })
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(down), ticks: 0u64 }, "", window, view, world, mixer)?
+    go_on(mut p)?
+    hold_pad(mut p, window, 1u64, [])?
+    let up = settled(window)
+    assert up.all({ x => x.buttons == 0u32 })
+    let n = p.dvr.newest()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(up), ticks: 1u64 }, "", window, view, world, mixer)?
+    assert p.dvr.newest() == n + 1u64
+    let got = p.dvr.pads(p.dvr.newest())
+    assert got.raw && got.pads.any({ x => x.device_fingerprint == injected_fingerprint(1u64) }) && got.pads.all({ x => x.buttons == 0u32 })
+    // A press between two polls of the game playing still counts.
+    hold_pad(mut p, window, 1u64, ["east"].to_vec())?
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(settled(window)), ticks: 0u64 }, "", window, view, world, mixer)?
+    hold_pad(mut p, window, 1u64, [])?
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), pads: .Some(settled(window)), ticks: 1u64 }, "", window, view, world, mixer)?
+    assert p.dvr.pads(p.dvr.newest()).pads.any({ x => x.buttons & platform.BTN_EAST != 0u32 })
+
+    // A tap of `sausage pad` is had by one tick: the first after it, in its frame or in a later one.
+    f.backlog = [Command { cmd: "pad", message: "tap", id: 1u64, buttons: ["east"].to_vec() }].to_vec()
+    let from = p.dvr.newest()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), ticks: 3u64 }, "", window, view, world, mixer)?
+    assert p.dvr.newest() == from + 3u64 && east_at(p, from + 1u64) && !east_at(p, from + 2u64) && !east_at(p, from + 3u64)
+    f.backlog = [Command { cmd: "pad", message: "tap", id: 1u64, buttons: ["east"].to_vec() }].to_vec()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), ticks: 0u64 }, "", window, view, world, mixer)?
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), ticks: 2u64 }, "", window, view, world, mixer)?
+    assert p.dvr.newest() == from + 5u64 && east_at(p, from + 4u64) && !east_at(p, from + 5u64)
+    // On what the pad holds, which it holds again after.
+    hold_pad(mut p, window, 1u64, ["south"].to_vec())?
+    f.backlog = [Command { cmd: "pad", message: "tap", id: 1u64, buttons: ["east"].to_vec() }].to_vec()
+    let _ = p.frame(mut f, FrameIn { polled: wide(1u64), ticks: 2u64 }, "", window, view, world, mixer)?
+    let both = p.dvr.pads(from + 6u64).pads.any({ x => x.buttons == platform.BTN_SOUTH | platform.BTN_EAST })
+    assert both && p.dvr.pads(from + 7u64).pads.any({ x => x.buttons == platform.BTN_SOUTH })
+    hold_pad(mut p, window, 1u64, [])?
+}
+test "a press while the game stood still is not the game's when it goes on, and a tap is one tick's" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Paused, dir.path())?
+    }
+}
+
+priv fn take_with(pads: Vec<platform.RawPadState>) -> TakeFile { TakeFile { version: 1u32, input: [Held { ticks: 2u64 }, Held { ticks: 1u64, pads: .Some(pads.clone()) }].to_vec() } }
+priv fn take_refusal(pads: Vec<platform.RawPadState>) -> core.Diagnostic { try { let _ = Tape.from_file(take_with(pads))?; core.Diagnostic {} } catch { d => d } }
+
+test "the pads of a take are ones a game could have been given, and it says where one is not" {
+    let good = platform.RawPadState { device_id: 3u32, device_fingerprint: 9u64, family: .Xbox, connected: 1u32, move_x: -1.0f32, look_y: 1.0f32 }
+    let t = Tape.from_file(take_with([good, platform.RawPadState {}, platform.RawPadState { device_id: 4u32, ..good }].to_vec()))?
+    assert t.view().ticks == 3u64 && t.pads.len() == 3 && !t.pads[0].raw && t.pads[2].raw && t.pads[2].pads[2].device_id == 4u32
+    // A take of a game that leaves its pads to the window keeps none.
+    assert Tape.from_file(TakeFile { version: 1u32, input: [Held { ticks: 3u64 }].to_vec() })?.pads.is_empty()
+    let wrong = [
+        (platform.RawPadState { connected: 2u32, ..good }, "input[1].pads[0].connected"),
+        (platform.RawPadState { device_id: 0u32, ..good }, "input[1].pads[0].device_id"),
+        (platform.RawPadState { family: .None, ..good }, "input[1].pads[0].family"),
+        (platform.RawPadState { family: .KeyboardMouse, ..good }, "input[1].pads[0].family"),
+        (platform.RawPadState { move_y: std.f32.from_bits(0x7fc0_0000u32), ..good }, "input[1].pads[0].move_y"),
+        (platform.RawPadState { look_x: 1.5f32, ..good }, "input[1].pads[0].look_x"),
+        (platform.RawPadState { move_x: std.f32.from_bits(0xff80_0000u32), ..good }, "input[1].pads[0].move_x"),
+    ]
+    for (pad, field) in wrong {
+        let d = take_refusal([pad].to_vec())
+        assert d.code == "loop.bad_take" && d.field == field && d.expected != "" && d.actual != "" && d.fix.contains(field)
+    }
+    let twice = take_refusal([good, platform.RawPadState {}, good].to_vec())
+    assert twice.field == "input[1].pads[2].device_id" && twice.actual.contains("input[1].pads[0]")
+    // A slot without a pad may keep what it had: only plugged pads count.
+    let _ = Tape.from_file(take_with([good, platform.RawPadState { device_id: 3u32, move_x: 9.0f32 }].to_vec()))?
+}
+
+/// A tick of a game that leaves its pads to the window, as `Play.tick` has it: nothing of pads is kept or allocated.
+@budget(max_heap_allocs: 0)
+priv fn unseated_ticks(mut t: Tape, mut d: Dvr, mut k: Kept, pads: [platform.RawPadState; 8], n: u64) {
+    for i in 0u64..n {
+        let (input, given) = t.next_with(wide(i), pads_for(k.seating.own, pads))
+        k.input = input
+        k.seating.given = given
+        let seated = platform.Seated { frame: k.given() }
+        d.push(input, given, seated)
+    }
+}
+
+test "a game that leaves its pads to the window pays nothing for them" {
+    let pads = [platform.RawPadState { device_id: 2u32, connected: 1u32, family: .Xbox }; 8]
+    let (t, d, k) = (Tape { mode: .Recording, inputs: Vec.with_capacity<platform.InputFrame>(64u64) }, Dvr.new(120u64, 60u64), Kept {})
+    unseated_ticks(mut t, mut d, mut k, pads, 40u64)
+    assert t.pads.is_empty() && d.pads.is_empty() && d.seated.is_empty() && d.seated(d.newest()) is .None && t.view().ticks == 40u64
+    // The first tick with pads has them kept from then on, and the ticks before it have none.
+    k.seating.own = true
+    let (_, given) = t.next_with(wide(41u64), pads_for(true, pads))
+    d.push(wide(41u64), given, platform.Seated { rumble_pads: [2u32, 0u32, 0u32, 0u32] })
+    assert t.pads.len() == 41 && !t.pads[0].raw && t.pads[40].raw && d.pads(d.newest()).raw && !d.pads(d.newest() - 1u64).raw
+    assert (d.seated(d.newest()) ?? platform.Seated {}).rumble_pads[0] == 2u32 && d.seated(d.newest() - 1u64) is .None
+}
+
+priv fn seats_again(mut p: Play, window: sdl3.Session, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    use_pad(mut p, window, "plug", 1u64)?
+    use_pad(mut p, window, "plug", 2u64)?
+    hold_pad(mut p, window, 1u64, ["south"].to_vec())?
+    play_pads(mut p, window, 2u64)?
+    let both = [device_of(window, 1u64), device_of(window, 2u64), 0u32, 0u32]
+    assert seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])? && shaken(window) == both && played(p).seats[0].buttons & platform.BTN_SOUTH != 0u32
+
+    // `on_reload` again for an asset, in a new instance with a new show: the seats, the held pad and the rumble stay.
+    let starts = p.game.starts()
+    p.start_again()?
+    assert p.game.starts() == starts + 1u64 && own(p) && seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])?
+    assert rumble_of(p) == both && shaken(window) == both && played(p).seats[0].buttons & platform.BTN_SOUTH != 0u32
+    play_pads(mut p, window, 1u64)?
+    let s = seats_of(p)?
+    assert s.calls == s.ticks && seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])? && played(p).seats[0].buttons & platform.BTN_SOUTH != 0u32
+
+    // A loop whose ticks loaded past the limit begins its next pass in a new instance: the seats and the rumble stay.
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.most_undone = 3u64 }
+    p.set_tape(.Recording)?
+    for _ in 0u64..4u64 {
+        play_pads(mut p, window, 1u64)?
+        let _ = provide { Memory(p.ctx) } { platform.Render.load_rgba([255u8, 0u8, 0u8, 255u8], 1u32, false) }
+    }
+    let end = state(p)?
+    p.set_tape(.Looping)?
+    p.pictures = ""
+    let looped = p.game.starts()
+    play_pads(mut p, window, 9u64)?
+    assert p.game.starts() > looped && p.tape.view().passes >= 2u64
+    assert own(p) && seated_as(p, [1u64, 2u64, 0u64, 0u64], [0u64; 4])? && shaken(window) == both && played(p).seats[0].buttons & platform.BTN_SOUTH != 0u32
+    p.set_tape(.Off)?
+    play_pads(mut p, window, 1u64)?
+    assert rumble_of(p) == both && shaken(window) == both && state(p)? != end
+    hold_pad(mut p, window, 1u64, [])?
+}
+test "seats and a held pad stay when on_reload runs again for an asset, and when a loop goes into a new instance" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-seats")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_seats("seats.so", .Again, dir.path())?
+    }
+}

@@ -1,0 +1,245 @@
+namespace cli
+
+@derive(std.Json)
+pub struct SyncReport {
+    pub ok: bool = true
+    pub engine_root: str = ""
+    pub project_dir: str = ""
+    pub packages: Vec<str> = []
+    pub copied: u64 = 0u64
+    pub unchanged: u64 = 0u64
+    pub removed: u64 = 0u64
+    /// What is not wrong yet, but will be when the game is built.
+    pub warnings: Vec<core.Diagnostic> = []
+}
+
+pub const STAGED: str = ".sausage/packages"
+/// The names of the packages that a sync put into `STAGED`: those it may take out again. It is beside them, as
+/// `sausage.lock` is in the project's repository and changes with its branches.
+priv const STAGED_NAMES: str = ".sausage/staged"
+
+/// The folder of a path that somebody typed, or "." when it names none. `std.path.parent` knows only `/`.
+pub fn folder_of(path: str) -> str { folder_in(path, std.path.host_flavor() is .Windows) }
+
+pub fn folder_in(path: str, windows: bool) -> str {
+    let plain = if windows { path.replace("\\", "/") } else { path.clone() }
+    let folder = std.path.parent(plain) ?? "."
+    // `C:` alone would be the folder that is open on that drive.
+    if folder.is_empty() { "." } else if windows && folder.len() == 2 && folder.ends_with(":") { "${folder}/" } else { folder }
+}
+
+pub fn join_path(base: str, rel: str) -> str {
+    // On Windows also `C:\x`. Its `/` works like its `\`.
+    let drive = std.path.host_flavor() is .Windows && rel.len() > 1 && std.bytes.of_str(rel)[1] == 58u8
+    if rel.starts_with("/") || drive || base == "." || base.len() == 0 {
+        rel.clone()
+    } else if base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}/${rel}"
+    }
+}
+
+/// Whether anything is at `path`, a broken link included.
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Resolve the Sausage engine checkout directory: `--engine` > `$SAUSAGE_HOME` > `sausage.toml` `[engine] path`.
+pub fn resolve_engine_root(project_dir: str, cli_override: str) -> str needs { std.sys.Fs, std.sys.Env } fails { core.Diagnostic } {
+    if cli_override.len() > 0 { return cli_override.clone() }
+    if std.sys.Env.var_non_empty("SAUSAGE_HOME") is .Some(env_path) {
+        return move env_path
+    }
+    let manifest = join_path(project_dir, "sausage.toml")
+    if file_exists(manifest) {
+        let p = load_project(project_dir)?
+        if p.engine.len() > 0 { return join_path(project_dir, p.engine) }
+    }
+    fail core.Diagnostic {
+        code: "sync.no_engine_source",
+        path: manifest,
+        message: "cannot locate Sausage engine source for sync",
+        fix: "pass --engine <path>, set SAUSAGE_HOME, or add `[engine] path = \"../sausage\"` to sausage.toml",
+    }
+}
+
+/// Every engine package but this tool and the cooker, which only this tool uses, by name.
+priv fn engine_packages(root: str) -> Vec<str> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let names = Vec.new<str>()
+    if file_exists("${root}/packages/core/package.blood") {
+        for e in std.sys.Fs.list("${root}/packages")? {
+            if !(e.name is "cli" | "cook") && file_exists("${root}/packages/${e.name}/package.blood") { names.push(e.name.clone()) }
+        }
+        names.sort()
+        return names
+    }
+    fail core.Diagnostic {
+        code: "sync.invalid_engine_root",
+        path: root.clone(),
+        message: "there is no Sausage engine here",
+        expected: "a checkout with packages/core",
+        fix: "point --engine, SAUSAGE_HOME or `[engine] path` in sausage.toml at your sausage checkout",
+    }
+}
+
+/// Blood's own folders, native archives (see `link_vendor`), and the engine's tests, which may need a GPU.
+priv fn is_staged(name: str) -> bool {
+    !(name is ".blood" | ".git" | "build" | "vendor") && !name.ends_with("_tests.blood")
+}
+
+/// Whether it wrote: a file that already has these bytes stays as it is, so nothing rebuilds.
+priv fn write_changed(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let same = try { std.sys.Fs.read(path)? == bytes } catch { std.sys.IoError { .. } => false }
+    if !same { std.sys.Fs.write(path, bytes)? }
+    !same
+}
+
+/// Makes `dst` the same as `src`, less what `is_staged` leaves out.
+priv fn stage_dir(src: str, dst: str, mut r: SyncReport) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    entries.retain { e => is_staged(e.name) }
+    for old in std.sys.Fs.list(dst)? {
+        if old.name == ".blood" || old.name == "vendor" || entries.contains(old) { continue }
+        let gone = "${dst}/${old.name}"
+        if old.kind is .Dir { std.sys.Fs.remove_tree(gone)? } else { std.sys.Fs.remove(gone)? }
+        r.removed += 1u64
+    }
+    for e in entries {
+        let from = "${src}/${e.name}"
+        let to = "${dst}/${e.name}"
+        if e.kind is .Dir {
+            stage_dir(from, to, mut r)?
+        } else if write_changed(to, std.sys.Fs.read(from)?)? {
+            r.copied += 1u64
+        } else {
+            r.unchanged += 1u64
+        }
+    }
+}
+
+/// Native archives and headers stay in the engine, 36 MB once per machine; a package that links them gets a folder with a link
+/// to each file of its vendor/ there. The folder is no link itself, as Blood 0.0.23 refuses to look for libraries through one.
+/// Without archives it is empty, which `missing_archives` reports: only `sausage build` needs them.
+/// Where Blood cannot make links, which is Windows for now, the package gets a copy instead.
+priv fn link_vendor(src: str, dst: str, mut r: SyncReport) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.read_text("${src}/package.blood") ?? "").contains("\"vendor/lib\"") { return }
+    let (from, to) = ("${src}/vendor", "${dst}/vendor")
+    // An older sync made one link to all of it.
+    if !(std.sys.Fs.read_link(to) ?? "").is_empty() { std.sys.Fs.remove(to)? }
+    if std.path.host_flavor() is .Windows { copy_vendor(from, to, mut r)? } else { link_files(from, to)? }
+}
+
+/// Makes `dst` a folder with the folders of `src`, and in place of each file a link to it.
+priv fn link_files(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = if file_exists(src) { std.sys.Fs.list(src)? } else { [] }
+    for old in std.sys.Fs.list(dst)? {
+        if entries.any({ e => e.name == old.name && (e.kind is .Dir) == (old.kind is .Dir) }) { continue }
+        let gone = "${dst}/${old.name}"
+        if old.kind is .Dir { std.sys.Fs.remove_tree(gone)? } else { std.sys.Fs.remove(gone)? }
+    }
+    for e in entries {
+        let (from, to) = ("${src}/${e.name}", "${dst}/${e.name}")
+        if e.kind is .Dir { link_files(from, to)?; continue }
+        if (std.sys.Fs.read_link(to) ?? "") == from { continue }
+        if file_exists(to) { std.sys.Fs.remove(to)? }
+        std.sys.Fs.symlink(from, to)?
+    }
+}
+
+/// Without archives this leaves an empty folder, which `missing_archives` reports.
+pub fn copy_vendor(src: str, dst: str, mut r: SyncReport) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_exists(src) { stage_dir(src, dst, mut r)? } else { std.sys.Fs.make_dir_all(dst)? }
+}
+
+priv fn locked_packages(lock: str) -> Vec<str> needs { std.sys.Fs } {
+    let doc = try { toml.parse(core.unmarked(std.sys.Fs.read_text(lock)?))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | toml.Error { .. } => return [],
+    }
+    let names = Vec.new<str>()
+    for item in doc.get_array("packages") ?? [] {
+        if item is .Str { v } { names.push(v.clone()) }
+    }
+    names
+}
+
+/// The engine's packages use some of Blood's own, and Blood wants those pinned in the workspace it builds. A game without a
+/// `package.lock` gets the engine's; one that has its own keeps it, and `blood pkg lock` brings that up to date.
+priv fn seed_package_lock(project_dir: str, engine_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (from, to) = (join_path(engine_root, "package.lock"), join_path(project_dir, "package.lock"))
+    if file_exists(from) && !file_exists(to) { std.sys.Fs.write(to, std.sys.Fs.read(from)?)? }
+}
+
+pub const OTHER_TOOLCHAIN: str = "sync.other_toolchain"
+
+/// What to say of a game that is not pinned to the engine's version of Blood. Its file is the game's own, so this only tells.
+/// It is no failure: somebody may try a newer Blood, or have the right one as the default.
+priv fn other_toolchain(project_dir: str, engine_root: str) -> Option<core.Diagnostic> needs { std.sys.Fs } {
+    let (_, want) = pin_of(engine_root)
+    let (path, pin) = pin_of(project_dir)
+    // A folder with neither file is nothing that Blood builds.
+    if want.is_empty() || pin == want || !file_exists(path) { return .None }
+    .Some(core.Diagnostic {
+        code: OTHER_TOOLCHAIN, severity: "warning", path, field: "toolchain",
+        message: if pin.is_empty() { "the game names no version of Blood, so it gets the default one of each machine" } else { "the engine is built with another version of Blood than the game" },
+        expected: "toolchain: \"${want}\"", actual: pin,
+        fix: "run `blood toolchain use ${want}` and then `blood pkg update` in the game's folder",
+    })
+}
+
+/// What earlier syncs staged. Older ones wrote it only to `sausage.lock`.
+priv fn staged_before(project_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let record = join_path(project_dir, STAGED_NAMES)
+    let names = if file_exists(record) { [n.trim().clone() for n in (std.sys.Fs.read_text(record) ?? "").split("\n")] } else { locked_packages(join_path(project_dir, "sausage.lock")) }
+    // These folders may be deleted, so a name is only ever that of a folder right there.
+    names.retain { n => !n.is_empty() && std.bytes.of_str(n).all({ c => is_word(c) }) }
+    names
+}
+
+priv fn write_staged(project_dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(join_path(project_dir, ".sausage"))?
+    let _ = write_changed(join_path(project_dir, STAGED_NAMES), std.bytes.of_str("${std.text.join(names, "\n")}\n"))?
+}
+
+/// Stages the engine's packages that the project needs into `<project_dir>/.sausage/packages/`, takes out those that an
+/// earlier sync staged and nothing needs any more, and writes their names to `sausage.lock`.
+///
+/// With `only_new` what is staged stays as it is, and only what is missing comes: for a dependency added while `sausage dev`
+/// plays, whose runner was built from the packages that are there.
+pub fn sync_project(project_dir: str, engine_root: str, only_new: bool = false) -> SyncReport needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let all = engine_packages(engine_root)?
+    let root = std.sys.Fs.resolve(engine_root)?
+    let staged = join_path(project_dir, STAGED)
+    let before = staged_before(project_dir)
+    let needed = needed_packages(project_dir, root, all, before)?
+    let r = SyncReport { engine_root: engine_root.clone(), project_dir: project_dir.clone() }
+    // Written first, so that what a sync that fails halfway leaves behind is known to be its own.
+    let ours = before.clone()
+    for name in needed.packages { if !ours.contains(name) { ours.push(name.clone()) } }
+    write_staged(project_dir, ours)?
+    if !only_new {
+        for old in before {
+            let folder = "${staged}/${old}"
+            // A link is nothing that a sync makes.
+            if needed.packages.contains(old) || !file_exists(folder) || !(std.sys.Fs.read_link(folder) ?? "").is_empty() { continue }
+            std.sys.Fs.remove_tree(folder)?
+            r.removed += 1u64
+        }
+        write_staged(project_dir, needed.packages)?
+    }
+    for name in needed.packages {
+        if only_new && file_exists("${staged}/${name}/package.blood") { continue }
+        stage_dir("${root}/packages/${name}", "${staged}/${name}", mut r)?
+        link_vendor("${root}/packages/${name}", "${staged}/${name}", mut r)?
+    }
+    seed_package_lock(project_dir, root)?
+    let text = "# Written by `sausage sync`.\npackages = ${std.json.encode(needed.packages)}\n"
+    let _ = write_changed(join_path(project_dir, "sausage.lock"), std.bytes.of_str(text))?
+    for name in needed.used { if missing_archive(project_dir, name, "${STAGED}/${name}") is .Some(d) { r.warnings.push(core.Diagnostic { severity: "warning", ..d }) } }
+    if !only_new {
+        if refresh_generated(project_dir) is .Some(d) { r.warnings.push(d) }
+        if other_toolchain(project_dir, root) is .Some(d) { r.warnings.push(d) }
+    }
+    r.packages = needed.packages
+    r
+}
