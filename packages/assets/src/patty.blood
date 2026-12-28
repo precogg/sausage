@@ -1,0 +1,500 @@
+/// `.patty`, version 1: the file that holds the assets of a pack (ADR 0089, sections 1.1 to 1.5). This is its form and the reading
+/// of its table; patty_write.blood makes one, and patty_read.blood reads what is in it.
+///
+///     header, 64 bytes | payloads, in buckets | table
+///
+/// Nothing in a pack is believed. `Pack.decode` looks at every record before anything uses it, so that after it no size, place or
+/// name in the table can be wrong. What the payloads hold is seen when they are read.
+namespace assets
+
+pub const PATTY_VERSION: u16 = 1u16
+/// What every chunk of a file holds, but for its last one.
+pub const CHUNK_BYTES: u64 = 65536u64
+/// Where a bucket starts: what Steam's patches are made of is as large.
+pub const BUCKET_ALIGN: u64 = 1048576u64
+
+priv const HEADER_BYTES: u64 = 64u64
+priv const PREAMBLE_BYTES: u64 = 48u64
+priv const ENTRY_BYTES: u64 = 80u64
+priv const CHUNK_RECORD_BYTES: u64 = 56u64
+priv const PAGE: u64 = 4096u64
+priv const MAX_TABLE: u64 = 67108864u64
+priv const MAX_META: u64 = 1048576u64
+priv const MAX_ENTRIES: u64 = 1000000u64
+priv const MAX_CHUNKS: u64 = 4000000u64
+priv const TOMBSTONE: u8 = 1u8
+priv const NO_DIGEST: [u8; 32] = [0u8; 32]
+
+/// How bytes are stored. Payloads are never `Deflate`.
+@derive(Copy, Eq, std.Json)
+pub enum PackCodec { Plain, Lz4, Deflate }
+
+pub fn PackCodec.code(c: PackCodec) -> u8 { match c { .Plain => 0u8, .Lz4 => 1u8, .Deflate => 2u8 } }
+
+/// The kinds as a pack has them. The numbers are part of the format, and never change.
+@derive(Copy, Eq, Hash, std.Json)
+pub enum WireKind { Texture, Mesh, Surface, Sound, Rig, Font, Data, Anim, Sockets, Blueprint, Scene, Scope, Nav }
+
+priv const WIRE_KINDS: [WireKind; 13] = [.Texture, .Mesh, .Surface, .Sound, .Rig, .Font, .Data, .Anim, .Sockets, .Blueprint, .Scene, .Scope, .Nav]
+
+pub fn WireKind.code(k: WireKind) -> u8 {
+    match k { .Texture => 1u8, .Mesh => 2u8, .Surface => 3u8, .Sound => 4u8, .Rig => 5u8, .Font => 6u8, .Data => 7u8, .Anim => 8u8, .Sockets => 9u8, .Blueprint => 10u8, .Scene => 11u8, .Scope => 12u8, .Nav => 13u8 }
+}
+
+/// `Texture`, as in JSON.
+pub fn WireKind.label(k: WireKind) -> str { let text = std.json.encode(k); text[1..text.len() - 1].clone() }
+
+pub fn wire_kind(k: Kind) -> WireKind {
+    match k {
+        .Texture => .Texture, .Mesh => .Mesh, .Surface => .Surface, .Sound => .Sound, .Rig => .Rig, .Font => .Font, .Data => .Data, .Anim => .Anim, .Sockets => .Sockets,
+        .Blueprint => .Blueprint, .Scene => .Scene, .Scope => .Scope, .Nav => .Nav,
+    }
+}
+
+/// What the name of an entry says it is. The catalog is data, though no game can call a file that.
+pub fn wire_kind_of(name: str) -> Option<WireKind> {
+    if name == CATALOG { return .Some(.Data) }
+    if kind_of(name) is .Some(k) { return .Some(wire_kind(k)) }
+    .None
+}
+
+/// What a pack says of itself. It holds only what follows from its content, never a build or the game's version, so that a pack
+/// nobody changed stays the same file. It is JSON with the fields in this order, those that are empty left out.
+@derive(Eq, std.Json)
+pub struct PackMeta {
+    /// Small letters, digits and `_`, such as `base`, or with dots for a mod: `community.big_heads`.
+    pub id: str = ""
+    @std.Json(omit_empty: true) pub name: str = ""
+    @std.Json(omit_empty: true) pub version: str = ""
+    @std.Json(omit_empty: true) pub game_compat: str = ""
+    /// By the number of the kind, each once.
+    @std.Json(omit_empty: true) pub kind_versions: Vec<KindVersion> = []
+    /// The pack that this one is a patch of.
+    @std.Json(omit_empty: true) pub patches_target: str = ""
+    /// These three sorted, each once.
+    @std.Json(omit_empty: true) pub depends: Vec<str> = []
+    @std.Json(omit_empty: true) pub load_after: Vec<str> = []
+    @std.Json(omit_empty: true) pub conflicts: Vec<str> = []
+}
+
+/// Which cooked form the files of a kind have.
+@derive(Copy, Eq, std.Json)
+pub struct KindVersion { pub kind: WireKind = .Texture, pub version: u32 = 0u32 }
+
+/// What a pack may ask for before it is refused.
+@derive(Copy, Eq, std.Json)
+pub struct PackLimits {
+    /// The bytes of one asset, unpacked.
+    pub max_asset: u64 = std.u64.MAX
+    /// The same of all together, each counted as often as it has a name.
+    pub max_total: u64 = std.u64.MAX
+    /// The table, unpacked. It is looked at before the table is read.
+    pub max_table: u64 = MAX_TABLE
+}
+
+/// For a pack that a stranger made.
+pub fn PackLimits.community() -> PackLimits { PackLimits { max_asset: 67108864u64, max_total: 2147483648u64, max_table: 16777216u64 } }
+
+/// The first 64 bytes.
+@derive(Copy, Eq, std.Json)
+pub struct PackHeader {
+    pub codec: PackCodec = .Plain
+    /// Where the table is, how many bytes it takes there, and how many it is unpacked.
+    pub toc_offset: u64 = 0u64
+    pub toc_stored_len: u64 = 0u64
+    pub toc_uncomp_len: u64 = 0u64
+    pub toc_crc32c: u32 = 0u32
+}
+
+/// One asset of a pack.
+@derive(Copy, Eq)
+pub struct PackEntry {
+    pub kind: WireKind = .Texture
+    /// It hides the asset of a pack below, and has no bytes.
+    pub tombstone: bool = false
+    /// Unpacked.
+    pub content: Content = Content {}
+    pub sha256: [u8; 32] = [0u8; 32]
+    pub chunk_first: u32 = 0u32
+    pub chunk_count: u32 = 0u32
+}
+
+/// A part of a file that can be unpacked alone.
+@derive(Copy, Eq)
+pub struct PackChunk {
+    /// From the start of the pack.
+    pub at: u64 = 0u64
+    pub stored: u32 = 0u32
+    pub unpacked: u32 = 0u32
+    pub crc32c: u32 = 0u32
+    pub codec: PackCodec = .Plain
+    /// Of the stored bytes, so that nobody has to unpack them to see that they are the right ones.
+    pub sha256: [u8; 32] = [0u8; 32]
+}
+
+/// Where the parts of the table are.
+@derive(Copy)
+priv struct Table { entries: u64 = 0u64, entry_count: u64 = 0u64, chunks: u64 = 0u64, chunk_count: u64 = 0u64, names: u64 = 0u64, names_len: u64 = 0u64 }
+
+/// The table of a pack, with every record seen to be sound.
+pub struct Pack {
+    pub meta: PackMeta = PackMeta {}
+    pub header: PackHeader = PackHeader {}
+    /// SHA-256 over the header and the table as stored, which has that of every chunk: it stands for the whole pack, and is never in it.
+    pub digest: [u8; 32] = [0u8; 32]
+    /// How long the pack is, and where it starts in its file.
+    pub bytes: u64 = 0u64
+    pub start: u64 = 0u64
+    priv toc: Vec<u8> = []
+    priv at: Table = Table {}
+}
+
+priv fn bad(code: str, field: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: "pack.${code}", field: field.clone(), message: message.clone(), expected: expected.clone(), actual: if actual.is_empty() { "nothing" } else { actual.clone() }, fix: "build the pack again, or get it again if it was downloaded" }
+}
+
+priv fn zeros(b: [u8]) -> bool { b.all { x => x == 0u8 } }
+
+priv fn digest_at(b: [u8], at: u64) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..32u64 { out[i] = b[at + i] }
+    out
+}
+
+/// A digest as text, as `sha256sum` writes it.
+pub fn digest_text(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for b in d { out.push_hex(b.to_u64(), 2u64, .Lower) }
+    std.text.from_utf8_lossy(out)
+}
+
+// --- the header ---
+
+pub fn PackHeader.encode(h: PackHeader) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(HEADER_BYTES)
+    out.push_bytes(b"PATY")
+    out.push_u16_le(PATTY_VERSION)
+    out.push_u16_le(if h.codec == .Plain { 0u16 } else { 1u16 })
+    out.push_u32_le(CHUNK_BYTES.to_u32())
+    out.push(h.codec.code())
+    out.push_bytes([0u8; 3])
+    for x in [h.toc_offset, h.toc_stored_len, h.toc_uncomp_len] { out.push_u64_le(x) }
+    out.push_u32_le(h.toc_crc32c)
+    out.push_bytes([0u8; 20])
+    out
+}
+
+/// Reads the first 64 bytes of a pack of `pack_len` bytes.
+pub fn PackHeader.decode(b: [u8], pack_len: u64) -> PackHeader fails { core.Diagnostic } {
+    if b.len() < 4 || !same(b[0..4], b"PATY") { fail bad("not_a_pack", "magic", "this is not a pack", "PATY at its start", shown(b[0..std.num.min(b.len(), 4u64)])) }
+    if b.len() < HEADER_BYTES || pack_len < HEADER_BYTES { fail bad("truncated", "header", "the pack ends inside of its header", "${HEADER_BYTES} bytes", "${std.num.min(b.len(), pack_len)} bytes") }
+    let version = std.bytes.load_u16_le(b, 4u64)
+    if version != PATTY_VERSION {
+        fail core.Diagnostic { fix: "build the pack with this version of the engine", ..bad("unsupported_version", "format_version", "the pack has another version of the format", "${PATTY_VERSION}", "${version}") }
+    }
+    let flags = std.bytes.load_u16_le(b, 6u64)
+    if flags > 1u16 { fail bad("bad_header", "header_flags", "the header has a flag that nothing is known of", "0 or 1", "${flags}") }
+    let block = std.bytes.load_u32_le(b, 8u64)
+    if block.to_u64() != CHUNK_BYTES { fail bad("bad_header", "block_size", "chunks have another size", "${CHUNK_BYTES}", "${block}") }
+    let codec: PackCodec = match b[12u64] { 0u8 => .Plain, 1u8 => .Lz4, 2u8 => .Deflate, x => fail bad("bad_header", "toc_codec", "the table is packed in an unknown way", "0, 1 or 2", "${x}") }
+    if (codec == .Plain) != (flags == 0u16) { fail bad("bad_header", "toc_codec", "the flag and the codec of the table do not agree", if flags == 0u16 { "0, as the table is not packed" } else { "1 or 2, as the table is packed" }, "${codec.code()}") }
+    if !zeros(b[13..16]) || !zeros(b[44..64]) { fail bad("bad_header", "reserved", "bytes that mean nothing yet are set", "0", "other bytes") }
+    let h = PackHeader { codec, toc_offset: std.bytes.load_u64_le(b, 16u64), toc_stored_len: std.bytes.load_u64_le(b, 24u64), toc_uncomp_len: std.bytes.load_u64_le(b, 32u64), toc_crc32c: std.bytes.load_u32_le(b, 40u64) }
+    let least = if codec == .Plain { PREAMBLE_BYTES } else { 1u64 }
+    if h.toc_stored_len < least || h.toc_stored_len > MAX_TABLE { fail bad("bad_header", "toc_stored_len", "the table cannot have this size", "${least} to ${MAX_TABLE} bytes", "${h.toc_stored_len}") }
+    if h.toc_uncomp_len < PREAMBLE_BYTES || h.toc_uncomp_len > MAX_TABLE { fail bad("bad_header", "toc_uncomp_len", "the table cannot have this size", "${PREAMBLE_BYTES} to ${MAX_TABLE} bytes", "${h.toc_uncomp_len}") }
+    if codec == .Plain && h.toc_uncomp_len != h.toc_stored_len { fail bad("bad_header", "toc_uncomp_len", "the table is not packed, and has two sizes", "${h.toc_stored_len}", "${h.toc_uncomp_len}") }
+    if h.toc_offset < HEADER_BYTES { fail bad("bad_header", "toc_offset", "the table starts inside of the header", "${HEADER_BYTES} or more", "${h.toc_offset}") }
+    if h.toc_offset > pack_len || h.toc_stored_len > pack_len - h.toc_offset { fail bad("truncated", "toc_offset", "the pack ends before its table does", "${h.toc_stored_len} bytes from byte ${h.toc_offset} on", "a pack of ${pack_len} bytes") }
+    h
+}
+
+/// Before anything of the table is read or unpacked.
+pub fn PackHeader.check_table(h: PackHeader, limits: PackLimits) fails { core.Diagnostic } {
+    let most = std.num.max(h.toc_stored_len, h.toc_uncomp_len)
+    if most > limits.max_table { fail too_large("toc_uncomp_len", "the table", limits.max_table, most) }
+}
+
+// --- the table ---
+
+/// The digest of a pack: its identity, which only stands outside of it.
+priv fn pack_digest(header: [u8], stored: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(b"PATY1\0")
+    h.update(header)
+    h.update(stored)
+    h.finish()
+}
+
+/// The table of a pack that is in memory as a whole.
+pub fn Pack.decode(all: [u8], limits: PackLimits = PackLimits {}) -> Pack fails { core.Diagnostic } {
+    let head = all[0..std.num.min(all.len(), HEADER_BYTES)]
+    let h = PackHeader.decode(head, all.len())?
+    h.check_table(limits)?
+    decode_table(h, head, all[h.toc_offset..h.toc_offset + h.toc_stored_len], all.len(), limits)?
+}
+
+priv fn decode_table(h: PackHeader, head: [u8], stored: [u8], pack_len: u64, limits: PackLimits) -> Pack fails { core.Diagnostic } {
+    let crc = std.hash.crc32c(stored)
+    if crc != h.toc_crc32c { fail bad("table_damaged", "toc_crc32c", "the table is not what it was", "${h.toc_crc32c}", "${crc}") }
+    let toc = unpack_table(h, stored)?
+    if toc.len() != h.toc_uncomp_len { fail bad("bad_table", "toc_uncomp_len", "the table unpacks to another size", "${h.toc_uncomp_len} bytes", "${toc.len()}") }
+    if !same(toc.view_of()[0..4], b"PTOC") { fail bad("bad_table", "toc_magic", "this is not a table", "PTOC at its start", shown(toc.view_of()[0..4])) }
+    let version = std.bytes.load_u32_le(toc, 4u64)
+    if version != 1u32 { fail bad("unsupported_version", "toc_version", "the table has another version", "1", "${version}") }
+    if !zeros(toc.view_of()[40..48]) { fail bad("bad_table", "reserved", "bytes that mean nothing yet are set", "0", "other bytes") }
+    let word = [std.bytes.load_u32_le(toc, 8u64 + 4u64 * i).to_u64() for i in 0u64..8u64]
+    let (meta_off, meta_len) = (word[0], word[1])
+    let at = Table { entries: word[2], entry_count: word[3], chunks: word[4], chunk_count: word[5], names: word[6], names_len: word[7] }
+    if meta_len > MAX_META { fail bad("bad_table", "meta_len", "a pack cannot say so much of itself", "${MAX_META} bytes at most", "${meta_len}") }
+    if at.entry_count > MAX_ENTRIES { fail bad("bad_table", "entry_count", "a pack cannot have so many assets", "${MAX_ENTRIES} at most", "${at.entry_count}") }
+    if at.chunk_count > MAX_CHUNKS { fail bad("bad_table", "chunk_count", "a pack cannot have so many chunks", "${MAX_CHUNKS} at most", "${at.chunk_count}") }
+    if at.entries % 8 != 0 || at.chunks % 8 != 0 { fail bad("bad_table", "entries_off", "the records do not start at a multiple of 8 bytes", "a multiple of 8", "${at.entries} and ${at.chunks}") }
+    // All come from 32 bits, so nothing here can overflow.
+    let end = PREAMBLE_BYTES
+    for (what, from, len) in [("meta", meta_off, meta_len), ("entries", at.entries, at.entry_count * ENTRY_BYTES), ("chunks", at.chunks, at.chunk_count * CHUNK_RECORD_BYTES), ("strings", at.names, at.names_len)] {
+        if from < end || from + len > toc.len() { fail bad("bad_table", "${what}_off", "a part of the table is not where it can be", "bytes ${end} to ${toc.len()}, after the part before it", "${len} bytes from ${from} on") }
+        end = from + len
+    }
+    if at.chunk_count > 0 && h.toc_offset % PAGE != 0 { fail bad("bad_header", "toc_offset", "the table does not start at a page", "a multiple of ${PAGE}", "${h.toc_offset}") }
+    let p = Pack { meta: read_meta(toc.view_of()[meta_off..meta_off + meta_len])?, header: h, digest: pack_digest(head, stored), bytes: pack_len, toc, at }
+    p.check_chunks()?
+    p.check_entries(limits)?
+    p.check_names()?
+    p.check_sharing()?
+    p
+}
+
+/// It grows with what comes out, so that a small file cannot ask for much memory by its header.
+priv fn unpack_table(h: PackHeader, stored: [u8]) -> Vec<u8> fails { core.Diagnostic } {
+    match h.codec {
+        .Plain => stored.to_vec(),
+        .Lz4 => try { lz4.decompress_block(stored, h.toc_uncomp_len)? } catch { e => fail bad("bad_table", "toc", "the table cannot be unpacked", "LZ4 of ${h.toc_uncomp_len} bytes", "${std.text.show(e)}") },
+        .Deflate => try { std.compress.deflate.inflate_raw(stored, h.toc_uncomp_len)? } catch { _ => fail bad("bad_table", "toc", "the table cannot be unpacked", "deflate of ${h.toc_uncomp_len} bytes", "something else") },
+    }
+}
+
+priv fn read_meta(b: [u8]) -> PackMeta fails { core.Diagnostic } {
+    let meta = try { std.json.decode_bytes<PackMeta>(b)? } catch { std.json.Bad { .. } => fail bad("bad_meta", "meta", "what the pack says of itself cannot be read", "the JSON of a pack", shown(b[0..std.num.min(b.len(), 64u64)])) }
+    if !same(std.json.encode(meta), b) { fail bad("bad_meta", "meta", "what the pack says of itself has another form than the engine writes", shown(std.json.encode(meta)), shown(b)) }
+    meta.check()?
+    meta
+}
+
+/// Refuses what cannot be in a pack: the lists first, then the ids. `write_pack` sorts the lists before.
+pub fn PackMeta.check(m: PackMeta) fails { core.Diagnostic } {
+    for i in 1..m.kind_versions.len() { if m.kind_versions[i - 1].kind.code() >= m.kind_versions[i].kind.code() { fail bad("bad_meta", "kind_versions", "the kinds are not in order, or one is there twice", "each once, by number", "${m.kind_versions[i].kind.code()} after ${m.kind_versions[i - 1].kind.code()}") } }
+    for (field, list) in [("depends", m.depends.clone()), ("load_after", m.load_after.clone()), ("conflicts", m.conflicts.clone())] {
+        for i in 0..list.len() {
+            if list[i].is_empty() || i > 0 && std.bytes.cmp(list[i - 1], list[i]) != .Less { fail bad("bad_meta", field, "the list is not in order, or has something twice or nothing in it", "each once, in order", shown(list[i])) }
+        }
+    }
+    if !is_pack_id(m.id) { fail bad_id("id", m.id) }
+    if !m.patches_target.is_empty() && !is_pack_id(m.patches_target) { fail bad_id("patches_target", m.patches_target) }
+}
+
+priv fn bad_id(field: str, id: str) -> core.Diagnostic {
+    core.Diagnostic { fix: "give the pack a name such as arena_frost, or community.big_heads for a mod", ..bad("bad_id", field, "a pack cannot be called so", "2 to 32 letters a to z, digits and _, a letter first, and more of them after a dot", shown(id)) }
+}
+
+// --- what is in the table ---
+
+/// How many entries there are, tombstones too.
+pub fn Pack.len(p: Pack) -> u64 { p.at.entry_count }
+pub fn Pack.chunk_count(p: Pack) -> u64 { p.at.chunk_count }
+
+pub fn Pack.entry(p: Pack, i: u64) -> PackEntry {
+    let at = p.entry_at(i)
+    PackEntry {
+        kind: WIRE_KINDS[p.toc[at + 72].to_u64() - 1], tombstone: p.toc[at + 73] == TOMBSTONE,
+        content: Content { bytes: std.bytes.load_u64_le(p.toc, at + 8), hash: std.bytes.load_u64_le(p.toc, at + 16) }, sha256: digest_at(p.toc, at + 24),
+        chunk_first: std.bytes.load_u32_le(p.toc, at + 64), chunk_count: std.bytes.load_u32_le(p.toc, at + 68),
+    }
+}
+
+pub fn Pack.name(p: Pack, i: u64) -> str { std.text.from_utf8_lossy(p.name_bytes(i)) }
+
+pub fn Pack.chunk(p: Pack, i: u64) -> PackChunk {
+    let at = p.at.chunks + i * CHUNK_RECORD_BYTES
+    PackChunk {
+        at: std.bytes.load_u64_le(p.toc, at), stored: std.bytes.load_u32_le(p.toc, at + 8), unpacked: std.bytes.load_u32_le(p.toc, at + 12), crc32c: std.bytes.load_u32_le(p.toc, at + 16),
+        codec: if p.toc[at + 20] == 0u8 { .Plain } else { .Lz4 }, sha256: digest_at(p.toc, at + 24),
+    }
+}
+
+/// The entries and the pieces of a pack, for who reads the file without the `Pack`: packages/sdl3 does, in threads. It stays right when the
+/// file changes, as it is a copy of the table that `Pack.open` looked at (ADR 0099).
+pub struct PackTable {
+    priv entries: Vec<u8> = []
+    priv pieces: Vec<u8> = []
+}
+/// All that C has to know of one asset. `pieces` has a record of 56 bytes for each, as it is in the table.
+pub struct AssetPieces { pub content: Content = Content {}, pub sha256: [u8; 32] = [0u8; 32], pub pieces: Vec<u8> = [] }
+
+pub fn Pack.table(p: Pack) -> PackTable {
+    let toc = p.toc.view_of()
+    PackTable { entries: toc[p.at.entries..p.at.entries + p.at.entry_count * ENTRY_BYTES].to_vec(), pieces: toc[p.at.chunks..p.at.chunks + p.at.chunk_count * CHUNK_RECORD_BYTES].to_vec() }
+}
+
+/// None for an entry that is not there, and for a tombstone.
+pub fn PackTable.pieces_of(t: PackTable, entry: u64) -> Option<AssetPieces> {
+    if entry >= t.entries.len() / ENTRY_BYTES { return .None }
+    let at = entry * ENTRY_BYTES
+    if t.entries[at + 73] == TOMBSTONE { return .None }
+    let first = std.bytes.load_u32_le(t.entries, at + 64).to_u64() * CHUNK_RECORD_BYTES
+    let end = first + std.bytes.load_u32_le(t.entries, at + 68).to_u64() * CHUNK_RECORD_BYTES
+    if end > t.pieces.len() { return .None }
+    .Some(AssetPieces { content: Content { bytes: std.bytes.load_u64_le(t.entries, at + 8), hash: std.bytes.load_u64_le(t.entries, at + 16) }, sha256: digest_at(t.entries, at + 24), pieces: t.pieces.view_of()[first..end].to_vec() })
+}
+
+/// Which entry has a canonical name. Any other name is not found: make it plain first. No heap memory.
+pub fn Pack.find(p: Pack, name: str) -> Option<u64> { if is_canonical(name) { p.find_bytes(name) } else { .None } }
+
+/// The list of all packs, which no name finds.
+pub fn Pack.catalog(p: Pack) -> Option<u64> { p.find_bytes(CATALOG) }
+
+pub fn Pack.find_bytes(p: Pack, name: [u8]) -> Option<u64> {
+    let hash = std.hash.wyhash(name, 0u64)
+    let low = 0u64
+    let high = p.at.entry_count
+    while low < high {
+        let mid = low + (high - low) / 2
+        match p.hash_at(mid).cmp(hash) { .Less => { low = mid + 1 }, .Greater => { high = mid }, .Equal => match std.bytes.cmp(p.name_bytes(mid), name) { .Less => { low = mid + 1 }, .Greater => { high = mid }, .Equal => return .Some(mid) } }
+    }
+    .None
+}
+
+priv fn Pack.entry_at(p: Pack, i: u64) -> u64 { p.at.entries + i * ENTRY_BYTES }
+priv fn Pack.hash_at(p: Pack, i: u64) -> u64 { std.bytes.load_u64_le(p.toc, p.entry_at(i)) }
+priv fn Pack.name_bytes(p: Pack, i: u64) -> [u8] {
+    let at = p.entry_at(i)
+    let from = p.at.names + std.bytes.load_u32_le(p.toc, at + 56).to_u64()
+    p.toc.view_of()[from..from + std.bytes.load_u32_le(p.toc, at + 60).to_u64()]
+}
+
+// --- whether it is sound ---
+
+priv fn Pack.check_chunks(p: Pack) fails { core.Diagnostic } {
+    for i in 0..p.at.chunk_count {
+        let at = p.at.chunks + i * CHUNK_RECORD_BYTES
+        let code = p.toc[at + 20]
+        if code > 1u8 { fail bad("bad_chunk", "chunk ${i} codec", "a chunk is packed in a way that payloads never are", "0 or 1", "${code}") }
+        if !zeros(p.toc.view_of()[at + 21..at + 24]) { fail bad("bad_chunk", "chunk ${i} reserved", "bytes that mean nothing yet are set", "0", "other bytes") }
+        let c = p.chunk(i)
+        let (stored, unpacked) = (c.stored.to_u64(), c.unpacked.to_u64())
+        if unpacked == 0 || unpacked > CHUNK_BYTES { fail bad("bad_chunk", "chunk ${i} uncomp_size", "a chunk cannot have this size", "1 to ${CHUNK_BYTES} bytes", "${unpacked}") }
+        if c.codec == .Plain && stored != unpacked { fail bad("bad_chunk", "chunk ${i} stored_size", "a chunk is not packed, and has two sizes", "${unpacked}", "${stored}") }
+        if stored == 0 || stored > lz4.compress_bound(CHUNK_BYTES) { fail bad("bad_chunk", "chunk ${i} stored_size", "a chunk cannot have this size", "1 to ${lz4.compress_bound(CHUNK_BYTES)} bytes", "${stored}") }
+        if c.at < HEADER_BYTES || c.at >= p.header.toc_offset || stored > p.header.toc_offset - c.at { fail bad("bad_chunk", "chunk ${i} file_offset", "a chunk is not between the header and the table", "bytes ${HEADER_BYTES} to ${p.header.toc_offset}", "${stored} bytes from ${c.at} on") }
+    }
+    let order = p.chunks_by_place()
+    for i in 1..order.len() {
+        let (a, b) = (order[i - 1].to_u64(), order[i].to_u64())
+        let end = p.chunk_place(a) + p.chunk(a).stored.to_u64()
+        if end > p.chunk_place(b) { fail bad("chunks_overlap", "chunk ${b} file_offset", "two chunks have the same bytes", "byte ${end} or later, where chunk ${a} ends", "${p.chunk_place(b)}") }
+    }
+}
+
+priv fn Pack.chunk_place(p: Pack, i: u64) -> u64 { std.bytes.load_u64_le(p.toc, p.at.chunks + i * CHUNK_RECORD_BYTES) }
+pub fn Pack.chunks_by_place(p: Pack) -> Vec<u32> {
+    let order = [i.to_u32() for i in 0..p.at.chunk_count]
+    order.sort_by { (a: u32, b: u32) -> std.Ordering => p.chunk_place(a.to_u64()).cmp(p.chunk_place(b.to_u64())) }
+    order
+}
+
+/// Each entry alone.
+priv fn Pack.check_entries(p: Pack, limits: PackLimits) fails { core.Diagnostic } {
+    let empty = std.crypto.sha256([])
+    let total = 0u64
+    let names = 0u64
+    for i in 0..p.at.entry_count {
+        let at = p.entry_at(i)
+        // Where the name is comes first, as all the others tell it.
+        let (from, len) = (std.bytes.load_u32_le(p.toc, at + 56).to_u64(), std.bytes.load_u32_le(p.toc, at + 60).to_u64())
+        if len == 0 || len > MAX_NAME || from + len > p.at.names_len { fail bad("bad_entry", "entry ${i} name", "a name is not among the names", "1 to ${MAX_NAME} bytes of ${p.at.names_len}", "${len} bytes from ${from} on") }
+        names += len
+        let raw = p.name_bytes(i)
+        if name_fault(raw) is .Some(why) && !same(raw, CATALOG) { fail bad("bad_name", "entry ${i} name", "an asset cannot be called so: ${why.told()}", "a path below assets/, such as props/crate.png", shown(raw)) }
+        let name = p.name(i)
+        let hash = std.hash.wyhash(raw, 0u64)
+        if hash != p.hash_at(i) { fail bad("bad_entry", "${name} path_hash", "the hash of a name is not that of the name", hex(hash), hex(p.hash_at(i))) }
+        if i > 0 && (p.hash_at(i - 1) > hash || p.hash_at(i - 1) == hash && std.bytes.cmp(p.name_bytes(i - 1), raw) != .Less) {
+            if same(p.name_bytes(i - 1), raw) { fail bad("duplicate_name", "${name} name", "two assets have one name", "each name once", name) }
+            fail bad("bad_entry", "${name} path_hash", "the assets are not in order", "after ${hex(p.hash_at(i - 1))}", hex(hash))
+        }
+        let (code, flags) = (p.toc[at + 72], p.toc[at + 73])
+        if code == 0u8 || code.to_u64() > WIRE_KINDS.len() { fail bad("bad_entry", "${name} wire_kind", "an asset is of an unknown kind", "1 to ${WIRE_KINDS.len()}", "${code}") }
+        if flags > TOMBSTONE { fail bad("bad_entry", "${name} entry_flags", "an asset has a flag that nothing is known of", "0 or 1", "${flags}") }
+        if !zeros(p.toc.view_of()[at + 74..at + 80]) { fail bad("bad_entry", "${name} reserved", "bytes that mean nothing yet are set", "0", "other bytes") }
+        let e = p.entry(i)
+        let of_name = wire_kind_of(name) ?? fail bad("bad_name", "${name} name", "nothing is cooked from a file that is called so", endings(), name)
+        if of_name != e.kind { fail bad("kind_mismatch", "${name} wire_kind", "an asset is not of the kind that its name says", "${of_name.code()}, ${std.json.encode(of_name)}", "${code}, ${std.json.encode(e.kind)}") }
+        let count = e.content.bytes / CHUNK_BYTES + (if e.content.bytes % CHUNK_BYTES == 0 { 0u64 } else { 1u64 })
+        if count != e.chunk_count.to_u64() { fail bad("bad_entry", "${name} chunk_count", "an asset has not the chunks that its size needs", "${count} for ${e.content.bytes} bytes", "${e.chunk_count}") }
+        if e.tombstone && (e.content != Content {} || e.sha256 != NO_DIGEST) { fail bad("bad_entry", "${name} entry_flags", "an asset that hides another has content", "no size and no hashes", "${e.content.bytes} bytes") }
+        if count == 0 {
+            if e.chunk_first != 0u32 { fail bad("bad_entry", "${name} chunk_first", "an asset without bytes has a chunk", "0", "${e.chunk_first}") }
+            if !e.tombstone && (e.sha256 != empty || e.content.hash != content_of([]).hash) { fail bad("bad_entry", "${name} uncomp_sha256", "an asset without bytes has the hash of others", digest_text(empty), digest_text(e.sha256)) }
+            continue
+        }
+        let first = e.chunk_first.to_u64()
+        if first + count > p.at.chunk_count { fail bad("bad_entry", "${name} chunk_first", "an asset has chunks that are not there", "${p.at.chunk_count} chunks at most", "${count} from ${first} on") }
+        if e.content.bytes > limits.max_asset { fail too_large("${name} uncomp_size", "one asset", limits.max_asset, e.content.bytes) }
+        if e.content.bytes > limits.max_total - total { fail too_large("${name} uncomp_size", "all assets together", limits.max_total, e.content.bytes) }
+        total += e.content.bytes
+    }
+    // So that a few bytes cannot be a million long names, which take their time to compare.
+    if names != p.at.names_len { fail bad("bad_table", "strings_len", "there are other bytes among the names, or names that share theirs", "${names} bytes", "${p.at.names_len}") }
+}
+
+priv fn Pack.chunk_unpacked(p: Pack, i: u64) -> u64 { std.bytes.load_u32_le(p.toc, p.at.chunks + i * CHUNK_RECORD_BYTES + 12).to_u64() }
+
+priv fn too_large(field: str, what: str, most: u64, got: u64) -> core.Diagnostic {
+    core.Diagnostic { fix: "make the files smaller, or more than one pack of them", ..bad("too_large", field, "the pack holds more than it may", "${most} bytes for ${what}", "${got} bytes") }
+}
+
+/// No two files whose names differ only in capitals: there is one of them where a disk does not tell them apart. What follows a
+/// model's `#` is no file, and `kit.glb#Post` may stand beside `kit.glb#post`.
+priv fn Pack.check_names(p: Pack) fails { core.Diagnostic } {
+    let order = [i.to_u32() for i in 0..p.at.entry_count]
+    order.sort_by { (a: u32, b: u32) -> std.Ordering => cmp_folded(file_part(p.name_bytes(a.to_u64())), file_part(p.name_bytes(b.to_u64()))) }
+    for i in 1..order.len() {
+        let (a, b) = (file_part(p.name_bytes(order[i - 1].to_u64())), file_part(p.name_bytes(order[i].to_u64())))
+        if same_folded(a, b) && !same(a, b) { fail bad("duplicate_name", "${shown(b)} name", "the names of two files differ only in capitals", "one of the two", shown(a)) }
+    }
+}
+
+/// Two entries have the same chunks or none in common, and then the same bytes. Each chunk belongs to one, and is looked at once
+/// however many share it.
+priv fn Pack.check_sharing(p: Pack) fails { core.Diagnostic } {
+    let order = p.entries_by_chunk()
+    let next = 0u64
+    for i in 0..order.len() {
+        let e = p.entry(order[i].to_u64())
+        let first = e.chunk_first.to_u64()
+        if i > 0 {
+            let before = p.entry(order[i - 1].to_u64())
+            if e.chunk_first == before.chunk_first {
+                if e.chunk_count == before.chunk_count && e.content == before.content && e.sha256 == before.sha256 { continue }
+                fail bad("chunks_shared", "${p.name(order[i].to_u64())} chunk_first", "two assets have the same chunks and not the same bytes", "the same size and hashes as ${p.name(order[i - 1].to_u64())}", "others")
+            }
+        }
+        if first < next { fail bad("chunks_shared", "${p.name(order[i].to_u64())} chunk_first", "an asset has some of the chunks of another", "all or none of those of ${p.name(order[i - 1].to_u64())}", "from chunk ${first} on") }
+        if first > next { fail bad("bad_chunk", "chunk ${next}", "a chunk belongs to no asset", "an asset that has it", "none") }
+        let count = e.chunk_count.to_u64()
+        for k in 0..count {
+            let want = if k + 1 == count { e.content.bytes - k * CHUNK_BYTES } else { CHUNK_BYTES }
+            let got = p.chunk_unpacked(first + k)
+            if got != want { fail bad("bad_entry", "${p.name(order[i].to_u64())} uncomp_size", "the chunks of an asset do not make up its size", "${want} bytes in chunk ${first + k}", "${got}") }
+        }
+        next = first + count
+    }
+    if next != p.at.chunk_count { fail bad("bad_chunk", "chunk ${next}", "a chunk belongs to no asset", "an asset that has it", "none") }
+}
+
+/// Those that have bytes, as `write_pack` puts them into the file.
+pub fn Pack.entries_by_chunk(p: Pack) -> Vec<u32> {
+    let order = [i.to_u32() for i in 0..p.at.entry_count if std.bytes.load_u32_le(p.toc, p.entry_at(i) + 68) > 0u32]
+    order.sort_by { (a: u32, b: u32) -> std.Ordering => std.bytes.load_u32_le(p.toc, p.entry_at(a.to_u64()) + 64).cmp(std.bytes.load_u32_le(p.toc, p.entry_at(b.to_u64()) + 64)) }
+    order
+}

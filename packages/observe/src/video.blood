@@ -1,0 +1,295 @@
+/// Streams raw RGBA8 frames directly into FFmpeg's stdin, with optional synced stereo PCM audio.
+/// No intermediate PNGs or raw frame directories are written to disk.
+namespace observe
+
+/// Encoding settings for `VideoWriter`.
+@derive(std.Json)
+pub struct VideoSpec {
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub fps: u32 = 60u32
+    /// Quality factor (0..51; lower is sharper). Ignored for GIF.
+    pub crf: u32 = 18u32
+    /// Sample rate in Hz for interleaved stereo f32 PCM passed to `write_audio`. 0 means video only.
+    pub audio_rate: u32 = 0u32
+    /// FFmpeg executable name or path.
+    pub ffmpeg: str = "ffmpeg"
+}
+
+/// Summary returned by `VideoWriter.finish`.
+@derive(std.Json)
+pub struct VideoReport {
+    pub path: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: u32 = 0u32
+    pub frames: u64 = 0u64
+    pub audio_frames: u64 = 0u64
+    pub seconds: f32 = 0.0f32
+}
+
+/// Flush buffered PCM to disk in 1 MiB chunks so long captures stay bounded in memory.
+priv const PCM_FLUSH_BYTES: u64 = 1_048_576u64
+
+@derive(Copy, Eq)
+priv enum VideoFormat { Mp4, Webm, Mkv, Gif }
+
+priv fn format_of(path: str) -> VideoFormat {
+    let lower = path.ascii_lower_str()
+    if lower.ends_with(".gif") { return .Gif }
+    if lower.ends_with(".webm") { return .Webm }
+    if lower.ends_with(".mkv") { return .Mkv }
+    .Mp4
+}
+
+/// Rounds a pixel dimension down to an even number (>= 2), as required by `yuv420p`.
+pub fn even_size(n: u32) -> u32 {
+    if n <= 2u32 { return 2u32 }
+    n - (n % 2u32)
+}
+
+/// Checks that `spec` and `path` can be encoded cleanly.
+pub fn VideoSpec.validate(s: VideoSpec, path: str) fails { core.Diagnostic } {
+    if path.trim().is_empty() {
+        fail core.Diagnostic { code: "video.bad_path", field: "path", message: "output video path is empty", expected: "a file path such as out.mp4", fix: "pass an output path ending in .mp4, .webm, or .gif" }
+    }
+    let lower = path.ascii_lower_str()
+    if ![".mp4", ".webm", ".mkv", ".gif"].any({ e => lower.ends_with(e) }) {
+        fail core.Diagnostic {
+            code: "video.bad_format", field: "path", path: path.clone(), message: "a video cannot be written to a file of this kind",
+            expected: ".mp4, .webm, .mkv or .gif", actual: path.clone(), fix: "end the output's name with one of these, e.g. ${path}.mp4",
+        }
+    }
+    if s.width == 0u32 || s.height == 0u32 || s.width > 16384u32 || s.height > 16384u32 {
+        fail core.Diagnostic {
+            code: "video.bad_size", field: "size", path: path.clone(), message: "a ${s.width}x${s.height} video cannot be encoded",
+            expected: "1 to 16384 pixels each way", actual: "${s.width}x${s.height}", fix: "pick a size in that range, e.g. 1280x720",
+        }
+    }
+    if format_of(path) != .Gif && (s.width % 2u32 != 0u32 || s.height % 2u32 != 0u32) {
+        fail core.Diagnostic {
+            code: "video.odd_size", field: "size", path: path.clone(), message: "yuv420p video requires even width and height",
+            expected: "even dimensions", actual: "${s.width}x${s.height}", fix: "use ${even_size(s.width)}x${even_size(s.height)} (or pass observe.even_size)",
+        }
+    }
+    if s.fps == 0u32 || s.fps > 240u32 {
+        fail core.Diagnostic {
+            code: "video.bad_fps", field: "fps", path: path.clone(), message: "frame rate is out of range",
+            expected: "1 to 240", actual: "${s.fps}", fix: "use e.g. 60 or 30",
+        }
+    }
+    if s.crf > 51u32 {
+        fail core.Diagnostic {
+            code: "video.bad_crf", field: "crf", path: path.clone(), message: "quality factor (crf) is out of range",
+            expected: "0 to 51", actual: "${s.crf}", fix: "use 18 for high quality or 23 for smaller files",
+        }
+    }
+    if s.audio_rate != 0u32 && (s.audio_rate < 8_000u32 || s.audio_rate > 192_000u32) {
+        fail core.Diagnostic {
+            code: "video.bad_audio_rate", field: "audio_rate", path: path.clone(), message: "audio sample rate is out of range",
+            expected: "0 (silent) or 8000 to 192000 Hz", actual: "${s.audio_rate}", fix: "use 48000 to match audio.RATE, or 0 for silent video",
+        }
+    }
+}
+
+/// FFmpeg arguments for encoding raw RGBA8 frames arriving on stdin into `out_path`.
+pub fn ffmpeg_video_args(out_path: str, s: VideoSpec) -> Vec<str> {
+    let args: Vec<str> = [
+        "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-s", "${s.width}x${s.height}",
+        "-r", "${s.fps}",
+        "-i", "pipe:0",
+    ]
+    match format_of(out_path) {
+        .Gif => {
+            args.push("-vf")
+            args.push("fps=${s.fps},split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse")
+        },
+        .Webm => {
+            for a in ["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-crf", "${s.crf}", "-b:v", "0"] { args.push(a.clone()) }
+        },
+        .Mkv => {
+            for a in ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "${s.crf}"] { args.push(a.clone()) }
+        },
+        .Mp4 => {
+            for a in ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "${s.crf}", "-movflags", "+faststart"] { args.push(a.clone()) }
+        },
+    }
+    args.push(out_path.clone())
+    args
+}
+
+/// FFmpeg arguments for fast-muxing an already-encoded video track with raw stereo f32le PCM audio.
+pub fn ffmpeg_mux_args(video_path: str, audio_path: str, out_path: str, s: VideoSpec) -> Vec<str> {
+    let args: Vec<str> = [
+        "-loglevel", "error", "-y",
+        "-i", video_path.clone(),
+        "-f", "f32le", "-ar", "${s.audio_rate}", "-ac", "2",
+        "-i", audio_path.clone(),
+        "-c:v", "copy",
+    ]
+    match format_of(out_path) {
+        .Webm => { for a in ["-c:a", "libopus", "-b:a", "128k"] { args.push(a.clone()) } },
+        .Mkv => { for a in ["-c:a", "aac", "-b:a", "192k"] { args.push(a.clone()) } },
+        .Mp4 | .Gif => { for a in ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"] { args.push(a.clone()) } },
+    }
+    args.push("-shortest")
+    args.push(out_path.clone())
+    args
+}
+
+/// Pipes raw RGBA8 frames into a live FFmpeg child process.
+/// Must be consumed once by `finish(move w)` or `abort(move w)`.
+pub linear struct VideoWriter {
+    pub path: str
+    pub spec: VideoSpec
+    pub frames: u64 = 0u64
+    pub audio_frames: u64 = 0u64
+    priv child: std.sys.IoChild
+    /// A folder of this export's own beside `path`. All is written there, and what was at `path` stays until the video is done.
+    priv work: str
+    priv audio_tmp: str = ""
+    priv pcm_buf: Vec<u8> = []
+}
+
+/// The names in the work folder: what is encoded, and what has the sound too.
+priv fn encoded_in(work: str, path: str) -> str { "${work}/video.${ending(path)}" }
+priv fn muxed_in(work: str, path: str) -> str { "${work}/muxed.${ending(path)}" }
+priv fn ending(path: str) -> str { match format_of(path) { .Webm => "webm", .Mkv => "mkv", .Mp4 => "mp4", .Gif => "gif" } }
+
+priv fn ffmpeg_bin(s: VideoSpec) -> str { if s.ffmpeg.trim().is_empty() { "ffmpeg" } else { s.ffmpeg.clone() } }
+
+priv fn flush_pcm(audio_tmp: str, mut pcm_buf: Vec<u8>) needs { std.sys.Fs } fails { core.Diagnostic } {
+    if pcm_buf.is_empty() || audio_tmp.is_empty() { return }
+    try {
+        let file = std.sys.Fs.open(audio_tmp, .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, pcm_buf.view_of())?
+    } catch { std.sys.IoError { path, kind } => fail core.Diagnostic {
+        code: "video.io_error", path, message: "could not write temporary audio track: ${kind}", fix: "check free disk space",
+    } }
+    pcm_buf.clear()
+}
+
+/// Spawns FFmpeg and prepares to receive raw RGBA8 frames.
+pub fn VideoWriter.open(path: str, spec: VideoSpec) -> VideoWriter needs { std.sys.Process, std.sys.Fs } fails { core.Diagnostic } {
+    spec.validate(path)?
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !dir.is_empty() && dir != "." {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { path: p, kind } => fail core.Diagnostic {
+            code: "video.io_error", path: p, message: "could not create output folder: ${kind}", fix: "check permissions on the destination folder",
+        } }
+    }
+    let work = "${path}.${std.sys.Process.pid()}-${std.perf.now_ns()}.tmp"
+    try { std.sys.Fs.make_dir_all(work)? } catch { std.sys.IoError { path: p, kind } => fail core.Diagnostic {
+        code: "video.io_error", path: p, message: "could not create a folder to work in: ${kind}", fix: "check permissions on the destination folder",
+    } }
+    let with_audio = spec.audio_rate > 0u32 && format_of(path) != .Gif
+    let bin = ffmpeg_bin(spec)
+    let cmd = std.sys.command(bin)
+    cmd.args = ffmpeg_video_args(encoded_in(work, path), spec)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    } catch { std.sys.IoError { kind, .. } => {
+        std.sys.Fs.remove_tree(work) ?? ()
+        fail core.Diagnostic {
+            code: "video.no_ffmpeg", path: bin, message: "could not start ffmpeg: ${kind}",
+            expected: "ffmpeg on PATH", fix: "install ffmpeg and make sure it is on PATH",
+        }
+    } }
+    VideoWriter { path: path.clone(), spec: spec.clone(), child, audio_tmp: if with_audio { "${work}/audio.pcm" } else { "" }, work }
+}
+
+/// Streams one tightly-packed RGBA8 frame (width * height * 4 bytes, top row first) to FFmpeg.
+pub fn VideoWriter.write_frame(mut w: VideoWriter, rgba: [u8]) fails { core.Diagnostic } {
+    let need = w.spec.width.to_u64() * w.spec.height.to_u64() * 4u64
+    if rgba.len() != need {
+        fail core.Diagnostic {
+            code: "video.bad_frame", path: w.path.clone(), message: "frame bytes do not match video dimensions",
+            expected: "${need} bytes (${w.spec.width}x${w.spec.height} RGBA8)", actual: "${rgba.len()} bytes",
+            fix: "pass width * height * 4 bytes; an empty read_pixels() means the session was not headless",
+        }
+    }
+    try { w.child.write_all(rgba)? } catch { std.sys.IoError { kind, .. } => fail core.Diagnostic {
+        code: "video.pipe_failed", path: w.path.clone(), message: "ffmpeg stopped accepting frames: ${kind}",
+        fix: "check ffmpeg's error output on stderr",
+    } }
+    w.frames += 1u64
+}
+
+/// Appends interleaved stereo f32 PCM samples (left, right, ...) in [-1, 1] to the audio track.
+/// Ignored for GIF outputs.
+pub fn VideoWriter.write_audio(mut w: VideoWriter, samples: [f32]) needs { std.sys.Fs } fails { core.Diagnostic } {
+    if w.spec.audio_rate == 0u32 {
+        fail core.Diagnostic {
+            code: "video.bad_audio", path: w.path.clone(), message: "audio was not enabled for this VideoWriter",
+            expected: "VideoSpec.audio_rate > 0", actual: "0", fix: "set audio_rate: 48000u32 in VideoSpec",
+        }
+    }
+    if samples.len() % 2u64 != 0u64 {
+        fail core.Diagnostic {
+            code: "video.bad_audio", path: w.path.clone(), message: "stereo PCM expects an even number of f32 samples",
+            expected: "2 * frames samples", actual: "${samples.len()} samples", fix: "pass interleaved stereo samples from audio.Mixer.render",
+        }
+    }
+    if samples.is_empty() || w.audio_tmp.is_empty() { return }
+    for s in samples {
+        let bits = std.f32.to_bits(s)
+        w.pcm_buf.push((bits & 255u32).to_u8())
+        w.pcm_buf.push(((bits >> 8u32) & 255u32).to_u8())
+        w.pcm_buf.push(((bits >> 16u32) & 255u32).to_u8())
+        w.pcm_buf.push(((bits >> 24u32) & 255u32).to_u8())
+    }
+    w.audio_frames += samples.len() / 2u64
+    if w.pcm_buf.len() >= PCM_FLUSH_BYTES { flush_pcm(w.audio_tmp, mut w.pcm_buf)? }
+}
+
+/// Closes the pipe, waits for FFmpeg, muxes audio if written, puts the video at its path, and returns a summary. When it
+/// fails, whatever was at that path before is still there.
+pub fn VideoWriter.finish(move w: VideoWriter) -> VideoReport needs { std.sys.Process, std.sys.Fs } fails { core.Diagnostic } {
+    let VideoWriter { path, spec, frames, audio_frames, child, work, audio_tmp, pcm_buf } = w
+    defer std.sys.Fs.remove_tree(work) ?? ()
+    let ended = try { child.close_exit()? } catch { std.sys.IoError { kind, .. } =>
+        fail core.Diagnostic { code: "video.encode_failed", path: path.clone(), message: "failed while waiting for ffmpeg: ${kind}", fix: "check ffmpeg's error output" }
+    }
+    if frames == 0u64 {
+        fail core.Diagnostic { code: "video.empty", path: path.clone(), message: "no frames were written to the video", expected: "at least one frame", actual: "0 frames", fix: "call write_frame before finish; a take must be long enough for one frame at ${spec.fps} fps" }
+    }
+    if !(ended == .Code { code: 0u8 }) {
+        let how = match ended { .Code { code } => "exit code ${code}", .Signal { number } => "signal ${number}", .Unknown => "unknown status" }
+        fail core.Diagnostic { code: "video.encode_failed", path: path.clone(), message: "ffmpeg failed to encode the video", expected: "exit code 0", actual: how, fix: "check ffmpeg's error output on stderr" }
+    }
+    let done = encoded_in(work, path)
+    if audio_frames > 0u64 && !audio_tmp.is_empty() {
+        flush_pcm(audio_tmp, mut pcm_buf)?
+        let cmd = std.sys.command(ffmpeg_bin(spec))
+        cmd.args = ffmpeg_mux_args(done, audio_tmp, muxed_in(work, path), spec)
+        let muxed = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } =>
+            fail core.Diagnostic { code: "video.encode_failed", path: path.clone(), message: "could not run ffmpeg to mux audio: ${kind}", fix: "check that ffmpeg is on PATH" }
+        }
+        if !(muxed.status == .Code { code: 0u8 }) {
+            let msg = muxed.stderr.trim()
+            fail core.Diagnostic {
+                code: "video.encode_failed", path: path.clone(),
+                message: if msg.is_empty() { "ffmpeg failed to mux audio into the video" } else { "ffmpeg mux failed: ${msg}" },
+                fix: "check the output format and audio sample rate",
+            }
+        }
+        done = muxed_in(work, path)
+    }
+    try { std.sys.Fs.rename(done, path)? } catch { std.sys.IoError { path: p, kind } =>
+        fail core.Diagnostic { code: "video.io_error", path: p, message: "could not move encoded video into place: ${kind}", fix: "check permissions on the destination folder" }
+    }
+    VideoReport {
+        path, width: spec.width, height: spec.height, fps: spec.fps,
+        frames, audio_frames, seconds: frames.to_f32() / spec.fps.to_f32(),
+    }
+}
+
+/// Closes FFmpeg and deletes what this export wrote, without failing.
+pub fn VideoWriter.abort(move w: VideoWriter) needs { std.sys.Process, std.sys.Fs } {
+    let VideoWriter { child, work, .. } = w
+    let _ = child.close_exit() ?? .Unknown
+    std.sys.Fs.remove_tree(work) ?? ()
+}

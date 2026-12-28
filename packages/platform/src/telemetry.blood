@@ -1,0 +1,148 @@
+namespace platform
+
+/// Severity level for structured telemetry logs (ADR 0030).
+@repr(C, u32)
+@derive(Copy, Eq, std.Json)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+}
+
+/// Built-in engine telemetry channel IDs (`0..31` engine-reserved, `32..63` game-defined).
+pub const CHAN_FRAME: u16 = 0u16
+pub const CHAN_SIM: u16 = 1u16
+pub const CHAN_PHYSICS: u16 = 2u16
+pub const CHAN_RENDER: u16 = 3u16
+pub const CHAN_AUDIO: u16 = 4u16
+pub const CHAN_VFX: u16 = 5u16
+pub const CHAN_ALLOCS: u16 = 6u16
+pub const CHAN_NET: u16 = 7u16
+/// Work that is spread over frames, such as loading (ADR 0100). packages/effort writes to it.
+pub const CHAN_JOBS: u16 = 8u16
+pub const CHAN_GAME_FIRST: u16 = 32u16
+
+/// Fixed-size CPU span record (zero heap allocations).
+@repr(C)
+@derive(Copy, Eq, std.Json)
+pub struct SpanSample {
+    pub channel_id: u16 = 0u16
+    pub span_id: u16 = 0u16
+    pub depth: u16 = 0u16
+    pub pad: u16 = 0u16
+    pub duration_us: u32 = 0u32
+}
+
+/// Fixed-size scalar gauge / counter record.
+@repr(C)
+@derive(Copy, std.Json)
+pub struct CounterSample {
+    pub channel_id: u16 = 0u16
+    pub metric_id: u16 = 0u16
+    pub value: f32 = 0.0f32
+}
+
+/// The bytes of a `LogEntry`'s message.
+pub const LOG_BYTES: u64 = 256u64
+
+/// Fixed-width structured log record (256-byte UTF-8 message, zero heap allocations).
+@repr(C)
+@derive(Copy)
+pub struct LogEntry {
+    pub tick: u64 = 0u64
+    pub level: LogLevel = .Info
+    pub channel_id: u16 = 0u16
+    pub msg_len: u16 = 0u16
+    pub code: u32 = 0u32
+    pub msg: [u8; 256] = [0u8; 256]
+}
+
+pub fn LogEntry.make(tick: u64, level: LogLevel, channel_id: u16, code: u32, raw: [u8]) -> LogEntry {
+    let e = LogEntry { tick, level, channel_id, code }
+    let n = whole_chars(raw, LOG_BYTES)
+    for i in 0u64..n { e.msg[i] = raw[i] }
+    e.msg_len = n.to_u16()
+    e
+}
+
+pub fn LogEntry.message(e: LogEntry) -> [u8] {
+    e.msg[0..std.num.min(e.msg_len.to_u64(), LOG_BYTES)]
+}
+
+/// Coarse per-frame summary kept in the always-on ship `FlightRecorder` ring (ADR 0030).
+@repr(C)
+@derive(Copy, std.Json)
+pub struct FrameSummary {
+    pub tick: u64 = 0u64
+    pub frame_ms: f32 = 0.0f32
+    pub sim_ms: f32 = 0.0f32
+    pub physics_ms: f32 = 0.0f32
+    pub render_ms: f32 = 0.0f32
+    pub allocs: u32 = 0u32
+}
+
+/// Ring 1 telemetry & structured logging contract (ADR 0030).
+/// Ring 0 stays pure and never depends on `Telemetry`.
+pub service Telemetry {
+    /// Fast single-bitmask check so disabled channels cost ~1 predicted branch.
+    fn channel_enabled(channel_id: u16) -> bool
+    fn span_begin(channel_id: u16, span_id: u16)
+    fn span_end(channel_id: u16, span_id: u16)
+    fn counter(channel_id: u16, metric_id: u16, value: f32)
+    fn log(level: LogLevel, channel_id: u16, code: u32, msg: [u8])
+}
+
+/// Zero-allocation no-op `Telemetry` layer for unit tests and uninstrumented runs.
+pub layer TelemetryNoop: Telemetry {
+    fn channel_enabled(_channel_id: u16) -> bool { false }
+    fn span_begin(_channel_id: u16, _span_id: u16) {}
+    fn span_end(_channel_id: u16, _span_id: u16) {}
+    fn counter(_channel_id: u16, _metric_id: u16, _value: f32) {}
+    fn log(_level: LogLevel, _channel_id: u16, _code: u32, _msg: [u8]) {}
+}
+
+/// Recorded telemetry state for pure Ring 1 tests.
+pub struct TelemetryProbeState {
+    pub mask: u64 = 0xffff_ffff_ffff_ffffu64
+    pub tick: u64 = 0u64
+    pub span_begins: u32 = 0u32
+    pub span_ends: u32 = 0u32
+    pub counters: Vec<CounterSample> = []
+    pub logs: Vec<LogEntry> = []
+}
+
+/// Pure Ring 1 `Telemetry` probe backed by a `std.hot` box of `TelemetryProbeState`.
+pub layer TelemetryProbe(box_id: u64): Telemetry {
+    fn channel_enabled(channel_id: u16) -> bool {
+        if channel_id >= 64u16 { return false }
+        std.hot.with_box<TelemetryProbeState, bool>(box_id) { s => (s.mask & (1u64 << channel_id.to_u64())) != 0u64 }
+    }
+    fn span_begin(channel_id: u16, _span_id: u16) {
+        if channel_id >= 64u16 { return }
+        std.hot.with_box_mut<TelemetryProbeState, ()>(box_id) { mut s =>
+            if (s.mask & (1u64 << channel_id.to_u64())) != 0u64 { s.span_begins += 1u32 }
+        }
+    }
+    fn span_end(channel_id: u16, _span_id: u16) {
+        if channel_id >= 64u16 { return }
+        std.hot.with_box_mut<TelemetryProbeState, ()>(box_id) { mut s =>
+            if (s.mask & (1u64 << channel_id.to_u64())) != 0u64 { s.span_ends += 1u32 }
+        }
+    }
+    fn counter(channel_id: u16, metric_id: u16, value: f32) {
+        if channel_id >= 64u16 || !std.f32.is_finite(value) { return }
+        std.hot.with_box_mut<TelemetryProbeState, ()>(box_id) { mut s =>
+            if (s.mask & (1u64 << channel_id.to_u64())) != 0u64 {
+                s.counters.push(CounterSample { channel_id, metric_id, value })
+            }
+        }
+    }
+    fn log(level: LogLevel, channel_id: u16, code: u32, msg: [u8]) {
+        std.hot.with_box_mut<TelemetryProbeState, ()>(box_id) { mut s =>
+            s.logs.push(LogEntry.make(s.tick, level, channel_id, code, msg))
+        }
+    }
+}

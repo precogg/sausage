@@ -1,0 +1,122 @@
+namespace observe
+
+@budget(max_heap_allocs: 0)
+priv fn event_without_heap(tag: str, actor: u32, detail: str) needs { platform.Telemetry } { event(tag, actor, detail) }
+
+/// Sends it over the wire and reads it back.
+priv fn sent(tag: str, actor: u32, detail: str) -> TimelineRecord {
+    let box_id = std.hot.box_new(platform.TelemetryProbeState { tick: 9u64 })
+    defer std.hot.box_drop<platform.TelemetryProbeState>(box_id)
+    provide { platform.TelemetryProbe(box_id) } { event(tag, actor, detail) }
+    std.hot.with_box<platform.TelemetryProbeState, TimelineRecord>(box_id) { s =>
+        assert s.logs.len() == 1 && is_event(s.logs[0].message())
+        read_record(s.logs[0].tick, s.logs[0].code, std.text.from_utf8_lossy(s.logs[0].message()))
+    }
+}
+
+test "an event comes back with every character it had" {
+    let hard = [
+        "", "ai", "a@b=c", "%40", "%", "100%25@", "event:x@1=y", "a\nb", "a\r\n{\"tick\":1}", "\"quoted\" \\ back", " spaces ", "é漢🎈", "\u{0}\u{1b}[2J", "=", "@", "@@==",
+    ]
+    for tag in hard { for detail in hard { for actor in [0u32, 7u32, 0xFFFF_FFFFu32] {
+        let r = sent(tag, actor, detail)
+        assert r == TimelineRecord { tick: 9u64, kind: .Event, name: tag.clone(), actor, detail: detail.clone() }
+        // One record is one line, in the file and in a listing.
+        let file = to_lines<TimelineRecord>([r.clone()])
+        assert file.split("\n").len() == 2 && read_timeline(file)? == [r.clone()] && r.show().split("\n").len() == 1 && !r.show().contains("\u{1b}")
+    } } }
+    assert sent("ai", 7u32, "state=pursue").show() == "event:ai@7 state=pursue" && sent("a", 0u32, "x\ny").show() == "event:a@0 x\\ny"
+}
+
+test "an event that is too long is cut between characters, and says so" {
+    let long = ""
+    for _ in 0..300 { long.push("é") }
+    let r = sent("eighteen_bytes_tag", 0xFFFF_FFFFu32, long)
+    assert r.detail.len() == 220 && r.cut == 380u32 && long.starts_with(r.detail) && r.show().ends_with(" ... 380 bytes more")
+    assert sent("eighteen_bytes_tag", 0xFFFF_FFFFu32, long[0..220]).cut == 0u32
+    // One byte more of the tag, and the last character does not fit.
+    assert sent("nineteen_bytes_tag_", 0xFFFF_FFFFu32, long[0..220]).detail.len() == 218
+    // The longest tag, all of it of characters that take three times the room, leaves some for the detail.
+    let at = ""
+    for _ in 0..60 { at.push("@") }
+    let t = sent(at, 1u32, long)
+    assert t.name == at[0..48] && t.actor == 1u32 && t.detail.len() == 102 && t.cut == 12u32 + 498u32
+}
+
+test "telling of an event costs no heap, also when it is cut or nobody listens" {
+    let box_id = std.hot.box_new(FlightRecorder.new())
+    defer std.hot.box_drop<FlightRecorder>(box_id)
+    let long = ""
+    for _ in 0..300 { long.push("é") }
+    provide { Flight(box_id) } {
+        event_without_heap("a@b", 3u32, "state=run")
+        event_without_heap(long, 3u32, long)
+        mark("last words")
+    }
+    provide { platform.TelemetryNoop } { event_without_heap("ai", 3u32, "state=run") }
+    // Many of them would leave no room for the marks and logs of a shipped game.
+    assert std.hot.with_box<FlightRecorder, u64>(box_id) { f => f.logs.len() } == 1u64
+}
+
+test "what only looks like an event is a mark" {
+    for line in ["event:", "event:ai", "event:ai@7", "event:ai=x", "event:ai@x=1", "event:ai@-1=1", "event:ai@=1", "event:ai@4294967296=1"] {
+        let r = read_record(1u64, 0u32, line)
+        assert r.kind == .Mark && r.name == line
+    }
+    assert !is_event(std.bytes.of_str("mark:event:x")) && !is_event([])
+}
+
+priv const OLD: str = """
+{"tick":90,"kind":"Window","phase":"open","name":"active","owner":"7"}
+{"tick":104,"kind":"Cue","name":"boom","owner":"crate"}
+"""
+
+test "a timeline from before there were events is read, and its owners that are numbers are actors" {
+    let all = read_timeline(OLD)?
+    assert all[0].actor == 7u32 && all[0].detail.is_empty() && all[1].actor == 0u32 && all[0] == read_record(90u64, 0u32, "window:open:active@7")
+    assert (try { let _ = read_timeline("{}\nx\n")?; "" } catch { d => "${d.code} ${d.path} ${d.field}" }) == "observe.bad_line timeline.jsonl line 2"
+}
+
+/// Three actors that change their minds every ten ticks, and a phase.
+priv fn many() -> Vec<TimelineRecord> {
+    let all: Vec<TimelineRecord> = [TimelineRecord { tick: 1u64, kind: .Event, name: "phase", detail: "start" }]
+    for tick in 1u64..=100u64 {
+        for actor in 1u32..=3u32 { all.push(TimelineRecord { tick, kind: .Event, name: "ai", actor, detail: "n=${tick / 10u64}" }) }
+        if tick == 50u64 { all.push(read_record(tick, 0u32, "window:open:active@2")); all.push(read_record(tick, 0u32, "cue:boom@crate")) }
+    }
+    all
+}
+
+test "filters go together" {
+    let all = many()
+    assert TimelineFilter {}.of(all) == all
+    assert TimelineFilter { kind: .Some(.Event), tag: "ai", actor: "2", from: 40u64, to: 49u64 }.of(all).len() == 10
+    // A number is also the window of an owner with that number, and a name is an owner's.
+    assert TimelineFilter { actor: "2", from: 50u64, to: 50u64 }.of(all).len() == 2 && TimelineFilter { actor: "crate" }.of(all).len() == 1
+    // 0 is all of the game, and nobody whose owner has a name.
+    assert [r.name.clone() for r in TimelineFilter { actor: "0" }.of(all)] == ["phase"]
+    assert read_kind(" Events ")? == .Event && (try { let _ = read_kind("evnt")?; "" } catch { d => "${d.code} ${d.did_you_mean}" }) == "observe.unknown_kind event"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn look_up(t: TimelineIndex) -> (u64, Option<u64>) { (t.between(50u64, 50u64).len(), t.latest("ai", 2u32, 55u64)) }
+
+test "an index says what happened when, and what an actor was doing" {
+    let shuffled = many()
+    let last = shuffled.pop() ?? TimelineRecord {}
+    shuffled.insert(0u64, last)?
+    let t = TimelineIndex.new(shuffled)
+    assert t.records.len() == 303 && t.between(0u64, 0u64).is_empty() && t.between(60u64, 40u64).is_empty() && t.between(0u64, 0xFFFF_FFFF_FFFF_FFFFu64).len() == 303
+    let (n, place) = look_up(t)
+    assert n == 5u64 && t.records[place ?? 0u64].tick == 55u64 && t.records[place ?? 0u64].detail == "n=5"
+    assert t.of_actor(2u32, 50u64, 51u64).len() == 3 && t.of_actor(9u32, 0u64, 99u64).is_empty()
+    assert t.latest("ai", 2u32, 0u64) is .None && t.latest("phase", 0u32, 99u64) == .Some(0u64) && t.latest("phase", 2u32, 99u64) is .None
+    assert TimelineIndex.read("")?.latest("ai", 1u32, 1u64) is .None && TimelineIndex.read(to_lines<TimelineRecord>(many()))?.records == many()
+}
+
+test "events have a lane for each tag, in which they are counted" {
+    let v = lanes(many(), 1u64, 60u64)
+    assert [l.name.clone() for l in v.lanes] == ["2", "event phase", "event ai", "events"]
+    assert v.lanes[2].bars == [Bar { from: 1u64, to: 60u64, label: "x180" }].to_vec() && v.lanes[1].bars == [Bar { from: 1u64, to: 1u64, label: "x1" }].to_vec()
+    assert v.format(60u64).split("\n").len() < 14 && v.format(60u64).contains("event ai: x180")
+}

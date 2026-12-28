@@ -1,0 +1,328 @@
+/// A bank has a game's clips, cues and mixes, and plays them.
+///
+/// Fill it when the game loads. Then, in each tick: `tick` it once, and `play` after that.
+namespace sfx
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct CueId { pub raw: u32 = 0u32 }
+pub fn CueId.valid(c: CueId) -> bool { c.raw != 0u32 }
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct MixId { pub raw: u32 = 0u32 }
+
+/// One play of a cue. When it is over the handle means nothing, and using it does nothing.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct PlayHandle {
+    pub index: u32 = 0u32
+    pub gen: u32 = 0u32
+}
+/// False when nothing was played.
+pub fn PlayHandle.valid(h: PlayHandle) -> bool { h.gen != 0u32 }
+
+/// Room for this much. It is all taken at the start.
+@derive(Copy, Eq, std.Json)
+pub struct Limits {
+    /// Cues that sound at once.
+    pub plays: u32 = 64u32
+    /// Their clips that sound or wait. The mixer plays 64.
+    pub voices: u32 = 128u32
+}
+
+/// A file, or a recipe with one sound for each variant.
+priv struct Clip {
+    pub name: str = ""
+    pub sounds: Vec<platform.SoundId> = []
+    /// The bank made the sounds, so it also unloads them.
+    pub baked: bool = false
+}
+
+priv struct FlatBind {
+    pub param: u32 = 0u32
+    pub to: Target = .Gain
+    pub curve: time.Curve = time.Curve {}
+}
+
+/// A `Node` with numbers in place of names, in one list with the others of its cue. The root is the first.
+priv struct Flat {
+    pub kind: Kind = .Single
+    pub parent: u32 = LOOSE
+    pub below: Vec<u32> = []
+    /// The tag of each in `below`.
+    pub tags: Vec<u32> = []
+    /// Where the default is in `below`.
+    pub other: u64 = 0u64
+    pub param: u32 = 0u32
+    pub reset: time.SimTime = time.SimTime {}
+    pub sound: u32 = 0u32
+    pub seconds: f32 = 0.0f32
+    pub gain: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    pub delay: time.SimTime = time.SimTime {}
+    pub binds: Vec<FlatBind> = []
+}
+
+priv struct Cue {
+    pub name: str = ""
+    pub def: CueDef = CueDef {}
+    pub bus: platform.AudioBus = .Sfx
+    pub nodes: Vec<Flat> = []
+}
+
+priv struct Mix {
+    pub name: str = ""
+    pub snapshot: Snapshot = Snapshot {}
+    pub targets: platform.BusMixDesc = platform.BusMixDesc {}
+}
+
+pub struct Bank {
+    priv limits: Limits = Limits {}
+    priv rack: BoundRack = BoundRack {}
+    priv last_mix: platform.BusMixDesc = platform.BusMixDesc {}
+    priv clips: Vec<Clip> = []
+    priv cues: Vec<Cue> = []
+    priv mixes: Vec<Mix> = []
+    /// The names of parameters and of tags; their numbers count from 1.
+    priv params: Vec<str> = []
+    priv tags: Vec<str> = []
+    priv changes: Vec<platform.VoiceChange> = []
+    priv problem: Option<core.Diagnostic> = .None
+    priv state: BankState = BankState {}
+    /// What a saved state must have been made with.
+    priv layout: u64 = 0u64
+    /// The mixer may not know what the bank thinks it told it.
+    priv tell_all: bool = false
+}
+
+pub fn Bank.new(seed: u64) -> Bank { Bank.with_limits(seed, Limits {}) }
+pub fn Bank.with_limits(seed: u64, limits: Limits) -> Bank {
+    let (plays, voices) = (std.num.max(limits.plays, 1u32), std.num.max(limits.voices, 1u32))
+    let b = Bank { limits: Limits { plays, voices }, layout: std.hash.wyhash(std.bytes.of_str(core.layout_of<BankState>()).view_of(), 0u64) }
+    b.state.dice = core.Rng.from_seed(seed)
+    b.state.plays = [PlayState {} for _ in 0..plays.to_u64()]
+    b.state.voices = Vec.filled<VoiceState>(voices.to_u64(), VoiceState {})
+    b.state.buses = Vec.filled<BusState>(16u64, BusState {})
+    b.rack.names = standard_slots()
+    b.state.slots = standard_slots()
+    b.changes.reserve(voices.to_u64())
+    b
+}
+
+/// The first thing that went wrong in `play` and the like since the last call. Asking forgets it. A wrong name costs that
+/// one parameter or sound, never the game.
+pub fn Bank.last_problem(mut b: Bank) -> Option<core.Diagnostic> { std.mem.replace(mut b.problem, Option.None) }
+
+priv fn name_error(code: str, field: str, message: str, names: Vec<str>, name: str, fix: str) -> core.Diagnostic {
+    let near = core.suggest_closest(name, names.view_of()) ?? ""
+    core.Diagnostic {
+        code: code.clone(), field: field.clone(), message: message.clone(), expected: if names.is_empty() { "none was added yet" } else { std.text.join(names, ", ") }, actual: name.clone(),
+        fix: if near.is_empty() { fix.clone() } else { "write \"${near}\"" }, did_you_mean: near,
+    }
+}
+
+// -------- clips --------
+
+priv fn Bank.clip_index(b: Bank, name: str) -> Option<u64> { b.clips.find_index { c => c.name == name } }
+
+/// Gives a sound that is loaded already its name in cues. A name that is there means the new sound from now on, also in
+/// the cues that have it.
+pub fn Bank.add_sound(mut b: Bank, name: str, sound: platform.SoundId) needs { platform.Audio } fails { core.Diagnostic } {
+    if !sound.valid() { fail core.Diagnostic { code: "sfx.no_sound", field: name.clone(), message: "the clip '${name}' was not loaded", expected: "a sound from platform.Audio", actual: "an invalid id", fix: "see why the mixer refused the file" } }
+    b.set_clip(name, [sound], false)?
+}
+
+/// Makes a recipe's sounds, one for each variant, and gives them their name in cues. Again with the same name, the new ones
+/// take the place of the old, which are unloaded.
+pub fn Bank.add_synth(mut b: Bank, name: str, def: SynthDef) needs { platform.Audio } fails { core.Diagnostic } {
+    try { def.check()? } catch { d => fail core.Diagnostic { path: name.clone(), ..d } }
+    let sounds: Vec<platform.SoundId> = []
+    for v in 0u32..def.variants {
+        let s = platform.Audio.load_samples(def.bake(v)?, 1u32, SYNTH_RATE)
+        if !s.valid() { fail core.Diagnostic { code: "sfx.no_sound", path: name.clone(), message: "the mixer refused the sound of '${name}'", expected: "a sound", actual: "variant ${v}", fix: "see the mixer's last_error" } }
+        // Recipes that vary nothing give the same sound again.
+        if !sounds.contains(s) { sounds.push(s) }
+    }
+    b.set_clip(name, move sounds, true)?
+}
+
+/// The bytes of a clip's file: a recipe when the name ends in `.synth.toml`, and else what the mixer plays.
+pub fn Bank.add_file(mut b: Bank, name: str, file: [u8], tick_hz: u32) needs { platform.Audio } fails { core.Diagnostic } {
+    if !name.ends_with(".synth.toml") { b.add_sound(name, platform.Audio.load_sound(file))?; return }
+    let text = std.text.from_utf8_slice(file) ?? fail core.Diagnostic { code: "sfx.bad_toml", path: name.clone(), message: "this is not text", expected: "UTF-8", fix: "save it as UTF-8 text" }
+    b.add_synth(name, read_synth(name, text, tick_hz)?)?
+}
+
+priv fn Bank.set_clip(mut b: Bank, name: str, move sounds: Vec<platform.SoundId>, baked: bool) needs { platform.Audio } fails { core.Diagnostic } {
+    if name.trim().is_empty() { fail bad("name", "a clip needs a name", "the name that cues have", "none", "name it like its file") }
+    let .Some(i) = b.clip_index(name) else {
+        b.clips.push(Clip { name: name.clone(), sounds: move sounds, baked })
+        return
+    }
+    if b.clips[i].sounds == sounds { return }
+    let old = std.mem.replace(mut b.clips[i].sounds, move sounds)
+    let was_baked = b.clips[i].baked
+    b.clips[i].baked = baked
+    for c in 0..b.cues.len() {
+        if !b.cues[c].def.root.names_clip(name) { continue }
+        let def = b.cues[c].def.clone()
+        b.define(c, def)
+    }
+    // Voices play an unloaded sound to its end.
+    if was_baked { for s in old { if !b.clips.any({ c => c.sounds.contains(s) }) { platform.Audio.unload_sound(s) } } }
+}
+
+priv fn Node.names_clip(n: Node, name: str) -> bool { n.kind == .Single && n.clip == name || n.nodes.any({ c => c.names_clip(name) }) }
+
+// -------- cues --------
+
+/// Adds a cue whose clips are there. The same name again gives the cue its new form and keeps the id: what loops begins
+/// again with it, and what plays once ends as it was.
+pub fn Bank.add_cue(mut b: Bank, name: str, def: CueDef) -> CueId needs { platform.Audio } fails { core.Diagnostic } {
+    if name.trim().is_empty() { fail bad("name", "a cue needs a name", "a name", "none", "name it for what happens, such as footstep") }
+    try {
+        def.check()?
+        b.find_clips(def.root, "root")?
+    } catch { d => fail core.Diagnostic { path: name.clone(), ..d } }
+    let bus = try { cue_bus(def, b.rack)? } catch { d => fail at_path(move d, name) }
+    let at = b.cues.find_index({ c => c.name == name }) ?? b.cues.len()
+    if at == b.cues.len() {
+        b.cues.push(Cue { name: name.clone() })
+        b.state.cues.push(CueState {})
+    }
+    b.cues[at].bus = bus
+    b.define(at, def)
+    CueId { raw: at.to_u32() + 1u32 }
+}
+
+/// The id of a cue, which is what to keep and to `play`.
+pub fn Bank.cue(b: Bank, name: str) -> CueId fails { core.Diagnostic } {
+    let i = b.cues.find_index({ c => c.name == name }) ?? fail name_error("sfx.unknown_cue", "cue", "there is no cue '${name}'", [c.name.clone() for c in b.cues], name, "add it first with add_cue")
+    CueId { raw: i.to_u32() + 1u32 }
+}
+
+priv fn Bank.find_clips(b: Bank, n: Node, field: str) fails { core.Diagnostic } {
+    if n.kind == .Single && b.clip_index(n.clip) is .None {
+        fail name_error("sfx.missing_clip", "${field}.clip", "there is no clip '${n.clip}'", [c.name.clone() for c in b.clips], n.clip, "add it first with add_file or add_sound")
+    }
+    let key = match n.kind { .Single | .Shuffle => "clips", .Layer => "layers", .Switch => "cases", .Sequence => "steps" }
+    for i in 0..n.nodes.len() { b.find_clips(n.nodes[i], if n.kind == .Switch { "${field}.${key}.${n.nodes[i].tag}" } else { "${field}.${key}[${i}]" })? }
+}
+
+priv fn intern(mut names: Vec<str>, name: str) -> u32 {
+    let i = names.find_index({ n => n == name }) ?? names.len()
+    if i == names.len() { names.push(name.clone()) }
+    i.to_u32() + 1u32
+}
+priv fn number_of(names: Vec<str>, name: str) -> u32 {
+    for i in 0..names.len() { if names[i] == name { return i.to_u32() + 1u32 } }
+    0u32
+}
+
+/// Everything in `def` was found to be there.
+priv fn Bank.define(mut b: Bank, at: u64, def: CueDef) needs { platform.Audio } {
+    let nodes: Vec<Flat> = []
+    b.flatten(def.root, LOOSE, mut nodes)
+    // Where a bag or a sequence was goes on, if there is still the same bag.
+    let same = nodes.len() == b.cues[at].nodes.len()
+    if same { for i in 0..nodes.len() { if nodes[i].kind != b.cues[at].nodes[i].kind || nodes[i].below != b.cues[at].nodes[i].below { same = false } } }
+    if !same { b.state.cues[at].nodes = [NodeState { bag: if n.kind == .Shuffle { [i.to_u32() for i in 0..n.below.len()] } else { [] }, turn: if n.kind == .Shuffle { n.below.len().to_u32() } else { 0u32 } } for n in nodes] }
+    let looped = b.cues[at].def.looping
+    b.cues[at].def = def.clone()
+    b.cues[at].nodes = move nodes
+    for p in 0..b.state.plays.len() {
+        if b.state.plays[p].cue.to_u64() != at + 1 { continue }
+        for v in 0..b.state.voices.len() {
+            if b.state.voices[v].play.to_u64() != p + 1 { continue }
+            if looped { b.end_voice(v, CHANGE_FADE) } else if b.state.voices[v].id == 0u32 { b.drop_voice(v) } else { b.state.voices[v].node = LOOSE }
+        }
+        if looped && def.looping {
+            let dice = b.state.dice.fork(b.state.plays[p].serial)
+            b.pick(p, 0u64, mut dice)
+        }
+        if b.state.plays[p].voices == 0u32 { b.free_play(p) }
+    }
+}
+
+priv fn Bank.flatten(mut b: Bank, n: Node, parent: u32, mut out: Vec<Flat>) -> u32 {
+    let at = out.len()
+    let binds = [FlatBind { param: 0u32, to: x.to, curve: x.curve.clone() } for x in n.binds]
+    for i in 0..n.binds.len() { binds[i].param = intern(mut b.params, n.binds[i].param) }
+    out.push(Flat { kind: n.kind, parent, reset: n.reset, gain: n.gain, pitch: n.pitch, delay: n.delay, binds: move binds })
+    if n.kind == .Single {
+        let sounds = b.clips[b.clip_index(n.clip) ?? 0u64].sounds.clone()
+        if sounds.len() == 1 { out[at].sound = sounds[0].raw; return at.to_u32() }
+        // One with variants is a shuffle of them.
+        out[at].kind = .Shuffle
+        for s in sounds {
+            let k = out.len().to_u32()
+            out.push(Flat { parent: at.to_u32(), sound: s.raw })
+            out[at].below.push(k)
+        }
+        return at.to_u32()
+    }
+    for i in 0..n.nodes.len() {
+        let k = b.flatten(n.nodes[i], at.to_u32(), mut out)
+        out[at].below.push(k)
+        if n.kind != .Switch { continue }
+        out[at].tags.push(intern(mut b.tags, n.nodes[i].tag))
+        if n.nodes[i].tag == n.other { out[at].other = i }
+    }
+    if n.kind == .Switch { out[at].param = intern(mut b.params, n.param) }
+    at.to_u32()
+}
+
+// -------- mixes --------
+
+/// Adds a mix, or changes the one with that name.
+pub fn Bank.add_mix(mut b: Bank, name: str, snapshot: Snapshot) -> MixId fails { core.Diagnostic } {
+    if name.trim().is_empty() { fail bad("name", "a mix needs a name", "a name", "none", "name it for what goes on, such as pause") }
+    let targets = try { snapshot.check()?; snapshot.bind(b.rack)? } catch { d => fail at_path(move d, name) }
+    let at = b.mixes.find_index({ m => m.name == name }) ?? b.mixes.len()
+    if at == b.mixes.len() {
+        b.mixes.push(Mix { name: name.clone() })
+        b.state.mixes.push(MixState {})
+    }
+    b.mixes[at].snapshot = snapshot.clone()
+    b.mixes[at].targets = targets
+    MixId { raw: at.to_u32() + 1u32 }
+}
+pub fn Bank.mix(b: Bank, name: str) -> MixId fails { core.Diagnostic } {
+    let i = b.mixes.find_index({ m => m.name == name }) ?? fail name_error("sfx.unknown_mix", "mix", "there is no mix '${name}'", [m.name.clone() for m in b.mixes], name, "add it first with add_mix")
+    MixId { raw: i.to_u32() + 1u32 }
+}
+
+/// Brings a mix in, from wherever it is. In twice is in once.
+pub fn Bank.enter(mut b: Bank, mix: MixId) { b.turn_mix(mix, true) }
+/// Lets it fade out.
+pub fn Bank.leave(mut b: Bank, mix: MixId) { b.turn_mix(mix, false) }
+priv fn Bank.turn_mix(mut b: Bank, mix: MixId, on: bool) {
+    let i = mix.raw.to_u64()
+    if i == 0 || i > b.mixes.len() {
+        b.state.refused += 1u32
+        if b.problem is .None { b.problem = .Some(core.Diagnostic { code: "sfx.unknown_mix", field: "mix", message: "this is no mix of the bank", expected: "an id from add_mix", actual: "${i}", fix: "keep the id that add_mix or mix returned" }) }
+        return
+    }
+    let m = b.state.mixes[i - 1]
+    if m.on == on { return }
+    // Half way in, it is half as long until it is out.
+    let from = mix_level(m)
+    let whole = if on { b.mixes[i - 1].snapshot.fade_in } else { b.mixes[i - 1].snapshot.fade_out }
+    let way = if on { 1.0f32 - from } else { from }
+    b.state.mixes[i - 1] = MixState { on, from, len: time.SimTime { subticks: std.f64.round(whole.subticks.to_f64() * way.to_f64()).to_i64() } }
+}
+
+/// Sets the player control on the next tick. Snapshot updates leave it alone.
+pub fn Bank.set_volume(mut b: Bank, bus: platform.AudioBus, volume: f32) {
+    if std.f32.is_finite(volume) {
+        let i = bus.index().to_u64()
+        let next = std.num.clamp(volume, 0.0f32, MAX_GAIN)
+        if !b.state.buses[i].ours || b.state.buses[i].volume != next {
+            b.state.buses[i] = BusState { volume: next, ours: true, dirty: true }
+        }
+        return
+    }
+    b.not_finite("volume", volume)
+}
+pub fn Bank.not_finite(mut b: Bank, field: str, x: f32) {
+    b.state.refused += 1u32
+    if b.problem is .None { b.problem = .Some(core.Diagnostic { code: "sfx.not_finite", field: field.clone(), message: "this is not a number, so nothing was changed", expected: "a finite number", actual: "${x}", fix: "check the value before it reaches the bank" }) }
+}

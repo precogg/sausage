@@ -1,0 +1,194 @@
+/// What goes over the link (ADR 0075, section 2), on two channels beside those of `netcode`.
+///
+///     speech, unordered, on CHANNEL_SPEECH, one frame of 20 ms:
+///       flags u8   bit 0 end, 1 quiet, 2 collision, 3 radio, 4 from the host; bits 5 to 7 the version
+///       press u8 · sequence u16 · [radio: channel u16] · [from the host: talker varint] · the codec's bytes, none in an end or a pause
+///     control, reliable, on CHANNEL_CONTROL:
+///       HI    host to guest, each second:   tag · version u8 · known u8 · frame_bytes u16 · talker varint
+///       HERE  guest to host, each second and at a change:   tag · version u8 · count u8 · channels u16 each
+///       SORRY host to guest:   tag · why u8 · press u8 · channel u16 · holder varint
+///
+/// Numbers are little-endian. A guest does not say who it is: the host knows it by its connection, and a guest's packet with a
+/// talker in it is broken. Reading never traps, and all of a packet is used or nothing.
+namespace voice
+
+/// netcode has 0 and 1. A link that carries both needs `CHANNELS`, on both sides.
+pub const CHANNEL_CONTROL: u8 = 2u8
+pub const CHANNEL_SPEECH: u8 = 3u8
+pub const CHANNELS: u32 = 4u32
+
+priv const WIRE_VERSION: u32 = 1u32
+/// Before the codec's bytes, at most.
+priv const HEAD_BYTES: u64 = 11u64
+/// Of a frame, at most: what `platform.Net.send_unordered` takes is more.
+pub const MAX_FRAME_BYTES: u32 = 1275u32
+priv const PACKET_BYTES: u64 = 1286u64
+/// How many channels one machine listens to.
+pub const MAX_TUNED: u64 = 8u64
+
+priv const FLAG_END: u32 = 1u32
+priv const FLAG_QUIET: u32 = 2u32
+priv const FLAG_COLLISION: u32 = 4u32
+priv const FLAG_RADIO: u32 = 8u32
+priv const FLAG_DOWN: u32 = 16u32
+
+priv const TAG_HI: u8 = 1u8
+priv const TAG_SORRY: u8 = 2u8
+priv const TAG_HERE: u8 = 3u8
+
+/// The head of a frame of speech.
+@derive(Copy, Eq)
+pub struct Speech {
+    /// Only from the host.
+    pub talker: u32 = 0u32
+    /// Counts the times that this talker began to talk. Its low 8 bits.
+    pub press: u32 = 0u32
+    /// Its low 16 bits.
+    pub sequence: u32 = 0u32
+    /// 0 for those who are near.
+    pub channel: u32 = 0u32
+    pub end: bool = false
+    pub quiet: bool = false
+    pub collision: bool = false
+}
+
+priv fn put16(mut out: Vec<u8>, v: u32) { out.push((v & 255u32).to_u8()); out.push((v >> 8u32 & 255u32).to_u8()) }
+priv fn put_var(mut out: Vec<u8>, v: u32) {
+    let left = v
+    while left >= 128u32 { out.push((left & 127u32 | 128u32).to_u8()); left = left >> 7u32 }
+    out.push(left.to_u8())
+}
+
+/// Reads from the front. After the first mistake all is 0, and `fine` stays false.
+@derive(Copy)
+pub struct Reader { pub at: u64 = 0u64, pub fine: bool = true }
+pub fn Reader.u8(mut r: Reader, data: [u8]) -> u32 {
+    if !r.fine || r.at >= data.len() { r.fine = false; return 0u32 }
+    r.at += 1u64
+    data[r.at - 1u64].to_u32()
+}
+pub fn Reader.u16(mut r: Reader, data: [u8]) -> u32 { let low = r.u8(data); low | r.u8(data) << 8u32 }
+pub fn Reader.var(mut r: Reader, data: [u8]) -> u32 {
+    let v = 0u64
+    for i in 0u64..5u64 {
+        let b = r.u8(data)
+        v = v | (b & 127u32).to_u64() << (7u64 * i)
+        if b < 128u32 {
+            if v > 0xFFFFFFFFu64 { r.fine = false }
+            return if r.fine { v.to_u32() } else { 0u32 }
+        }
+    }
+    r.fine = false
+    0u32
+}
+
+priv fn write_speech(s: Speech, down: bool, payload: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let flags = WIRE_VERSION << 5u32
+    if s.end { flags = flags | FLAG_END }
+    if s.quiet { flags = flags | FLAG_QUIET }
+    if s.collision { flags = flags | FLAG_COLLISION }
+    if s.channel != 0u32 { flags = flags | FLAG_RADIO }
+    if down { flags = flags | FLAG_DOWN }
+    out.push(flags.to_u8())
+    out.push((s.press & 255u32).to_u8())
+    put16(mut out, s.sequence)
+    if s.channel != 0u32 { put16(mut out, s.channel) }
+    if down { put_var(mut out, s.talker) }
+    for b in payload { out.push(b) }
+}
+
+/// The head, and where the codec's bytes begin. `down`: whether it came from the host. `most`: the bytes that a frame may have.
+priv fn read_speech(data: [u8], down: bool, most: u32) -> Option<(Speech, u64)> {
+    let r = Reader {}
+    let flags = r.u8(data)
+    if flags >> 5u32 != WIRE_VERSION || (flags & FLAG_DOWN != 0u32) != down { return .None }
+    // Only the host knows of a collision.
+    if !down && flags & FLAG_COLLISION != 0u32 { return .None }
+    let s = Speech { end: flags & FLAG_END != 0u32, quiet: flags & FLAG_QUIET != 0u32, collision: flags & FLAG_COLLISION != 0u32 }
+    s.press = r.u8(data)
+    s.sequence = r.u16(data)
+    if flags & FLAG_RADIO != 0u32 {
+        s.channel = r.u16(data)
+        if s.channel == 0u32 { return .None }
+    }
+    if down { s.talker = r.var(data) }
+    if !r.fine { return .None }
+    let size = data.len() - r.at
+    if s.end && s.quiet || (s.end || s.quiet) != (size == 0u64) || size > most.to_u64() { return .None }
+    .Some((s, r.at))
+}
+
+/// Why the host does not pass on what somebody says on a channel.
+@derive(Copy, Eq, std.Json)
+pub enum Refusal {
+    /// Another one talks there.
+    Busy
+    /// It talked for longer than `Options.longest_hold_s`.
+    TooLong
+    /// It has just talked, and others wait: see `Options.turn_s`.
+    Again
+    /// There is no such channel, or the game has not let this talker in.
+    NotAllowed
+}
+pub fn Refusal.code(r: Refusal) -> u32 { match r { .Busy => 0u32, .TooLong => 1u32, .Again => 2u32, .NotAllowed => 3u32 } }
+
+@derive(Copy, Eq)
+pub enum Control {
+    Hi { version: u32, known: bool, frame_bytes: u32, talker: u32 }
+    Here { version: u32, count: u32, tuned: [u32; 8] }
+    Sorry { why: Refusal, press: u32, channel: u32, holder: u32 }
+}
+
+priv fn write_control(c: Control, mut out: Vec<u8>) {
+    out.clear()
+    match c {
+        .Hi { version, known, frame_bytes, talker } => {
+            out.push(TAG_HI)
+            out.push(version.to_u8())
+            out.push(if known { 1u8 } else { 0u8 })
+            put16(mut out, frame_bytes)
+            put_var(mut out, talker)
+        },
+        .Here { version, count, tuned } => {
+            out.push(TAG_HERE)
+            out.push(version.to_u8())
+            out.push(count.to_u8())
+            for i in 0u64..count.to_u64() { put16(mut out, tuned[i]) }
+        },
+        .Sorry { why, press, channel, holder } => {
+            out.push(TAG_SORRY)
+            out.push(why.code().to_u8())
+            out.push((press & 255u32).to_u8())
+            put16(mut out, channel)
+            put_var(mut out, holder)
+        },
+    }
+}
+
+/// Of another version only `version` is read, so that it can be told.
+priv fn read_control(data: [u8], down: bool) -> Option<Control> {
+    let r = Reader {}
+    let tag = r.u8(data)
+    let c = if down && tag == TAG_HI.to_u32() {
+        let version = r.u8(data)
+        if r.fine && version != WIRE_VERSION { return .Some(.Hi { version, known: false, frame_bytes: 0u32, talker: 0u32 }) }
+        let known = r.u8(data) == 1u32
+        let frame_bytes = r.u16(data)
+        Control.Hi { version, known, frame_bytes, talker: r.var(data) }
+    } else if down && tag == TAG_SORRY.to_u32() {
+        let why: Refusal = match r.u8(data) { 0u32 => .Busy, 1u32 => .TooLong, 2u32 => .Again, _ => .NotAllowed }
+        let press = r.u8(data)
+        let channel = r.u16(data)
+        Control.Sorry { why, press, channel, holder: r.var(data) }
+    } else if !down && tag == TAG_HERE.to_u32() {
+        let version = r.u8(data)
+        if r.fine && version != WIRE_VERSION { return .Some(.Here { version, count: 0u32, tuned: [0u32; 8] }) }
+        let count = r.u8(data)
+        if count > 8u32 { return .None }
+        let tuned = [0u32; 8]
+        for i in 0u64..count.to_u64() { tuned[i] = r.u16(data) }
+        Control.Here { version, count, tuned }
+    } else { return .None }
+    if r.fine && r.at == data.len() { .Some(c) } else { .None }
+}

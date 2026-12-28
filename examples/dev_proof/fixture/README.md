@@ -1,0 +1,1 @@
+A small game with hardly anything in it, for `examples/dev_proof` to edit. The proofs change it by exact pieces of its text, so it stays as it is while the template of `sausage new` goes on. `make_game` in `src/main.blood` puts it into `build/dev_proof/game`, with the assets of that template.

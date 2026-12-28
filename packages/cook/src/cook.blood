@@ -1,0 +1,317 @@
+/// Cooks a game's `assets/` folder: only what changed, each file whole or not at all.
+namespace cook
+
+pub struct Setup {
+    /// The game's folder of assets, and where the cooked ones go.
+    pub source: str = "assets"
+    pub out: str = assets.FOLDER
+    /// The engine's parts for shaders to include.
+    pub shaders: str = ""
+    /// What shaders are cooked to besides SPIR-V, and the DXC that makes DXIL (ADR 0069).
+    pub formats: Formats = Formats {}
+    pub dxc: Dxc = Dxc {}
+    /// The JSON of the game's `scene.Schema`, for the `[data]` of blueprints and scenes (ADR 0081). Empty: the game has none.
+    pub schema: str = ""
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Outcome { Unchanged, Cooked, Failed }
+
+/// One asset, for people and tools to look at.
+@derive(std.Json)
+pub struct Line {
+    pub name: str = "", pub kind: assets.Kind = .Texture, pub outcome: Outcome = .Unchanged, pub bytes: u64 = 0u64, pub hash: u64 = 0u64
+    /// What is in a model. It is with the first of its assets.
+    pub model: Option<ModelView> = .None
+    pub font: Option<FontView> = .None
+    pub scene: Option<SceneView> = .None
+    @std.Json(omit_empty: true) pub nav: Option<NavView> = .None
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub ok: bool = true
+    pub cooked: u64 = 0u64
+    pub unchanged: u64 = 0u64
+    pub removed: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub assets: Vec<Line> = []
+    /// Files of no known kind. No game can read them.
+    pub skipped: Vec<str> = []
+    pub diagnostics: Vec<core.Diagnostic> = []
+    /// What to know about files that were cooked all the same, each time.
+    pub warnings: Vec<core.Diagnostic> = []
+    /// What `fix` rewrote before.
+    pub fixed: Vec<Fixed> = []
+}
+
+@derive(Eq, std.Json)
+priv struct Input {
+    path: str = ""
+    stamp: u64 = 0u64
+    /// It was not there, and is news when it is.
+    absent: bool = false
+}
+
+/// An `assets.File`, and what it was made from. The first one of a file has what there is to tell about it.
+@derive(std.Json)
+priv struct Entry {
+    name: str = "", kind: assets.Kind = .Texture, content: assets.Content = assets.Content {}, key: u64 = 0u64, inputs: Vec<Input> = []
+    warnings: Vec<core.Diagnostic> = [], model: Option<ModelView> = .None, font: Option<FontView> = .None, scene: Option<SceneView> = .None
+    /// The assets that it names, for the packs (refs.blood).
+    refs: Vec<Ref> = []
+    /// Of ground only: its body, and the key that `bake_scene` can tell without reading a file.
+    @std.Json(omit_empty: true) nav: Option<NavView> = .None
+    @std.Json(omit_empty: true) quick: Option<u64> = .None
+}
+
+/// The same file `assets.Library.open_folder` reads; that leaves out what only the cooker needs.
+/// `cooker` is the `COOK_VERSION` that made it, and `shaders` the `shader_print` of its shaders: 0 for SPIR-V alone.
+@derive(std.Json)
+priv struct Record { version: u32 = 0u32, cooker: u64 = 0u64, shaders: u64 = 0u64, schema: str = "", files: Vec<Entry> = [] }
+
+/// Cooks what changed since the last time. A file that cannot be cooked is in `diagnostics`, and keeps its last good
+/// version if it has one.
+pub fn cook(s: Setup) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(s.out)?
+    // `sausage test` may run next to `sausage dev`.
+    std.sys.Fs.with_lock("${s.out}/lock", .Exclusive) { cook_alone(s)? }?
+}
+
+priv fn cook_alone(s: Setup) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let r = Report {}
+    let index = "${s.out}/${assets.INDEX}"
+    let was = std.sys.Fs.read_text(index) ?? ""
+    let old = try { std.json.decode<Record>(was)? } catch { std.json.Bad { .. } => Record {} }
+    if old.version != assets.INDEX_VERSION { old = Record {} }
+    // Another cooker may make other bytes of the same files, so their stamps say nothing.
+    if old.cooker != COOK_VERSION { for e in mut old.files { e.inputs.clear() } }
+    // Nor do they for a shader that was made in other formats, or by another DXC.
+    let shaders = shader_print(s.formats, s.dxc)
+    if old.shaders != shaders { for e in mut old.files { if e.kind == .Surface { e.inputs.clear() } } }
+    // Nor for a scene that was checked by another schema, or by none.
+    if old.schema != s.schema { for e in mut old.files { if is_scene_kind(e.kind) { e.inputs.clear() } } }
+    let (there, shut): (Vec<str>, Vec<str>) = ([], [])
+    find_files(s.source, "", mut there, mut shut, mut r.diagnostics)?
+    // No game finds a file that is called so, and no pack takes it.
+    for n in there {
+        if assets.kind_of(n) is .None || assets.is_canonical(n) { continue }
+        r.diagnostics.push(core.Diagnostic {
+            code: "cook.bad_name", path: "${s.source}/${n}", message: "an asset cannot be called so: ${assets.odd_name(n)}", expected: "a path below assets/, such as props/crate.png", actual: n.clone(), fix: "give the file or its folder another name",
+        })
+    }
+    there.retain({ n => assets.kind_of(n) is .None || assets.is_canonical(n) })
+    there.sort()
+    let new = Record { version: assets.INDEX_VERSION, cooker: COOK_VERSION, shaders, schema: s.schema.clone() }
+    // What is in a folder that nobody may look into is not gone: its last good version stays.
+    for e in old.files { if shut.any({ f => e.name.starts_with("${f}/") }) { r.assets.push(line_of(e, .Failed)); new.files.push(Entry { inputs: [], ..e.clone() }) } }
+    // Models first: a scene has their sockets in it.
+    let h = empty_shelf(there)
+    let queue = [n.clone() for n in there if !(assets.kind_of(n) is .Some(.Blueprint | .Scene))]
+    for n in there { if assets.kind_of(n) is .Some(.Blueprint | .Scene) { queue.push(n.clone()) } }
+    let scenes_end = queue.len()
+    let at = 0u64
+    while at < queue.len() || at == scenes_end {
+        // Last the meshes that these scenes have from the scenes in models.
+        if at == scenes_end { for n in layouts_in(new.files) { if there.contains(assets.file_of(n)) { queue.push(n.clone()) } }; if at == queue.len() { break } }
+        let name = queue[at].clone()
+        at += 1
+        let known: Option<assets.Kind> = if assets.is_model_scene(name) && at > scenes_end { .Some(assets.Kind.Mesh) } else if assets.file_of(name) == name { assets.kind_of(name) } else { Option<assets.Kind>.None }
+        let .Some(kind) = known else {
+            // Parts of a shader, not assets of their own.
+            if !name.ends_with(assets.SHADER_PART) && name != REDIRECTS { r.skipped.push(name.clone()) }
+            continue
+        }
+        let before = [e.clone() for e in old.files if e.kind != .Nav && made_from(e.name) == name && assets.kind_of(e.name) == .Some(e.kind)]
+        let lines: Vec<Line> = []
+        if !before.is_empty() && before.all({ e => is_fresh(e) }) {
+            for e in move before { lines.push(line_of(e, .Unchanged)); new.files.push(move e) }
+        } else {
+            let last = [e.clone() for e in before if at > scenes_end && new.files.any({ f => f.inputs.is_empty() && (f.scene ?? SceneView {}).layouts.contains(assets.file_of(name)) })]
+            let d = try {
+                if is_scene_kind(kind) && h.cooked.is_empty() { h.cooked = [e.clone() for e in new.files] }
+                for (e, changed) in move cook_file(s, mut h, kind, name, before)? { lines.push(line_of(e, if changed { .Cooked } else { .Unchanged })); new.files.push(move e) }
+                // A scene that could not be cooked again still shows the last good one, with the meshes that this had.
+                for e in last { if !new.files.any({ f => f.name == e.name }) { lines.push(line_of(e, .Unchanged)); new.files.push(Entry { inputs: [], ..e.clone() }) } }
+                Option<core.Diagnostic>.None
+            } catch {
+                std.sys.IoError { path, kind } => .Some(core.Diagnostic { code: "cook.io_error", path, message: "a file could not be used: ${kind}", fix: "check that it can be read, and that the disk has room" }),
+                // Whoever reads it has to know which file is meant.
+                d => .Some(core.Diagnostic { path: if d.path.is_empty() { "${s.source}/${assets.file_of(name)}" } else { d.path.clone() }, ..d.clone() }),
+            }
+            if d is .Some(x) {
+                // One mistake in a base stops all that need it, and is told once.
+                let text = std.json.encode(x)
+                if !r.diagnostics.any({ d => std.json.encode(d) == text }) { r.diagnostics.push(x) }
+                // Without its stamps, so that it is tried again each time.
+                for e in before { lines.push(line_of(e, .Failed)); new.files.push(Entry { inputs: [], ..e.clone() }) }
+                if before.is_empty() { lines.push(Line { name: name.clone(), kind, outcome: .Failed }) }
+            }
+        }
+        for l in move lines { r.assets.push(move l) }
+    }
+    bake_scenes(s, old, mut new, mut r)
+    for l in r.assets {
+        match l.outcome { .Cooked => { r.cooked += 1u64 }, .Unchanged => { r.unchanged += 1u64 }, .Failed => () }
+        r.bytes += l.bytes
+    }
+    // Back in the order of their names, each file's assets together.
+    new.files.sort_by({ a, b => assets.file_of(a.name).cmp(assets.file_of(b.name)) })
+    r.assets.sort_by({ a, b => assets.file_of(a.name).cmp(assets.file_of(b.name)) })
+    let told: Set<str> = Set.new<str>()
+    for e in new.files { for w in e.warnings { if told.insert(std.json.encode(w)) { r.warnings.push(w.clone()) } } }
+    let failed = [assets.file_of(a.name) for a in r.assets if a.outcome == .Failed]
+    for w in missing_assets(s, new.files.view_of(), failed.view_of()) { r.warnings.push(w.clone()) }
+    // Such as the .ttf that a .font.toml is made from.
+    r.skipped.retain({ name => !new.files.any({ e => e.inputs.any({ i => i.path == "${s.source}/${name}" }) }) })
+    for e in old.files { if !new.files.any({ n => n.name == e.name }) { r.removed += 1u64 } }
+    let text = std.json.encode(new)
+    if text != was { put(index, std.bytes.of_str(text).view_of())? }
+    // What the last index named stays one more time, for a game that still reads it.
+    if r.cooked + r.removed > 0u64 {
+        for e in std.sys.Fs.list(s.out)? {
+            if e.name is "index.json" | "lock" || e.kind is .Dir { continue }
+            if !(new.files.any { f => f.content.file() == e.name }) && !(old.files.any { f => f.content.file() == e.name }) { std.sys.Fs.remove("${s.out}/${e.name}") ?? () }
+        }
+    }
+    r.ok = r.diagnostics.is_empty()
+    r
+}
+
+pub const ON_WINDOWS: bool = std.path.host_flavor() is .Windows
+
+/// Whether `path` is in `folder` or in a folder of it. Both are as `Fs.resolve` gives them: on Windows with backslashes from
+/// the disk, and with slashes from `MemFs`.
+pub fn is_below(folder: str, path: str, windows: bool) -> bool {
+    if windows { path.replace("\\", "/").starts_with("${folder.replace("\\", "/")}/") } else { path.starts_with("${folder}/") }
+}
+
+/// The names of all files below `root`, less hidden ones and what editors leave behind. A folder in it that cannot be looked into
+/// is one of the `problems`, and goes to `shut`: it is no reason to cook nothing of the others.
+priv fn find_files(root: str, below: str, mut out: Vec<str>, mut shut: Vec<str>, mut problems: Vec<core.Diagnostic>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if below.is_empty() { root.clone() } else { "${root}/${below}" }
+    if below.is_empty() && !(std.sys.Fs.exists(dir)?) { return }
+    let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, path } => {
+        if below.is_empty() { fail std.sys.IoError { kind, path } }
+        // Else it went away since its parent was read.
+        if std.sys.Fs.exists(dir) ?? true {
+            shut.push(below.clone())
+            problems.push(core.Diagnostic {
+                code: "cook.shut_folder", path: dir, message: "this folder cannot be looked into: ${kind}; what was cooked from it before stays as it was", expected: "a folder that you may read",
+                actual: "${kind}", fix: "give yourself the right to read it, or move it out of assets/",
+            })
+        }
+        return
+    } }
+    for e in found {
+        if e.name.starts_with(".") || e.name.ends_with("~") { continue }
+        let name = if below.is_empty() { e.name.clone() } else { "${below}/${e.name}" }
+        match e.kind {
+            .Dir => find_files(root, name, mut out, mut shut, mut problems)?,
+            .File => out.push(name),
+            .Symlink => {
+                let real = std.sys.Fs.resolve("${root}/${name}") ?? ""
+                let home = std.sys.Fs.resolve(root)?
+                if is_below(home, real, ON_WINDOWS) && is_file(real) { out.push(name) } else {
+                    problems.push(core.Diagnostic {
+                        code: "cook.link_out", path: "${root}/${name}", message: if real.is_empty() { "this link leads nowhere" } else { "this link leads to a folder, or out of assets/" },
+                        expected: "a file in assets/", actual: if real.is_empty() { std.sys.Fs.read_link("${root}/${name}") ?? "" } else { real }, fix: "copy what it points at into assets/",
+                    })
+                }
+            },
+            .Other => (),
+        }
+    }
+}
+
+priv fn line_of(e: Entry, outcome: Outcome) -> Line { Line { name: e.name.clone(), kind: e.kind, outcome, bytes: e.content.bytes, hash: e.content.hash, model: e.model.clone(), font: e.font.clone(), scene: e.scene.clone(), nav: e.nav.clone() } }
+
+/// What it was cooked from: a file, or the scene in one, whose meshes come after the scenes that ask for them.
+priv fn made_from(name: str) -> str { let file = assets.file_of(name); if assets.is_scene_mesh(name) { "${file}${assets.SCENE_PART}" } else { file } }
+/// The scenes in models that the scenes among `all` have meshes from.
+priv fn layouts_in(all: [Entry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in all { if e.scene is .Some(v) { for x in v.layouts { let name = "${x}${assets.SCENE_PART}"; if !out.contains(name) { out.push(name) } } } }
+    out.sort()
+    out
+}
+
+/// Whether nothing the asset was made from has been touched.
+priv fn is_fresh(e: Entry) -> bool needs { std.sys.Fs } {
+    if e.inputs.is_empty() { return false }
+    for i in e.inputs {
+        let now = stamp_of(i.path)
+        if now != i.stamp || (now == 0u64) != i.absent { return false }
+    }
+    true
+}
+
+/// Of the file itself where `path` is a link: an edit does not touch the link. None when it is not there.
+priv fn stat_file(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(path)?
+        .Some(if s.kind is .Symlink { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } else { s })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Differs whenever a file was written, and is 0 when it is not there.
+priv fn stamp_of(path: str) -> u64 needs { std.sys.Fs } {
+    let s = stat_file(path) ?? return 0u64
+    std.num.max(1u64, std.hash.mix64(s.modified.ns.to_u64()) ^ std.hash.mix64(s.len ^ (s.inode << 20u64)))
+}
+
+/// Reads the file, and cooks it unless this very content was cooked before. Whether the cooked bytes changed comes second.
+priv fn cook_file(s: Setup, mut h: Shelf, kind: assets.Kind, name: str, before: Vec<Entry>) -> Vec<(Entry, bool)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Diagnostic, std.sys.IoError } {
+    // The stamps come first: what is written while we read counts as newer.
+    let path = "${s.source}/${assets.file_of(name)}"
+    let own = settled_stamp(path)
+    let sources = sources_of(s, mut h, kind, name)?
+    let key = COOK_VERSION
+    for x in sources { key = std.hash.wyhash(x.bytes.view_of(), key) }
+    // A shader for Vulkan alone keeps the key it always had.
+    let shaders = shader_print(s.formats, s.dxc)
+    if kind == .Surface && shaders != 0u64 { key = std.hash.mix64(key ^ shaders) }
+    let inputs = [Input { path: path.clone(), stamp: sources[0].stamp ?? own }].to_vec()
+    for x in sources.view_of()[1..] { inputs.push(Input { path: x.path.clone(), stamp: if x.absent { 0u64 } else { x.stamp ?? settled_stamp(x.path) }, absent: x.absent }) }
+    if !before.is_empty() && before.all({ e => e.key == key && file_there("${s.out}/${e.content.file()}") }) { return [(Entry { inputs: inputs.clone(), ..e.clone() }, false) for e in before] }
+    let out: Vec<(Entry, bool)> = []
+    let made = make_all(s, h, kind, name, sources.view_of())?
+    for p in made.parts {
+        let content = assets.content_of(p.bytes.view_of())
+        if !file_there("${s.out}/${content.file()}") { put("${s.out}/${content.file()}", p.bytes.view_of())? }
+        let e = Entry { name: "${name}${p.name}", kind: p.kind, content, key, inputs: inputs.clone(), refs: p.refs.clone() }
+        if out.is_empty() { e.warnings = [core.Diagnostic { path: if is_scene_kind(kind) { w.path.clone() } else { path.clone() }, ..w.clone() } for w in made.warnings]; e.model = made.model.clone(); e.font = made.font.clone(); e.scene = made.scene.clone() }
+        let changed = !before.any({ b => b.name == e.name && b.content == content })
+        out.push((e, changed))
+    }
+    out
+}
+
+/// 0 for a file that was written just now: it may be written again without its time showing it. The next look compares its
+/// content then.
+priv fn settled_stamp(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let s = stat_file(path) ?? return 0u64
+    if std.sys.Clock.wall().ns - s.modified.ns < 100_000_000i64 { 0u64 } else { stamp_of(path) }
+}
+
+priv fn file_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+/// The same, but false for a folder too.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { if stat_file(path) is .Some(s) { s.kind is .File } else { false } }
+
+/// Writes a file beside its place and moves it there, so nobody ever finds half of it. It does not wait for the disk:
+/// after a power cut, `assets.damaged` finds what was lost.
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "${path}.next"
+    {
+        let f = std.sys.Fs.open(next, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move f)
+        std.sys.Fs.write_all(f, bytes)?
+    }
+    std.sys.Fs.rename(next, path)?
+}
+
+priv fn put_changed(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let same = (std.sys.Fs.read(path) ?? []) == bytes.to_vec()
+    if !same { put(path, bytes)? }
+    !same
+}

@@ -1,0 +1,484 @@
+/// The part of a `Shop` that takes time: it copies the mods that the player chose in the shop, and looks at each byte of the copy.
+///
+/// A copy becomes a mod in this order, so that neither a crash nor the shop leaves half of one: the bytes go into a file that no game
+/// looks for (`.part`), all of it is on the disk, all of it was compared with its own table, the shop says that it left the mod alone all
+/// that time, it gets its name, and `index.json` has it. No copy is written over or taken away while a game may read it: the old ones go
+/// at the next start.
+///
+/// Whether a copy that is whole is also a mod for this game is for `assets` to say, as it depends on the other mods too. So the version
+/// before it stays in the index as its spare until the game took the new one. When the game refuses that, the spare plays on, also at
+/// each next start.
+namespace content
+
+/// In the folder of mods.
+pub const WORKSHOP: str = "workshop"
+priv const INDEX: str = "index.json"
+priv const MODS_LOCK: str = "workshop.lock"
+priv const MOST_PATH: u64 = 4096u64
+
+/// What the game's thread and the worker tell each other.
+pub struct ModBoard {
+    pub wants: Vec<ModWant> = []
+    /// Whether the shop was asked at all. Before that nothing is taken away.
+    pub known: bool = false
+    /// Goes up with each other list of `wants`, and with each time that the shop was asked.
+    pub order: u64 = 0u64
+    pub looks: u64 = 0u64
+    pub rows: Vec<ShopMod> = []
+    /// The copies to use, by their path in the folder of mods. `arrivals` goes up when it changes.
+    pub files: Vec<str> = []
+    pub spares: Vec<assets.ModSpare> = []
+    pub arrivals: u64 = 0u64
+    /// What the game made of them, by their names in `workshop`. `verdicts` goes up with each set of files that the game takes.
+    pub used: Vec<str> = []
+    pub refused: Vec<RefusedCopy> = []
+    pub verdicts: u64 = 0u64
+    pub stop: bool = false
+}
+/// A copy that is whole, and that the game does not take.
+@derive(Eq)
+pub struct RefusedCopy { pub file: str = "", pub why: core.Diagnostic = core.Diagnostic {} }
+/// One that the player chose.
+@derive(Eq)
+pub struct ModWant { pub id: u64 = 0u64, pub stamp: u64 = 0u64, pub ready: bool = false, pub folder: str = "" }
+
+@derive(Copy, Eq, std.Json)
+pub enum ModState {
+    /// The shop has it not ready, or others are first.
+    Waiting
+    /// The shop fetches it.
+    Fetching { done: u64, total: u64 }
+    Copying { done: u64, total: u64 }
+    /// The game has this version, if it takes it: `files.mod_problems()` says more.
+    Here
+    /// The disk is in the way. It is tried again.
+    Stalled(StallReason)
+    /// It is no mod for this game. `file` is the last good version, if there was one, and that plays on.
+    Refused
+}
+pub fn ModState.text(s: ModState) -> str {
+    match s {
+        .Waiting => "waits for the shop",
+        .Fetching { done, total } => "the shop fetches it, ${done} of ${total} B",
+        .Copying { done, total } => "is copied, ${done} of ${total} B",
+        .Here => "here",
+        .Stalled(why) => "waits: ${why.text()}",
+        .Refused => "refused",
+    }
+}
+
+/// What a worker begins with. `folder` is `workshop` in the folder of mods; empty for none.
+pub linear struct ModStart { pub board: std.sync.Shared<std.sync.Mutex<ModBoard>>, pub folder: str }
+pub fn ModStart.drop(move s: ModStart) { let ModStart { board, .. } = s; std.sync.Shared.release_mutex(move board) }
+
+/// A copy that is whole. `spare` is the version before it, as long as the game did not take this one.
+@derive(Eq, std.Json)
+priv struct Kept { id: u64 = 0u64, stamp: u64 = 0u64, file: str = "", spare: str = "" }
+@derive(Eq, std.Json)
+priv struct Index { version: u32 = 1u32, mods: Vec<Kept> = [] }
+
+/// `source` with the copies that are there from the last time, so that a game has them from its first frame on, with or without a
+/// shop. Give the result to `assets.Session.open_own`.
+pub fn with_workshop(source: assets.ModSource) -> assets.ModSource needs { std.sys.Fs } {
+    if source.folder.is_empty() { return source.clone() }
+    let out = source.clone()
+    let kept = read_index("${source.folder}/${WORKSHOP}")
+    out.also.append_cloned(paths_of(kept))
+    out.spares.append_cloned(spares_of(kept))
+    out
+}
+/// The player can write to it, so a name in it has to be one that `Porter` gives.
+priv fn read_index(folder: str) -> Vec<Kept> needs { std.sys.Fs } {
+    let path = "${folder}/${INDEX}"
+    let s = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return [] }
+    if s.kind != .File || s.len > 1_048_576u64 { return [] }
+    let i = try { std.json.decode<Index>(std.sys.Fs.read_text(path)?)? } catch { std.sys.IoError { .. } => return [], std.Malformed { .. } => return [], std.json.Bad { .. } => return [] }
+    let out: Vec<Kept> = []
+    for k in i.mods {
+        if i.version != 1u32 || out.len() == STORE_MODS || out.any({ x => x.id == k.id }) { continue }
+        let spare = if k.spare != k.file && is_copy_there(folder, k.spare, k.id) { k.spare.clone() } else { "" }
+        // Without the new one the old one is all there is, and the shop's is copied again.
+        if is_copy_there(folder, k.file, k.id) { out.push(Kept { spare, ..k.clone() }) } else if !spare.is_empty() { out.push(Kept { id: k.id, file: spare }) }
+    }
+    out
+}
+priv fn paths_of(kept: [Kept]) -> Vec<str> { let out = ["${WORKSHOP}/${k.file}" for k in kept]; out.sort(); out }
+priv fn spares_of(kept: [Kept]) -> Vec<assets.ModSpare> { [assets.ModSpare { file: "${WORKSHOP}/${k.file}", spare: "${WORKSHOP}/${k.spare}" } for k in kept if !k.spare.is_empty()] }
+priv fn is_copy_there(folder: str, file: str, id: u64) -> bool needs { std.sys.Fs } { is_copy_of(file, id) && (std.sys.Fs.exists("${folder}/${file}") ?? false) }
+priv fn copy_name(id: u64, digest: str) -> str { "${id}-${digest[0..32]}${assets.PACK_ENDING}" }
+priv fn is_copy_of(file: str, id: u64) -> bool {
+    let head = "${id}-"
+    file.len() == head.len() + 32 + assets.PACK_ENDING.len() && file.starts_with(head) && file.ends_with(assets.PACK_ENDING) && assets.is_hex(file[head.len()..head.len() + 32], 32u64)
+}
+
+@derive(Copy, Eq)
+priv enum ModPhase { Idle, Copying, Checking, Asking }
+
+/// Something that went wrong with one version of a mod.
+priv struct ModFault { id: u64 = 0u64, stamp: u64 = 0u64, state: ModState = .Refused, problem: core.Diagnostic = core.Diagnostic {}, fails: u32 = 0u32, rest_until: u64 = 0u64 }
+
+pub linear struct Porter {
+    pub board: std.sync.Shared<std.sync.Mutex<ModBoard>>
+    pub folder: str
+    priv order: u64 = 0u64
+    priv known: bool = false
+    priv wants: Vec<ModWant> = []
+    priv kept: Vec<Kept> = []
+    /// What the game said last.
+    priv verdicts: u64 = 0u64
+    priv used: Vec<str> = []
+    priv refused: Vec<RefusedCopy> = []
+    /// The largest file of a mod.
+    priv most: u64 = 0u64
+    priv faults: Vec<ModFault> = []
+    priv phase: ModPhase = .Idle
+    /// What it works on, unless it is idle.
+    priv at: ModWant = ModWant {}
+    priv path: str = ""
+    priv stat: Option<std.sys.Stat> = .None
+    priv done: u64 = 0u64
+    priv total: u64 = 0u64
+    priv looks: u64 = 0u64
+    priv digest: str = ""
+    priv source: Option<std.os.Fd> = .None
+    priv file: Option<std.os.Fd> = .None
+    priv check: Option<assets.PackCheck> = .None
+    priv lock: Option<std.os.Fd> = .None
+    priv lock_at: u64 = 0u64
+    priv lock_fails: u32 = 0u32
+    priv tidied: bool = false
+}
+pub fn Porter.new(move s: ModStart) -> Porter { let ModStart { board, folder } = s; Porter { board: move board, folder: move folder, most: assets.PackLimits.community().max_total } }
+
+/// Copies mods until `stop`. `work` is that of a `Shop`. `start` runs it.
+pub fn carry(work: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(start) = std.hot.try_box_into_inner<ModStart>(work) else { return }
+    let p = Porter.new(move start)
+    while !p.stopped() { if !p.step(PIECE) { std.sys.Clock.sleep(std.time.Duration { ns: NAP }) } }
+    p.close()
+}
+/// What `carry` does, a step at a time. Take it once.
+pub fn Shop.porter(s: Shop) -> Porter { Porter.new(std.hot.box_into_inner<ModStart>(s.work)) }
+pub fn Porter.stopped(p: Porter) -> bool { std.tasks.scope_cancelled() || p.board.with_mutex({ mut b => b.stop }) }
+pub fn Porter.close(move p: Porter) needs { std.sys.Fs } {
+    p.put_down()
+    p.unlock()
+    let Porter { board, source, file, lock, .. } = p
+    close_file(move source)
+    close_file(move file)
+    close_file(move lock)
+    std.sync.Shared.release_mutex(move board)
+}
+
+/// The next small thing: up to `most` bytes. False when there is nothing to do for now.
+pub fn Porter.step(mut p: Porter, most: u64 = PIECE) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if p.folder.is_empty() { return false }
+    let now = std.sys.Clock.now()
+    p.heed()
+    if !p.known { return false }
+    match p.phase {
+        .Idle => (),
+        .Copying => { p.copy_more(most, now); return true },
+        .Checking => { p.check_more(most, now); return true },
+        .Asking => return p.finish(now),
+    }
+    let gone = p.kept.any({ k => !p.wants.any({ w => w.id == k.id }) })
+    let next = p.next(now)
+    let settled = p.kept.any({ k => p.is_settled(k) })
+    if !gone && !settled && next is .None { if p.lock is .Some(_) { p.unlock() }; return false }
+    if !p.take_lock(now) { return false }
+    // Another copy of the game may have done it all meanwhile.
+    if p.kept.any({ k => !p.wants.any({ w => w.id == k.id }) }) {
+        p.kept.retain { k => p.wants.any({ w => w.id == k.id }) }
+        p.write_index()
+        p.show_all()
+    }
+    if p.kept.any({ k => p.is_settled(k) }) {
+        p.kept = [if p.is_settled(k) { Kept { spare: "", ..k.clone() } } else { k.clone() } for k in p.kept]
+        p.write_index()
+    }
+    if p.next(now) is .Some(w) { p.begin(w, now); return true }
+    false
+}
+
+/// The game took this version, so nobody needs the one before it.
+priv fn Porter.is_settled(p: Porter, k: Kept) -> bool { !k.spare.is_empty() && p.used.contains(k.file) }
+priv fn Porter.refusal(p: Porter, file: str) -> Option<core.Diagnostic> { if p.refused.find({ r => r.file == file }) is .Some(r) { .Some(r.why.clone()) } else { .None } }
+/// The version before a new one: the last that the game took, or may take. One that it refused is of no use.
+priv fn Porter.spare_for(p: Porter, id: u64, name: str) -> str {
+    let k = p.kept.find({ k => k.id == id }) ?? return ""
+    if k.file == name { return k.spare.clone() }
+    let best = if k.spare.is_empty() || p.used.contains(k.file) { k.file.clone() } else { k.spare.clone() }
+    if best == name || p.refusal(best) is .Some(_) { "" } else { best }
+}
+
+/// Takes over what the player chose, and what the game says of the copies.
+priv fn Porter.heed(mut p: Porter) needs { std.sys.Fs } {
+    let verdicts = p.board.with_mutex({ mut b => b.verdicts })
+    if verdicts != p.verdicts {
+        p.verdicts = verdicts
+        let (used, refused) = p.board.with_mutex({ mut b => (b.used.clone(), b.refused.clone()) })
+        p.used = used
+        p.refused = refused
+        if p.phase == .Idle { p.show_all() }
+    }
+    let order = p.board.with_mutex({ mut b => b.order })
+    if order == p.order { return }
+    p.order = order
+    let first = !p.known
+    let (known, wants) = p.board.with_mutex({ mut b => (b.known, b.wants.clone()) })
+    p.known = known
+    p.wants = wants
+    if first && known { p.kept = read_index(p.folder); p.hand_over() }
+    // The shop is at it again, or the player wants it no more. What was read of it may be of two versions.
+    if p.phase != .Idle && !p.wants.contains(p.at) { p.put_down() }
+    p.faults.retain { f => p.wants.any({ w => w.id == f.id }) }
+    p.show_all()
+}
+/// The first that is ready and is another version than the copy.
+priv fn Porter.next(p: Porter, now: u64) -> Option<ModWant> {
+    for w in p.wants {
+        if !w.ready || p.kept.any({ k => k.id == w.id && k.stamp == w.stamp }) { continue }
+        if p.faults.any({ f => f.id == w.id && f.stamp == w.stamp && (f.state is .Refused || f.rest_until > now) }) { continue }
+        return .Some(w.clone())
+    }
+    .None
+}
+
+// --- one mod ---
+
+/// What is wrong with a folder that the shop names, if anything.
+priv fn bad_folder(path: str, os: std.os.Os) -> Option<core.Diagnostic> {
+    let parts = path.replace("\\", if os is .Windows { "/" } else { "\\" }).split("/")
+    let b = std.bytes.of_str(path)
+    let whole = if os is .Windows { b.len() > 3 && (b[1] == ':' && (b[2] == '/' || b[2] == '\\') || path.starts_with("\\\\")) } else { path.starts_with("/") }
+    let why = if path.len() > MOST_PATH { "it is too long" } else if !whole { "it is not from the root of a disk" } else if b.any({ x => x < 32u8 || x == 127u8 }) { "there are control characters in it" } else if parts.any({ x => x == ".." || x == "." }) { "it goes up again" } else { return .None }
+    .Some(refused_mod("bad_folder", platform.clean_text(b, 200u64), "the shop names a folder that cannot be right: ${why}", "the whole path of a folder", "another one", "let the shop check the files of the game"))
+}
+priv fn refused_mod(code: str, path: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "content.mod_${code}", severity: "warning", path: path.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: fix.clone() }
+}
+
+/// The one pack in the folder of a mod, opened. Links are not followed: one could name any file of the player's.
+priv fn Porter.open_source(mut p: Porter, w: ModWant) needs { std.sys.Fs } fails { core.Diagnostic } {
+    if bad_folder(w.folder, std.os.target()) is .Some(d) { fail d }
+    let top = std.sys.Fs.stat(w.folder) ?? fail unread(w.folder)
+    if top.kind == .File { fail refused_mod("legacy", w.folder, "this mod is a single file, from before the shop kept them in folders", "a folder with one ${assets.PACK_ENDING}", "a file", "its author can upload it again") }
+    if top.kind != .Dir { fail refused_mod("bad_folder", w.folder, "the shop names something that is no folder", "a folder", "a link, or something else", "let the shop check the files of the game") }
+    let names = [e.name.clone() for e in std.sys.Fs.list(w.folder) ?? fail unread(w.folder) if std.text.ascii_lower_str(e.name).ends_with(assets.PACK_ENDING)]
+    if names.len() != 1 { fail refused_mod("no_one_pack", w.folder, if names.is_empty() { "there is no pack in this mod" } else { "there is more than one pack in this mod" }, "one file that ends in ${assets.PACK_ENDING}", "${names.len()}", "its author can upload the one file that `sausage pack` made") }
+    let path = "${w.folder}/${names[0]}"
+    let named = std.sys.Fs.stat(path) ?? fail unread(path)
+    if named.kind != .File { fail refused_mod("not_a_file", path, "the pack of this mod is no plain file", "a file", match named.kind { .Symlink => "a link", .Dir => "a folder", _ => "something else" }, "its author can upload the one file that `sausage pack` made") }
+    let most = p.most
+    if named.len > most { fail refused_mod("too_large", path, "the pack of this mod is too large", "${most} bytes at most", "${named.len}", "its author can make it smaller") }
+    let f = std.sys.Fs.open(path, .ReadNonBlock) ?? fail unread(path)
+    let now = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat_fd(f)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+    let same = if now is .Some(s) { s.kind == .File && s.file_id() == named.file_id() && s.len == named.len } else { false }
+    if !same { std.sys.Fs.close_quiet(move f); fail unread(path) }
+    close_file(std.mem.replace(mut p.source, .Some(move f)))
+    p.path = path
+    p.stat = .Some(named)
+    p.total = named.len
+}
+
+priv fn Porter.part(p: Porter) -> str { "${p.folder}/${p.at.id}${PART}" }
+
+priv fn Porter.begin(mut p: Porter, w: ModWant, now: u64) needs { std.sys.Fs } {
+    p.at = w.clone()
+    p.done = 0u64
+    try { p.open_source(w)? } catch { d => { p.wrong(d, now); return } }
+    let part = p.part()
+    try {
+        try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { kind, path } => { if kind != .NotFound { fail std.sys.IoError { kind, path } } } }
+        close_file(std.mem.replace(mut p.file, .Some(std.sys.Fs.open(part, .ReadWriteCreateNew)?)))
+    } catch { std.sys.IoError { kind, .. } => { p.stall(reason_of(kind), part, kind, now); return } }
+    p.phase = .Copying
+    p.tell(.Copying { done: 0u64, total: p.total }, .None)
+}
+
+priv fn Porter.copy_more(mut p: Porter, most: u64, now: u64) needs { std.sys.Fs } {
+    let n = std.num.min(std.num.max(most, 1u64), p.total - p.done)
+    let bytes = try { if p.source is .Some(f) { std.sys.Fs.read_exact_at(f, p.done, n)? } else { [] } } catch { std.sys.IoError { kind, .. } => { p.stall(.SourceGone, p.path, kind, now); return } }
+    let part = p.part()
+    try {
+        if p.file is .Some(f) {
+            let put = 0u64
+            while put < bytes.len() {
+                let k = std.sys.Fs.write_at(f, p.done + put, bytes[put..])?
+                if k == 0u64 { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+                put += k
+            }
+            p.done += n
+            if p.done == p.total { std.sys.Fs.sync(f, .Stable)? }
+        }
+    } catch { std.sys.IoError { kind, .. } => { p.stall(reason_of(kind), part, kind, now); return } }
+    p.tell(.Copying { done: p.done, total: p.total }, .None)
+    if p.done < p.total { return }
+    // Whoever wrote to it meanwhile did so without the shop's word.
+    let after = try { if p.source is .Some(f) { Option<std.sys.Stat>.Some(std.sys.Fs.stat_fd(f)?) } else { Option<std.sys.Stat>.None } } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+    let still = if after is .Some(a) { if p.stat is .Some(b) { a.len == b.len && a.modified == b.modified } else { false } } else { false }
+    if !still { p.stall(.SourceGone, p.path, .NotFound, now); return }
+    close_file(std.mem.replace(mut p.source, .None))
+    p.looks = p.board.with_mutex({ mut b => b.looks })
+    try {
+        let pack = if p.file is .Some(f) { assets.Pack.open(f, part, assets.PackLimits.community())? } else { fail unread(part) }
+        p.digest = assets.digest_text(pack.digest)
+        p.check = .Some(assets.PackCheck.of(move pack))
+        p.phase = .Checking
+    } catch { d => if d.code == "pack.io_error" { p.stall(.Disk, part, .NotFound, now) } else { p.wrong(core.Diagnostic { path: p.path.clone(), ..d }, now) } }
+}
+
+priv fn Porter.check_more(mut p: Porter, most: u64, now: u64) needs { std.sys.Fs } {
+    let done = try {
+        let .Some(c) = std.mem.replace(mut p.check, .None) else { return }
+        let end = if p.file is .Some(f) { c.step(f, most)? } else { true }
+        p.check = .Some(move c)
+        end
+    } catch {
+        std.sys.IoError { kind, .. } => { p.stall(.Disk, p.part(), kind, now); return },
+        d => { p.wrong(core.Diagnostic { path: p.path.clone(), ..d }, now); return },
+    }
+    if !done { return }
+    p.check = .None
+    close_file(std.mem.replace(mut p.file, .None))
+    p.phase = .Asking
+}
+
+/// The copy counts once the shop was asked again after the last byte was read, and still says that this version stands. One look may
+/// have been under way at that moment, so it takes two. False while it waits for that.
+priv fn Porter.finish(mut p: Porter, now: u64) -> bool needs { std.sys.Fs } {
+    if p.board.with_mutex({ mut b => b.looks }) < p.looks + 2 { return false }
+    // The answer may be another list.
+    p.heed()
+    if p.phase != .Asking { return true }
+    let (part, name) = (p.part(), copy_name(p.at.id, p.digest))
+    let path = "${p.folder}/${name}"
+    let (id, stamp) = (p.at.id, p.at.stamp)
+    try {
+        // The very same pack under a newer stamp: what is there was looked at, and a game may have it open.
+        if p.kept.any({ k => k.file == name || k.spare == name }) { std.sys.Fs.remove(part)? } else {
+            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, path: at } => { if kind != .NotFound { fail std.sys.IoError { kind, path: at } } } }
+            std.sys.Fs.rename(part, path)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p.folder)) ?? ()
+        }
+    } catch { std.sys.IoError { kind, .. } => { p.stall(reason_of(kind), path, kind, now); return true } }
+    let spare = p.spare_for(id, name)
+    p.kept.retain { k => k.id != id }
+    p.kept.push(Kept { id, stamp, file: name, spare })
+    p.faults.retain { f => f.id != id }
+    p.phase = .Idle
+    p.write_index()
+    p.show_all()
+    true
+}
+
+// --- the folder ---
+
+/// One copy of the game at a time writes there.
+priv fn Porter.take_lock(mut p: Porter, now: u64) -> bool needs { std.sys.Fs } {
+    if p.lock is .Some(_) { return true }
+    if now < p.lock_at { return false }
+    try {
+        std.sys.Fs.make_dir_all(p.folder)?
+        let f = std.sys.Fs.open("${p.folder}/${MODS_LOCK}", .ReadWriteCreateNoFollow)?
+        try { std.sys.Fs.lock(f, .ExclusiveNonBlocking)? } catch { e => { std.sys.Fs.close_quiet(move f); fail e } }
+        close_file(std.mem.replace(mut p.lock, .Some(move f)))
+    } catch { std.sys.IoError { kind, path } => {
+        let why = if kind == .WouldBlock { StallReason.OtherCopy } else { reason_of(kind) }
+        p.lock_at = now + (if why == .OtherCopy { SECOND } else { rest_after(p.lock_fails) })
+        p.lock_fails += 1u32
+        for w in p.wants { if w.ready && !p.kept.any({ k => k.id == w.id && k.stamp == w.stamp }) { p.tell_of(w.id, .Stalled(why), .Some(stalled_mod(w.id, why, path, kind))) } }
+        return false
+    } }
+    p.lock_fails = 0u32
+    // Another copy of the game may have been here since.
+    p.kept = read_index(p.folder)
+    p.hand_over()
+    p.tidy()
+    p.show_all()
+    true
+}
+priv fn rest_after(fails: u32) -> u64 { std.num.min(FIRST_REST << std.num.min(fails, 5u32).to_u64(), MOST_REST) }
+priv fn Porter.unlock(mut p: Porter) needs { std.sys.Fs } {
+    let f = std.mem.replace(mut p.lock, .None)
+    if f is .Some(fd) { std.sys.Fs.lock(fd, .Unlock) ?? () }
+    close_file(move f)
+}
+/// Takes away halves, and copies that no index names. Once, before this run makes any: later the game may still read one that was
+/// replaced. It touches only names that a `Porter` gives.
+priv fn Porter.tidy(mut p: Porter) needs { std.sys.Fs } {
+    if p.tidied { return }
+    p.tidied = true
+    for e in std.sys.Fs.list(p.folder) ?? [] {
+        let id = std.num.parse_u64(e.name.split("-")[0]) ?? 0u64
+        let old = id != 0u64 && is_copy_of(e.name, id) && !p.kept.any({ k => k.file == e.name || k.spare == e.name })
+        let half = e.name.ends_with(PART) && (std.num.parse_u64(e.name[..e.name.len() - PART.len()]) ?? 0u64) != 0u64
+        if old || half { std.sys.Fs.remove("${p.folder}/${e.name}") ?? () }
+    }
+}
+priv fn Porter.write_index(p: Porter) needs { std.sys.Fs } {
+    // Without it the next start copies them again, and nothing else is lost.
+    std.sys.Fs.write_atomic("${p.folder}/${INDEX}", std.bytes.of_str(std.json.encode(Index { mods: p.kept.clone() }))) ?? ()
+    p.hand_over()
+}
+/// Tells the game's thread which copies there are.
+priv fn Porter.hand_over(p: Porter) {
+    let (files, spares) = (paths_of(p.kept), spares_of(p.kept))
+    p.board.with_mutex({ mut b => { b.files = files.clone(); b.spares = spares.clone(); b.arrivals += 1 } })
+}
+
+// --- what goes wrong ---
+
+priv fn Porter.put_down(mut p: Porter) needs { std.sys.Fs } {
+    let part = if p.phase == .Idle { "" } else { p.part() }
+    p.check = .None
+    close_file(std.mem.replace(mut p.source, .None))
+    close_file(std.mem.replace(mut p.file, .None))
+    p.phase = .Idle
+    if !part.is_empty() { std.sys.Fs.remove(part) ?? () }
+}
+/// This version is no mod, unless the disk is at fault.
+priv fn Porter.wrong(mut p: Porter, d: core.Diagnostic, now: u64) needs { std.sys.Fs } {
+    if d.code == "pack.io_error" { p.stall(.SourceGone, d.path, .NotFound, now); return }
+    p.fault(.Refused, d, 0u32, 0u64)
+}
+priv fn Porter.stall(mut p: Porter, why: StallReason, path: str, kind: std.sys.IoKind, now: u64) needs { std.sys.Fs } {
+    let (id, stamp) = (p.at.id, p.at.stamp)
+    let fails = (p.faults.find({ f => f.id == id && f.stamp == stamp }) ?? ModFault {}).fails
+    p.fault(.Stalled(why), stalled_mod(id, why, path, kind), fails + 1u32, now + rest_after(fails))
+}
+priv fn Porter.fault(mut p: Porter, state: ModState, d: core.Diagnostic, fails: u32, rest_until: u64) needs { std.sys.Fs } {
+    if p.phase == .Idle { p.phase = .Copying }
+    p.put_down()
+    let (id, stamp) = (p.at.id, p.at.stamp)
+    p.faults.retain { f => f.id != id }
+    p.faults.push(ModFault { id, stamp, state, problem: d.clone(), fails, rest_until })
+    p.tell(state, .Some(d.clone()))
+}
+priv fn stalled_mod(id: u64, why: StallReason, path: str, kind: std.sys.IoKind) -> core.Diagnostic {
+    core.Diagnostic { code: "content.mod_stalled", severity: "warning", path: path.clone(), field: "${id}", message: "this mod cannot be copied for now: ${why.text()}", expected: "a file and a folder that the game may use", actual: "${kind}", fix: if why == .NoSpace { "make room on the disk; it goes on by itself" } else { "nothing, or check who may write to the folder; it is tried again by itself" } }
+}
+
+// --- what the game's thread shows ---
+
+priv fn Porter.tell(p: Porter, state: ModState, problem: Option<core.Diagnostic>) { p.tell_of(p.at.id, state, problem) }
+priv fn Porter.tell_of(p: Porter, id: u64, state: ModState, problem: Option<core.Diagnostic>) {
+    p.board.with_mutex({ mut b => { if b.rows.find_index({ r => r.id == id }) is .Some(i) { b.rows[i].state = state; b.rows[i].problem = problem.clone() } } })
+}
+priv fn Porter.show_all(p: Porter) {
+    let rows: Vec<ShopMod> = []
+    for w in p.wants {
+        let have = p.kept.find({ k => k.id == w.id })
+        let r = ShopMod { id: w.id }
+        if have is .Some(k) {
+            let no = p.refusal(k.file)
+            let plays = if no is .Some(_) { k.spare.clone() } else { k.file.clone() }
+            if !plays.is_empty() { r.file = "${WORKSHOP}/${plays}" }
+            if k.stamp == w.stamp { r.state = if no is .Some(_) { .Refused } else { .Here }; r.problem = no }
+        }
+        if r.state is .Waiting { if p.faults.find({ f => f.id == w.id && f.stamp == w.stamp }) is .Some(f) { r.state = f.state; r.problem = .Some(f.problem.clone()) } }
+        rows.push(r)
+    }
+    p.board.with_mutex({ mut b => { b.rows = rows.clone() } })
+}

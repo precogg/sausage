@@ -1,0 +1,147 @@
+/// Opaque meshes with the same mesh and material share one draw call per pass, wherever in the list they are (ADR 0046).
+///
+/// Batches are drawn in the order in which their first members were given, and members in the order given. So a list that is
+/// already grouped is drawn as it is. The instances go up once, in that order, and every pane and pass draws from them.
+namespace render
+
+/// The opaque draws of one mesh with one material, next to each other in the stream of instances.
+@derive(Copy)
+priv struct Run { mesh: u64 = 0, material: u64 = 0, first: u32 = 0u32, count: u32 = 0u32 }
+
+/// Draws next to each other in the game's list that go to one run. Most lists have few of these, however long they are.
+@derive(Copy)
+priv struct Span {
+    /// Place of the first in the game's list, and how many.
+    at: u64 = 0
+    count: u32 = 0u32
+    /// Where the next one of its run is, or 0: the first span is never a next one.
+    next: u64 = 0
+}
+
+/// The first and the last span of a run.
+@derive(Copy)
+priv struct Chain { first: u64 = 0, last: u64 = 0 }
+
+/// Working room that `push_meshes` keeps from frame to frame.
+pub struct Batcher {
+    pub spans: Vec<Span> = []
+    /// One for each of `Renderer.runs`.
+    pub chains: Vec<Chain> = []
+    /// Which run has a mesh and a material, by `batch_key`.
+    pub runs: Map<u64, u64> = Map.new<u64, u64>()
+    /// The key of the last draw, and the place in the list after it.
+    pub last: u64 = 0
+    pub after: u64 = 0
+    /// Whether some run was gone back to, so that the list's order is not that of the instances.
+    pub scattered: bool = false
+}
+
+pub fn Batcher.clear(mut b: Batcher) {
+    b.spans.clear()
+    b.chains.clear()
+    b.runs.clear()
+    b.last = 0
+    b.after = 0
+    b.scattered = false
+}
+
+/// Never 0, as ids start at 1.
+priv fn batch_key(d: platform.DrawMesh) -> u64 { d.mesh.to_u64() << 32u64 | d.material.to_u64() }
+
+/// Begins a span with the draw at place `at` of the list, in the run that its mesh and material have. Its ids are known to be good.
+pub fn Renderer.open_span(mut r: Renderer, at: u64, d: platform.DrawMesh) {
+    let key = batch_key(d)
+    if key != r.batcher.last { r.stats.mesh_neighbours += 1u32 }
+    let span = r.batcher.spans.len()
+    r.batcher.spans.push(Span { at })
+    if r.batcher.runs.get_cloned(key) is .Some(run) {
+        // Back to the last run, over draws that were left out, changes no order.
+        if run + 1 != r.runs.len() { r.batcher.scattered = true }
+        r.batcher.spans[r.batcher.chains[run].last].next = span
+        r.batcher.chains[run].last = span
+    } else {
+        r.batcher.runs.insert(key, r.runs.len())
+        r.batcher.chains.push(Chain { first: span, last: span })
+        r.runs.push(Run { mesh: d.mesh.to_u64() - 1, material: slot_of(d.material) })
+    }
+    r.batcher.last = key
+}
+
+/// `lead` is the first word, as `Renderer.lead_of` gives it.
+pub fn Renderer.push_instance(mut r: Renderer, d: platform.DrawMesh, joints: [platform.JointMatrix], lead: u32) {
+    push_draw(mut r.graph, d, lead)
+    if !r.casters.on { return }
+    // One slot per instance keeps run.first valid even across runs without shadows.
+    let ball = core.V4 {}
+    if casts_shadow(r, slot_of(d.material)) && r.meshes[d.mesh.to_u64() - 1] is .Some(kept) {
+        // A copy: the growth is of this instance only.
+        let m = kept
+        if m.shapes > 0u32 { m.radius += r.shape_growth(m, d) }
+        ball = ball_of(m, d, joints)
+        ball.w += padding_of(r, d.material)
+    }
+    r.casters.meshes.push(ball)
+}
+
+/// Gives every batch its place in the stream, which begins at word `from` of the frame's data. The instances are there already,
+/// in the order of the list. If that is not the order of the batches they are written anew, and so are the balls of what throws
+/// shadows.
+pub fn Renderer.close_batches(mut r: Renderer, from: u64, meshes: [platform.DrawMesh], joints: [platform.JointMatrix]) {
+    if r.batcher.scattered {
+        r.graph.data.truncate(from)
+        r.casters.meshes.clear()
+    }
+    let first = 0u32
+    // Without shape keys in the frame the first word is the mesh, and nothing need be looked up for it.
+    let shaped = r.stats.shaped_meshes > 0u32
+    for i in 0..r.runs.len() {
+        r.runs[i].first = first
+        let k = r.batcher.chains[i].first
+        loop {
+            let span = r.batcher.spans[k]
+            if r.batcher.scattered { for at in span.at..span.at + span.count.to_u64() { r.push_instance(meshes[at], joints, if shaped { r.lead_word(meshes[at]) } else { meshes[at].mesh }) } }
+            r.runs[i].count += span.count
+            if span.next == 0 { break }
+            k = span.next
+        }
+        first += r.runs[i].count
+        r.stats.mesh_run_max = std.num.max(r.stats.mesh_run_max, r.runs[i].count)
+    }
+    r.stats.mesh_runs = r.runs.len().to_u32()
+}
+
+/// One batch of the last frame, for tools: with `Stats.mesh_neighbours` it shows what the draw calls went to.
+@derive(Copy, Eq, std.Json)
+pub struct BatchView { pub mesh: u32 = 0u32, pub material: u32 = 0u32, pub first: u32 = 0u32, pub count: u32 = 0u32 }
+
+pub fn Renderer.batches(r: Renderer) -> Vec<BatchView> {
+    [BatchView { mesh: run.mesh.to_u32() + 1u32, material: if run.material == PLAIN_SLOT { 0u32 } else { run.material.to_u32() + 1u32 }, first: run.first, count: run.count } for run in r.runs]
+}
+
+/// The color of a batch in `DebugView.Batches`. Neighbours are a golden angle apart, so that they never look alike.
+pub fn batch_color(i: u64) -> [f32; 3] {
+    let turn = ((i % 4096).to_f32() * 0.618034f32) % 1.0f32
+    let out = [0.0f32; 3]
+    for (k, at) in [(0u64, 0.0f32), (1u64, 0.6666667f32), (2u64, 0.3333333f32)] {
+        out[k] = std.f32.clamp(std.f32.abs((turn + at) % 1.0f32 * 6.0f32 - 3.0f32) - 1.0f32, 0.04f32, 1.0f32)
+    }
+    out
+}
+
+/// Every opaque mesh in the color of its batch, instead of its surface. Each part of a kept set has its own.
+pub fn Renderer.draw_batches(mut r: Renderer, pane: u64, maps: Maps, skinned: [platform.Words; 2]) {
+    let view = r.panes[pane].camera
+    let from = r.this_frame(MESHES, skinned)
+    for i in 0..r.runs.len() {
+        let color = push_batch_color(mut r.graph, i)
+        r.draw_run(.Batch(color), r.runs[i], from, view, maps)
+    }
+    r.draw_kept_batches(pane, r.runs.len(), view, maps)
+}
+
+priv fn push_batch_color(mut g: gpu.Graph, i: u64) -> platform.Words {
+    let at = g.data.len()
+    for x in batch_color(i) { g.push(x) }
+    g.push(1.0f32)
+    g.since(at)
+}

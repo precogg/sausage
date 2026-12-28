@@ -1,0 +1,159 @@
+/// Another number of samples, made ahead (ADR 0051).
+namespace render
+
+priv const PLAIN: platform.RenderQuality = platform.RenderQuality { anti_aliasing: .Off }
+priv const TWICE: platform.RenderQuality = platform.RenderQuality { anti_aliasing: .Msaa2 }
+
+priv fn alive_in(probe: u64) -> [u32; 5] { std.hot.with_box<gpu.ProbeState, [u32; 5]>(probe) { p => p.alive } }
+
+/// Whether a pass averaged several samples.
+priv fn averaged(probe: u64) -> bool { std.hot.with_box<gpu.ProbeState, bool>(probe) { p => p.passes.any({ x => x.resolve.valid() }) } }
+
+/// How many calls it took, and whether each made one pipeline at most and left the picture alone.
+priv fn prepare_all(s: Session, q: platform.RenderQuality) -> (u32, bool) needs { platform.Render } {
+    let (had, calls, fine) = (s.stats().samples, 0u32, true)
+    while calls < 200u32 {
+        let made = s.pipelines().made
+        let step = platform.Render.prepare_quality(q)
+        calls += 1u32
+        fine = fine && s.pipelines().made <= made + 1u32 && s.stats().samples == had
+        if step.settled() { return (calls, fine && step == .Done) }
+        fine = fine && step == .More && s.pipelines().made == made + 1u32
+    }
+    (calls, false)
+}
+
+/// Sets it, and tells how many pipelines that still made. None when it was refused.
+priv fn swap(s: Session, q: platform.RenderQuality) -> Option<u32> needs { platform.Render } {
+    let made = s.pipelines().made
+    if platform.Render.set_quality(q) { .Some(s.pipelines().made - made) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn idle(q: platform.RenderQuality) -> bool needs { platform.Render } { platform.Render.prepare_quality(q) == .Done }
+
+@budget(max_heap_allocs: 0)
+priv fn still(mut c: platform.QualityChange, q: platform.RenderQuality) -> bool needs { platform.Render } { c.follow(q) == .Same }
+
+test "a prepared quality is set without making a pipeline, and the old one draws until then" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            assert s.stats().samples == 4u32 && idle(platform.RenderQuality {})
+            let before = alive_in(probe)
+            let (calls, fine) = prepare_all(s, PLAIN)
+            assert fine && calls > 13u32 && s.stats().samples_next == 1u32 && idle(PLAIN)
+            assert platform.Render.render_frame([platform.Viewport { rect: core.Rect.new(0.0f32, 0.0f32, 640.0f32, 360.0f32) }], [], [], [], [], []) && averaged(probe)
+            assert s.pipelines().late == 0u32
+            assert swap(s, PLAIN) == .Some(0u32) && s.stats().samples == 1u32 && s.stats().samples_next == 0u32
+            assert alive_in(probe)[4] == before[4]
+            // What takes no other pipelines has none to wait for.
+            assert idle(platform.RenderQuality { render_scale: 50u32, anti_aliasing: .Fxaa })
+            // And back, without preparing.
+            assert swap(s, platform.RenderQuality {}) == .Some(calls) && alive_in(probe)[4] == before[4]
+        }
+    }
+}
+
+test "what is added, reloaded or released halfway is neither left out nor left behind" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let clean = alive_in(probe)
+            let gone = platform.Render.add_surface(LIT_FRAG)
+            let kept = platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG)
+            let (_, fine) = prepare_all(s, PLAIN)
+            assert fine
+            platform.Render.release_surface(gone)
+            // More coats and passes, another shader, another vertex shader, and a surface in the place of the one that is gone.
+            let material = platform.Render.add_material(platform.MaterialDesc { surface: kept.raw, flags: platform.MAT_TRANSPARENT | platform.MAT_DOUBLE_SIDED })
+            let solid = platform.Render.add_material(platform.MaterialDesc { surface: kept.raw, flags: platform.MAT_DOUBLE_SIDED })
+            assert material.valid() && solid.valid() && platform.Render.prepare_quality(PLAIN) == .More
+            assert platform.Render.reload_surface(kept, BATCH_FRAG) && platform.Render.reload_surface_vertex(kept, MESH_VERT)
+            let late = platform.Render.add_surface(LIT_FRAG)
+            let (more, tidy) = prepare_all(s, PLAIN)
+            assert late.valid() && tidy && more > 3u32
+            assert swap(s, PLAIN) == .Some(0u32) && s.last_error() is .None
+            let made = s.pipelines().made
+            for use in [platform.PipelineUse.surface(kept, platform.MAT_TRANSPARENT | platform.MAT_DOUBLE_SIDED), platform.PipelineUse.surface(kept, platform.MAT_DOUBLE_SIDED), platform.PipelineUse.surface(late)] {
+                assert platform.Render.prepare_pipeline(use) == .Done
+            }
+            assert s.pipelines().made == made
+            // Nor is anything left when they go with a set that is unfinished.
+            assert platform.Render.prepare_quality(TWICE) == .More
+            platform.Render.release_material(material)
+            platform.Render.release_material(solid)
+            platform.Render.release_surface(kept)
+            platform.Render.release_surface(late)
+            assert platform.Render.prepare_quality(PLAIN) == .Done && alive_in(probe)[4] == clean[4]
+        }
+    }
+}
+
+test "another choice gives up the unfinished set, and a refusal can be tried again" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let before = alive_in(probe)[4]
+            for _ in 0..5 { assert platform.Render.prepare_quality(PLAIN) == .More }
+            assert alive_in(probe)[4] == before + 5u32
+            // Only the samples matter: this is the same set.
+            assert platform.Render.prepare_quality(platform.RenderQuality { anti_aliasing: .Fxaa, render_scale: 50u32 }) == .More && alive_in(probe)[4] == before + 6u32
+            assert platform.Render.prepare_quality(TWICE) == .More && alive_in(probe)[4] == before + 1u32 && s.stats().samples_next == 2u32
+            // A quality that makes no sense says nothing about the one under way.
+            assert platform.Render.prepare_quality(platform.RenderQuality { render_scale: 1u32 }) == .Refused && s.last_error() is .Some(_)
+            assert alive_in(probe)[4] == before + 1u32
+            assert platform.Render.prepare_quality(platform.RenderQuality {}) == .Done && alive_in(probe)[4] == before && s.stats().samples_next == 0u32
+
+            assert platform.Render.prepare_quality(PLAIN) == .More
+            std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.broken = true }
+            assert platform.Render.prepare_quality(PLAIN) == .Refused && s.last_error() is .Some(_) && s.stats().samples == 4u32
+            std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.broken = false }
+            let (_, fine) = prepare_all(s, PLAIN)
+            assert fine && swap(s, PLAIN) == .Some(0u32) && alive_in(probe)[4] == before
+        }
+    }
+}
+
+test "a setting is followed at once the first time, and a pipeline a frame after that" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let c = platform.QualityChange.new()
+            assert c.follow(PLAIN) == .Changed && s.stats().samples == 1u32 && still(mut c, PLAIN)
+            let before = alive_in(probe)[4]
+            let frames = 0u32
+            while c.follow(TWICE) == .Preparing { frames += 1u32; assert s.stats().samples == 1u32 && frames < 200u32 }
+            assert frames > 10u32 && s.stats().samples == 2u32 && still(mut c, TWICE) && alive_in(probe)[4] == before
+            // The player changes their mind.
+            assert c.follow(PLAIN) == .Preparing && c.follow(PLAIN) == .Preparing && c.follow(TWICE) == .Same
+            assert alive_in(probe)[4] == before && s.stats().samples_next == 0u32
+            // What needs no pipelines is there at once.
+            let half = platform.RenderQuality { render_scale: 50u32, ..TWICE }
+            assert c.follow(half) == .Changed
+
+            // A refusal is told once, and leaves nothing.
+            assert c.follow(PLAIN) == .Preparing
+            std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.broken = true }
+            assert c.follow(PLAIN) == .Refused && s.last_error() is .Some(_) && still(mut c, PLAIN) && still(mut c, PLAIN)
+            assert alive_in(probe)[4] == before && s.stats().samples == 2u32
+            // Going away and back tries it again.
+            std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.broken = false }
+            assert c.follow(half) == .Same && c.follow(PLAIN) == .Preparing
+            while c.follow(PLAIN) == .Preparing {}
+            assert s.stats().samples == 1u32 && alive_in(probe)[4] == before
+        }
+    }
+}

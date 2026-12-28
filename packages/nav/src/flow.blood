@@ -1,0 +1,420 @@
+/// One goal and any number of walkers: a field that says at each place which way to go. See ADR 0082.
+namespace nav
+
+// What a place in a layer has: the way to go in the low bits, and these.
+priv const WAY: u8 = 7u8
+/// Someone here gets to the goal.
+priv const LEADS: u8 = 16u8
+/// Nothing is between here and the goal, and there is no cheaper way around.
+priv const SEES_GOAL: u8 = 32u8
+priv const IS_GOAL: u8 = 64u8
+
+/// Instead of an area: the body does not fit here.
+priv const SHUT: u8 = 255u8
+/// To read a tile from the grid is counted as so much of the work of a tile.
+priv const READING: u64 = 8u64
+priv const HALF_ROOT: f32 = 0.70710677f32
+
+/// What a wave of the field was made for, and what came out.
+@derive(std.Json, core.HotState)
+priv struct FlowLayer {
+    /// The place, and where exactly in it. The version is of the grid as it was when the wave began.
+    pub place: u32 = 0xffff_ffffu32
+    pub goal: core.V2 = core.V2 {}
+    pub version: NavVersion = NavVersion { n: 0u32 }
+    pub done: bool = false
+    /// Some tiles found no room.
+    pub cut: bool = false
+    /// For each tile of the grid one more than its slot, or 0. A slot is a tile's worth of `flow`.
+    pub slots: Vec<u32> = []
+    pub flow: Vec<u8> = []
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum FlowStatus {
+    /// Go this way.
+    Flowing,
+    /// In the cell of the goal. The direction is to where exactly it is.
+    Goal,
+    /// From before the last change of the goal or the grid, until the new wave gets here. Usually still good to go by.
+    Stale,
+    /// Nothing is known here yet.
+    Pending,
+    /// The goal cannot be reached from here, or the body does not fit here, or the pool of tiles was too small to get here.
+    NoWay,
+    /// Not on the grid, or no position.
+    Outside,
+}
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct FlowSample {
+    /// 1 long, or 0 when there is nowhere to go.
+    pub dir: core.V2 = core.V2 {}
+    pub status: FlowStatus = .Pending
+    /// The direction is straight to the goal, and from there on it always will be.
+    pub sees_goal: bool = false
+}
+
+/// The cheapest way to one goal from everywhere, for one kind of body on one grid.
+///
+/// A wave goes out from the goal, in order of cost, and settles each place once. So whoever is near the goal has an answer first,
+/// and each answer is final. It takes as many ticks as the budget wants. Meanwhile, and after a change of the goal or
+/// the grid, places that the new wave has not reached answer from the last finished one. A wave that has begun is always
+/// finished, for the grid as it reads it: with a change in every tick the field is a little old, but never empty.
+///
+/// It keeps no more than a pool of tiles. Tiles take a place in it when the wave first gets there, so a small pool on a
+/// large grid serves the surroundings of the goal.
+@derive(std.Json, core.HotState)
+pub struct FlowField {
+    priv tiles: u32 = 0u32
+    /// A tile is 1 << shift cells across.
+    priv shift: u32 = 4u32
+    priv frame: GridFrame = GridFrame {}
+    priv size: u32 = 1u32
+    priv profile: AgentProfile = AgentProfile {}
+    /// What was last asked for. No place when that was no good.
+    priv place: u32 = 0xffff_ffffu32
+    priv version: NavVersion = NavVersion { n: 0u32 }
+    priv running: bool = false
+    /// The new wave: what it knows of each place in its slots, the area of each or `SHUT`, and which tile a slot has.
+    priv wave: QueryScratch = QueryScratch {}
+    priv area: Vec<u8> = []
+    priv tile_of: Vec<u32> = []
+    priv coming: FlowLayer = FlowLayer {}
+    priv last: FlowLayer = FlowLayer {}
+}
+
+/// Room for `tile_pool_cap` tiles of `tile_size` by `tile_size` cells: 4, 8, 16, 32 or 64, and 16 is usual. A grid of 256 by 256 has
+/// 256 tiles of 16. A place takes 51 bytes, of which 24 are only touched when nearly all places wait at once.
+pub fn FlowField.new(tile_pool_cap: u32, tile_size: u32) -> FlowField fails { core.Diagnostic } {
+    let shift = 2u32
+    while shift < 6u32 && 1u32 << shift < tile_size { shift += 1u32 }
+    if 1u32 << shift != tile_size {
+        fail core.Diagnostic {
+            code: "nav.bad_tile_size", field: "tile_size", message: "a tile cannot be ${tile_size} cells across", expected: "4, 8, 16, 32 or 64",
+            actual: "${tile_size}", fix: "use 16",
+        }
+    }
+    let places = tile_pool_cap.to_u64() * tile_size.to_u64() * tile_size.to_u64()
+    if places == 0 || places > MOST_CELLS {
+        fail core.Diagnostic {
+            code: "nav.bad_tile_pool", field: "tile_pool_cap", message: "a field cannot have ${tile_pool_cap} tiles of ${tile_size}",
+            expected: "1 to ${MOST_CELLS / (tile_size.to_u64() * tile_size.to_u64())} tiles", actual: "${tile_pool_cap}", fix: "use as many as the grid has",
+        }
+    }
+    let f = FlowField { tiles: tile_pool_cap, shift, wave: QueryScratch.with_capacity(places.to_u32(), 0u32) }
+    f.make_room(tile_pool_cap.to_u64())
+    f
+}
+/// So that no wave has to ask for memory. Does nothing the second time.
+priv fn FlowField.make_room(mut f: FlowField, grid_tiles: u64) {
+    let places = f.tiles.to_u64() << (2u32 * f.shift).to_u64()
+    spare(mut f.area, places)
+    spare(mut f.coming.flow, places)
+    spare(mut f.last.flow, places)
+    spare(mut f.tile_of, f.tiles.to_u64())
+    spare(mut f.coming.slots, grid_tiles)
+    spare(mut f.last.slots, grid_tiles)
+}
+priv fn spare<T>(mut v: Vec<T>, total: u64) { if total > v.len() { v.reserve(total - v.len()) } }
+
+/// Forgets all and keeps the memory: for another grid of the same size, or at the end of a tick when the field is in the state.
+pub fn FlowField.clear(mut f: FlowField) {
+    f.wave.clear()
+    f.area.clear()
+    f.tile_of.clear()
+    f.running = false
+    f.place = NO_NODE
+    clear_layer(mut f.coming)
+    clear_layer(mut f.last)
+}
+priv fn clear_layer(mut l: FlowLayer) {
+    l.slots.clear()
+    l.flow.clear()
+    l.place = NO_NODE
+    l.done = false
+    l.cut = false
+}
+
+/// Once in each tick: says where to, and works on it for as long as `max_tiles` tiles take. The answer is `.Found` when the field is
+/// complete and up to date, and `.Partial` while it is being worked out. `.OutOfScratch` is complete as far as the pool of tiles
+/// reached. A bad goal or profile changes nothing: what was asked for before is then `.Stale`.
+///
+/// Always the same grid: a field looks at its size and version, and cannot tell two alike apart. Another size or profile
+/// starts from nothing.
+pub fn FlowField.step_budget(mut f: FlowField, g: NavGrid, goal: core.V2, profile: AgentProfile, max_tiles: u32) -> QueryStatus {
+    let .Some(b) = body_of(g, profile) else { f.place = NO_NODE; return .InvalidProfile }
+    if f.frame != g.frame || f.profile != profile {
+        f.clear()
+        f.frame = g.frame
+        f.profile = profile
+        f.size = b.size
+        f.make_room(f.tiles_across() * f.tiles_down())
+    }
+    let .Some((x, y, _)) = place_of(g, goal, b) else { f.place = NO_NODE; return .InvalidGoal }
+    let (place, at) = (index(g.frame, x, y).to_u32(), settled_at(g, goal, x, y, b))
+    f.place = place
+    f.version = g.version
+    let tile = 1u64 << (2u32 * f.shift).to_u64()
+    let budget = max_tiles.to_u64() * tile
+    loop {
+        if !f.running {
+            if f.last.done && f.last.place == place && f.last.version == g.version {
+                f.last.goal = at
+                return if f.last.cut { .OutOfScratch } else { .Found }
+            }
+            if budget == 0 { return .Partial }
+            f.start(g, b, place, at)
+        }
+        if f.coming.place == place { f.coming.goal = at }
+        if !f.run(g, b, mut budget) { return .Partial }
+        f.running = false
+        f.coming.done = true
+        std.mem.swap(mut f.coming, mut f.last)
+    }
+}
+priv fn FlowField.tiles_across(f: FlowField) -> u64 { (f.frame.width.to_u64() + (1u64 << f.shift.to_u64()) - 1) >> f.shift.to_u64() }
+priv fn FlowField.tiles_down(f: FlowField) -> u64 { (f.frame.height.to_u64() + (1u64 << f.shift.to_u64()) - 1) >> f.shift.to_u64() }
+
+priv fn FlowField.start(mut f: FlowField, g: NavGrid, b: Body, place: u32, goal: core.V2) {
+    f.running = true
+    f.tile_of.clear()
+    let grid_tiles = f.tiles_across() * f.tiles_down()
+    f.coming.place = place
+    f.coming.goal = goal
+    f.coming.version = g.version
+    f.coming.done = false
+    f.coming.cut = false
+    f.coming.slots.clear()
+    for _ in 0..grid_tiles { f.coming.slots.push(0u32) }
+    // There is room: the pool was made for as many.
+    let _ = f.wave.begin(f.tiles << (2u32 * f.shift))
+    let read = 0u64
+    let node = f.node_at(g, b, place % f.frame.width, place / f.frame.width, mut read)
+    let _ = f.wave.offer(node, 0u64, 0u64, NO_NODE, 0u32)
+}
+
+/// The number that the wave has for a place on the grid. `NO_NODE` when the pool has no room for its tile. `read` is counted up for each
+/// tile that had to be read.
+priv fn FlowField.node_at(mut f: FlowField, g: NavGrid, b: Body, x: u32, y: u32, mut read: u64) -> u32 {
+    let tile = tile_index(f.frame, f.shift, x, y)
+    let slot = f.coming.slots[tile]
+    if slot == 0u32 {
+        if f.tile_of.len() == f.tiles.to_u64() { f.coming.cut = true; return NO_NODE }
+        f.tile_of.push(tile.to_u32())
+        slot = f.tile_of.len().to_u32()
+        f.coming.slots[tile] = slot
+        f.read_tile(g, b, slot - 1u32, (x >> f.shift) << f.shift, (y >> f.shift) << f.shift)
+        read += 1
+    }
+    in_slot(f.shift, slot, x, y)
+}
+@inline
+priv fn tile_index(frame: GridFrame, shift: u32, x: u32, y: u32) -> u64 {
+    (y >> shift).to_u64() * ((frame.width.to_u64() + (1u64 << shift.to_u64()) - 1) >> shift.to_u64()) + (x >> shift).to_u64()
+}
+@inline
+priv fn in_slot(shift: u32, slot: u32, x: u32, y: u32) -> u32 {
+    let mask = (1u32 << shift) - 1u32
+    ((slot - 1u32) << (2u32 * shift)) + ((y & mask) << shift) + (x & mask)
+}
+priv fn FlowField.read_tile(mut f: FlowField, g: NavGrid, b: Body, slot: u32, x0: u32, y0: u32) {
+    let (across, i) = (1u32 << f.shift, slot.to_u64() << (2u32 * f.shift).to_u64())
+    for dy in 0u32..across {
+        for dx in 0u32..across {
+            let (x, y, area) = (x0 + dx, y0 + dy, SHUT)
+            if x < f.frame.width && y < f.frame.height {
+                let place = index(f.frame, x, y)
+                if fits(g, place, b) { area = g.area[middle_cell(g, place, b)] }
+            }
+            // Slots are taken in order, so a place is at most the next one that there is not yet.
+            if i < f.area.len() { f.area[i] = area } else { f.area.push(area) }
+            if i < f.coming.flow.len() { f.coming.flow[i] = 0u8 } else { f.coming.flow.push(0u8) }
+            i += 1
+        }
+    }
+}
+
+/// Settles places until there are no more, or the budget is spent. True when there are no more.
+priv fn FlowField.run(mut f: FlowField, g: NavGrid, b: Body, mut budget: u64) -> bool {
+    let tile = 1u64 << (2u32 * f.shift).to_u64()
+    while budget > 0 {
+        let .Some(node) = f.wave.take() else { return true }
+        let work = 1 + f.settle(g, b, node) * (tile / READING)
+        budget -= std.num.min(work, budget)
+    }
+    f.wave.stats().waiting == 0u32
+}
+/// Returns how many tiles it had to read.
+priv fn FlowField.settle(mut f: FlowField, g: NavGrid, b: Body, node: u32) -> u64 {
+    let (shift, across, w, h) = (f.shift, 1u32 << f.shift, f.frame.width, f.frame.height)
+    let mask = across - 1u32
+    let tile = f.tile_of[(node >> (2u32 * shift)).to_u64()]
+    let per_row = f.tiles_across().to_u32()
+    let (inx, iny) = (node & mask, (node >> shift) & mask)
+    let (x, y) = (((tile % per_row) << shift) + inx, ((tile / per_row) << shift) + iny)
+    let (nodes, open, read) = ([NO_NODE; 8], 0u32, 0u64)
+    let inside = inx > 0u32 && iny > 0u32 && inx < mask && iny < mask && x + 1u32 < w && y + 1u32 < h
+    for d in 0..8 {
+        let n = if inside { (node.to_i64() + WAY_Y[d] * across.to_i64() + WAY_X[d]).to_u32() } else {
+            let (nx, ny) = (x.to_i64() + WAY_X[d], y.to_i64() + WAY_Y[d])
+            if nx < 0i64 || ny < 0i64 || nx >= w.to_i64() || ny >= h.to_i64() { NO_NODE } else { f.node_at(g, b, nx.to_u32(), ny.to_u32(), mut read) }
+        }
+        nodes[d] = n
+        if n != NO_NODE && f.area[n.to_u64()] != SHUT { open = open | (1u32 << d.to_u32()) }
+    }
+    let steps = steps_among(open, g.diagonals)
+    if g.raised > 0u32 { steps = climbable(g, x, y, b, steps) }
+    let (area, cost) = (f.area[node.to_u64()], f.wave.cost(node))
+    let mine = b.costs[area.to_u64()]
+    let flow = LEADS | f.wave.via(node).to_u8()
+    if f.wave.parent(node) == NO_NODE { flow = LEADS | IS_GOAL | SEES_GOAL } else if f.sees_goal(x, y, area, cost, mine, steps, nodes, g.diagonals) { flow = flow | SEES_GOAL }
+    f.coming.flow[node.to_u64()] = flow
+    for d in 0..8 {
+        if !has_step(steps, d) { continue }
+        let n = nodes[d]
+        // From there the way is back to here.
+        let _ = f.wave.offer(n, cost + step_cost(mine, b.costs[f.area[n.to_u64()].to_u64()], d), 0u64, node, ((d + 4) % 8).to_u32())
+    }
+    read
+}
+/// Whether all places in the rectangle between here and the goal are free and of one area, and nothing else is cheaper. Those one
+/// nearer to it, which were settled before, say it for the rest. Then the straight line from anywhere in this cell to anywhere
+/// in the goal's stays among them.
+priv fn FlowField.sees_goal(f: FlowField, x: u32, y: u32, area: u8, cost: u64, multiplier: u32, steps: u32, nodes: [u32; 8], diagonals: bool) -> bool {
+    let (gx, gy) = (f.coming.place % f.frame.width, f.coming.place / f.frame.width)
+    if x != gx {
+        let d = if x < gx { 0u64 } else { 4u64 }
+        if !has_step(steps, d) || !f.is_clear(nodes[d], area) { return false }
+    }
+    if y != gy {
+        let d = if y < gy { 2u64 } else { 6u64 }
+        if !has_step(steps, d) || !f.is_clear(nodes[d], area) { return false }
+    }
+    cost == free_cost(apart(x, gx), apart(y, gy), diagonals, multiplier.to_u64())
+}
+priv fn FlowField.is_clear(f: FlowField, node: u32, area: u8) -> bool { f.area[node.to_u64()] == area && f.coming.flow[node.to_u64()] & SEES_GOAL != 0u8 }
+
+/// Which way to go from here. Any number of walkers may ask in a tick: each looks up a byte or two.
+///
+/// Somebody in a cell where the body does not fit, as after a push, is led to the nearest place where it does, if that is less than
+/// a cell away.
+pub fn FlowField.sample(f: FlowField, pos: core.V2) -> FlowSample {
+    if !holds(f.frame, pos) { return FlowSample { status: if f.frame.width == 0u32 && pos.is_finite() { .Pending } else { .Outside } } }
+    for nth in 0u32..4u32 {
+        let .Some((x, y)) = around(f.frame, pos, f.size, nth) else { continue }
+        // The new wave where it has been, and else the last one.
+        let (byte, new) = (if f.running { flow_in(f, f.coming, x, y) } else { 0u8 }, true)
+        if byte == 0u8 { byte = flow_in(f, f.last, x, y); new = false }
+        if byte == 0u8 { continue }
+        let current = if new { f.is_wanted(f.coming) } else { f.is_wanted(f.last) }
+        let goal = if new { f.coming.goal } else { f.last.goal }
+        let status: FlowStatus = if !current { .Stale } else if byte & IS_GOAL != 0u8 { .Goal } else { .Flowing }
+        if nth > 0u32 { return FlowSample { dir: middle(f.frame, x, y, f.size).sub(pos).normalized(), status } }
+        if byte & SEES_GOAL != 0u8 { return FlowSample { dir: goal.sub(pos).normalized(), status, sees_goal: true } }
+        return FlowSample { dir: way_dir((byte & WAY).to_u64()), status }
+    }
+    FlowSample { status: if !f.running && f.is_wanted(f.last) { .NoWay } else { .Pending } }
+}
+/// Whether this layer is of what was last asked for.
+priv fn FlowField.is_wanted(f: FlowField, l: FlowLayer) -> bool { f.place != NO_NODE && l.place == f.place && l.version == f.version }
+priv fn flow_in(f: FlowField, l: FlowLayer, x: u32, y: u32) -> u8 {
+    let tile = tile_index(f.frame, f.shift, x, y)
+    if tile >= l.slots.len() { return 0u8 }
+    let slot = l.slots[tile]
+    if slot == 0u32 { 0u8 } else { l.flow[in_slot(f.shift, slot, x, y).to_u64()] }
+}
+priv fn way_dir(d: u64) -> core.V2 {
+    let s = if d % 2 == 0 { 1.0f32 } else { HALF_ROOT }
+    core.V2 { x: WAY_X[d].to_f32() * s, y: WAY_Y[d].to_f32() * s }
+}
+priv fn holds(f: GridFrame, pos: core.V2) -> bool {
+    if !pos.is_finite() { return false }
+    let (x, y) = in_cells(f, pos, 0u32)
+    x >= 0.0f64 && y >= 0.0f64 && x < f.width.to_f64() && y < f.height.to_f64()
+}
+
+/// How far the goal is from here along the field, as so many metres of usual ground. `.None` where the newest wave has not been.
+pub fn FlowField.distance(f: FlowField, pos: core.V2) -> Option<f32> {
+    if !holds(f.frame, pos) { return .None }
+    for nth in 0u32..4u32 {
+        let .Some((x, y)) = around(f.frame, pos, f.size, nth) else { continue }
+        if cost_at(f, x, y) is .Some(cost) { return .Some((cost.to_f64() / COST_PER_CELL.to_f64() * f.frame.cell.to_f64()).to_f32()) }
+    }
+    .None
+}
+/// The wave's memory is of the new layer until that is finished, and then of the last one.
+priv fn cost_at(f: FlowField, x: u32, y: u32) -> Option<u64> {
+    let tile = tile_index(f.frame, f.shift, x, y)
+    let slot = if f.running { f.coming.slots[tile] } else if f.last.done { f.last.slots[tile] } else { 0u32 }
+    if slot == 0u32 { return .None }
+    let node = in_slot(f.shift, slot, x, y)
+    if f.wave.is_taken(node) { .Some(f.wave.cost(node)) } else { .None }
+}
+
+// -------- to look at --------
+
+@derive(Copy, std.Json)
+pub struct FlowView {
+    pub tile_size: u32 = 0u32
+    pub tile_pool_cap: u32 = 0u32
+    /// Of the newest wave: its tiles, the places it settled, and those it knows of and has not.
+    pub tiles: u32 = 0u32
+    pub settled: u32 = 0u32
+    pub waiting: u32 = 0u32
+    pub running: bool = false
+    /// The answers are for what was last asked for, everywhere.
+    pub up_to_date: bool = false
+    /// The pool was too small.
+    pub cut: bool = false
+    pub goal: core.V2 = core.V2 {}
+    pub version: u32 = 0u32
+    /// How many cells wide the body is.
+    pub body: u32 = 0u32
+}
+pub fn FlowField.view(f: FlowField) -> FlowView {
+    let (stats, goal, version, cut) = (f.wave.stats(), if f.running { f.coming.goal } else { f.last.goal }, if f.running { f.coming.version } else { f.last.version }, if f.running { f.coming.cut } else { f.last.cut })
+    FlowView {
+        tile_size: 1u32 << f.shift, tile_pool_cap: f.tiles, tiles: f.tile_of.len().to_u32(), settled: stats.taken, waiting: stats.waiting,
+        running: f.running, up_to_date: !f.running && f.last.done && f.is_wanted(f.last), cut, goal, version: version.n, body: f.size,
+    }
+}
+/// As JSON.
+pub fn FlowField.inspect(f: FlowField) -> str { std.json.encode(f.view()) }
+/// One line.
+pub fn FlowField.inspect_text(f: FlowField) -> str {
+    let v = f.view()
+    let state = if v.up_to_date { "up to date" } else if v.running { "being worked out, ${v.waiting} waiting" } else { "not up to date" }
+    "to ${v.goal.x}, ${v.goal.y}: ${v.settled} places in ${v.tiles} of ${v.tile_pool_cap} tiles, ${state}${if v.cut { ", and the pool is too small" } else { "" }}"
+}
+/// A sign for each of these places, the row with the highest y first: `>`, `/`, `^`, `\`, `<`, `v` are ways to go, `o` sees the goal,
+/// `*` is the goal, and `#` leads nowhere.
+pub fn FlowField.map_text(f: FlowField, x: u32, y: u32, width: u32, height: u32) -> str {
+    let (out, (x1, y1)) = ("", ends(f.frame, x, y, width, height))
+    let cy = y1
+    while cy > y {
+        cy -= 1u32
+        for cx in x..x1 {
+            let byte = byte_at(f, cx, cy)
+            let d = (byte & WAY).to_u64()
+            out.push(if byte == 0u8 { "#" } else if byte & IS_GOAL != 0u8 { "*" } else if byte & SEES_GOAL != 0u8 { "o" } else { ">/^\\</v\\"[d..d + 1] })
+        }
+        if cy > y { out.push("\n") }
+    }
+    out
+}
+priv fn byte_at(f: FlowField, x: u32, y: u32) -> u8 {
+    let new = if f.running { flow_in(f, f.coming, x, y) } else { 0u8 }
+    if new == 0u8 { flow_in(f, f.last, x, y) } else { new }
+}
+/// A line from the middle of each place the way it leads, `y` high, added to `out`. In `near_goal` where the goal is in sight.
+pub fn FlowField.debug_lines(f: FlowField, y: f32, color: core.Color, near_goal: core.Color, mut out: Vec<geo.LineSegment>) {
+    for cy in 0u32..f.frame.height {
+        for cx in 0u32..f.frame.width {
+            if byte_at(f, cx, cy) == 0u8 { continue }
+            let at = middle(f.frame, cx, cy, f.size)
+            let s = f.sample(at)
+            let to = at.add(s.dir.scale(f.frame.cell * 0.4f32))
+            out.push(geo.LineSegment { a: core.V3.new(at.x, y, at.y), b: core.V3.new(to.x, y, to.y), color: if s.sees_goal { near_goal } else { color } })
+        }
+    }
+}

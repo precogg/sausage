@@ -1,0 +1,430 @@
+/// Takes for people and agents: `sausage tape` reads what is in one, `sausage dvr export` has the running game save one, and
+/// `sausage perf` switches what goes into the next.
+namespace cli
+
+/// The channels that record in the running game.
+@derive(std.Json)
+pub struct PerfTold { pub channels: Vec<str> = [] }
+
+priv const TAPE_WIDTH: u64 = 80u64
+priv const TAPE_FLAGS: [str; 8] = ["--diff", "--tick", "--kind", "--tag", "--actor", "--from", "--to", "--at"]
+
+/// `sausage tape timeline DIR [--diff DIR]`, with `--kind`, `--tag`, `--actor`, `--from` and `--to` to see a part of it, or `--at`
+/// for what holds at a tick, and `sausage tape perf DIR [--tick N]`. Exit code 1 means that a diff found something, or that a
+/// file could not be read.
+pub fn run_tape(args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = parse_tape_args(args)?
+        let (text, code) = if a.what == "timeline" { tell_timeline(a, json_out)? } else { tell_perf(a, json_out)? }
+        out_line(text.trim_end())
+        code
+    } catch { d => { emit_diag(d, json_out); if d.code.starts_with("cli.") { 2u8 } else { 1u8 } } }
+}
+
+priv struct TapeArgs { what: str = "", dir: str = "", diff: str = "", tick: Option<u64> = .None, filter: observe.TimelineFilter = observe.TimelineFilter {} }
+
+priv fn parse_tape_args(args: [str]) -> TapeArgs fails { core.Diagnostic } {
+    let a = TapeArgs {}
+    for (name, value) in flags("sausage tape", args, TAPE_FLAGS, [])? {
+        match name {
+            "" if a.what.is_empty() => {
+                if !(value is "timeline" | "inspect" | "perf" | "video") { fail diag_with_code(core.unknown_field("sausage tape", value, ["timeline", "inspect", "perf", "video", "diff"]), "cli.unknown_arg") }
+                a.what = if value == "perf" { "perf" } else { "timeline" }
+            },
+            "" if a.dir.is_empty() => { a.dir = value.clone() },
+            "--diff" => { a.diff = value.clone() },
+            "--tick" => { a.tick = .Some(whole_arg("--tick", value, 0xffff_ffff_ffffu64)?) },
+            _ if !name.is_empty() => filter_arg(mut a.filter, name, value)?,
+            _ => fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage tape", message: "this is one argument too many", actual: value.clone(), fix: "give one take, and `--diff DIR` to compare it with another" },
+        }
+    }
+    if a.dir.is_empty() {
+        fail core.Diagnostic {
+            code: "cli.missing_arg", field: "sausage tape", message: "say what to read, and from which take", expected: "timeline DIR, perf DIR, diff A B, or video DIR [OUT.mp4]",
+            fix: "run e.g. `sausage tape timeline .sausage/dev/takes/1` or `sausage tape video 1 clip.mp4`",
+        }
+    }
+    whole_filter(mut a.filter)?
+    if a.filter.at is .Some(_) && !a.diff.is_empty() { fail core.Diagnostic { code: "cli.unknown_arg", field: "--at", message: "--at shows one tick of one take, and --diff compares two over all their ticks", fix: "leave out one of them, or compare a part with --from and --to" } }
+    if a.what == "perf" && !a.filter.is_all() { fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage tape perf", message: "--kind, --tag, --actor, --from, --to and --at choose records of the timeline", fix: "run `sausage tape timeline ${a.dir}` with them, or `sausage tape perf ${a.dir} --tick N`" } }
+    if a.what == "timeline" && a.tick is .Some(_) { fail core.Diagnostic { code: "cli.unknown_arg", field: "--tick", message: "`sausage tape timeline` shows all ticks", fix: "run `sausage tape perf ${a.dir} --tick N` for all that is known of one tick" } }
+    if a.what == "perf" && !a.diff.is_empty() { fail core.Diagnostic { code: "cli.unknown_arg", field: "--diff", message: "two runs never cost the same, so there is no such comparison", fix: "run `sausage tape perf` for each, or `sausage tape timeline ${a.dir} --diff ${a.diff}`" } }
+    a
+}
+
+/// One of the words that choose records, the same for a take and for the running game.
+priv fn filter_arg(mut f: observe.TimelineFilter, name: str, value: str) fails { core.Diagnostic } {
+    match name {
+        "--kind" => { f.kind = .Some(try { observe.read_kind(value)? } catch { d => fail core.Diagnostic { code: "cli.bad_value", field: "--kind", ..d } }) },
+        "--tag" => { f.tag = value.clone() },
+        "--actor" => { f.actor = value.trim().clone() },
+        "--from" => { f.from = whole_arg("--from", value, 0xffff_ffff_ffffu64)? },
+        "--to" => { f.to = whole_arg("--to", value, 0xffff_ffff_ffffu64)? },
+        "--at" => { f.at = .Some(whole_arg("--at", value, 0xffff_ffff_ffffu64)?) },
+        _ => (),
+    }
+}
+
+/// Puts the two ends of a part in order, whichever comes first.
+priv fn whole_filter(mut f: observe.TimelineFilter) fails { core.Diagnostic } {
+    let all = observe.TimelineFilter {}
+    if f.at is .Some(tick) && (f.from != all.from || f.to != all.to) {
+        fail core.Diagnostic { code: "cli.bad_value", field: "--at", message: "--at is what holds after one tick, whenever it began, so it does not go with --from or --to", expected: "--at TICK, or --from TICK and --to TICK", actual: "--at ${tick}", fix: "leave out --at, or the other two" }
+    }
+    if f.from > f.to { let last = f.from; f.from = f.to; f.to = last }
+}
+
+/// The folder that is meant by a path to it, to a file in it, or by the name of a take of this project.
+priv fn take_folder(given: str) -> str needs { std.sys.Fs } fails { core.Diagnostic } {
+    let path = given.clone()
+    while path.len() > 1u64 && path.ends_with("/") { path = path[0..path.len() - 1u64].clone() }
+    for at in [path.clone(), join_path(TAKES, path), join_path(CRASHES, path)] {
+        if is_folder(at) { return at.clone() }
+    }
+    if file_exists(path) { return folder_of(path) }
+    let names: Vec<str> = []
+    for folder in [TAKES, CRASHES] { for e in std.sys.Fs.list(folder) ?? [] { names.push(e.name.clone()) } }
+    let guess = core.suggest_closest(path, names.view_of()) ?? ""
+    fail core.Diagnostic {
+        code: "tape.no_take", path: given.clone(), message: "there is no such take", expected: "a folder with a take.json", did_you_mean: guess.clone(),
+        fix: if guess.is_empty() { "takes are in ${TAKES} and ${CRASHES}; `sausage dvr export` saves one" } else { "use ${guess}" },
+    }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+priv fn take_file(dir: str, name: str) -> str needs { std.sys.Fs } fails { core.Diagnostic } {
+    let path = join_path(dir, name)
+    std.sys.Fs.read_text(path) ?? fail core.Diagnostic {
+        code: "tape.no_file", path: path.clone(), message: "this take has no ${name}", expected: "a take that this version of `sausage dev` saved",
+        fix: "save it again: play it with `sausage loop play`, then run `sausage dvr export`",
+    }
+}
+
+priv fn read_timeline(dir: str) -> Vec<observe.TimelineRecord> needs { std.sys.Fs } fails { core.Diagnostic } {
+    try { observe.read_timeline(take_file(dir, "timeline.jsonl")?)? } catch { d => fail if d.path == "timeline.jsonl" { core.Diagnostic { path: join_path(dir, "timeline.jsonl"), ..d } } else { d } }
+}
+
+@derive(std.Json)
+priv struct TimelineTold { view: observe.TimelineView = observe.TimelineView {}, records: Vec<observe.TimelineRecord> = [] }
+@derive(std.Json)
+priv struct DiffTold { same: bool = false, diff: Option<observe.TimelineDiff> = .None }
+
+priv fn tell_timeline(a: TapeArgs, json_out: bool) -> (str, u8) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let dir = take_folder(a.dir)?
+    let records = read_timeline(dir)?
+    if !a.diff.is_empty() {
+        let diff = observe.diff_timelines(a.filter.of(records), a.filter.of(read_timeline(take_folder(a.diff)?)?))
+        let code = if diff is .None { 0u8 } else { 1u8 }
+        if json_out { return (std.json.encode(DiffTold { same: diff is .None, diff }), code) }
+        return (match diff { .None => "the timelines are the same, ${a.filter.of(records).len()} records", .Some(d) => "the timelines differ from tick ${d.tick} on (record ${d.index + 1u64}):\n  ${a.dir}: ${d.expected}\n  ${a.diff}: ${d.actual}" }, code)
+    }
+    let (from, to) = ticks_of(dir, records)
+    if a.filter.at is .Some(tick) && (tick < from || tick > to) {
+        let near = std.num.clamp(tick, from, to)
+        fail core.Diagnostic { code: "tape.no_tick", path: dir, field: "--at", message: "the take does not have this tick", expected: "a tick from ${from} to ${to}", actual: "${tick}", did_you_mean: "${near}", fix: "run it with --at ${near}, or without --at for all ticks" }
+    }
+    if !a.filter.is_all() { return (if json_out { observe.records_json(a.filter.of(records)) } else { tell_part(a.filter, records) }, 0u8) }
+    let view = observe.lanes(records, from, to)
+    if json_out { return (std.json.encode(TimelineTold { view, records }), 0u8) }
+    if records.is_empty() { return ("nothing happened in ticks ${from}..${to}: the game told of no clocks, windows, cues, areas or marks; see `sausage guide dvr`", 0u8) }
+    (view.format(TAPE_WIDTH), 0u8)
+}
+
+/// The records that a filter keeps, a line for each.
+priv fn tell_part(f: observe.TimelineFilter, records: [observe.TimelineRecord]) -> str {
+    let kept = f.of(records)
+    if f.at is .Some(tick) { return tell_held(f, tick, kept) }
+    if !kept.is_empty() { return "${kept.len()} of ${records.len()} records\n${observe.records_text(kept, .None)}" }
+    let out = "none of ${records.len()} records is like that"
+    let tags: Vec<str> = []
+    for r in records { if !tags.contains(r.name) { tags.push(r.name.clone()) } }
+    if !f.tag.is_empty() && !tags.contains(f.tag) && core.suggest_closest(f.tag, tags.view_of()) is .Some(near) { out.push("; is it --tag ${near}?") }
+    out
+}
+
+/// What holds after `tick`.
+priv fn tell_held(f: observe.TimelineFilter, tick: u64, kept: [observe.TimelineRecord]) -> str {
+    if !kept.is_empty() { return "in force after tick ${tick}\n${observe.records_text(kept, .Some(tick))}" }
+    let whom = if f.actor.is_empty() { "" } else { " of ${f.actor}" }
+    "nothing${whom} is in force after tick ${tick}: no decision, open window or changed clock is told of up to there; see `sausage guide dvr`"
+}
+
+/// The ticks of a take. Its timeline has only those in which something happened, and may begin before it.
+priv fn ticks_of(dir: str, records: [observe.TimelineRecord]) -> (u64, u64) needs { std.sys.Fs } {
+    let s = try { std.json.decode<observe.PerfSummary>(std.sys.Fs.read_text(join_path(dir, "perf_summary.json")) ?? "")? } catch { std.json.Bad { .. } => observe.PerfSummary {} }
+    if s.to > 0u64 {
+        // A tick that a trap ended was not measured, but the trap is in the timeline.
+        let to = s.to
+        for r in records { to = std.num.max(to, r.tick) }
+        return (s.from, to)
+    }
+    if records.is_empty() { return (0u64, 0u64) }
+    let (from, to) = (records[0].tick, records[0].tick)
+    for r in records { from = std.num.min(from, r.tick); to = std.num.max(to, r.tick) }
+    (from, to)
+}
+
+priv fn tell_perf(a: TapeArgs, json_out: bool) -> (str, u8) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let dir = take_folder(a.dir)?
+    let .Some(tick) = a.tick else {
+        let path = join_path(dir, "perf_summary.json")
+        let s = try { std.json.decode<observe.PerfSummary>(take_file(dir, "perf_summary.json")?)? } catch {
+            std.json.Bad { .. } => fail core.Diagnostic { code: "tape.bad_file", path, message: "this is not a summary", expected: "what `sausage dev` wrote", fix: "save the take again" },
+            d => fail d,
+        }
+        return (if json_out { std.json.encode(s) } else { s.format() }, 0u8)
+    }
+    let perf = observe.from_lines<observe.PerfLine>(take_file(dir, "perf.jsonl")?, join_path(dir, "perf.jsonl"))?
+    let logs = observe.from_lines<observe.LogLine>(take_file(dir, "logs.jsonl")?, join_path(dir, "logs.jsonl"))?
+    let seen = observe.look_at_tick(tick, perf, read_timeline(dir)?, logs) ?? fail core.Diagnostic {
+        code: "tape.no_tick", path: dir.clone(), field: "--tick", message: "nothing is known of this tick",
+        expected: if perf.is_empty() { "a take that was measured" } else { "a tick from ${perf[0].tick} to ${perf[perf.len() - 1u64].tick}" }, actual: "${tick}",
+        fix: "run `sausage tape perf ${a.dir}` for the ticks that were slow",
+    }
+    (if json_out { std.json.encode(seen) } else { seen.format() }, 0u8)
+}
+
+/// `sausage dvr export [--from TICK] [--to TICK] [--last SECONDS] [--name NAME]`: saves what was just played as a take.
+pub fn run_dvr(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if !args.is_empty() && args[0] == "state" { return run_state(p, args[1u64..args.len()], json_out) }
+    if !args.is_empty() && args[0] is "timeline" | "inspect" { return run_told(p, args[1u64..args.len()], json_out) }
+    if !args.is_empty() && args[0] == "diff" { return run_state_diff(p, args[1u64..args.len()], json_out) }
+    let r = try { parse_dvr_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    let text = call(p, move r, PATIENCE, core.Diagnostic { code: "dvr.waiting", message: "the take was not saved yet", fix: "look into ${TAKES}, or run it again" })
+    let answer = read_answer(text)
+    if json_out { out_line(text) } else if !answer.ok { emit_diag(answer.diagnostic, false) } else {
+        let t = answer.event
+        out_line("saved ticks ${t.from}..${t.to}, ${seconds(t.to - std.num.min(t.from, t.to))}, in ${t.take}\n`sausage tape timeline ${t.take}` shows what happened, `sausage tape perf ${t.take}` what it cost, and `sausage loop play ${t.take}` repeats it.")
+    }
+    exit_code(answer)
+}
+
+/// Records that are printed for people, unless --most says otherwise.
+priv const MOST_RECORDS: u64 = 200u64
+priv struct ToldArgs { filter: observe.TimelineFilter = observe.TimelineFilter {}, last: Option<u64> = .None, most: Option<u64> = .None }
+
+priv fn parse_told_args(args: [str]) -> ToldArgs fails { core.Diagnostic } {
+    let a = ToldArgs {}
+    for (name, value) in flags("sausage dvr timeline", args, ["--kind", "--tag", "--actor", "--from", "--to", "--at", "--last", "--most"], [])? {
+        match name {
+            "" => fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage dvr timeline", message: "this is the timeline of the running game, and takes no name", expected: "[--kind K] [--tag T] [--actor N] [--from TICK] [--to TICK] [--last SECONDS] [--at TICK] [--most N]", actual: value.clone(), did_you_mean: "sausage tape timeline ${value}", fix: "leave it out, or read a take with `sausage tape timeline`" },
+            "--last" => { a.last = .Some(ticks_arg(value)?) },
+            "--most" => { a.most = .Some(whole_arg("--most", value, 0xffff_ffff_ffffu64)?) },
+            _ => filter_arg(mut a.filter, name, value)?,
+        }
+    }
+    let part = a.filter.at is .Some(_) || a.filter.from > 0u64 || a.filter.to != observe.TimelineFilter {}.to
+    if a.last is .Some(_) && part { fail core.Diagnostic { code: "cli.bad_value", field: "--last", message: "--last is up to now, so it does not go with --from, --to or --at", fix: "leave out --last, or the others" } }
+    whole_filter(mut a.filter)?
+    a
+}
+
+/// `sausage dvr timeline`: what the running game told in the ticks that are kept, in the words of `sausage tape timeline`.
+priv fn run_told(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let a = try { parse_told_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    try {
+        let r = Request { cmd: "records", message: std.json.encode(a.filter), last: a.last }
+        let text = call(p, move r, PATIENCE, core.Diagnostic { code: "dvr.waiting", message: "the game has not answered yet", fix: "run it again" })
+        out_line(told_records(a, states_of(text, 1u64)?.texts[0], json_out)?)
+        0u8
+    } catch { d => { emit_diag(d, json_out); refused_code(d) } }
+}
+
+/// The newest of the records, for they are what is asked about most. As JSON they are one array.
+priv fn told_records(a: ToldArgs, lines: str, json_out: bool) -> str fails { core.Diagnostic } {
+    let all = observe.read_timeline(lines)?
+    let n = std.num.min(all.len(), a.most ?? (if json_out { all.len() } else { MOST_RECORDS }))
+    let shown = all[all.len() - n..].to_vec()
+    if json_out { return observe.records_json(shown) }
+    let more = if n < all.len() { "and ${all.len() - n} before them: narrow it with --actor, --tag, --kind or --last, or use --most N" } else { "" }
+    if a.filter.at is .Some(tick) { return "${tell_held(a.filter, tick, shown)}${more}".trim_end().clone() }
+    if all.is_empty() { return "the game told of nothing like that in the ticks that are kept; see `sausage guide dvr`" }
+    "${all.len()} records\n${observe.records_text(shown, .None)}${more}".trim_end().clone()
+}
+
+priv fn parse_dvr_args(args: [str]) -> Request fails { core.Diagnostic } {
+    let r = Request { cmd: "export" }
+    let verb = ""
+    for (name, value) in flags("sausage dvr export", args, ["--from", "--to", "--last", "--name"], [])? {
+        match name {
+            "" if verb.is_empty() => { verb = value.clone() },
+            // `sausage dvr export NAME` can mean nothing else.
+            "" | "--name" if r.message.is_empty() => { r.message = value.clone() },
+            "--from" => { r.from = .Some(whole_arg("--from", value, 0xffff_ffff_ffffu64)?) },
+            "--to" => { r.to = .Some(whole_arg("--to", value, 0xffff_ffff_ffffu64)?) },
+            "--last" => { r.last = .Some(ticks_arg(value)?) },
+            _ => fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage dvr export", message: "this is one name too many", actual: value.clone(), fix: "give one name, in quotes if it has spaces" },
+        }
+    }
+    if verb != "export" {
+        fail core.Diagnostic {
+            code: "cli.unknown_arg", field: "sausage dvr", message: "say what to do with what was just played", expected: "state [PATH] [--at TICK], diff [FROM [TO]], timeline [--actor N] [--at TICK], or export [--from TICK] [--to TICK] [--last SECONDS] [--name NAME]", actual: verb.clone(),
+            did_you_mean: core.suggest_closest(verb, ["export", "state", "diff", "timeline"]) ?? "", fix: "run e.g. `sausage dvr export --last 5 --name fall`",
+        }
+    }
+    if r.last is .Some(_) && (r.from is .Some(_) || r.to is .Some(_)) {
+        fail core.Diagnostic { code: "cli.bad_value", field: "--last", message: "--last is up to now, so it does not go with --from or --to", fix: "leave out --last, or the other two" }
+    }
+    r
+}
+
+/// Seconds, also "2.5" and "5s", as ticks.
+priv fn ticks_arg(value: str) -> u64 fails { core.Diagnostic } {
+    let text = value.trim()
+    let number = text[0..text.len() - (if text.ends_with("s") { 1u64 } else { 0u64 })]
+    let s = std.num.parse_f64(number) ?? -1.0
+    // Written so that NaN is refused too.
+    if !(s > 0.0 && s <= MOST_SECONDS.to_f64()) { fail core.Diagnostic { code: "cli.bad_value", field: "--last", message: "this is not a number of seconds that fits", expected: "more than 0, up to ${MOST_SECONDS}", actual: value.clone(), fix: "write e.g. --last 5" } }
+    std.num.max(1u64, (s * 60.0 + 0.5).to_u64())
+}
+
+/// `sausage perf [enable CHANNELS] [disable CHANNELS] [hud off|compact|expanded]`: what the running game records.
+pub fn run_perf(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let r = try { parse_perf_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    let text = call(p, move r, PATIENCE, core.Diagnostic { code: "perf.waiting", message: "the game has not answered yet", fix: "run it again" })
+    let answer = read_answer(text)
+    if json_out { out_line(text) } else if !answer.ok { emit_diag(answer.diagnostic, false) } else {
+        let on = answer.event.perf.channels
+        out_line(if on.is_empty() { "nothing records" } else { "recording ${std.text.join(on, ", ")}" })
+    }
+    exit_code(answer)
+}
+
+priv fn parse_perf_args(args: [str]) -> Request fails { core.Diagnostic } {
+    let r = Request { cmd: "perf" }
+    let doing = ""
+    for x in args {
+        if x is "enable" | "disable" | "hud" { doing = x.clone(); continue }
+        match doing {
+            "hud" => {
+                if !(x is "off" | "compact" | "expanded") { fail diag_with_code(core.unknown_field("sausage perf hud", x, ["off", "compact", "expanded"]), "cli.unknown_arg") }
+                r.hud = x.clone()
+            },
+            // The game may have names of its own, so whether there is such a channel is the runner's to say.
+            "enable" | "disable" => for word in x.split(",") {
+                if word.trim().is_empty() { continue }
+                let name = word.trim().clone()
+                if doing == "enable" { r.enable.push(name) } else { r.disable.push(name) }
+            },
+            _ => fail diag_with_code(core.unknown_field("sausage perf", x, ["enable", "disable", "hud"]), "cli.unknown_arg"),
+        }
+    }
+    if !doing.is_empty() && r.enable.is_empty() && r.disable.is_empty() && r.hud.is_empty() {
+        fail core.Diagnostic { code: "cli.missing_arg", field: doing.clone(), message: "say what to ${if doing == "hud" { "show" } else { doing }}", fix: if doing == "hud" { "run `sausage perf hud expanded`" } else { "run e.g. `sausage perf ${doing} physics,allocs`" } }
+    }
+    r
+}
+
+priv struct VideoArgs {
+    dir: str = ""
+    out: str = ""
+    width: Option<u32> = .None
+    height: Option<u32> = .None
+    fps: u32 = 60u32
+    crf: u32 = 18u32
+    silent: bool = false
+}
+
+@derive(std.Json)
+priv struct VideoRunnerEvent {
+    event: str = ""
+    video: observe.VideoReport = observe.VideoReport {}
+    diagnostic: core.Diagnostic = core.Diagnostic {}
+}
+
+priv fn parse_video_args(args: [str]) -> VideoArgs fails { core.Diagnostic } {
+    let a = VideoArgs {}
+    for (name, value) in flags("sausage tape video", args, ["--width", "--height", "--fps", "--crf"], ["--silent"])? {
+        match name {
+            "" if a.dir.is_empty() => { a.dir = value.clone() },
+            "" if a.out.is_empty() => { a.out = value.clone() },
+            "" => fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage tape video", message: "this is one argument too many", actual: value.clone(), fix: "use `sausage tape video DIR [OUT.mp4]`" },
+            "--width" => {
+                let n = whole_arg("--width", value, 16384u64)?
+                if n < 2u64 { fail core.Diagnostic { code: "cli.bad_value", field: "--width", message: "width is too small", expected: "2 to 16384", actual: value.clone(), fix: "write e.g. --width 1280" } }
+                a.width = .Some(n.to_u32())
+            },
+            "--height" => {
+                let n = whole_arg("--height", value, 16384u64)?
+                if n < 2u64 { fail core.Diagnostic { code: "cli.bad_value", field: "--height", message: "height is too small", expected: "2 to 16384", actual: value.clone(), fix: "write e.g. --height 720" } }
+                a.height = .Some(n.to_u32())
+            },
+            "--fps" => {
+                let n = whole_arg("--fps", value, 60u64)?
+                if n == 0u64 { fail core.Diagnostic { code: "cli.bad_value", field: "--fps", message: "fps must be at least 1", expected: "1 to 60", actual: value.clone(), fix: "write e.g. --fps 60 or --fps 30" } }
+                a.fps = n.to_u32()
+            },
+            "--crf" => { a.crf = whole_arg("--crf", value, 51u64)?.to_u32() },
+            "--silent" => { a.silent = true },
+            _ => fail diag_with_code(core.unknown_field("sausage tape video", name, ["--width", "--height", "--fps", "--crf", "--silent"]), "cli.unknown_arg"),
+        }
+    }
+    if a.dir.is_empty() {
+        fail core.Diagnostic {
+            code: "cli.missing_arg", field: "sausage tape video", message: "say which take to render to video",
+            expected: "DIR [OUT.mp4] [--width W --height H] [--fps N] [--crf N] [--silent]",
+            fix: "run e.g. `sausage tape video 1 clip.mp4`",
+        }
+    }
+    if a.width.is_some() != a.height.is_some() {
+        fail core.Diagnostic {
+            code: "cli.bad_value", field: "--width", message: "pass both --width and --height together",
+            expected: "--width W --height H", fix: "set both, e.g. --width 1280 --height 720, or omit both to use the take's size",
+        }
+    }
+    a
+}
+
+/// `sausage tape video DIR [OUT.mp4] [--width W --height H] [--fps N] [--crf N] [--silent]`:
+/// renders a recorded take headlessly at full speed and streams raw frames (+ offline audio) into FFmpeg.
+pub fn run_tape_video(p: Project, setup: cook.Setup, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let a = try { parse_video_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    let res = try { render_tape_video(p, setup, a)? } catch {
+        d => { emit_diag(d, json_out); return if d.code.starts_with("cli.") { 2u8 } else { 1u8 } }
+    }
+    if json_out {
+        out_line(std.json.encode(res))
+    } else {
+        let audio = if res.audio_frames > 0u64 { ", with audio" } else { ", silent" }
+        out_line("wrote ${res.path} (${res.width}x${res.height}, ${res.frames} frames @ ${res.fps} fps${audio})")
+    }
+    0u8
+}
+
+priv fn render_tape_video(p: Project, setup: cook.Setup, a: VideoArgs) -> observe.VideoReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { core.Diagnostic } {
+    let take = take_folder(a.dir)?
+    if !file_exists(join_path(take, "take.json")) {
+        fail core.Diagnostic { code: "tape.no_file", path: join_path(take, "take.json"), message: "this take has no take.json", fix: "record or export a take with `sausage ask` or `sausage dvr export`" }
+    }
+    let out = if a.out.is_empty() { join_path(take, "video.mp4") } else { a.out.clone() }
+    let args = [
+        "--tape", take.clone(),
+        "--video", out.clone(),
+        "--fps", "${a.fps}",
+        "--crf", "${a.crf}",
+    ].to_vec()
+    if a.width is .Some(w) && a.height is .Some(h) {
+        args.push("--width"); args.push("${w}")
+        args.push("--height"); args.push("${h}")
+    }
+    if a.silent { args.push("--silent") }
+    let ran = run_own_build(p, setup, move args)?
+    let report: Option<observe.VideoReport> = .None
+    let fault: Option<core.Diagnostic> = .None
+    for line in ran.stdout.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let e = try { std.json.decode<VideoRunnerEvent>(trimmed)? } catch { std.json.Bad { .. } => continue }
+        if e.event == "video" { report = .Some(e.video) }
+        if e.event is "failed" | "trap" | "diagnostic" && !e.diagnostic.code.is_empty() { fault = .Some(e.diagnostic) }
+    }
+    if report is .Some(r) && (ran.status == .Code { code: 0u8 }) { return r }
+    if fault is .Some(d) { fail d }
+    let err = ran.stderr.trim()
+    fail core.Diagnostic {
+        code: "video.runner_failed", path: out,
+        message: if err.is_empty() { "the runner ended without producing a video" } else { err },
+        fix: "check that ffmpeg is installed (`sausage doctor`) and that the take plays cleanly in `sausage dev`",
+    }
+}
