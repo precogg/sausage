@@ -1,0 +1,575 @@
+/// Plays effects: `play` for a moment, `start` for what goes on until `stop`.
+///
+/// `load` the effects when the game loads, or tell it what assets there are. Then, in each tick: `clocks.step`, `Player.step`, and plays after that.
+/// Neither `step` nor a play takes memory. Effects are only looked at, heard and felt, so they are in no checkpoint: when
+/// the game rewinds, call `Player.clear`.
+namespace fx
+
+/// An effect that a player knows. 0 is none.
+@derive(Copy, Eq, std.Json)
+pub struct EffectId { pub raw: u32 = 0u32 }
+
+/// One effect that is under way. When it is over, using this does nothing.
+@derive(Copy, Eq, std.Json)
+pub struct EffectHandle { pub raw: u64 = 0u64 }
+/// False when nothing began.
+pub fn EffectHandle.valid(h: EffectHandle) -> bool { h.raw != 0u64 }
+pub fn EffectHandle.slot(h: EffectHandle) -> world.Handle<ActiveEffect> { world.Handle.unpack_u64<ActiveEffect>(h.raw) }
+
+@derive(Copy)
+priv enum What {
+    /// `endless`: only a stop ends it. `steady`: it only trickles, so it can begin again without anybody seeing it.
+    Emitter { id: vfx.EmitterId, endless: bool, steady: bool }
+    Trail { id: vfx.TrailId }
+    Decal { id: vfx.DecalId }
+    Cue { id: sfx.CueId, looping: bool }
+}
+priv struct Asset {
+    pub name: str
+    pub what: What
+    /// The parameters that a cue reads.
+    pub reads: Vec<str> = []
+}
+
+/// What an entry's names stand for, counted from 1; 0 is nothing.
+@derive(Copy)
+priv struct Link { pub asset: u64 = 0u64, pub param: u64 = 0u64 }
+
+priv struct Known {
+    pub name: str
+    pub def: EffectDef
+    /// `def.entries` by their time.
+    pub order: Vec<u64> = []
+    pub links: Vec<Link> = []
+    /// What was wrong in its file.
+    pub problems: Vec<core.Diagnostic> = []
+}
+
+/// Something an effect began and may have to end.
+@derive(Copy)
+priv enum Part {
+    None
+    Emitter { h: world.Handle<vfx.Emitter>, size: f32 }
+    Trail { h: world.Handle<vfx.Trail> }
+    Sound { h: sfx.PlayHandle }
+    Rumble { h: RumbleHandle }
+}
+
+priv const VALUES: u64 = 8u64
+priv const INTENSITY: u64 = 0u64
+priv const SCALE: u64 = 1u64
+
+pub struct ActiveEffect {
+    priv effect: u64
+    /// Begun by `start`.
+    priv held: bool
+    priv clock: time.Clock
+    priv owner: time.Clock
+    priv route: Route
+    priv pos: core.V3
+    priv rot: core.Quat
+    priv surface: str
+    /// `intensity`, `scale`, and then the effect's own.
+    priv values: [f32; 8]
+    priv at: time.SimTime = time.SimTime {}
+    /// The next of `Known.order`.
+    priv next: u64 = 0u64
+    priv serial: u64 = 0u64
+    /// Its file changed. What happens once has happened already.
+    priv again: bool = false
+}
+
+/// How many effects there may be at once. Each has room for all of its entries, so none of those is ever lost.
+@derive(Copy, Eq, std.Json)
+pub struct Limits { pub active: u32 = 64u32 }
+
+priv struct EffectPool {
+    pub live: world.Pool<ActiveEffect> = world.Pool.new<ActiveEffect>()
+    /// `MAX_ENTRIES` for each slot of the pool.
+    pub parts: Vec<Part> = []
+    pub limit: u64 = 0u64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct PlayerStats {
+    pub played: u64 = 0u64
+    pub peak: u64 = 0u64
+    /// Effects that found no place, and effects that made place for another.
+    pub drops: u64 = 0u64
+    pub steals: u64 = 0u64
+    /// Entries left out for `reduce_flashes`, and entries whose asset is missing.
+    pub flashes_left_out: u64 = 0u64
+    pub missing: u64 = 0u64
+    /// Calls and entries with something wrong in them: see `Player.last_problem`.
+    pub refused: u64 = 0u64
+}
+
+pub struct Player {
+    priv assets: Vec<Asset> = []
+    priv known: Vec<Known> = []
+    priv pool: EffectPool = EffectPool {}
+    priv settings: FxSettings = FxSettings {}
+    priv stats: PlayerStats = PlayerStats {}
+    priv serial: u64 = 0u64
+    /// For the parameters of one cue.
+    priv words: Vec<sfx.Param> = []
+    priv problem: Option<core.Diagnostic> = .None
+    /// Of `load`: what was wrong in files other than those of the effects, and what it has read already.
+    priv faults: Vec<core.Diagnostic> = []
+    priv tried: Vec<str> = []
+    priv pictures: Vec<(str, platform.TextureId)> = []
+    priv clips: Vec<str> = []
+}
+
+pub fn Player.new() -> Player { Player.with_limits(Limits {}) }
+pub fn Player.with_limits(l: Limits) -> Player {
+    let n = std.num.max(l.active, 1u32).to_u64()
+    Player {
+        pool: EffectPool { live: world.Pool.with_capacity<ActiveEffect>(n), parts: [Part.None for _ in 0..n * MAX_ENTRIES], limit: n },
+        words: Vec.with_capacity<sfx.Param>(VALUES + 1),
+    }
+}
+
+/// The first thing that went wrong since the last call. Asking forgets it. A mistake costs that one entry or call, never
+/// the game.
+pub fn Player.last_problem(mut p: Player) -> Option<core.Diagnostic> { std.mem.replace(mut p.problem, Option.None) }
+priv fn Player.refuse(mut p: Player, move d: core.Diagnostic) {
+    p.stats.refused += 1u64
+    if p.problem is .None { p.problem = .Some(move d) }
+}
+
+/// The player's options, for all effects from now on. They reach `stage.vfx` and `stage.haptics` too.
+pub fn Player.set_settings(mut p: Player, s: FxSettings, mut stage: Stage) fails { core.Diagnostic } {
+    s.check()?
+    p.settings = s
+    stage.vfx.set_options(s.vfx_density, s.reduce_flashes)
+    stage.haptics.set_strength(s.rumble_strength)?
+}
+pub fn Player.settings(p: Player) -> FxSettings { p.settings }
+
+// -------- assets and effects --------
+
+/// Adds an emitter, a trail or a decal to `stage.vfx`, under the name that effects have for it. The same name again changes
+/// the one that is there.
+pub fn Player.add_vfx(mut p: Player, name: str, def: vfx.Def, look: vfx.Look, mut stage: Stage) fails { core.Diagnostic } {
+    try {
+        let was: Option<What> = if p.asset_index(name) is .Some(i) { .Some(p.assets[i].what) } else { .None }
+        let what: What = match def {
+            .Particles { def: d } => {
+                let id = if was is .Some(.Emitter { id: old, .. }) { stage.vfx.replace_emitter(old, d.clone(), look)?; old } else { stage.vfx.add_emitter(d.clone(), look)? }
+                let endless = d.rate > 0.0f32 && !d.duration.is_positive()
+                .Emitter { id, endless, steady: endless && d.burst.max == 0u32 }
+            },
+            .Trail { def: d } => .Trail { id: if was is .Some(.Trail { id: old }) { stage.vfx.replace_trail(old, d.clone(), look)?; old } else { stage.vfx.add_trail(d.clone(), look)? } },
+            .Decal { def: d } => .Decal { id: if was is .Some(.Decal { id: old }) { stage.vfx.replace_decal(old, d.clone(), look)?; old } else { stage.vfx.add_decal(d.clone(), look)? } },
+        }
+        p.put_asset(name, Asset { name: name.clone(), what })?
+    } catch { d => fail core.Diagnostic { path: name.clone(), ..d } }
+}
+/// Adds a cue to `stage.sfx`, under the name that effects have for it. Its clips are there already. The same name again
+/// changes the cue.
+pub fn Player.add_cue(mut p: Player, name: str, def: sfx.CueDef, mut stage: Stage) -> sfx.CueId needs { platform.Audio } fails { core.Diagnostic } {
+    let id = stage.sfx.add_cue(name, def)?
+    let reads: Vec<str> = []
+    params_of(def.root, mut reads)
+    p.put_asset(name, Asset { name: name.clone(), what: .Cue { id, looping: def.looping }, reads: move reads })?
+    id
+}
+priv fn params_of(n: sfx.Node, mut out: Vec<str>) {
+    if n.kind == .Switch && !out.contains(n.param) { out.push(n.param.clone()) }
+    for b in n.binds { if !out.contains(b.param) { out.push(b.param.clone()) } }
+    for c in n.nodes { params_of(c, mut out) }
+}
+
+pub fn Player.asset_index(p: Player, name: str) -> Option<u64> { p.assets.find_index { a => a.name == name } }
+priv fn Player.put_asset(mut p: Player, name: str, move a: Asset) fails { core.Diagnostic } {
+    if name.trim().is_empty() { fail fx_error("fx.bad_name", "name", "an asset needs a name", "the name that effects have", "none", "", "name it like its file") }
+    if p.asset_index(name) is .Some(i) { p.assets[i] = move a } else { p.assets.push(move a) }
+    for i in 0..p.known.len() { p.link(i) }
+}
+
+/// Keeps an effect. Assets that are not there yet can come later; `problems` lists those that never did. The same name
+/// again gives the effect its new form and keeps the id: what was started begins again with it.
+pub fn Player.add_effect(mut p: Player, name: str, move def: EffectDef, mut stage: Stage) -> EffectId needs { platform.Audio } fails { core.Diagnostic } {
+    if name.trim().is_empty() { fail fx_error("fx.bad_name", "name", "an effect needs a name", "a name", "none", "", "name it for what happens, such as heavy_impact") }
+    try { def.check()? } catch { d => fail core.Diagnostic { path: name.clone(), ..d } }
+    p.put_effect(name, move def, [], mut stage)
+}
+/// An effect from the text of its file, also one with mistakes in it: what is wrong is left out, and listed by `problems`.
+/// It fails only for what is no TOML, and then the old one stays.
+pub fn Player.add_file(mut p: Player, name: str, text: str, tick_hz: u32, mut stage: Stage) -> EffectId needs { platform.Audio } fails { core.Diagnostic } {
+    if name.trim().is_empty() { fail fx_error("fx.bad_name", "name", "an effect needs a name", "a name", "none", "", "name it like its file") }
+    let EffectFile { def, problems } = read_effect(name, text, tick_hz)?
+    p.put_effect(name, move def, move problems, mut stage)
+}
+priv fn Player.put_effect(mut p: Player, name: str, move def: EffectDef, move problems: Vec<core.Diagnostic>, mut stage: Stage) -> EffectId needs { platform.Audio } {
+    let order: Vec<u64> = [i for i in 0..def.entries.len()]
+    // A stable sort: entries of one moment happen in the order they are written in.
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => def.entries[a].at.subticks.cmp(def.entries[b].at.subticks) }
+    let at = p.known.find_index({ k => k.name == name }) ?? p.known.len()
+    let next = Known { name: name.clone(), def: move def, order: move order, problems: move problems }
+    if at == p.known.len() { p.known.push(move next) } else {
+        let i = 0u64
+        while i < p.pool.live.len() {
+            if p.pool.live.values[i].effect != at { i += 1; continue }
+            p.release(i, true, mut stage)
+            if !p.pool.live.values[i].held { p.free(i); continue }
+            let values = p.pool.live.values[i].values
+            let kept = start_values(next.def, values[INTENSITY], values[SCALE])
+            for a in 0..next.def.params.len() { for b in 0..p.known[at].def.params.len() { if next.def.params[a].name == p.known[at].def.params[b].name { kept[a + 2] = values[b + 2] } } }
+            p.pool.live.values[i].values = kept
+            p.pool.live.values[i].clock = next.def.clock.pick(p.pool.live.values[i].owner)
+            p.pool.live.values[i].at = time.SimTime {}
+            p.pool.live.values[i].next = 0u64
+            p.pool.live.values[i].again = true
+            i += 1
+        }
+        p.known[at] = move next
+    }
+    p.link(at)
+    EffectId { raw: at.to_u32() + 1u32 }
+}
+priv fn start_values(def: EffectDef, intensity: f32, scale: f32) -> [f32; 8] {
+    let v = [1.0f32; 8]
+    v[INTENSITY] = intensity
+    v[SCALE] = scale
+    for i in 0..def.params.len() { v[i + 2] = def.params[i].value }
+    v
+}
+
+pub fn asset_name(a: Action) -> Option<view str> { match a { .Vfx { asset, .. } | .Decal { asset, .. } | .Sfx { asset, .. } => .Some(asset), _ => .None } }
+priv fn fits(a: Action, w: What) -> bool {
+    match a { .Sfx => w is .Cue, .Decal => w is .Decal, .Vfx => !(w is .Cue), _ => false }
+}
+priv fn Player.link(mut p: Player, i: u64) {
+    let links: Vec<Link> = []
+    let names = p.known[i].def.param_names()
+    for e in p.known[i].def.entries {
+        let l = Link { param: if e.scale_by.is_empty() { 0u64 } else { (names.find_index({ n => n == e.scale_by }) ?? 0u64) + 1u64 } }
+        if asset_name(e.action) is .Some(name) { if p.asset_index(name) is .Some(a) { if fits(e.action, p.assets[a].what) { l.asset = a + 1u64 } } }
+        links.push(l)
+    }
+    p.known[i].links = move links
+}
+
+/// The id of an effect, which is what to keep and to `play`.
+pub fn Player.effect(p: Player, name: str) -> EffectId fails { core.Diagnostic } {
+    if p.known.find_index({ k => k.name == name }) is .Some(i) { return EffectId { raw: i.to_u32() + 1u32 } }
+    let names: Vec<str> = [k.name.clone() for k in p.known]
+    let near = core.suggest_closest(name, names) ?? ""
+    fail fx_error("fx.unknown_effect", "effect", "there is no effect '${name}'", if names.is_empty() { "none was added yet" } else { std.text.join(names, ", ") }, name, near, if near.is_empty() { "add it first with add_effect" } else { "write \"${near}\"" })
+}
+
+/// Whether `set_param` knows that name for it.
+pub fn Player.has_param(p: Player, id: EffectId, name: str) -> bool {
+    let k = id.raw.to_u64()
+    k > 0 && k <= p.known.len() && value_index(p.known[k - 1].def, name) is .Some(_)
+}
+
+/// All that is wrong with the effects as they are: mistakes in their files, and assets that nobody added.
+pub fn Player.problems(p: Player) -> Vec<core.Diagnostic> {
+    let out = p.faults.clone()
+    for k in p.known {
+        for d in k.problems { out.push(d.clone()) }
+        for i in 0..k.links.len() { if k.links[i].asset == 0u64 { if asset_name(k.def.entries[i].action) is .Some(name) { out.push(p.missing(k.name, i, k.def.entries[i].action, name)) } } }
+    }
+    out
+}
+priv fn Player.missing(p: Player, effect: str, i: u64, a: Action, name: str) -> core.Diagnostic {
+    let names: Vec<str> = [x.name.clone() for x in p.assets if fits(a, x.what)]
+    let near = core.suggest_closest(name, names) ?? ""
+    let how = if a is .Sfx { "add_cue" } else { "add_vfx" }
+    core.Diagnostic {
+        path: effect.clone(), severity: "warning",
+        ..fx_error("fx.missing_asset", "entries[${i}].asset", if p.asset_index(name) is .Some(_) { "'${name}' is no ${a.kind()}, so this entry is left out" } else { "there is no '${name}', so this entry is left out" },
+            if names.is_empty() { "an asset from ${how}" } else { std.text.join(names, ", ") }, name, near, if near.is_empty() { "add it with ${how}" } else { "write asset = \"${near}\"" })
+    }
+}
+
+// -------- playing --------
+
+/// Once. What is at 0 happens now, so that a hitstop shows it. The handle is for cutting it short; most have no use for it.
+pub fn Player.play(mut p: Player, id: EffectId, ctx: FxContext, mut stage: Stage, mut clocks: time.ClockTree) -> EffectHandle needs { platform.Audio } { p.begin(id, ctx, false, mut stage, mut clocks) }
+/// Until `stop`: emitters, trails, looping cues and rumble loops go on, and follow `set_transform` and `set_param`.
+pub fn Player.start(mut p: Player, id: EffectId, ctx: FxContext, mut stage: Stage, mut clocks: time.ClockTree) -> EffectHandle needs { platform.Audio } { p.begin(id, ctx, true, mut stage, mut clocks) }
+
+priv fn Player.begin(mut p: Player, id: EffectId, ctx: FxContext, held: bool, mut stage: Stage, mut clocks: time.ClockTree) -> EffectHandle needs { platform.Audio } {
+    let k = id.raw.to_u64()
+    try {
+        if k == 0 || k > p.known.len() { fail fx_error("fx.unknown_effect", "effect", "this is no effect of the player", "an id from add_effect", "${k}", "", "keep the id that add_effect or effect returned") }
+        ctx.check()?
+    } catch { d => { p.refuse(move d); return EffectHandle {} } }
+    k -= 1
+    if !p.make_room(held, mut stage) { p.stats.drops += 1u64; return EffectHandle {} }
+    p.serial += 1u64
+    let up = core.V3 { y: 1.0f32 }
+    let h = p.pool.live.insert(ActiveEffect {
+        effect: k, held, clock: p.known[k].def.clock.pick(ctx.clock), owner: ctx.clock, route: ctx.route(), pos: ctx.pos,
+        rot: if ctx.normal == up || ctx.normal.normalized() == core.V3.zero() { core.Quat {} } else { core.Quat.from_to(up, ctx.normal) },
+        surface: ctx.surface.clone(), values: start_values(p.known[k].def, ctx.intensity, ctx.scale), serial: p.serial,
+    })
+    p.stats.played += 1u64
+    p.stats.peak = std.num.max(p.stats.peak, p.pool.live.len())
+    p.fire_due(p.pool.live.len() - 1, mut stage, mut clocks)
+    EffectHandle { raw: h.pack_u64() }
+}
+
+/// Takes the place of the oldest `play` that only waits for its end; for a `start`, of any `play`.
+priv fn Player.make_room(mut p: Player, held: bool, mut stage: Stage) -> bool needs { platform.Audio } {
+    if p.pool.live.len() < p.pool.limit { return true }
+    let victim: Option<u64> = .None
+    for i in 0..p.pool.live.len() {
+        let done = p.pool.live.values[i].next == p.known[p.pool.live.values[i].effect].order.len()
+        if p.pool.live.values[i].held || !held && !done { continue }
+        if victim is .Some(v) && p.pool.live.values[v].serial < p.pool.live.values[i].serial { continue }
+        victim = .Some(i)
+    }
+    let .Some(v) = victim else { return false }
+    p.release(v, false, mut stage)
+    p.free(v)
+    p.stats.steals += 1u64
+    true
+}
+
+pub fn Player.first_part(p: Player, i: u64) -> u64 { p.pool.live.handle_at_dense(i).index.to_u64() * MAX_ENTRIES }
+priv fn Player.free(mut p: Player, i: u64) {
+    let first = p.first_part(i)
+    for k in first..first + MAX_ENTRIES { p.pool.parts[k] = .None }
+    let _ = p.pool.live.remove(p.pool.live.handle_at_dense(i))
+}
+
+/// Everything up to where it is.
+priv fn Player.fire_due(mut p: Player, i: u64, mut stage: Stage, mut clocks: time.ClockTree) needs { platform.Audio } {
+    let effect = p.pool.live.values[i].effect
+    let first = p.first_part(i)
+    while p.pool.live.values[i].next < p.known[effect].order.len() {
+        let n = p.known[effect].order[p.pool.live.values[i].next]
+        if p.known[effect].def.entries[n].at.subticks > p.pool.live.values[i].at.subticks { return }
+        p.pool.live.values[i].next += 1u64
+        let link = p.known[effect].links[n]
+        if link.asset == 0u64 && asset_name(p.known[effect].def.entries[n].action) is .Some(name) {
+            p.stats.missing += 1u64
+            if p.problem is .None { p.problem = .Some(p.missing(p.known[effect].name, n, p.known[effect].def.entries[n].action, name)) }
+            continue
+        }
+        if p.settings.reduce_flashes && p.known[effect].def.entries[n].action is .Vfx { flash: true, .. } { p.stats.flashes_left_out += 1u64; continue }
+        let part = try { begin_entry(p.known[effect], n, p.assets, p.pool.live.values[i], p.settings, mut p.words, mut stage, mut clocks)? } catch { d => {
+            p.stats.refused += 1u64
+            if p.problem is .None { p.problem = .Some(core.Diagnostic { path: p.known[effect].name.clone(), field: "entries[${n}].${d.field}", ..d }) }
+            Part.None
+        } }
+        p.pool.parts[first + n] = part
+    }
+}
+
+/// What the parameter in `scale_by` makes of it, 1 without one.
+priv fn factor(l: Link, a: ActiveEffect) -> f32 { if l.param == 0u64 { 1.0f32 } else { a.values[l.param - 1] } }
+/// The context's scale is in here once, also with `scale_by = "scale"`.
+priv fn size_of(own: f32, l: Link, a: ActiveEffect) -> f32 { own * a.values[SCALE] * (if l.param == SCALE + 1u64 { 1.0f32 } else { factor(l, a) }) }
+
+priv fn begin_entry(known: Known, n: u64, assets: Vec<Asset>, a: ActiveEffect, settings: FxSettings, mut words: Vec<sfx.Param>, mut stage: Stage, mut clocks: time.ClockTree) -> Part needs { platform.Audio } fails { core.Diagnostic } {
+    let link = known.links[n]
+    match known.def.entries[n].action {
+        .Vfx { scale, .. } | .Decal { scale, .. } => begin_visual(assets[link.asset - 1].what, size_of(scale, link, a), a, mut stage)?,
+        .Sfx { gain, .. } => {
+            let asset: view Asset = assets[link.asset - 1]
+            let .Cue { id, .. } = asset.what else { return .None }
+            words.clear()
+            for i in 0..asset.reads.len() {
+                let name = asset.reads[i].clone()
+                if name == "surface" { if !a.surface.is_empty() { words.push(sfx.Param.tag(name, a.surface)) } }
+                else if value_index(known.def, name) is .Some(v) { words.push(sfx.Param.number(name, a.values[v])) }
+            }
+            let h = stage.sfx.play(id, sfx.PlayOpts { gain: gain * factor(link, a), pos: a.pos }, words)
+            if h.valid() { .Sound { h } } else { .None }
+        },
+        .Rumble { def } => {
+            let h = if a.held { stage.haptics.start(def, a.route, factor(link, a))? } else { stage.haptics.pulse(def, a.route, factor(link, a))? }
+            if h.valid() { .Rumble { h } } else { .None }
+        },
+        .Trauma { amount } => {
+            if a.again { return .None }
+            for s in 0..MAX_SEATS { let _ = stage.trauma[s].add(amount * factor(link, a) * settings.screen_shake * stage.haptics.weight(a.route, s.to_u32())) }
+            .None
+        },
+        .Hitstop { ticks, clock } => {
+            let long = std.f32.round(ticks.to_f32() * factor(link, a))
+            if !a.again && long >= 1.0f32 { clocks.freeze(clock.pick(a.owner), std.num.min(long, 600.0f32).to_u32())? }
+            .None
+        },
+    }
+}
+
+/// As `EffectDef.param_names`, without taking memory.
+priv fn value_index(def: EffectDef, name: str) -> Option<u64> {
+    if name == "intensity" { return .Some(INTENSITY) }
+    if name == "scale" { return .Some(SCALE) }
+    for i in 0..def.params.len() { if def.params[i].name == name { return .Some(i + 2) } }
+    .None
+}
+
+priv fn begin_visual(what: What, size: f32, a: ActiveEffect, mut stage: Stage) -> Part fails { core.Diagnostic } {
+    match what {
+        .Emitter { id, steady, .. } => {
+            if size == 0.0f32 { return if a.held && steady { .Emitter { h: world.Handle.invalid<vfx.Emitter>(), size } } else { .None } }
+            .Emitter { h: stage.vfx.spawn(id, vfx.Spawn { pos: a.pos, rot: a.rot, scale: size, clock: a.owner })?, size }
+        },
+        .Trail { id } => .Trail { h: stage.vfx.start_trail(id, vfx.TrailPoint { pos: a.pos, width: size }, a.owner, core.Color {})? },
+        .Decal { id } => {
+            if size > 0.0f32 && !a.again { let _ = stage.vfx.place_decal(id, vfx.DecalAt { pos: a.pos, rot: a.rot, scale: size, clock: a.owner })? }
+            .None
+        },
+        .Cue => .None,
+    }
+}
+
+// -------- while it goes on --------
+
+pub fn Player.is_active(p: Player, h: EffectHandle) -> bool { p.pool.live.contains(h.slot()) }
+
+/// Its emitters, trails, sounds and, unless it is for named seats, its rumble go there. False when it is over, or this is no
+/// place.
+pub fn Player.set_transform(mut p: Player, h: EffectHandle, pos: core.V3, rot: core.Quat, mut stage: Stage) -> bool {
+    let .Some(i) = p.pool.live.dense_index(h.slot()) else { return false }
+    if !pos.is_finite() || !std.f32.is_finite(rot.dot(rot)) {
+        p.refuse(fx_error("fx.bad_place", "pos", "an effect cannot go here", "finite numbers", "[${pos.x}, ${pos.y}, ${pos.z}]", "", "look for a division by 0 before this"))
+        return false
+    }
+    p.pool.live.values[i].pos = pos
+    p.pool.live.values[i].rot = rot
+    if p.pool.live.values[i].route is .At { pos: _, near, far } { p.pool.live.values[i].route = .At { pos, near, far } }
+    let first = p.first_part(i)
+    let effect = p.pool.live.values[i].effect
+    for n in 0..p.known[effect].links.len() {
+        match p.pool.parts[first + n] {
+            .None => (),
+            .Emitter { h: e, .. } => { let _ = stage.vfx.move_emitter(e, pos, rot) },
+            .Trail { h: t } => { let _ = stage.vfx.move_trail(t, vfx.TrailPoint { pos, width: p.width(i, n) }) },
+            .Sound { h: s } => { let _ = stage.sfx.move_to(s, pos) },
+            .Rumble { h: r } => { let _ = stage.haptics.move_to(r, pos) },
+        }
+    }
+    true
+}
+
+/// `intensity`, `scale`, or a parameter the effect declares. Trails, sounds and rumble follow at once, and emitters that give
+/// off steadily in the next `step`. False when it is over, or there is no such parameter.
+pub fn Player.set_param(mut p: Player, h: EffectHandle, name: str, value: f32, mut stage: Stage) -> bool {
+    let .Some(i) = p.pool.live.dense_index(h.slot()) else { return false }
+    let effect = p.pool.live.values[i].effect
+    let .Some(v) = value_index(p.known[effect].def, name) else {
+        p.stats.refused += 1u64
+        if p.problem is .Some(_) { return false }
+        let names = p.known[effect].def.param_names()
+        let near = core.suggest_closest(name, names) ?? ""
+        p.problem = .Some(core.Diagnostic { path: p.known[effect].name.clone(), ..fx_error("fx.unknown_param", "param", "this effect has no parameter '${name}'", std.text.join(names, ", "), name, near, if near.is_empty() { "declare it: params = { ${name} = 0.0 }" } else { "write \"${near}\"" }) })
+        return false
+    }
+    try { within(value, 0.0f32, 1000.0f32, name)? } catch { d => { p.refuse(move d); return false } }
+    p.pool.live.values[i].values[v] = value
+    let first = p.first_part(i)
+    for n in 0..p.known[effect].links.len() {
+        let link = p.known[effect].links[n]
+        match p.pool.parts[first + n] {
+            .None | .Emitter => (),
+            .Trail { h: t } => { let _ = stage.vfx.move_trail(t, vfx.TrailPoint { pos: p.pool.live.values[i].pos, width: p.width(i, n) }) },
+            .Sound { h: s } => {
+                if link.asset > 0u64 && p.assets[link.asset - 1].reads.contains(name) { let _ = stage.sfx.set_param(s, name, value) }
+                if link.param == v + 1u64 { if p.known[effect].def.entries[n].action is .Sfx { gain, .. } { let _ = stage.sfx.set_gain(s, gain * value) } }
+            },
+            .Rumble { h: r } => if link.param == v + 1u64 { let _ = stage.haptics.set_clip_strength(r, value) },
+        }
+    }
+    true
+}
+/// How large the entry is now.
+priv fn Player.width(p: Player, i: u64, n: u64) -> f32 {
+    let k: view Known = p.known[p.pool.live.values[i].effect]
+    match k.def.entries[n].action { .Vfx { scale, .. } | .Decal { scale, .. } => size_of(scale, k.links[n], p.pool.live.values[i]), _ => 1.0f32 }
+}
+
+/// Ends it: emitters give off no more, trails are left to fade, sounds fade out as their cue says, and rumble stops. What
+/// was still to come does not. False when it was over already.
+pub fn Player.stop(mut p: Player, h: EffectHandle, mut stage: Stage) -> bool needs { platform.Audio } {
+    let .Some(i) = p.pool.live.dense_index(h.slot()) else { return false }
+    p.release(i, true, mut stage)
+    p.free(i)
+    true
+}
+pub fn Player.stop_all(mut p: Player, mut stage: Stage) needs { platform.Audio } {
+    while p.pool.live.len() > 0 { let i = p.pool.live.len() - 1; p.release(i, true, mut stage); p.free(i) }
+}
+/// Everything is over at once, particles and shakes too, and the pads are silent before this returns. For a rewind, a scrub,
+/// a trap, or the end of a level.
+pub fn Player.clear(mut p: Player, mut stage: Stage) needs { platform.Audio, platform.Haptics } {
+    p.stop_all(mut stage)
+    stage.vfx.clear()
+    for t in mut stage.trauma { t.level = 0.0f32 }
+    stage.haptics.silence_all()
+}
+
+/// With `all`, ends everything it began. Without, only what would not end by itself.
+priv fn Player.release(mut p: Player, i: u64, all: bool, mut stage: Stage) needs { platform.Audio } {
+    let first = p.first_part(i)
+    let effect = p.pool.live.values[i].effect
+    for n in 0..p.known[effect].links.len() {
+        let link = p.known[effect].links[n]
+        // An asset that is gone from under it is ended too.
+        let endless = if link.asset == 0u64 { true } else { match p.assets[link.asset - 1].what { .Emitter { endless: e, .. } => e, .Trail => true, .Cue { looping, .. } => looping, .Decal => false } }
+        match p.pool.parts[first + n] {
+            .None => (),
+            .Emitter { h, .. } => if all || endless { let _ = stage.vfx.stop_emitter(h) },
+            .Trail { h } => { let _ = stage.vfx.detach_trail(h) },
+            .Sound { h } => if all || endless { let _ = stage.sfx.stop(h) },
+            // A `play` pulses, and that ends.
+            .Rumble { h } => if all { let _ = stage.haptics.stop(h) },
+        }
+        p.pool.parts[first + n] = .None
+    }
+}
+
+/// One tick, after `clocks.step` and before the tick's plays: the whole stage, then what effects have still to do, and the
+/// pads last. Do not step the parts of the stage yourself as well.
+pub fn Player.step(mut p: Player, mut stage: Stage, mut clocks: time.ClockTree) needs { platform.Audio, platform.Haptics } {
+    stage.vfx.step(clocks)
+    stage.sfx.tick(clocks)
+    // As rumble: a hitstop shakes on, and a pause holds still.
+    if !clocks.step_of(.WORLD).paused { let dt = clocks.step_of(.REAL).dt; for t in mut stage.trauma { t.step(dt) } }
+    let i = 0u64
+    while i < p.pool.live.len() {
+        let k = p.pool.live.values[i].effect
+        p.pool.live.values[i].at = p.pool.live.values[i].at.add(clocks.step_of(p.pool.live.values[i].clock).dt)
+        p.fire_due(i, mut stage, mut clocks)
+        p.follow(i, mut stage)
+        let length = p.known[k].def.duration
+        let held = p.pool.live.values[i].held
+        let over = if length.is_positive() { p.pool.live.values[i].at.subticks >= length.subticks } else { !held && p.pool.live.values[i].next == p.known[k].order.len() }
+        if !over { i += 1; continue }
+        p.release(i, held, mut stage)
+        p.free(i)
+    }
+    stage.haptics.step(clocks)
+}
+
+/// A trail has to be told each tick where it is. An emitter cannot change its size, so one that gives off steadily is
+/// followed by another when it is a tenth off.
+priv fn Player.follow(mut p: Player, i: u64, mut stage: Stage) {
+    if !p.pool.live.values[i].held { return }
+    let first = p.first_part(i)
+    let k = p.pool.live.values[i].effect
+    for n in 0..p.known[k].links.len() {
+        match p.pool.parts[first + n] {
+            .Trail { h } => { let _ = stage.vfx.move_trail(h, vfx.TrailPoint { pos: p.pool.live.values[i].pos, width: p.width(i, n) }) },
+            .Emitter { h, size } => {
+                let link = p.known[k].links[n]
+                if link.asset == 0u64 { continue }
+                let what = p.assets[link.asset - 1].what
+                let now = p.width(i, n)
+                if !(what is .Emitter { steady: true, .. }) || std.f32.abs(now - size) <= 0.1f32 * size { continue }
+                let _ = stage.vfx.stop_emitter(h)
+                p.pool.parts[first + n] = try { begin_visual(what, now, p.pool.live.values[i], mut stage)? } catch { d => { p.refuse(move d); Part.None } }
+            },
+            _ => (),
+        }
+    }
+}

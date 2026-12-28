@@ -1,0 +1,446 @@
+/// Which files a game has at one moment (ADR 0089, section 3). A `VfsGeneration` never changes: when a pack comes or goes, or the
+/// assets are cooked again, a `Library` makes the next one beside it, looks at all of it, and `publish` puts it in its place
+/// between two frames. So no read ever sees half of a change, and a file that was asked for before one is told by its number.
+namespace assets
+
+/// Where a pack is from.
+@derive(Copy, Eq, std.Json)
+pub enum Origin {
+    /// It came with the program.
+    Game
+    /// It is the game's too, and came later (`LaterPacks`).
+    Later
+    /// A stranger made it.
+    Mod
+}
+
+/// One pack that a generation reads from.
+pub struct Mount {
+    /// No other pack that this program opens gets it, also not the same one when it comes back.
+    pub id: u64 = 0u64
+    pub pack_id: str = ""
+    pub path: str = ""
+    /// Where the pack is in that file, and its first 64 bytes. Who opens it another time compares them, and knows whether another pack came
+    /// in its place. Whether its assets are still the same, only their checksums say.
+    pub start: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub head: Vec<u8> = []
+    /// Unless it came with the program, whoever reads it compares the SHA-256 of each piece too, before it is unpacked.
+    pub origin: Origin = .Game
+}
+pub fn Mount.is_mod(m: Mount) -> bool { m.origin == .Mod }
+/// Whether the game goes on without the pack when it cannot be read any more. One that came with the program has to be there.
+pub fn Mount.can_go(m: Mount) -> bool { m.origin != .Game }
+
+/// Entry `entry` of the pack `mounts[pack]`, or a file of the folder when that is `IN_FOLDER`.
+@derive(Copy, Eq)
+pub struct PackPlace { pub pack: u64 = 0u64, pub entry: u64 = 0u64 }
+priv const IN_FOLDER: u64 = std.u64.MAX
+
+/// What a name stands for in one pack.
+@derive(Copy, Eq)
+pub struct Under { pub place: PackPlace = PackPlace {}, pub content: Content = Content {} }
+
+pub enum Place {
+    Nowhere,
+    Folder { path: str },
+    /// The packs of a program that ships: see shipped.blood.
+    Packs,
+}
+
+/// Where the bytes of one file are, for who reads them in another way than `Library.read`: packages/sdl3 does, in threads.
+pub enum Whereabouts {
+    Nowhere,
+    File { path: str },
+    /// Entry `entry` of the pack that is mounted as `mount`: `Library.table_of` has its pieces.
+    Pack { mount: u64, entry: u64 },
+}
+
+pub struct VfsGeneration {
+    /// 1 when the program starts, and one more after each change. 0 is no files at all.
+    pub id: u64 = 0u64
+    pub files: Vec<File> = []
+    /// The first is at the bottom.
+    pub mounts: Vec<Mount> = []
+    pub place: Place = .Nowhere
+    /// Which entry each of `files` is.
+    pub at: Vec<PackPlace> = []
+    /// Where each name is in `files`.
+    pub index: Map<str, u64> = Map.new<str, u64>()
+    /// What is in packs that are not there: the pack, by name.
+    pub away: Map<str, str> = Map.new<str, str>()
+    /// What the files of mods lie over, the nearest first, by where they are in `files`. It takes their place when a mod cannot be read
+    /// any more.
+    pub under: Map<u64, Vec<Under>> = Map.new<u64, Vec<Under>>()
+    /// What mods hide, and which one does.
+    pub hidden: Map<str, str> = Map.new<str, str>()
+    pub mods: ModsView = ModsView {}
+    /// What was in the folder of mods.
+    pub seen: Vec<SeenMod> = []
+    /// The files of a folder as they were cooked, when there are mods over them.
+    pub cooked: Option<Vec<File>> = .None
+    /// Of all files that count for the simulation, and of those that the game calls cosmetic: 64 hexadecimal digits, the same for the
+    /// same files whichever packs they are in. Empty for a folder of nobody's game.
+    pub sim_digest: str = ""
+    pub cosmetic_digest: str = ""
+    /// `sim_digest` as bytes, and which packs have files that count, the lowest first.
+    pub sim: [u8; 32] = [0u8; 32]
+    pub sim_parts: Vec<SimPart> = []
+}
+/// A pack or a mod that has files that count for the simulation, and its mount: 0 for the folder.
+pub struct SimPart { pub mount: u64 = 0u64, pub pack: platform.SimPack = platform.SimPack {} }
+
+/// The cooked files of the folder `path`.
+pub fn VfsGeneration.of_folder(id: u64, path: str, move files: Vec<File>, move away: Map<str, str>) -> VfsGeneration {
+    let g = VfsGeneration { id, place: .Folder { path: path.clone() }, files: move files, away: move away }
+    g.number()
+    g
+}
+
+priv fn VfsGeneration.number(mut g: VfsGeneration) { for i in 0..g.files.len() { g.index.insert(g.files[i].name.clone(), i) } }
+
+/// Where a file is in `files`, by any spelling of its name. One that is spelled as the index has it takes no heap memory.
+pub fn VfsGeneration.find(g: VfsGeneration, name: str) -> Option<u64> { if is_canonical(name) { g.index.lookup(name) } else { g.index.lookup(plain_name(name) ?? return .None) } }
+
+/// The same by a name that `plain_name` gave. That one is not to be made plain again: `assets/assets/a.png` would end as `a.png`.
+pub fn VfsGeneration.find_plain(g: VfsGeneration, plain: str) -> Option<u64> { g.index.lookup(plain) }
+
+pub fn VfsGeneration.whereabouts(g: VfsGeneration, i: u64) -> Whereabouts { g.where_is(g.top(i)) }
+pub fn VfsGeneration.where_is(g: VfsGeneration, u: Under) -> Whereabouts {
+    if u.place.pack < g.mounts.len() { return .Pack { mount: g.mounts[u.place.pack].id, entry: u.place.entry } }
+    match g.place { .Folder { path } => .File { path: "${path}/${u.content.file()}" }, .Nowhere | .Packs => .Nowhere }
+}
+priv fn VfsGeneration.top(g: VfsGeneration, i: u64) -> Under { Under { place: if i < g.at.len() { g.at[i] } else { PackPlace { pack: IN_FOLDER } }, content: g.files[i].content } }
+
+/// Where file `i` is when the mounts in `lost` cannot be read: the first of a mod, of the mods below it and of the game that is left.
+/// None when only a mod had it.
+pub fn VfsGeneration.place_without(g: VfsGeneration, i: u64, lost: [u64]) -> Option<(Whereabouts, Content)> { if g.pick(i, lost) is .Some(u) { .Some((g.where_is(u), u.content)) } else { .None } }
+pub fn VfsGeneration.pick(g: VfsGeneration, i: u64, lost: [u64]) -> Option<Under> {
+    let u = g.top(i)
+    if lost.is_empty() || !g.is_lost(u, lost) { return .Some(u) }
+    for x in g.under.lookup(i) ?? [] { if !g.is_lost(x, lost) { return .Some(x) } }
+    .None
+}
+priv fn VfsGeneration.is_lost(g: VfsGeneration, u: Under, lost: [u64]) -> bool { u.place.pack < g.mounts.len() && lost.any({ m => m == g.mounts[u.place.pack].id }) }
+
+/// Whether the pack that is mounted as `mount` is one that a game goes on without (`Mount.can_go`).
+pub fn VfsGeneration.can_go(g: VfsGeneration, mount: u64) -> bool { g.mounts.any({ m => m.id == mount && m.can_go() }) }
+
+pub fn VfsGeneration.stat(g: VfsGeneration, name: str) -> platform.AssetStat { g.stat_without(name, []) }
+pub fn VfsGeneration.stat_without(g: VfsGeneration, name: str, lost: [u64]) -> platform.AssetStat {
+    // Who only wants to know which generation it is.
+    if name.is_empty() { return platform.AssetStat { generation: g.id } }
+    if g.find(name) is .Some(i) {
+        let u = g.pick(i, lost) ?? return platform.AssetStat { availability: if g.lost_later(i) { .Unavailable } else { .Missing }, pack_id: if g.lost_later(i) { g.pack_id_at(g.at[i]) } else { "" }, generation: g.id }
+        return platform.AssetStat { availability: .Resident, size: u.content.bytes, pack_id: g.pack_id_at(u.place), generation: g.id }
+    }
+    if g.away_in(name) is .Some(pack) { return platform.AssetStat { availability: .Unavailable, pack_id: pack, generation: g.id } }
+    platform.AssetStat { generation: g.id }
+}
+
+/// The pack that would have `name`, when it is not there or is one of the mounts in `lost`. Else empty.
+pub fn VfsGeneration.away_without(g: VfsGeneration, name: str, lost: [u64]) -> str { let s = g.stat_without(name, lost); if s.availability == .Unavailable { s.pack_id } else { "" } }
+
+/// Whether file `i`, which nothing can give any more, was in a pack of the game that came later: then that pack is not there again.
+priv fn VfsGeneration.lost_later(g: VfsGeneration, i: u64) -> bool { let p = g.top(i).place.pack; p < g.mounts.len() && g.mounts[p].origin == .Later }
+/// Why file `i` cannot be read when only packs in it are lost.
+pub fn VfsGeneration.gone(g: VfsGeneration, i: u64) -> platform.AssetError { if g.lost_later(i) { .Unavailable } else { .Missing } }
+
+/// The pack that has a file and is not there.
+pub fn VfsGeneration.away_in(g: VfsGeneration, name: str) -> Option<str> {
+    if g.away.len() == 0 { return .None }
+    if is_canonical(name) { g.away.lookup(name) } else { g.away.lookup(plain_name(name) ?? return .None) }
+}
+
+/// Why `name` cannot be read, when `find` does not find it.
+pub fn VfsGeneration.why_not(g: VfsGeneration, name: str) -> platform.AssetError {
+    if g.away_in(name) is .Some(_) { return .Unavailable }
+    try { let _ = plain_name(name)?; .Missing } catch { core.Diagnostic { .. } => .BadName }
+}
+
+/// As `platform.Assets.list`.
+pub fn VfsGeneration.list(g: VfsGeneration, pattern: str) -> Vec<str> fails { core.Diagnostic } {
+    let p = normal_pattern(pattern)?
+    let parts = p.contains("#")
+    let out = [f.name.clone() for f in g.files if (parts || model_part(f.name) is .None) && pattern_matches(p, f.name)]
+    out.sort()
+    out
+}
+
+// --- several packs, one over the other ---
+
+/// What each name stands for, while pack after pack is laid on top.
+priv struct Stack {
+    pub top: Map<str, PackPlace> = Map.new<str, PackPlace>()
+    /// The names in `top` that come from one model, by its file.
+    pub parts: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+}
+
+priv fn is_model_file(file: str) -> bool { file.ends_with(".glb") || file.ends_with(".gltf") }
+
+/// Takes out all that is there of a model.
+priv fn Stack.drop_model(mut s: Stack, file: str) { for n in s.parts.take_or(file, []) { let _ = s.top.remove(n) } }
+
+/// A model comes whole (`file_of`). A pack that has one part of it has all, so that no mesh, clip or socket of an older model shows
+/// through a newer one that has none of this name.
+priv fn Stack.lay(mut s: Stack, pack: Pack, n: u64) {
+    let models = Set.new<str>()
+    for i in 0..pack.len() {
+        let name = pack.name(i)
+        let file = file_of(name)
+        let hides = pack.entry(i).tombstone
+        // One that hides a part hides no more than that.
+        if is_model_file(file) && (!hides || name == file) && models.insert(file.clone()) { s.drop_model(file) }
+        if hides { let _ = s.top.remove(name) }
+    }
+    for i in 0..pack.len() {
+        let name = pack.name(i)
+        if name == CATALOG || pack.entry(i).tombstone { continue }
+        let file = file_of(name)
+        if is_model_file(file) {
+            let all = s.parts.take_or(file, [])
+            all.push(name.clone())
+            s.parts.insert(file, move all)
+        }
+        s.top.insert(name, PackPlace { pack: n, entry: i })
+    }
+}
+
+/// The packs `mounts`, the lowest first, as one. `packs[i]` is the one of `mounts[i]`.
+pub fn VfsGeneration.of_packs(id: u64, move mounts: Vec<Mount>, packs: [Pack], move away: Map<str, str>) -> VfsGeneration {
+    let s = Stack {}
+    for n in 0..packs.len() { s.lay(packs[n], n) }
+    let order = s.top.entries()
+    order.sort_by { (a: (str, PackPlace), b: (str, PackPlace)) -> std.Ordering => a.0.cmp(b.0) }
+    let g = VfsGeneration { id, place: .Packs, mounts: move mounts, away: move away }
+    for (name, place) in order {
+        g.files.push(File { name: name.clone(), kind: kind_of(name) ?? .Data, content: packs[place.pack].entry(place.entry).content })
+        g.at.push(place)
+    }
+    g.number()
+    g
+}
+
+/// The files of a generation, while mods are laid over them.
+pub struct Merge {
+    /// Where each name is, the last on top.
+    pub names: Map<str, Vec<Under>> = Map.new<str, Vec<Under>>()
+    /// The names that are there now, by the file they come from.
+    pub files: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// The files of the game, also those in packs that are not there: who takes the place of one replaces it.
+    pub game: Set<str> = Set.new<str>()
+    pub hidden: Map<str, str> = Map.new<str, str>()
+    pub hashes: Map<Content, KnownBytes> = Map.new<Content, KnownBytes>()
+}
+
+pub fn Merge.of(g: VfsGeneration) -> Merge {
+    let m = Merge {}
+    for i in 0..g.files.len() {
+        let file = file_of(g.files[i].name)
+        m.names.insert(g.files[i].name.clone(), [g.top(i)])
+        let all = m.files.take_or(file, [])
+        all.push(g.files[i].name.clone())
+        m.files.insert(file.clone(), move all)
+        let _ = m.game.insert(file)
+    }
+    for name in g.away.keys() { let _ = m.game.insert(file_of(name)) }
+    m
+}
+
+/// Puts all that mod `id` has of one file in the place of all that is there of it. With nothing, the file is hidden. Whether there was one.
+pub fn Merge.lay(mut m: Merge, file: str, id: str, brings: [(str, Under)]) -> bool {
+    let before = m.files.take_or(file, [])
+    for name in before { if !brings.any({ b => b.0 == name }) { let _ = m.names.remove(name); m.hidden.insert(name.clone(), id.clone()) } }
+    for (name, u) in brings {
+        let all = m.names.take_or(name, [])
+        all.push(u)
+        m.names.insert(name.clone(), move all)
+        let _ = m.hidden.remove(name)
+    }
+    if !brings.is_empty() { m.files.insert(file.clone(), [b.0.clone() for b in brings]) }
+    !before.is_empty()
+}
+
+/// Makes it the files of `g`.
+pub fn Merge.into(move m: Merge, mut g: VfsGeneration) {
+    let order = m.names.keys()
+    order.sort()
+    g.files = []
+    g.at = []
+    g.index.clear()
+    for name in order {
+        let all = m.names.lookup(name) ?? []
+        let top = all[all.len() - 1]
+        if all.len() > 1 { g.under.insert(g.files.len(), [all[all.len() - 2 - i] for i in 0..all.len() - 1]) }
+        g.files.push(File { name: name.clone(), kind: kind_of(name) ?? .Data, content: top.content })
+        g.at.push(top.place)
+    }
+    g.hidden = m.hidden
+    g.number()
+}
+
+/// Works out what of it counts for the simulation. `packs[i]` is the one of `mounts[i]`. The mods are in `sim_parts` already.
+pub fn VfsGeneration.sign(mut g: VfsGeneration, packs: [Pack], host: ModHost) {
+    let (sim, cosmetic) = g.digests(packs, host.cosmetic_only, [])
+    g.sim = sim
+    g.sim_digest = digest_text(sim)
+    g.cosmetic_digest = digest_text(cosmetic)
+    let own: Vec<SimPart> = []
+    for n in 0..packs.len() {
+        if g.mounts[n].is_mod() { continue }
+        let m = Mark {}
+        for i in 0..packs[n].len() {
+            let (name, e) = (packs[n].name(i), packs[n].entry(i))
+            if name.starts_with("${RESERVED_FOLDER}/") || any_pattern(host.cosmetic_only, file_of(name)) { continue }
+            m.add(name, if e.tombstone { .None } else { .Some(e.sha256) })
+        }
+        if m.is_mark() { own.push(SimPart { mount: g.mounts[n].id, pack: platform.SimPack { id: g.mounts[n].pack_id.clone(), version: host.game_version.clone(), mark: m.finish() } }) }
+    }
+    if g.place is .Folder {
+        let m = Mark {}
+        for f in g.cooked ?? g.files { if !any_pattern(host.cosmetic_only, file_of(f.name)) { m.add_text(f.name, f.content.file()) } }
+        if m.is_mark() { own.push(SimPart { pack: platform.SimPack { id: BOOT_PACK, version: host.game_version.clone(), mark: m.finish() } }) }
+    }
+    for p in g.sim_parts { own.push(p.clone()) }
+    g.sim_parts = move own
+}
+
+/// The two digests, from the SHA-256 of each file, or in a folder from the hash that it has there: no build of a game and no folder
+/// are ever taken for the same. Which mod a file is from does not count, and that something is hidden does. Nothing is read from the
+/// mounts in `lost`.
+pub fn VfsGeneration.digests(g: VfsGeneration, packs: [Pack], cosmetic: [str], lost: [u64]) -> ([u8; 32], [u8; 32]) {
+    let sums = [std.crypto.Sha256.new(), std.crypto.Sha256.new()]
+    for i in 0..2u64 { sums[i].update(b"SAUSAGE-FILES-1\0") }
+    for i in 0..g.files.len() {
+        // Only a mod that is lost had it.
+        let u = g.pick(i, lost) ?? continue
+        let name = g.files[i].name
+        let k = if any_pattern(cosmetic, file_of(name)) { 1u64 } else { 0u64 }
+        add_name(mut sums[k], name)
+        if u.place.pack < packs.len() { sums[k].update(b"P"); sums[k].update(packs[u.place.pack].entry(u.place.entry).sha256) } else { sums[k].update(b"F"); sums[k].update(u.content.file()) }
+    }
+    let gone = g.hidden.keys()
+    gone.sort()
+    for name in gone { let k = if any_pattern(cosmetic, file_of(name)) { 1u64 } else { 0u64 }; add_name(mut sums[k], name); sums[k].update(b"-") }
+    (sums[0].finish(), sums[1].finish())
+}
+
+/// `platform.SimPack.mark`: some files, and what is hidden, in one number.
+pub struct Mark { priv sum: std.crypto.Sha256 = std.crypto.Sha256.new(), priv any: bool = false }
+pub fn Mark.add(mut m: Mark, name: str, sha256: Option<[u8; 32]>) {
+    m.any = true
+    add_name(mut m.sum, name)
+    if sha256 is .Some(d) { m.sum.update(b"P"); m.sum.update(d) } else { m.sum.update(b"-") }
+}
+priv fn Mark.add_text(mut m: Mark, name: str, content: str) { m.any = true; add_name(mut m.sum, name); m.sum.update(b"F"); m.sum.update(content) }
+/// Whether anything was added.
+pub fn Mark.is_mark(m: Mark) -> bool { m.any }
+pub fn Mark.finish(move m: Mark) -> u64 { std.bytes.load_u64_le(m.sum.finish(), 0u64) }
+priv fn add_name(mut h: std.crypto.Sha256, name: str) {
+    let len: Vec<u8> = []
+    len.push_u32_le(name.len().to_u32())
+    h.update(len)
+    h.update(name)
+}
+
+/// The ids of the packs of a catalog, from the lowest up: boot, then each pack with its patches right above it, so that a patch of
+/// one pack never hides what a later pack has.
+pub fn stack_order(packs: [CatalogPack]) -> Vec<str> {
+    let out: Vec<str> = []
+    put_with_patches(packs, BOOT_PACK, mut out)
+    for p in packs { if p.install != .Patch { put_with_patches(packs, p.id, mut out) } }
+    // A patch of nothing that is here.
+    for p in packs { put_with_patches(packs, p.id, mut out) }
+    out
+}
+priv fn put_with_patches(packs: [CatalogPack], id: str, mut out: Vec<str>) {
+    if out.contains(id) { return }
+    out.push(id.clone())
+    for p in packs { if p.install == .Patch && p.patches == id { put_with_patches(packs, p.id, mut out) } }
+}
+
+// --- for people ---
+
+@derive(Eq, std.Json)
+pub struct MountView {
+    pub id: u64 = 0u64
+    pub pack: str = ""
+    pub path: str = ""
+    pub bytes: u64 = 0u64
+    /// How many files are read from it. One that another pack hides does not count.
+    pub files: u64 = 0u64
+    /// `game`, `later` for a pack of the game that came after it was installed, or `mod` for one that a stranger made. The last two get a
+    /// second look at every byte, and a mod no shaders and no OGG.
+    pub trust: str = "game"
+}
+
+/// A file that is there in more than one pack since mods came: `by` has the say, and `over` lies right below it. That is empty for the
+/// folder of a project.
+@derive(Eq, std.Json)
+pub struct ShadowView { pub name: str = "", pub by: str = "", pub over: str = "" }
+priv const MOST_SHADOWS: u64 = 100u64
+
+@derive(Eq, std.Json)
+pub struct VfsView {
+    pub generation: u64 = 0u64
+    /// The generation that `publish` makes the current one, or 0.
+    pub staged: u64 = 0u64
+    pub files: u64 = 0u64
+    /// The folder, when there are no packs.
+    pub folder: str = ""
+    /// The first is at the bottom.
+    pub mounts: Vec<MountView> = []
+    /// Packs that a game has and that are not there.
+    pub away: Vec<str> = []
+    /// Where it looks for those that come later, or empty. What is wrong there, and which of them wait for the end of a session.
+    pub later: str = ""
+    pub pack_problems: Vec<PackProblem> = []
+    pub held: Vec<str> = []
+    /// How many files mods replace, and the first hundred of them.
+    pub shadowed: u64 = 0u64
+    pub shadows: Vec<ShadowView> = []
+    /// As in `VfsGeneration`.
+    pub sim_digest: str = ""
+    pub cosmetic_digest: str = ""
+    pub mods: ModsView = ModsView {}
+}
+
+/// Empty for the folder.
+priv fn VfsGeneration.pack_id_at(g: VfsGeneration, p: PackPlace) -> str { if p.pack < g.mounts.len() { g.mounts[p.pack].pack_id.clone() } else { "" } }
+
+pub fn VfsGeneration.view(g: VfsGeneration) -> VfsView {
+    let out = VfsView {
+        generation: g.id, files: g.files.len(), folder: match g.place { .Folder { path } => path.clone(), .Nowhere | .Packs => "" },
+        sim_digest: g.sim_digest.clone(), cosmetic_digest: g.cosmetic_digest.clone(), mods: g.mods.clone(), shadowed: g.under.len(),
+    }
+    for m in g.mounts { out.mounts.push(MountView { id: m.id, pack: m.pack_id.clone(), path: m.path.clone(), bytes: m.bytes, trust: match m.origin { .Game => "game", .Later => "later", .Mod => "mod" } }) }
+    for p in g.at { if p.pack < out.mounts.len() { out.mounts[p.pack].files += 1u64 } }
+    for (_, pack) in g.away.entries() { if !out.away.contains(pack) { out.away.push(pack.clone()) } }
+    out.away.sort()
+    if g.under.len() > 0 {
+        for i in 0..g.files.len() {
+            if out.shadows.len() >= MOST_SHADOWS { break }
+            if g.under.lookup(i) is .Some(below) { out.shadows.push(ShadowView { name: g.files[i].name.clone(), by: g.pack_id_at(g.at[i]), over: g.pack_id_at(below[0].place) }) }
+        }
+    }
+    out
+}
+
+pub fn VfsView.format(v: VfsView) -> str {
+    let out = "generation ${v.generation}: ${v.files} files${if v.folder.is_empty() { "" } else { " in ${v.folder}" }}\n"
+    for i in 0..v.mounts.len() {
+        // The one that hides the others first.
+        let m = v.mounts[v.mounts.len() - 1 - i]
+        out.push("  ${if m.trust == "game" { "" } else { "${m.trust} " }}${m.pack}: ${m.files} files, ${m.bytes} bytes, mount ${m.id}, ${m.path}\n")
+    }
+    if !v.away.is_empty() { out.push("  not there: ${std.text.join(v.away, ", ")}\n") }
+    if !v.later.is_empty() { out.push("  later packs in ${v.later}\n") }
+    if !v.held.is_empty() { out.push("  held until the session ends: ${std.text.join(v.held, ", ")}\n") }
+    for p in v.pack_problems { out.push("  ${p.pack_id}: ${p.what.code}: ${p.what.message}\n") }
+    if v.staged > 0u64 { out.push("  generation ${v.staged} waits to be published\n") }
+    for s in v.shadows { out.push("  ${s.name}: ${s.by} over ${if s.over.is_empty() { "the folder" } else { s.over.clone() }}\n") }
+    if v.shadowed > v.shadows.len() { out.push("  and ${v.shadowed - v.shadows.len()} more files that mods replace\n") }
+    if !v.sim_digest.is_empty() { out.push("  sim ${v.sim_digest[0..16]}, cosmetic ${v.cosmetic_digest[0..16]}\n") }
+    out.push(v.mods.format())
+    out
+}

@@ -1,0 +1,297 @@
+/// Makes packs (ADR 0089). The same files give the same bytes, in whatever order they come.
+///
+///     let files = [f.for_pack(assets.FOLDER) for f in library.now.files]
+///     let made = write_pack("base.patty", PackMeta { id: "base" }, files)?
+namespace assets
+
+/// One asset for `write_pack`.
+pub struct PackFile {
+    pub name: str = ""
+    /// None for what the name says. Any other than that is refused.
+    pub kind: Option<WireKind> = .None
+    pub source: PackSource = .Tombstone
+    /// Files of one bucket lie together, and a change in one bucket leaves the others where they are. Empty for the first
+    /// `bucket_depth` folders of the name.
+    pub bucket: str = ""
+}
+
+pub enum PackSource {
+    Bytes { bytes: Vec<u8> },
+    /// Read when its turn comes, so that a pack may be larger than the memory. With `content` it has to be that.
+    File { path: str, content: Option<Content> },
+    /// Hides an asset of the packs below.
+    Tombstone,
+}
+
+/// A cooked file of `folder`, for a pack.
+pub fn File.for_pack(f: File, folder: str) -> PackFile {
+    PackFile { name: f.name.clone(), kind: .Some(wire_kind(f.kind)), source: .File { path: "${folder}/${f.content.file()}", content: .Some(f.content) } }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct PackOptions {
+    /// Lz4 packs what gets smaller by it. Steam packs what it sends by itself, and finds fewer changes in what is packed already.
+    pub codec: PackCodec = .Plain
+    pub toc_codec: PackCodec = .Plain
+    /// A power of two from 4096 on, or 0 for no gaps between buckets.
+    pub bucket_align: u64 = BUCKET_ALIGN
+    pub bucket_depth: u32 = 1u32
+}
+
+/// What `write_pack` made.
+@derive(Eq, std.Json)
+pub struct PackWritten {
+    pub path: str = ""
+    pub id: str = ""
+    /// The identity of the pack, for the catalog.
+    pub digest: str = ""
+    pub bytes: u64 = 0u64
+    pub entries: u64 = 0u64
+    pub chunks: u64 = 0u64
+    /// Of all assets, unpacked, each content once.
+    pub unpacked: u64 = 0u64
+    pub stored: u64 = 0u64
+}
+
+/// An entry while it is made.
+priv struct Making { name: str, kind: WireKind, bucket: str, from: u64, tombstone: bool = false, content: Content = Content {}, sha256: [u8; 32] = [0u8; 32], chunk_first: u64 = 0u64, chunk_count: u64 = 0u64 }
+
+@derive(Copy, Eq, Hash)
+priv struct Blob { bytes: u64, a: u64, b: u64, c: u64, d: u64 }
+priv fn blob_of(sha: [u8; 32], bytes: u64) -> Blob { Blob { bytes, a: std.bytes.load_u64_le(sha, 0u64), b: std.bytes.load_u64_le(sha, 8u64), c: std.bytes.load_u64_le(sha, 16u64), d: std.bytes.load_u64_le(sha, 24u64) } }
+
+/// Writes a pack to `path`, by way of `<path>.new`, so that a pack that is there stays whole until the new one is.
+pub fn write_pack(path: str, meta: PackMeta, files: [PackFile], options: PackOptions = PackOptions {}) -> PackWritten needs { std.sys.Fs } fails { core.Diagnostic } {
+    check_options(options)?
+    let said = meta.sorted()
+    said.check()?
+    let plan = plan_pack(files, options)?
+    let part = "${path}.new"
+    let made = try {
+        let made = write_parts(part, said, files, mut plan, options)?
+        std.sys.Fs.rename(part, path)?
+        made
+    } catch {
+        std.sys.IoError { kind, path: at } => { std.sys.Fs.remove(part) ?? (); fail core.Diagnostic { code: "pack.io_error", path: if at.is_empty() { part } else { at }, message: "the pack cannot be written: ${kind}", fix: "see that the files are there, that you may write to the folder, and that the disk has room" } },
+        d => { std.sys.Fs.remove(part) ?? (); fail if d.path.is_empty() { core.Diagnostic { path: path.clone(), ..d } } else { d } },
+    }
+    PackWritten { path: path.clone(), ..made }
+}
+
+priv fn check_options(o: PackOptions) fails { core.Diagnostic } {
+    if o.codec == .Deflate { fail core.Diagnostic { fix: "write plain or lz4", ..bad("bad_option", "codec", "payloads are not packed in this way", "plain or lz4", "deflate") } }
+    if o.bucket_align != 0u64 && (o.bucket_align < PAGE || o.bucket_align & (o.bucket_align - 1u64) != 0u64 || o.bucket_align > 1073741824u64) {
+        fail core.Diagnostic { fix: "write 1048576, or 0 for no gaps", ..bad("bad_option", "bucket_align", "buckets cannot start there", "0, or a power of two from ${PAGE} to 1073741824", "${o.bucket_align}") }
+    }
+}
+
+/// With the lists in the order that a pack has them.
+pub fn PackMeta.sorted(m: PackMeta) -> PackMeta {
+    let kinds = m.kind_versions.clone()
+    kinds.sort_by { (a: KindVersion, b: KindVersion) -> std.Ordering => a.kind.code().cmp(b.kind.code()) }
+    PackMeta { kind_versions: kinds, depends: in_order(m.depends), load_after: in_order(m.load_after), conflicts: in_order(m.conflicts), ..m.clone() }
+}
+priv fn in_order(list: Vec<str>) -> Vec<str> {
+    let all = [x.trim().clone() for x in list]
+    all.sort_by { (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) }
+    let out: Vec<str> = []
+    for x in move all { if out.is_empty() || out[out.len() - 1] != x { out.push(move x) } }
+    out
+}
+
+/// The files with their names seen to be right, in the order in which their bytes come.
+priv fn plan_pack(files: [PackFile], options: PackOptions) -> Vec<Making> fails { core.Diagnostic } {
+    if files.len() > MAX_ENTRIES { fail core.Diagnostic { fix: "make more than one pack of them", ..bad("too_large", "files", "a pack cannot have so many assets", "${MAX_ENTRIES} at most", "${files.len()}") } }
+    let out: Vec<Making> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        let name = if f.name == CATALOG { f.name.clone() } else { plain_name(f.name)? }
+        if name_fault(name) is .Some(why) && name != CATALOG { fail core.Diagnostic { fix: "give the file another name", ..bad("bad_name", shown(f.name), "an asset in a pack cannot be called so: ${why.told()}", "a path below assets/, such as props/crate.png", shown(f.name)) } }
+        let kind = wire_kind_of(name) ?? fail core.Diagnostic { fix: "leave the file out", ..bad("bad_name", name, "nothing is cooked from a file that is called so", endings(), name) }
+        if f.kind is .Some(k) && k != kind { fail core.Diagnostic { fix: "leave the kind out", ..bad("kind_mismatch", name, "an asset is not of the kind that its name says", std.json.encode(kind), std.json.encode(k)) } }
+        out.push(Making { bucket: if f.bucket.is_empty() { bucket_of(name, options.bucket_depth) } else { f.bucket.clone() }, name, kind, from: i })
+    }
+    // The same rule as when it is read, before anything is written.
+    out.sort_by { (a: Making, b: Making) -> std.Ordering => match cmp_folded(file_part(a.name), file_part(b.name)) { .Equal => std.bytes.cmp(a.name, b.name), x => x } }
+    check_twins(out)?
+    out.sort_by { (a: Making, b: Making) -> std.Ordering => match std.bytes.cmp(a.bucket, b.bucket) { .Equal => std.bytes.cmp(a.name, b.name), x => x } }
+    out
+}
+
+priv fn check_twins(out: [Making]) fails { core.Diagnostic } {
+    for i in 1..out.len() {
+        let a: view str = out[i - 1].name
+        let b: view str = out[i].name
+        if a == b || same_folded(file_part(a), file_part(b)) && !same(file_part(a), file_part(b)) {
+            fail twins(a, b)
+        }
+    }
+}
+
+priv fn twins(a: str, b: str) -> core.Diagnostic {
+    core.Diagnostic { fix: "give one of the two another name", ..bad("duplicate_name", b, if a == b { "two assets have one name" } else { "the names of two files differ only in capitals" }, "each name once", a) }
+}
+
+/// The first `depth` folders of a name.
+priv fn bucket_of(name: str, depth: u32) -> str {
+    let file = file_part(name)
+    let left = depth
+    let end = 0u64
+    for i in 0..file.len() { if file[i] == '/' && left > 0u32 { end = i; left -= 1u32 } }
+    name[0..end].clone()
+}
+
+priv fn write_parts(path: str, meta: PackMeta, files: [PackFile], mut plan: Vec<Making>, options: PackOptions) -> PackWritten needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let out = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.write_all(out, [0u8; 64])?
+    let made = PackWritten { id: meta.id.clone(), entries: plan.len() }
+    let at = HEADER_BYTES
+    let chunks: Vec<PackChunk> = []
+    let placed = Map.new<Blob, (u64, u64)>()
+    let scratch = lz4.CompressScratch.new()
+    // The bucket that the last bytes were for.
+    let bucket: Option<str> = .None
+    for m in mut plan {
+        let f = files[m.from]
+        if f.source is .Tombstone { m.tombstone = true; continue }
+        let bytes = read_source(f)?
+        m.content = content_of(bytes)
+        m.sha256 = std.crypto.sha256(bytes)
+        if bytes.is_empty() { continue }
+        let blob = blob_of(m.sha256, bytes.len())
+        if placed.lookup(blob) is .Some(before) { m.chunk_first = before.0; m.chunk_count = before.1; continue }
+        m.chunk_first = chunks.len()
+        let payload: Vec<u8> = []
+        cut(m.name, bytes, options.codec, mut scratch, mut payload, mut chunks)?
+        m.chunk_count = chunks.len() - m.chunk_first
+        placed.insert(blob, (m.chunk_first, m.chunk_count))
+        let start = up_to(at, if payload.len() < CHUNK_BYTES { 64u64 } else { PAGE })
+        if options.bucket_align > 0 && bucket != .Some(m.bucket.clone()) { start = up_to(at, options.bucket_align) }
+        bucket = .Some(m.bucket.clone())
+        pad(out, start - at)?
+        std.sys.Fs.write_all(out, payload)?
+        at = start
+        for k in m.chunk_first..chunks.len() { chunks[k].at = at; at += chunks[k].stored.to_u64() }
+        made.unpacked += bytes.len()
+        made.stored += payload.len()
+        if chunks.len() > MAX_CHUNKS { fail table_too_large(chunks.len()) }
+    }
+    made.chunks = chunks.len()
+    let toc = encode_table(meta, mut plan, chunks)
+    if toc.len() > MAX_TABLE { fail table_too_large(toc.len()) }
+    let stored = match options.toc_codec {
+        .Plain => toc.clone(),
+        .Lz4 => lz4.compress_block(toc) ?? fail table_too_large(toc.len()),
+        .Deflate => std.compress.deflate.deflate(toc),
+    }
+    let end = if chunks.is_empty() { at } else { up_to(at, PAGE) }
+    pad(out, end - at)?
+    std.sys.Fs.write_all(out, stored)?
+    let head = PackHeader { codec: options.toc_codec, toc_offset: end, toc_stored_len: stored.len(), toc_uncomp_len: toc.len(), toc_crc32c: std.hash.crc32c(stored) }.encode()
+    let done = 0u64
+    while done < head.len() { done += std.sys.Fs.write_at(out, done, head.view_of()[done..])? }
+    made.bytes = end + stored.len()
+    made.digest = digest_text(pack_digest(head, stored))
+    made
+}
+
+priv fn table_too_large(got: u64) -> core.Diagnostic {
+    core.Diagnostic { fix: "make more than one pack of the files", ..bad("too_large", "toc", "the table of the pack would be too large", "${MAX_TABLE} bytes, and ${MAX_CHUNKS} chunks", "${got}") }
+}
+
+priv fn read_source(f: PackFile) -> Vec<u8> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    match f.source {
+        .Bytes { bytes } => bytes.clone(),
+        .File { path, content } => {
+            let bytes = std.sys.Fs.read(path)?
+            if content is .Some(c) && content_of(bytes) != c {
+                fail core.Diagnostic { code: "assets.damaged", path: path.clone(), field: f.name.clone(), message: "the cooked file is damaged", expected: "${c.bytes} bytes", actual: "${bytes.len()} bytes", fix: "delete .sausage/assets and run `sausage cook`" }
+            }
+            bytes
+        },
+        .Tombstone => [],
+    }
+}
+
+priv fn up_to(at: u64, step: u64) -> u64 { (at + step - 1u64) / step * step }
+
+priv fn pad(out: std.os.Fd, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let none = Vec.zeroed_u8(std.num.min(len, 65536u64))
+    let left = len
+    while left > 0 {
+        let n = std.num.min(left, none.len())
+        std.sys.Fs.write_all(out, none.view_of()[0..n])?
+        left -= n
+    }
+}
+
+/// Cuts a file into chunks, packs those that get smaller by enough, and puts them one after another.
+priv fn cut(name: str, bytes: [u8], codec: PackCodec, mut scratch: lz4.CompressScratch, mut payload: Vec<u8>, mut chunks: Vec<PackChunk>) fails { core.Diagnostic } {
+    let pack = codec == .Lz4 && !is_packed_already(name)
+    let at = 0u64
+    while at < bytes.len() {
+        let plain = bytes[at..std.num.min(at + CHUNK_BYTES, bytes.len())]
+        let from = payload.len()
+        let used: PackCodec = .Plain
+        if pack {
+            let _ = lz4.compress_block_into(plain, mut scratch, mut payload) ?? fail bad("lz4", name, "a chunk cannot be packed", "${plain.len()} bytes", "nothing")
+            if saves_enough(bytes.len(), plain.len(), payload.len() - from) { used = .Lz4 } else { payload.truncate(from) }
+        }
+        if used == .Plain { payload.push_bytes(plain) }
+        let stored = payload.view_of()[from..]
+        chunks.push(PackChunk { stored: stored.len().to_u32(), unpacked: plain.len().to_u32(), crc32c: std.hash.crc32c(stored), codec: used, sha256: std.crypto.sha256(stored) })
+        at += CHUNK_BYTES
+    }
+}
+
+/// 4 KiB of a chunk, or a tenth of a file of less than 40 KiB: a page of the disk, at least. Less is not worth the unpacking.
+priv fn saves_enough(file: u64, plain: u64, stored: u64) -> bool {
+    if stored >= plain { return false }
+    if file < 40960u64 { (plain - stored) * 10u64 >= plain } else { plain - stored >= PAGE }
+}
+
+/// These are packed by their own format.
+priv fn is_packed_already(name: str) -> bool {
+    let low = name.ascii_lower_str()
+    for e in [".ogg", ".png", ".jpg", ".jpeg"] { if low.ends_with(e) { return true } }
+    false
+}
+
+/// The table, unpacked. Each part starts at the next multiple of 8 bytes, and the names stand in the order of the entries.
+priv fn encode_table(meta: PackMeta, mut plan: Vec<Making>, chunks: [PackChunk]) -> Vec<u8> {
+    plan.sort_by { (a: Making, b: Making) -> std.Ordering => match std.hash.wyhash(a.name, 0u64).cmp(std.hash.wyhash(b.name, 0u64)) { .Equal => std.bytes.cmp(a.name, b.name), x => x } }
+    let said = std.bytes.of_str(std.json.encode(meta))
+    let entries = up_to(PREAMBLE_BYTES + said.len(), 8u64)
+    let places = entries + plan.len() * ENTRY_BYTES
+    let names = places + chunks.len() * CHUNK_RECORD_BYTES
+    let names_len = 0u64
+    for m in plan { names_len += m.name.len() }
+    // Too large for a pack, and maybe for the 32 bits of its fields. Who called refuses it by its length.
+    if names + names_len > MAX_TABLE { return Vec.zeroed_u8(MAX_TABLE + 1u64) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(names + names_len)
+    out.push_bytes(b"PTOC")
+    for x in [1u64, PREAMBLE_BYTES, said.len(), entries, plan.len(), places, chunks.len(), names, names_len] { out.push_u32_le(x.to_u32()) }
+    out.push_u64_le(0u64)
+    out.push_bytes(said)
+    while out.len() < entries { out.push(0u8) }
+    let name_at = 0u64
+    for m in plan {
+        for x in [std.hash.wyhash(m.name, 0u64), m.content.bytes, m.content.hash] { out.push_u64_le(x) }
+        out.push_bytes(m.sha256)
+        for x in [name_at, m.name.len(), m.chunk_first, m.chunk_count] { out.push_u32_le(x.to_u32()) }
+        out.push(m.kind.code())
+        out.push(if m.tombstone { TOMBSTONE } else { 0u8 })
+        out.push_bytes([0u8; 6])
+        name_at += m.name.len()
+    }
+    for c in chunks {
+        out.push_u64_le(c.at)
+        for x in [c.stored, c.unpacked, c.crc32c] { out.push_u32_le(x) }
+        out.push(c.codec.code())
+        out.push_bytes([0u8; 3])
+        out.push_bytes(c.sha256)
+    }
+    for m in plan { out.push_bytes(m.name) }
+    out
+}

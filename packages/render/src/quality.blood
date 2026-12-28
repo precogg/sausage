@@ -1,0 +1,153 @@
+/// Another quality, and the pipelines for it (ADR 0045, ADR 0051). The number of samples per pixel is part of each pipeline that
+/// draws into the scene, so another number needs all of those again. They are made next to the ones in use, one in each call if
+/// the game likes, and take their place together.
+namespace render
+
+/// The pipelines for another number of samples, as far as they are made.
+priv struct Next {
+    /// 0 when nothing is being made.
+    samples: u32 = 0u32
+    pipelines: Pipelines = Pipelines {}
+    /// By the places of `Renderer.surfaces`, or shorter.
+    surfaces: Vec<NextCoats> = []
+}
+
+@derive(Copy)
+priv struct NextCoats {
+    coats: [platform.PipelineId; 6] = [platform.PipelineId {}; 6]
+    /// Only those from BATCH_PASS on. The others draw no color, and fit any number.
+    passes: [platform.PipelineId; 7] = [platform.PipelineId {}; 7]
+}
+
+/// The first that the surface has now and `n` lacks: a place in `coats`, or COATS and more for one in `passes`.
+priv fn lacks_next(s: Surface, n: NextCoats) -> Option<u64> {
+    for i in 0..COATS { if (i == SOLID || s.coats[i].valid()) && !n.coats[i].valid() { return .Some(i) } }
+    if s.vertex.valid() { for i in BATCH_PASS..7 { if s.needed & (1u8 << i.to_u8()) != 0u8 && !n.passes[i].valid() { return .Some(COATS + i) } } }
+    .None
+}
+
+/// The first surface that lacks one, and which.
+priv fn Renderer.next_coat(r: Renderer) -> Option<(u64, u64)> {
+    for i in 0..r.surfaces.len() {
+        let .Some(s) = r.surfaces[i] else { continue }
+        let n = if i < r.next.surfaces.len() { r.next.surfaces[i] } else { NextCoats {} }
+        if lacks_next(s, n) is .Some(k) { return .Some((i, k)) }
+    }
+    .None
+}
+
+/// Whether those that are started are made. One that was refused is forgotten, and this fails.
+priv fn Renderer.settle_next(mut r: Renderer, wait: bool) -> bool needs { platform.Gpu } fails { core.Diagnostic } {
+    let there = settle_scene(mut r.device, mut r.next.pipelines, wait)?
+    for i in 0..r.next.surfaces.len() {
+        let n = r.next.surfaces[i]
+        let fault = try {
+            for k in 0..COATS { there = r.device.settle(mut n.coats[k], wait)? && there }
+            for k in BATCH_PASS..7 { there = r.device.settle(mut n.passes[k], wait)? && there }
+            Option.None<core.Diagnostic>
+        } catch { e => .Some(e) }
+        if fault is .Some(e) {
+            for k in 0..COATS { r.device.forget_refused(mut n.coats[k], wait) }
+            for k in 0..7 { r.device.forget_refused(mut n.passes[k], wait) }
+            r.next.surfaces[i] = n
+            fail e
+        }
+    }
+    there
+}
+
+/// Starts one. `Done` when nothing was missing and all are made.
+priv fn Renderer.make_next(mut r: Renderer) -> platform.PrepareStep needs { platform.Gpu } fails { core.Diagnostic } {
+    let made = build_next(mut r.device, mut r.next.pipelines, r.next.samples)?
+    if !made {
+        let .Some((i, k)) = r.next_coat() else { return done(r.settle_next(r.at_once)?) }
+        while r.next.surfaces.len() <= i { r.next.surfaces.push(NextCoats {}) }
+        let s = r.surfaces[i] ?? Surface {}
+        if k < COATS { r.next.surfaces[i].coats[k] = build_coat(mut r.device, s.id, s.shader, s.vertex, k, r.next.samples)? }
+        else { r.next.surfaces[i].passes[k - COATS] = build_mesh_pass(mut r.device, s.id, s.vertex, k - COATS, r.next.samples)? }
+    }
+    if r.next_coat() is .None && !of_scene(r.next.pipelines).any({ p => !p.valid() }) { done(r.settle_next(r.at_once)?) } else { .More }
+}
+
+priv fn drop_next_coats(mut d: gpu.Device, n: NextCoats) needs { platform.Gpu } {
+    for p in n.coats { d.release_pipeline(p) }
+    for p in n.passes { d.release_pipeline(p) }
+}
+
+/// The surface has another shader, or is gone, so what was made for it goes too.
+pub fn Renderer.forget_next(mut r: Renderer, surface: u64) needs { platform.Gpu } {
+    if surface >= r.next.surfaces.len() { return }
+    drop_next_coats(mut r.device, r.next.surfaces[surface])
+    r.next.surfaces[surface] = NextCoats {}
+}
+
+/// Gives up what was being made.
+priv fn Renderer.drop_next(mut r: Renderer) needs { platform.Gpu } {
+    if r.next.samples == 0u32 { return }
+    for p in of_scene(r.next.pipelines) { r.device.release_pipeline(p) }
+    for n in r.next.surfaces { drop_next_coats(mut r.device, n) }
+    r.next = Next {}
+}
+
+/// Starts one pipeline that `q` still lacks, next to those in use. What was being made for another number of samples goes.
+pub fn Renderer.prepare_quality(mut r: Renderer, q: platform.RenderQuality) -> platform.PrepareStep needs { platform.Gpu } fails { core.Diagnostic } {
+    check_quality(q)?
+    let samples = r.device.caps.samples_for(q.anti_aliasing.samples())
+    if samples == r.samples {
+        r.drop_next()
+        return .Done
+    }
+    if samples != r.next.samples {
+        r.drop_next()
+        r.next = Next { samples, pipelines: without_scene(r.pipelines) }
+    }
+    r.make_next()?
+}
+
+/// Makes what the new quality needs before anything of the old one goes. What `prepare_quality` made is there already.
+pub fn Renderer.set_quality(mut r: Renderer, q: platform.RenderQuality) needs { platform.Gpu } fails { core.Diagnostic } {
+    check_quality(q)?
+    let samples = r.device.caps.samples_for(q.anti_aliasing.samples())
+    if q.anisotropy != r.quality.anisotropy {
+        let fine = r.device.sampler(platform.SamplerDesc { linear: 1u32, anisotropy: q.anisotropy })?
+        errdefer r.device.release_sampler(fine)
+        let tiled = r.device.sampler(platform.SamplerDesc { linear: 1u32, repeat: 1u32, anisotropy: q.anisotropy })?
+        errdefer r.device.release_sampler(tiled)
+        r.resample(q, samples)?
+        r.device.release_sampler(r.fine)
+        r.device.release_sampler(r.fine_repeat)
+        r.fine = fine
+        r.fine_repeat = tiled
+    } else { r.resample(q, samples)? }
+    r.quality = q
+}
+
+/// Makes what is missing for that many samples, and puts all of it in the place of the old. On failure the old stays, and
+/// nothing else. While the renderer still opens there is no picture to keep, so the new ones are waited for like the rest.
+priv fn Renderer.resample(mut r: Renderer, q: platform.RenderQuality, samples: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    let failed = try {
+        while r.prepare_quality(q)? == .More {}
+        if samples != r.samples && !r.device.is_opening() { let _ = r.settle_next(true)? }
+        Option.None<core.Diagnostic>
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        r.drop_next()
+        fail e
+    }
+    if samples == r.samples { return }
+    for p in of_scene(r.pipelines) { r.device.release_pipeline(p) }
+    r.pipelines = r.next.pipelines
+    for i in 0..r.surfaces.len() {
+        let .Some(s) = r.surfaces[i] else { continue }
+        let n = r.next.surfaces[i]
+        for p in s.coats { r.device.release_pipeline(p) }
+        s.coats = n.coats
+        for k in BATCH_PASS..7 {
+            r.device.release_pipeline(s.passes[k])
+            s.passes[k] = n.passes[k]
+        }
+        r.surfaces[i] = .Some(s)
+    }
+    r.next = Next {}
+    r.samples = samples
+}

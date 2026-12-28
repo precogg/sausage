@@ -1,0 +1,183 @@
+/// One figure on its way over a mesh: what `nav` says becomes steps, and its links are taken by the figure's own movements.
+///
+///     crowd.tick(mesh, dt)                                                            // once in each tick
+///     for w in walkers { near.push(w.me) }                                            // all of them, and players and things that move
+///     let _ = w.think(mesh, goal, near, profile, opts, dt, mut crowd, mut scratch, mut ring)
+///     let b = w.act(mut active, figure, mut motion, mesh, profile, base, dt, mut crowd)?
+///     platform.Physics.step(dt); active.capture(figure, motion.pose)?; w.look(active, b)
+///
+/// Do this in every tick and for all, those who fell too: that is how they give back the slot of a link.
+namespace human_nav
+
+/// How far a figure is with a link.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum Crossing {
+    None,
+    /// It turns to face the way over.
+    Turn,
+    /// It runs up, jumps, climbs and gets away from the edge.
+    Go,
+    /// It did not get over, and walks back for another run. The link is still its own: whoever waits would only be in its way.
+    Back,
+}
+
+/// All that is kept of one figure between ticks, apart from its body. Plain values.
+@derive(std.Json, core.HotState)
+pub struct Walker {
+    /// As the others see it, from `look`.
+    pub me: nav.NavAgentFeedback = nav.NavAgentFeedback {}
+    pub nav: nav.NavAgent = nav.NavAgent.with_capacity(64u32)
+    /// The last answer, with its `trace`.
+    pub intent: nav.NavIntent = nav.NavIntent {}
+    pub crossing: Crossing = .None
+    /// How often it got over a link, had to leave one, and fell.
+    pub crossed: u32 = 0u32
+    pub lost: u32 = 0u32
+    pub falls: u32 = 0u32
+    /// The furthest it got on this link, in metres, and since when it has got no further.
+    priv best: f32 = 0.0f32
+    priv still: f32 = 0.0f32
+    /// It has tried once already, and for how long there was no way over from where it stood.
+    priv tried: bool = false
+    priv barred_s: f32 = 0.0f32
+    priv barred: bool = false
+    /// It has its feet on the ground, and no jump or climb is under way.
+    priv planted: bool = true
+    priv aloft: bool = false
+    priv hangs: bool = false
+    /// It has no time to step aside.
+    priv chased: bool = false
+}
+/// `at` is where it stands, between its feet. `id` is different for each, and the lower goes first where only one can.
+pub fn Walker.new(id: u64, at: core.V3, heading: core.V3, f: human.Figure, pace: human.Pace) -> Walker {
+    let p = profile_of(f)
+    Walker { me: nav.NavAgentFeedback { id, pos: at, heading, radius: p.radius, height: p.height, max_speed: speed_of(f, pace) }, nav: nav.NavAgent.with_capacity(64u32) }
+}
+
+/// After each step of the world: where the body really is, and how it moves. For a player's figure too, whose `me.role` is `.External`:
+/// that stays as it is, but for a fall.
+pub fn Walker.look(mut w: Walker, a: human.Active, b: human.Balance) {
+    let root = a.pose.root
+    // Without ground under it, it is as high as it was.
+    let y = if b.ground.centre.body != 0u32 { b.ground.height } else { w.me.pos.y }
+    w.me.pos = core.V3.new(root.x, y, root.z)
+    w.me.actual_velocity = core.V3.new(b.velocity.x, 0.0f32, b.velocity.z)
+    w.me.heading = b.heading
+    w.me.claim = w.intent.claim
+    let down = b.phase == .Fallen || b.phase == .Rising
+    if down && w.me.role != .Suspended { w.falls += 1u32 }
+    if w.me.role == .Steered || w.me.role == .Suspended { w.me.role = if down { .Suspended } else { .Steered } }
+    w.hangs = b.traversal.action is .Hang | .Pull | .Transfer | .Plant
+    w.barred = b.traversal.action == .Blocked
+    w.aloft = b.leap.phase is .Flight | .Crouch | .Waiting
+    w.planted = b.feet > 0u32 && !w.hangs && !w.aloft && !down
+}
+/// Where to go from here. It is `nav.NavAgent.follow`, and what it says is kept in `intent`.
+pub fn Walker.think(mut w: Walker, m: nav.NavMesh, goal: Option<core.V3>, near: [nav.NavAgentFeedback], profile: nav.AgentProfile, opts: nav.SteerOptions, dt: f32, mut crowd: nav.NavCrowd, mut scratch: nav.QueryScratch, mut ring: nav.ContextSteer16) -> nav.NavIntent {
+    w.intent = w.nav.follow(m, goal, w.me, near, profile, opts, dt, mut crowd, mut scratch, mut ring)
+    w.chased = is_chased(w.me, near)
+    w.intent
+}
+
+/// Does it, for one tick, before the world is stepped. `base` has the layers: `terrain_mask`, `traversal_mask` for what can be climbed, and
+/// `obstacle_mask` for what is overhead.
+///
+/// It takes links of the kinds `.Step`, `.Vault` and `.Climb`. At any other one it stands: the game moves the figure there itself,
+/// with `w.nav.begin_link` and `end_link`.
+pub fn Walker.act(mut w: Walker, mut a: human.Active, f: human.Figure, mut motion: human.Motion, m: nav.NavMesh, profile: nav.AgentProfile, base: human.Steering, dt: f32, mut crowd: nav.NavCrowd) -> human.Balance needs { platform.Physics } fails { core.Diagnostic } {
+    if w.crossing != .None && w.nav.link.phase != .Traversing {
+        // It fell, the time was up, or the link was shut. From a ledge it drops, and goes on from where it lands.
+        w.crossing = .None
+        w.lost += 1u32
+    }
+    if w.crossing == .None {
+        if w.hangs { a.release_ledge() }
+        if w.nav.link.phase == .ReadyForHandoff && w.nav.link.kind is .Step | .Vault | .Climb && w.planted && w.nav.begin_link(mut crowd) {
+            w.crossing = .Turn
+            w.tried = false
+            w.start_run()
+        }
+    }
+    if w.crossing != .None { if w.nav.link.phase == .Traversing { return w.cross(mut a, f, mut motion, m, profile, base, dt, mut crowd)? } }
+    let (pace, goal) = steer_by(f, w.intent, w.me.heading, base, !w.chased)
+    if w.intent.status == .OffNav && w.me.role == .Steered && w.planted {
+        // Beside the map, or on top of something: back to where there is ground.
+        if m.nearest_footing(w.me.pos, profile) is .Some(hit) {
+            let d = core.V3.new(hit.pos.x - w.me.pos.x, 0.0f32, hit.pos.z - w.me.pos.z)
+            if d.len() > 0.05f32 {
+                goal.direction = d.normalized()
+                // Down from what it stands on, but not into a hole.
+                if w.me.pos.y - hit.pos.y < 0.5f32 { goal.guard_edges = false }
+                pace = .Walk
+                goal.effort = if w.me.heading.dot(goal.direction) > 0.35f32 { 0.7f32 } else { 0.0f32 }
+            }
+        }
+    }
+    a.steer(f, mut motion, pace, goal, dt)?
+}
+
+/// For so long it may get no further on a link, or be too close for a jump, before it goes back for another run.
+priv const LINK_STILL_S: f32 = 1.2f32
+priv const LINK_BARRED_S: f32 = 0.25f32
+/// It turns, and walks back, for no longer than this.
+priv const LINK_TURN_S: f32 = 3.2f32
+priv const LINK_BACK_S: f32 = 5.0f32
+priv fn Walker.start_run(mut w: Walker) { w.best = -1.0e6f32; w.still = 0.0f32; w.barred_s = 0.0f32 }
+
+/// Over the link, along the straight line that it is.
+priv fn Walker.cross(mut w: Walker, mut a: human.Active, f: human.Figure, mut motion: human.Motion, m: nav.NavMesh, profile: nav.AgentProfile, base: human.Steering, dt: f32, mut crowd: nav.NavCrowd) -> human.Balance needs { platform.Physics } fails { core.Diagnostic } {
+    let l = w.nav.link
+    let d = core.V3.new(l.ahead.leave.x - l.ahead.enter.x, 0.0f32, l.ahead.leave.z - l.ahead.enter.z)
+    let (long, across, from) = (d.len(), d.normalized(), w.me.pos.sub(l.ahead.enter))
+    let (along, side) = (from.dot(across), core.V3.new(across.z, 0.0f32, -across.x))
+    let goal = human.Steering { routed: true, effort: 1.0f32, direction: across, ..base }
+    if w.crossing == .Back {
+        w.still += dt
+        if along > 0.12f32 && w.still < LINK_BACK_S {
+            let back = l.ahead.enter.sub(w.me.pos)
+            goal.direction = core.V3.new(back.x, 0.0f32, back.z).normalized()
+            goal.effort = if w.me.heading.dot(goal.direction) > 0.35f32 { 1.0f32 } else { 0.0f32 }
+            return a.steer(f, mut motion, .Walk, human.Steering { traversal_mask: 0u32, terrain_mask: base.terrain_mask | base.traversal_mask, ..goal }, dt)?
+        }
+        w.crossing = .Turn
+        w.start_run()
+    }
+    if w.crossing == .Turn {
+        if w.me.heading.dot(across) < 0.985f32 && w.still < LINK_TURN_S { w.still += dt; return a.steer(f, mut motion, .Idle, goal, dt)? }
+        w.crossing = .Go
+        w.start_run()
+    }
+    // Up on a ledge it is only there when it stands on it.
+    if w.planted && along >= long - 0.30f32 && std.f32.abs(w.me.pos.y - l.ahead.leave.y) < 0.30f32 {
+        w.crossing = .None
+        w.crossed += 1u32
+        let _ = w.nav.end_link(mut crowd)
+        return a.steer(f, mut motion, if l.kind == .Step { .Walk } else { .Run }, human.Steering { traversal_mask: 0u32, terrain_mask: base.terrain_mask | base.traversal_mask, ..goal }, dt)?
+    }
+    if along > w.best + 0.05f32 || w.hangs || w.aloft { w.best = std.num.max(w.best, along); w.still = 0.0f32 } else { w.still += dt }
+    w.barred_s = if w.barred && w.planted && l.kind != .Step { w.barred_s + dt } else { 0.0f32 }
+    if w.still > LINK_STILL_S || w.barred_s > LINK_BARRED_S {
+        w.still = 0.0f32
+        if !w.tried { w.tried = true; w.crossing = .Back; return a.steer(f, mut motion, .Idle, goal, dt)? }
+        let _ = w.nav.give_up_link(m, w.me.pos, profile, mut crowd)
+        w.crossing = .None
+        w.lost += 1u32
+        return a.steer(f, mut motion, .Idle, goal, dt)?
+    }
+    if w.hangs { let _ = a.mantle() }
+    // Back onto the line, but nearly at right angles to what is in the way.
+    goal.direction = across.sub(side.scale(std.num.clamp(from.dot(side) * 0.8f32, -0.14f32, 0.14f32))).normalized()
+    a.steer(f, mut motion, if l.kind == .Step { .Walk } else { .Run }, goal, dt)?
+}
+
+/// One line.
+pub fn Walker.inspect_text(w: Walker) -> str {
+    "${w.me.id} at ${w.me.pos.x}, ${w.me.pos.z}: ${w.intent.trace.inspect_text()}; ${w.nav.inspect_text()}; ${w.crossed} links taken, ${w.lost} left, ${w.falls} falls"
+}
+/// As JSON.
+pub fn Walker.inspect(w: Walker) -> str { std.json.encode(w) }
+/// Its way, and what it was told, added to `out` for a picture.
+pub fn Walker.debug_lines(w: Walker, m: nav.NavMesh, lift: f32, mut out: Vec<geo.LineSegment>) {
+    nav.corridor_debug_lines(w.nav.way, m, w.me.pos, lift, mut out)
+    nav.intent_debug_lines(w.intent, w.me.pos, lift, mut out)
+}

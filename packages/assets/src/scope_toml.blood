@@ -1,0 +1,176 @@
+/// A scope's manifest as a `.scope.toml` file:
+///
+///     scope = "scene:arena"
+///     textures = ["arena/grass.png", { name = "arena/grass_n.png", srgb = false, mipmaps = true }]
+///     sounds = "sfx/whistle.ogg"
+///     streams = "music/arena.ogg"      # long music, which is decoded while it plays
+///     assets = ["arena/stand.mesh", "arena/water.saus.wgsl"]   # any kind; the ending tells
+///
+/// How shaders are drawn, where that is more than solid surfaces and plain quads and glyphs (scope_uses.blood has the words):
+///
+///     surfaces = [{ name = "arena/lake.saus.wgsl", uses = ["transparent", "solid"] }, { name = "arena/flag.saus.wgsl", vertex = "arena/wave.saus.wgsl" }]
+///     ui_effects = [{ name = "ui/glow.saus.wgsl", uses = "triangles additive" }]
+///     text_effects = "ui/title.saus.wgsl"
+///     ui = ["mask quads", "quads multiply masks"]   # the built-in look
+///     sky = "panorama"
+namespace assets
+
+priv const MANIFEST_KEYS: [str; 11] = ["scope", "textures", "meshes", "surfaces", "sounds", "streams", "ui_effects", "text_effects", "assets", "ui", "sky"]
+priv const ENTRY_KEYS: [str; 5] = ["name", "srgb", "mipmaps", "uses", "vertex"]
+priv const LISTS: [(str, Kind, AssetRole); 7] = [
+    ("textures", .Texture, .Surface), ("meshes", .Mesh, .Surface), ("surfaces", .Surface, .Surface), ("sounds", .Sound, .Surface), ("streams", .Sound, .Stream), ("ui_effects", .Surface, .UiEffect), ("text_effects", .Surface, .TextEffect),
+]
+
+priv fn bad_entry(path: str, field: str, message: str, expected: str, actual: toml.Value, fix: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "scope.bad_value", path: path.clone(), field: field.clone(), message: message.clone(), expected: expected.clone(), actual: toml.encode_json(actual, false), fix: fix.clone(),
+    }
+}
+
+/// Reads one. Without a scope, or when the text is not TOML, there is nothing to load and it fails. Any other mistake costs one
+/// entry, and is in `problems`. `path` is for those.
+pub fn ScopeManifest.parse(path: str, text: str) -> ScopeManifest fails { core.Diagnostic } {
+    let doc = try { toml.parse(core.unmarked(text))? } catch { e => fail core.Diagnostic {
+        code: "scope.bad_toml", path: path.clone(), field: "line ${e.line}, column ${e.col}", message: e.msg.clone(), fix: "correct that line",
+    } }
+    let .Table { entries } = doc else { fail bad_entry(path, "", "this is not a manifest", "keys and values", doc, "start with scope = \"scene:1\"") }
+    let scope: Option<ScopeId> = .None
+    // Its scope is known at the end.
+    let m = ScopeManifest {}
+    for e in entries {
+        // One thing or several, the same word.
+        let key = std.text.ascii_lower_str(e.key.trim())
+        let name = match key { "texture" => "textures", "mesh" => "meshes", "surface" => "surfaces", "sound" => "sounds", "stream" => "streams", "asset" => "assets", "ui_effect" => "ui_effects", "text_effect" => "text_effects", _ => key }
+        if name == "scope" {
+            scope = .Some(try { read_scope(path, e.value)? } catch { d => fail d.with_path(path, "scope") })
+            continue
+        }
+        if name == "ui" {
+            read_uses(path, name, e.value, .None, mut m)
+            continue
+        }
+        if name == "sky" {
+            let what = if e.value is .Str { v: s } { std.text.ascii_lower_str(s.trim()) } else { "" }
+            // Any other sky takes no pipeline of its own.
+            if what == "panorama" { m = m.panorama_sky() } else if what != "gradient" { m.problems.push(bad_entry(path, name, "this is no kind of sky", "panorama or gradient", e.value, "write sky = \"panorama\", or leave it out")) }
+            continue
+        }
+        let kind: Option<Kind> = .None
+        let role: AssetRole = .Surface
+        for (list, k, what) in LISTS { if list == name { kind = .Some(k); role = what } }
+        if kind is .None && name != "assets" {
+            m.problems.push(core.Diagnostic { severity: "warning", ..core.unknown_field(path, e.key, MANIFEST_KEYS) })
+            continue
+        }
+        match e.value {
+            .Array { items } => for i in 0..items.len() { read_entry(path, "${name}[${i}]", items[i], kind, role, mut m) },
+            one => read_entry(path, name, one, kind, role, mut m),
+        }
+    }
+    let .Some(id) = scope else {
+        fail core.Diagnostic {
+            code: "scope.missing", path: path.clone(), field: "scope", message: "this does not say which scope it is for", expected: "boot, persistent, menu, scene or transient",
+            actual: "nothing", fix: "add scope = \"scene:1\" at the top",
+        }
+    }
+    m.scope = id
+    m
+}
+
+/// `"scene:3"`, or `{ kind = "scene", tag = 3 }`.
+priv fn read_scope(path: str, v: toml.Value) -> ScopeId fails { core.Diagnostic } {
+    if v is .Str { v: s } { return ScopeId.parse(s)? }
+    let bad = bad_entry(path, "scope", "this is not a scope", "a kind, and a number or a name", v, "write scope = \"scene:1\"")
+    let .Table { entries } = v else { fail bad }
+    for e in entries { if e.key != "kind" && e.key != "tag" { fail core.unknown_field(path, e.key, ["kind", "tag"]) } }
+    let .Some(kind) = v.get_str("kind") else { fail bad }
+    match v.get("tag") {
+        .None => ScopeId.parse(kind)?,
+        .Some(.Str { v: tag }) => ScopeId.parse("${kind}:${tag}")?,
+        .Some(.Int { v: tag }) if tag >= 0i64 => ScopeId.parse("${kind}:${tag}")?,
+        .Some(_) => fail bad,
+    }
+}
+
+/// One use, or a list of them. A mistake costs that one only.
+priv fn read_uses(path: str, field: str, v: toml.Value, key: Option<AssetKey>, mut m: ScopeManifest) {
+    let items: Vec<toml.Value> = []
+    let listed = v is .Array
+    if v is .Array { items: all } { items = all.clone() } else { items.push(v.clone()) }
+    let kind = use_kind(key)
+    for i in 0..items.len() {
+        try {
+            let .Str { v: text } = items[i] else { fail bad_entry(path, "", "this does not say how it is drawn", "words in quotes", items[i], "write, for example, \"${words_for(kind)[0]}\"") }
+            let draw = read_use(kind, text)?
+            add_use(mut m, key.clone(), draw)
+        } catch { d => m.problems.push(core.Diagnostic { path: path.clone(), field: if listed { "${field}[${i}]" } else { field.clone() }, ..d }) }
+    }
+}
+
+/// `"a.png"`, or a table with its name and flags. Without a `kind` the ending decides.
+priv fn read_entry(path: str, field: str, v: toml.Value, kind: Option<Kind>, role: AssetRole, mut m: ScopeManifest) {
+    let uses: Option<toml.Value> = .None
+    let key = try {
+        let flags = LoadFlags {}
+        let vertex = ""
+        let name = match v {
+            .Str { v: s } => s.clone(),
+            .Table { entries } => {
+                for e in entries {
+                    if !ENTRY_KEYS.to_vec().contains(e.key) { fail core.unknown_field(path, e.key, ENTRY_KEYS) }
+                    if e.key == "name" { continue }
+                    if e.key == "uses" { uses = .Some(e.value.clone()); continue }
+                    if e.key == "vertex" {
+                        let .Str { v: file } = e.value else { fail bad_entry(path, "vertex", "this does not name a file", "a name in quotes", e.value, "write the vertex shader's name below assets/ in quotes") }
+                        if file.trim().is_empty() { fail bad_entry(path, "vertex", "this does not name a file", "a name in quotes", e.value, "name the vertex shader, or leave it out") }
+                        vertex = file.clone()
+                        continue
+                    }
+                    let .Bool { v: on } = e.value else { fail bad_entry(path, "", "this is a switch", "true or false", e.value, "write ${e.key} = true, or leave it out") }
+                    if e.key == "srgb" { flags.srgb = on } else { flags.mipmaps = on }
+                }
+                v.get_str("name") ?? fail bad_entry(path, "", "this does not name a file", "name = \"...\"", v, "add the file's name below assets/")
+            },
+            _ => fail bad_entry(path, "", "this does not name a file", "a name in quotes, or { name = \"...\" }", v, "write the file's name below assets/ in quotes"),
+        }
+        let k = if kind is .Some(k) { key_of(name, k, flags)? } else { AssetKey.new(name, flags)? }
+        if k.kind != .Surface && (uses is .Some(_) || !vertex.is_empty()) { fail bad_entry(path, "", "only shaders have uses and vertex", "a name that ends in .saus.wgsl", v, "leave them out for a ${word(k.kind)}") }
+        if role != .Surface && !vertex.is_empty() { fail bad_entry(path, "vertex", "an effect has no vertex shader of its own", "a surface", v, "leave it out, or list the shader in surfaces") }
+        if role == .Stream { AssetKey.stream(name)? } else if k.kind == .Surface { AssetKey { role, ..AssetKey.surface(name, vertex)? } } else { k }
+    } catch { d => {
+        m.problems.push(core.Diagnostic { field: if d.field.is_empty() { field.clone() } else { "${field}.${d.field}" }, path: path.clone(), ..d })
+        return
+    } }
+    let known = m.problems.len()
+    m.add(key.clone())
+    for i in known..m.problems.len() { m.problems[i] = core.Diagnostic { path: path.clone(), field: field.clone(), ..m.problems[i].clone() } }
+    if uses is .Some(said) { read_uses(path, "${field}.uses", said, .Some(key), mut m) }
+}
+
+/// The same manifest as text. `parse` gives back what this was made from, without its problems.
+pub fn ScopeManifest.to_toml(m: ScopeManifest) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("scope = \"${m.scope.label()}\"\n")
+    for (list, kind, role) in LISTS {
+        let lines: Vec<str> = []
+        for k in m.entries {
+            if k.kind != kind || k.role != role { continue }
+            let name = toml.format_toml_string(k.name)
+            let flags = k.flags
+            let extra: Vec<str> = []
+            if flags != (LoadFlags {}) { extra.push("srgb = ${flags.srgb}, mipmaps = ${flags.mipmaps}") }
+            if !k.vertex.is_empty() { extra.push("vertex = ${toml.format_toml_string(k.vertex)}") }
+            let uses = m.uses_of(.Some(k.clone()))
+            if !uses.is_empty() { extra.push("uses = [${std.text.join(uses, ", ")}]") }
+            lines.push(if extra.is_empty() { "    ${name},\n" } else { "    { name = ${name}, ${std.text.join(extra, ", ")} },\n" })
+        }
+        if lines.len() > 0 { out.push_str("${list} = [\n${std.text.join(lines, "")}]\n") }
+    }
+    let sky = platform.PipelineUse.panorama_sky()
+    let ui = [w.clone() for w in m.uses_of(.None) if w != "\"${sky.words()}\""]
+    if !ui.is_empty() { out.push_str("ui = [${std.text.join(ui, ", ")}]\n") }
+    if m.uses.contains(DrawUse { draw: sky }) { out.push_str("sky = \"${sky.words()}\"\n") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ScopeManifest.uses_of(m: ScopeManifest, key: Option<AssetKey>) -> Vec<str> { ["\"${u.draw.words()}\"" for u in m.uses if u.key == key] }

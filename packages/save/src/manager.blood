@@ -1,0 +1,460 @@
+namespace save
+
+/// How much of a file a slot menu reads first. Most summaries fit, so one read is enough.
+priv const PEEK_LEN: u64 = 4096u64
+
+/// How the last finished write ended.
+@derive(Copy, Eq, std.Json)
+pub enum SaveOutcome { None, Saved, Failed }
+
+/// What a UI needs for a saving icon or an error message.
+@derive(std.Json)
+pub struct SaveIndicator {
+    /// True while a write is waiting or running, and until the timer below runs out.
+    pub active: bool = false
+    /// Seconds the icon still has to stay up, so that a fast save does not flash.
+    pub min_display_timer_s: f32 = 0.0f32
+    pub last_outcome: SaveOutcome = .None
+    pub last_slot: str = ""
+}
+
+priv struct PendingWrite { profile: str = "", slot: str = "", bytes: Vec<u8> = [] }
+
+/// Owns the write queue of one game. Call `poll` once per tick.
+pub struct SaveManager {
+    pub indicator: SaveIndicator = SaveIndicator {}
+    /// How long the icon stays up at least.
+    pub min_display_s: f32 = 1.0f32
+    /// The last write failure or recovery, or `save.changed_elsewhere`, for logs and error messages.
+    pub last_diagnostic: Option<core.Diagnostic> = .None
+    priv pending: Vec<PendingWrite> = []
+    priv in_flight: Option<PendingWrite> = .None
+    priv profile: str = DEFAULT_PROFILE
+    /// For `CloudSync`: the slots that were written since it looked, when it wants to know.
+    pub tells_written: bool = false
+    pub written: Vec<SlotName> = []
+    /// The header of each slot's file as this copy of the game last read or wrote it. It has the checksums of all the rest.
+    priv known: Vec<KnownFile> = []
+}
+
+priv struct KnownFile { profile: str = "", slot: str = "", head: Vec<u8> = [] }
+
+pub struct SlotName { pub profile: str = "", pub slot: str = "" }
+
+/// A loaded save.
+pub struct Loaded<P> {
+    pub data: P
+    pub stamp: SlotStamp
+    /// The version in the file. Lower than the current one when migrations ran.
+    pub file_version: u32
+    /// `save.recovered_from_backup`, when the main file could not be used.
+    pub warning: Option<core.Diagnostic>
+}
+
+/// One line of a slot menu: a summary, or the reason there is none.
+pub struct SlotRow<M> {
+    pub info: platform.SlotInfo
+    pub summary: Option<SlotSummary<M>>
+    pub problem: Option<core.Diagnostic>
+}
+
+/// The `save` part of `.sausage/dev/state.json`.
+@derive(std.Json)
+pub struct SaveView {
+    pub mode: platform.StorageMode = .Headless
+    pub paths: platform.StoragePaths = platform.StoragePaths {}
+    /// Whether another copy of the game saves here too.
+    pub second_copy: bool = false
+    pub profile: str = DEFAULT_PROFILE
+    /// `profile/slot` of each write that waits.
+    pub pending_writes: Vec<str> = []
+    /// `profile/slot` of the write that the store works on.
+    pub in_flight: Option<str> = .None
+    pub last_write: SaveIndicator = SaveIndicator {}
+    pub last_diagnostic: Option<core.Diagnostic> = .None
+    pub slots: Vec<platform.SlotInfo> = []
+}
+
+pub fn SaveManager.new() -> SaveManager { SaveManager {} }
+
+pub fn SaveManager.is_idle(m: SaveManager) -> bool { m.pending.is_empty() && m.in_flight is .None }
+
+// -------- writing --------
+
+/// Queues a save and returns; `poll` hands it to the store. A save that still waits for the same
+/// slot is replaced. Fails, and queues nothing, if the names are bad, if a newer build wrote the
+/// slot, or if the data could not be read back: JSON has no NaN or infinity, for instance.
+pub fn SaveManager.request_save<P: SaveSchema + std.Json, M: std.Json>(mut m: SaveManager, raw_profile: str, raw_slot: str, summary: SlotSummary<M>, payload: P) -> () needs { platform.SaveStore } fails { core.Diagnostic } {
+    let profile = profile_name(raw_profile)?
+    let slot = slot_name(raw_slot)?
+    let version = SaveSchema.current_version<P>()
+    refuse_newer(profile, slot, version)?
+    let head = std.json.encode(summary)
+    // The two fields the manager owns are set on a decoded copy, which also proves `meta` reads back.
+    let own: SlotSummary<M> = readable<SlotSummary<M>>(head, "summary", profile, slot)?
+    own.slot = slot.clone()
+    own.schema_version = version
+    let body = std.json.encode(payload)
+    let _ = readable<P>(body, "payload", profile, slot)?
+    let bytes = encode_container(version, std.json.encode(own), body)?
+    m.tell_changed(profile, slot)
+    m.profile = profile.clone()
+    m.indicator.active = true
+    m.indicator.min_display_timer_s = display_time(m.min_display_s)
+    for i in 0u64..m.pending.len() {
+        if m.pending[i].profile == profile && m.pending[i].slot == slot {
+            m.pending[i].bytes = bytes
+            return
+        }
+    }
+    m.pending.push(PendingWrite { profile, slot, bytes })
+}
+
+/// Tells when the slot's file is not the one that this copy of the game read or wrote last, as when the player has started the
+/// game twice. The save goes on all the same: the other one becomes the backup, and is gone only with the save after that.
+priv fn SaveManager.tell_changed(mut m: SaveManager, profile: str, slot: str) needs { platform.SaveStore } {
+    let .Some(i) = m.known.find_index({ k => k.slot == slot && k.profile == profile }) else { return }
+    let .Some(now) = platform.SaveStore.read_header(profile, slot, HEADER_LEN) else { return }
+    if now == m.known[i].head || now.len() < HEADER_LEN { return }
+    // The store may have written what `poll` has not heard of yet.
+    if m.in_flight is .Some(w) { if w.profile == profile && w.slot == slot && head_of(w.bytes) == now { return } }
+    m.known[i].head = now
+    m.last_diagnostic = .Some(core.Diagnostic {
+        code: "save.changed_elsewhere", severity: "warning", path: "${profile}/${slot}", field: "slot", message: "something else has written this save since this game read or wrote it: another copy of the game, perhaps",
+        expected: "the save that this game left there", actual: "another one, which is the slot's backup after this save, and gone after the next",
+        fix: "play in one copy of the game only; to go on with the other save, close this one before it saves again and take away its newer file, as the backup is loaded then",
+    })
+}
+
+priv fn SaveManager.remember(mut m: SaveManager, profile: str, slot: str, file: [u8]) {
+    let head = head_of(file)
+    if m.known.find_index({ k => k.slot == slot && k.profile == profile }) is .Some(i) { m.known[i].head = head } else { m.known.push(KnownFile { profile: profile.clone(), slot: slot.clone(), head }) }
+}
+priv fn head_of(file: [u8]) -> Vec<u8> { file[0..std.num.min(file.len(), HEADER_LEN)].to_vec() }
+
+/// Queues bytes that are a save already: one out of the cloud, or a note.
+pub fn SaveManager.put(mut m: SaveManager, profile: str, slot: str, bytes: Vec<u8>) {
+    m.pending.retain { w => w.profile != profile || w.slot != slot }
+    m.pending.push(PendingWrite { profile: profile.clone(), slot: slot.clone(), bytes: bytes.clone() })
+}
+
+priv fn display_time(s: f32) -> f32 { if s > 0.0f32 && s < 3600.0f32 { s } else { 0.0f32 } }
+
+priv fn readable<T: std.Json>(text: str, what: str, profile: str, slot: str) -> T fails { core.Diagnostic } {
+    try { std.json.decode<T>(text)? } catch {
+        std.json.Bad { field, expected, found, .. } => fail core.Diagnostic {
+            code: "save.unreadable_data", path: "${profile}/${slot}", field: field ?? what.clone(),
+            message: "the ${what} would not load again, so it was not saved",
+            expected: expected.clone(), actual: "${found}",
+            fix: "replace NaN and infinite numbers before saving",
+        },
+    }
+}
+
+/// An older build must not write over a newer build's save, not even over its backup.
+priv fn refuse_newer(profile: str, slot: str, current: u32) -> () needs { platform.SaveStore } fails { core.Diagnostic } {
+    let .Some(start) = peek(profile, slot) else {
+        if platform.SaveStore.read_backup(profile, slot) is .Some(b) { refuse_newer_file(profile, slot, b, current)? }
+        // Nobody knows what would be written over.
+        if is_shut(profile, slot) { fail unreadable(profile, slot) }
+        return
+    }
+    if refuse_newer_file(profile, slot, start, current)? { return }
+    if platform.SaveStore.read_backup(profile, slot) is .Some(b) { let _ = refuse_newer_file(profile, slot, b, current)? }
+}
+
+/// Whether the slot has a file that cannot be read, as when another program has it open. The second look is for a write that
+/// ended in between.
+priv fn is_shut(profile: str, slot: str) -> bool needs { platform.SaveStore } {
+    platform.SaveStore.list_slots(profile).any({ s => s.slot == slot && s.bytes > 0u64 }) && platform.SaveStore.read_header(profile, slot, HEADER_LEN) is .None
+}
+priv const SHUT: str = "the file is there, but it cannot be read"
+priv fn unreadable(profile: str, slot: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "save.unreadable", path: "${profile}/${slot}", field: "slot", message: SHUT,
+        expected: "a file that the game may read", actual: "one that the system does not let it read", fix: "close whatever else has the file open, let the player's account read it, and try again; until then use another slot",
+    }
+}
+
+/// True if the start of the file is sound; false if it is damaged.
+priv fn refuse_newer_file(profile: str, slot: str, bytes: [u8], current: u32) -> bool fails { core.Diagnostic } {
+    try { read_stamp(bytes, current)?; true } catch {
+        BadFrame.Damaged(_) => false,
+        BadFrame.Newer(found) => fail future_version(profile, slot, found, current),
+    }
+}
+
+/// Moves the queue on by one tick. Allocates nothing while the store is idle or still writing.
+/// `dt_s` is the time since the last call; a value that is not a positive number counts as 0.
+pub fn SaveManager.poll(mut m: SaveManager, dt_s: f32) -> () needs { platform.SaveStore } {
+    if m.in_flight is .Some(_) { m.finish_write() }
+    if m.in_flight is .None && !m.pending.is_empty() { m.start_write() }
+    if dt_s > 0.0f32 && m.indicator.min_display_timer_s > 0.0f32 {
+        m.indicator.min_display_timer_s = std.num.max(0.0f32, m.indicator.min_display_timer_s - dt_s)
+    }
+    m.indicator.active = !m.is_idle() || m.indicator.min_display_timer_s > 0.0f32
+}
+
+priv fn SaveManager.start_write(mut m: SaveManager) -> () needs { platform.SaveStore } {
+    let w = m.pending.remove(0u64) ?? PendingWrite {}
+    let taken = platform.SaveStore.write_slot_atomic(w.profile, w.slot, w.bytes)
+    m.in_flight = .Some(move w)
+    if taken { m.finish_write(); return }
+    let reason = match platform.SaveStore.poll_status() { .Err(msg) => msg, _ => "the store refused the write" }
+    m.end_write(.Some(reason))
+}
+
+/// Ends the running write if the store is done with it.
+priv fn SaveManager.finish_write(mut m: SaveManager) -> () needs { platform.SaveStore } {
+    match platform.SaveStore.poll_status() {
+        .Pending => {},
+        .Ok => m.end_write(.None),
+        .Err(msg) => m.end_write(.Some(msg)),
+        .Idle => m.end_write(.Some("the store has no record of the write")),
+    }
+}
+
+priv fn SaveManager.end_write(mut m: SaveManager, problem: Option<str>) {
+    let .Some(w) = std.mem.take(mut m.in_flight) else { return }
+    if problem is .Some(reason) {
+        m.indicator.last_outcome = .Failed
+        m.last_diagnostic = .Some(core.Diagnostic {
+            code: "save.write_failed", path: "${w.profile}/${w.slot}", message: "the save was not written: ${reason}",
+            expected: "a finished write", actual: reason.clone(), fix: "check free space and folder permissions, then save again",
+        })
+    } else {
+        m.indicator.last_outcome = .Saved
+        m.remember(w.profile, w.slot, w.bytes)
+        if m.tells_written { m.written.push(SlotName { profile: w.profile.clone(), slot: w.slot.clone() }) }
+    }
+    m.indicator.last_slot = w.slot.clone()
+    // The icon stays up for its full time after a slow write too, so an outcome can be seen.
+    m.indicator.min_display_timer_s = display_time(m.min_display_s)
+}
+
+/// Finishes the queue before the game quits, with at most `max_polls` tries. `wait` runs between
+/// tries and should sleep for a moment. False means that some writes did not finish.
+pub fn SaveManager.drain(mut m: SaveManager, max_polls: u32, wait: () -> ()) -> bool needs { platform.SaveStore } {
+    for i in 0u32..max_polls {
+        m.poll(0.0f32)
+        if m.is_idle() { return true }
+        if i + 1u32 < max_polls { wait() }
+    }
+    m.is_idle()
+}
+
+/// Deletes a slot and drops a save that waits for it. Fails while the store is writing the slot,
+/// because that write would bring it back.
+pub fn SaveManager.delete(mut m: SaveManager, raw_profile: str, raw_slot: str) -> bool needs { platform.SaveStore } fails { core.Diagnostic } {
+    let profile = profile_name(raw_profile)?
+    let slot = slot_name(raw_slot)?
+    if m.in_flight is .Some(w) {
+        if w.profile == profile && w.slot == slot {
+            fail core.Diagnostic {
+                code: "save.busy", path: "${profile}/${slot}", message: "the slot is being written",
+                expected: "no write in progress", actual: "a write in progress", fix: "wait until the save has finished, then delete",
+            }
+        }
+    }
+    let waiting = m.pending.len()
+    m.pending.retain { w => w.profile != profile || w.slot != slot }
+    m.known.retain { k => k.profile != profile || k.slot != slot }
+    let stored = platform.SaveStore.delete_slot(profile, slot)
+    stored || m.pending.len() < waiting
+}
+
+// -------- reading --------
+
+/// The newest bytes for a slot that the store may not have yet.
+pub fn SaveManager.queued(m: SaveManager, profile: str, slot: str) -> Option<Vec<u8>> {
+    for w in m.pending { if w.profile == profile && w.slot == slot { return .Some(w.bytes.clone()) } }
+    if m.in_flight is .Some(w) { if w.profile == profile && w.slot == slot { return .Some(w.bytes.clone()) } }
+    .None
+}
+
+/// Checks everything up to the end of the summary.
+priv fn read_stamp(bytes: [u8], current: u32) -> (Header, SlotStamp) fails { BadFrame } {
+    let h = decode_header(bytes)?
+    let text = decode_summary(h, bytes)?
+    let stamp = try { std.json.decode<SlotStamp>(text)? } catch {
+        std.json.Bad { .. } => fail BadFrame.Damaged("the summary is not a slot summary"),
+    }
+    // No checksum covers the header, but one covers the same number in the summary.
+    if stamp.schema_version != h.schema_version { fail .Damaged("the header and the summary name different versions") }
+    if h.schema_version > current { fail .Newer("save version ${h.schema_version}") }
+    (h, move stamp)
+}
+
+priv struct Opened { stamp: SlotStamp, text: str }
+
+priv fn open_file(bytes: [u8], current: u32) -> Opened fails { BadFrame } {
+    let (h, stamp) = read_stamp(bytes, current)?
+    Opened { stamp, text: decode_payload(h, bytes)? }
+}
+
+/// Loads a slot, from its backup if the main file is missing or damaged, and moves old data to the
+/// current version. A save that still waits in the queue is what you get.
+///
+/// Fails with `save.not_found` (no file at all), `save.unreadable` (a file that the system does not let the game read, and no
+/// backup), `save.corrupt` (neither file is usable),
+/// `save.future_version` (a newer build wrote it), `save.bad_payload` (sound file, wrong shape), or
+/// what a migration step reports.
+pub fn SaveManager.load<P: SaveSchema + std.Json>(mut m: SaveManager, raw_profile: str, raw_slot: str) -> Loaded<P> needs { platform.SaveStore } fails { core.Diagnostic } {
+    let profile = profile_name(raw_profile)?
+    let slot = slot_name(raw_slot)?
+    let current = SaveSchema.current_version<P>()
+    m.profile = profile.clone()
+    let main = m.queued(profile, slot)
+    if main is .None {
+        main = platform.SaveStore.read_slot(profile, slot)
+        if main is .Some(b) { m.remember(profile, slot, b) }
+    }
+    let missing = main is .None
+    let shut = missing && is_shut(profile, slot)
+    let first: Result<Opened, BadFrame> = if main is .Some(b) { try open_file(b, current) } else { .Err(.Damaged(if shut { SHUT } else { "the file is missing" })) }
+    match move first {
+        .Ok(o) => finish_load<P>(profile, slot, move o, .None)?,
+        .Err(.Newer(found)) => fail future_version(profile, slot, found, current),
+        .Err(.Damaged(reason)) => {
+            let .Some(b) = platform.SaveStore.read_backup(profile, slot) else {
+                if shut { fail unreadable(profile, slot) }
+                if missing { fail not_found(profile, slot) }
+                fail corrupt(profile, slot, reason, "there is no backup")
+            }
+            let o = try { open_file(b, current)? } catch {
+                BadFrame.Newer(found) => fail future_version(profile, slot, found, current),
+                BadFrame.Damaged(second) => fail corrupt(profile, slot, reason, second),
+            }
+            let warning = core.Diagnostic {
+                code: "save.recovered_from_backup", severity: "warning", path: "${profile}/${slot}",
+                message: "the last save could not be used, so the one before it was loaded: ${reason}",
+                expected: "a sound save file", actual: reason.clone(), fix: "save again to replace the damaged file",
+            }
+            m.last_diagnostic = .Some(warning.clone())
+            finish_load<P>(profile, slot, move o, .Some(warning))?
+        },
+    }
+}
+
+priv fn finish_load<P: SaveSchema + std.Json>(profile: str, slot: str, move o: Opened, move warning: Option<core.Diagnostic>) -> Loaded<P> fails { core.Diagnostic } {
+    let from = o.stamp.schema_version
+    let moved: Result<str, core.Diagnostic> = try migrate_to_current<P>(from, o.text)
+    let text = match move moved {
+        .Ok(t) => t,
+        .Err(d) => { if d.path.is_empty() { d.path = "${profile}/${slot}" }; fail d },
+    }
+    let data = try { std.json.decode<P>(text)? } catch {
+        std.json.Bad { field, expected, found, .. } => fail core.Diagnostic {
+            code: "save.bad_payload", path: "${profile}/${slot}", field: field ?? "",
+            message: "the save is sound, but its data does not fit version ${SaveSchema.current_version<P>()}",
+            expected: expected.clone(), actual: "${found}",
+            fix: "give new fields a default, or raise the version and add a migration step",
+        },
+    }
+    Loaded { data, stamp: SlotStamp { slot: slot.clone(), ..o.stamp }, file_version: from, warning }
+}
+
+priv fn future_version(profile: str, slot: str, found: str, current: u32) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "save.future_version", path: "${profile}/${slot}", field: "schema_version",
+        message: "a newer version of the game wrote this save",
+        expected: "save version ${current} or older", actual: found.clone(), fix: "update the game, or use another slot",
+    }
+}
+
+priv fn corrupt(profile: str, slot: str, main: str, backup: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "save.corrupt", path: "${profile}/${slot}",
+        message: "the save and its backup cannot be used: ${main}; backup: ${backup}",
+        expected: "a sound save file", actual: main.clone(), fix: "delete the slot, or restore the file from a copy",
+    }
+}
+
+priv fn not_found(profile: str, slot: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "save.not_found", path: "${profile}/${slot}", field: "slot", message: "there is no save in this slot",
+        expected: "a slot that has been saved", actual: slot.clone(), fix: "start a new game, or choose a slot from list_summaries",
+    }
+}
+
+/// Every slot of a profile for a load menu. Reads only the start of each file, never a payload, so
+/// damage inside a payload shows up in `load`. A slot that cannot be shown keeps its row and says why.
+pub fn SaveManager.list_summaries<P: SaveSchema, M: std.Json>(m: SaveManager, raw_profile: str) -> Vec<SlotRow<M>> needs { platform.SaveStore } fails { core.Diagnostic } {
+    let profile = profile_name(raw_profile)?
+    let current = SaveSchema.current_version<P>()
+    let rows: Vec<SlotRow<M>> = []
+    for info in m.slots(profile) {
+        let start = m.queued(profile, info.slot)
+        if start is .None { start = peek(profile, info.slot) }
+        let shut = start is .None && info.bytes > 0u64 && is_shut(profile, info.slot)
+        let bytes = start ?? []
+        let row: Result<SlotSummary<M>, core.Diagnostic> = if shut { .Err(unreadable(profile, info.slot)) } else { try read_row<M>(bytes, info, current) }
+        match move row {
+            // A copy of a file is a save of the slot it is in, whatever it was a copy of.
+            .Ok(s) => { s.slot = info.slot.clone(); rows.push(SlotRow { info: info.clone(), summary: .Some(s), problem: .None }) },
+            .Err(d) => rows.push(SlotRow { info: info.clone(), summary: .None, problem: .Some(d) }),
+        }
+    }
+    rows
+}
+
+/// The store's slots, with the queue's newer writes put in.
+priv fn SaveManager.slots(m: SaveManager, profile: str) -> Vec<platform.SlotInfo> needs { platform.SaveStore } {
+    let out = platform.SaveStore.list_slots(profile)
+    if m.in_flight is .Some(w) { add_queued(mut out, profile, w) }
+    for w in m.pending { add_queued(mut out, profile, w) }
+    out
+}
+
+priv fn add_queued(mut out: Vec<platform.SlotInfo>, profile: str, w: PendingWrite) {
+    if w.profile != profile { return }
+    for i in 0u64..out.len() { if out[i].slot == w.slot { out[i].bytes = w.bytes.len(); return } }
+    out.push(platform.SlotInfo { profile: w.profile.clone(), slot: w.slot.clone(), bytes: w.bytes.len() })
+}
+
+priv fn peek(profile: str, slot: str) -> Option<Vec<u8>> needs { platform.SaveStore } {
+    let .Some(start) = platform.SaveStore.read_header(profile, slot, PEEK_LEN) else { return .None }
+    let h = decode_header(start) ?? Header {}
+    let need = HEADER_LEN + h.summary_len.to_u64()
+    if need <= PEEK_LEN { return .Some(start) }
+    platform.SaveStore.read_header(profile, slot, need)
+}
+
+priv fn read_row<M: std.Json>(bytes: [u8], info: platform.SlotInfo, current: u32) -> SlotSummary<M> fails { core.Diagnostic } {
+    let text = try {
+        let (h, _) = read_stamp(bytes, current)?
+        if h.file_len() != info.bytes { fail BadFrame.Damaged("the file has ${info.bytes} bytes and its header says ${h.file_len()}") }
+        decode_summary(h, bytes)?
+    } catch {
+        BadFrame.Newer(found) => fail future_version(info.profile, info.slot, found, current),
+        BadFrame.Damaged(reason) => fail core.Diagnostic {
+            code: "save.damaged_slot", path: "${info.profile}/${info.slot}", message: "the save file is damaged: ${reason}",
+            expected: "a sound save file", actual: reason.clone(),
+            fix: if info.has_backup { "load the slot: its backup is tried" } else { "delete the slot, or restore the file from a copy" },
+        },
+    }
+    try { std.json.decode<SlotSummary<M>>(text)? } catch {
+        std.json.Bad { field, expected, found, .. } => fail core.Diagnostic {
+            code: "save.bad_summary", path: "${info.profile}/${info.slot}", field: field ?? "",
+            message: "the slot's summary does not fit this version of the game",
+            expected: expected.clone(), actual: "${found}", fix: "give every field of the summary's meta a default",
+        },
+    }
+}
+
+/// A picture of the save system for `.sausage/dev/state.json`. Lists the slots of the profile that
+/// was used last, so it reads the store: call it when someone looks, not every tick.
+pub fn SaveManager.view(m: SaveManager) -> SaveView needs { platform.SaveStore } {
+    let paths = platform.SaveStore.paths()
+    SaveView {
+        mode: paths.mode,
+        paths,
+        second_copy: platform.SaveStore.second_copy(),
+        profile: m.profile.clone(),
+        pending_writes: ["${w.profile}/${w.slot}" for w in m.pending],
+        in_flight: if m.in_flight is .Some(w) { .Some("${w.profile}/${w.slot}") } else { .None },
+        last_write: m.indicator.clone(),
+        last_diagnostic: m.last_diagnostic.clone(),
+        slots: m.slots(m.profile),
+    }
+}

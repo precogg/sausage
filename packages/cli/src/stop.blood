@@ -1,0 +1,119 @@
+/// `sausage dev --stop`: ends the `sausage dev` of one project, by the lock and the requests it has (loop.blood).
+namespace cli
+
+/// The process id of the program around the game, for `--force`.
+pub const RUNNER_PID: str = ".sausage/dev/runner.pid"
+/// How long it may take to end. One that builds does not look at requests until the build is through.
+priv const STOP_PATIENCE: u64 = 30u64
+/// The same before it is ended by force.
+priv const FORCE_PATIENCE: u64 = 5u64
+
+@derive(Copy, Eq)
+priv struct StopArgs { force: bool = false, timeout: u64 = STOP_PATIENCE }
+
+@derive(Copy, std.Json)
+priv struct StopReport {
+    pub ok: bool = true
+    /// False when no `sausage dev` ran.
+    pub stopped: bool = false
+    pub pid: u64 = 0u64
+    pub forced: bool = false
+    /// Another one in the same project that still runs, or 0.
+    pub next: u64 = 0u64
+}
+
+pub fn is_stop(args: [str]) -> bool { args.any { a => a is "--stop" } }
+
+priv fn parse_stop_args(args: [str]) -> StopArgs fails { core.Diagnostic } {
+    let a = StopArgs {}
+    let given: Option<u64> = .None
+    for (name, value) in flags("sausage dev --stop", args, ["--timeout"], ["--stop", "--force"])? {
+        match name {
+            "--stop" => (),
+            "--force" => { a.force = true },
+            "--timeout" => { given = .Some(whole_arg("--timeout", value, 86_400u64)?) },
+            _ => fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage dev --stop", message: "this is one argument too many", expected: "--force or --timeout SECONDS", actual: value.clone(), fix: "take it out; it ends the `sausage dev` of the project you are in" },
+        }
+    }
+    a.timeout = given ?? if a.force { FORCE_PATIENCE } else { STOP_PATIENCE }
+    a
+}
+
+/// The process that takes the project's requests now. None when there is none: the lock goes with the process.
+pub fn dev_process(dir: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let path = join_path(dir, REQUESTS_LOCK)
+    if !file_exists(path) { return .None }
+    if own_requests(dir) is .Some(fd) { free_requests(fd); return .None }
+    .Some(std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0u64)
+}
+
+/// `sausage dev --stop [--force] [--timeout SECONDS]`. Returns the exit code: 0 when none runs any more, 4 when it did not end.
+pub fn run_stop(p: Project, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let a = try { parse_stop_args(args)? } catch { d => { emit_diag(d, json_out); return 2u8 } }
+    let pid = dev_process(p.dir) ?? {
+        out_line(if json_out { std.json.encode(StopReport {}) } else { "no `sausage dev` runs in this project" })
+        return 0u8
+    }
+    let runner = std.num.parse_u64((std.sys.Fs.read_text(join_path(p.dir, RUNNER_PID)) ?? "").trim()) ?? 0u64
+    let r = Request { cmd: "quit" }
+    let own = leave_request(p, mut r, std.sys.Clock.now())
+    let ended = ends_within(p.dir, pid, a.timeout)
+    // One that was not taken must not end the next `sausage dev`.
+    if !own.is_empty() { std.sys.Fs.remove(own) ?? () }
+    let answer = join_path(p.dir, "${ANSWERS}/${r.id}.json")
+    let heard = file_exists(answer)
+    std.sys.Fs.remove(answer) ?? ()
+    let forced = !ended && a.force
+    if forced { ended = end_by_force(p.dir, pid, runner) }
+    if !ended {
+        emit_diag(core.Diagnostic {
+            code: "dev.not_stopped", path: p.dir.clone(), actual: "process ${pid}",
+            message: if a.force { "the `sausage dev` of this project (process ${pid}) could not be ended" } else if heard { "the `sausage dev` of this project (process ${pid}) was told to stop and has not ended in ${a.timeout} s" } else { "the `sausage dev` of this project (process ${pid}) did not answer in ${a.timeout} s: it builds, or it is stuck" },
+            fix: if a.force { "see whose process ${pid} is" } else { "run it again, or end it by force with `sausage dev --stop --force`" },
+        }, json_out)
+        return 4u8
+    }
+    let next = dev_process(p.dir) ?? 0u64
+    if json_out { out_line(std.json.encode(StopReport { stopped: true, pid, forced, next })) } else {
+        out_line("ended the `sausage dev` of this project (process ${pid})${if forced { ", by force" } else { "" }}")
+        if next != 0u64 { out_line("another one still runs here (process ${next}); `sausage dev --stop` again ends that") }
+    }
+    0u8
+}
+
+/// Whether the process `pid` lets go of the project in that time.
+priv fn ends_within(dir: str, pid: u64, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    loop {
+        if dev_process(dir) != .Some(pid) { return true }
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+    }
+}
+
+/// Ends that process and then the program around the game, which ends by itself unless it is stuck too.
+priv fn end_by_force(dir: str, pid: u64, runner: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // 0 and 1 are never ours, and would mean many.
+    if pid < 2u64 { return false }
+    end_process(pid, false)
+    let ended = ends_within(dir, pid, 3u64)
+    if !ended { end_process(pid, true); ended = ends_within(dir, pid, 3u64) }
+    if ended && runner > 1u64 {
+        for _ in 0..60 {
+            if !is_alive(runner) { return true }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+        }
+        end_process(runner, true)
+    }
+    ended
+}
+
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } { if std.path.host_flavor() is .Windows { false } else { try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false } } }
+
+priv fn end_process(pid: u64, at_once: bool) needs { std.sys.Process } {
+    if std.path.host_flavor() is .Windows {
+        let cmd = std.sys.command("taskkill")
+        cmd.args = ["/F", "/PID", "${pid}"].to_vec()
+        let _ = std.sys.Process.run_status(cmd) ?? return
+    } else { std.sys.Process.kill(pid, if at_once { 9i32 } else { 15i32 }) ?? () }
+}

@@ -1,0 +1,695 @@
+/// One body from where it is to its goal: finds its way, follows it, takes the links on it in turn, and gets out of a jam. See ADR 0082,
+/// sections 6 and 7.
+///
+///     crowd.tick(mesh, dt)                                    // once in each tick, before the bodies
+///     let intent = a.nav.follow(mesh, .Some(goal), me, near, profile, opts, dt, mut crowd, mut scratch, mut ring)
+///
+/// In a tick bodies only say what they want. What they get is worked out in the next `crowd.tick`, for all at once. So nothing depends
+/// on the order in which they are asked.
+namespace nav
+
+// -------- what all bodies share --------
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct CrowdOptions {
+    /// Who waits for a link stays so far from it, so that others can come out of it. Who is less than twice as far gets into the line.
+    pub queue_radius: f32 = 1.5f32
+    /// As near to the beginning of a link as this is there.
+    pub enter_radius: f32 = 0.25f32
+    /// Who has got no nearer to its goal for so many seconds, and does not wait for somebody who does, is stuck.
+    pub stuck_s: f32 = 3.0f32
+    /// For so long one of those who hold each other goes ahead, and the others step back. When that did not help, it is longer next time.
+    pub turn_s: f32 = 0.8f32
+}
+pub fn CrowdOptions.is_valid(o: CrowdOptions) -> bool { crowd_fault(o).is_none() }
+/// `NavCrowd.new` asks for this.
+pub fn CrowdOptions.check(o: CrowdOptions) fails { core.Diagnostic } {
+    if crowd_fault(o) is .Some((field, x, low, high)) {
+        fail core.Diagnostic {
+            code: "nav.bad_crowd", field: field.clone(), message: "a crowd cannot have a ${field} of ${x}", expected: "${low} to ${high}", actual: "${x}",
+            fix: "leave it out for the usual value",
+        }
+    }
+}
+priv fn crowd_fault(o: CrowdOptions) -> Option<(str, f32, f32, f32)> {
+    if !(o.queue_radius >= 0.0f32 && o.queue_radius <= 100.0f32) { return .Some(("queue_radius", o.queue_radius, 0.0f32, 100.0f32)) }
+    if !(o.enter_radius >= 0.01f32 && o.enter_radius <= 100.0f32) { return .Some(("enter_radius", o.enter_radius, 0.01f32, 100.0f32)) }
+    if !(o.stuck_s >= 0.1f32 && o.stuck_s <= 3600.0f32) { return .Some(("stuck_s", o.stuck_s, 0.1f32, 3600.0f32)) }
+    if !(o.turn_s >= 0.1f32 && o.turn_s <= 60.0f32) { return .Some(("turn_s", o.turn_s, 0.1f32, 60.0f32)) }
+    .None
+}
+
+/// What somebody who was stuck is to do for a while.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum JamTurn {
+    /// As always.
+    None,
+    /// It goes before all others.
+    Go,
+    /// It steps back.
+    Back,
+    /// Nobody else can help it: it looks for another way.
+    Look,
+}
+/// What is known of a body in a crowd.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct CrowdBody {
+    pub id: u64 = 0u64
+    pub seen: u64 = 0u64
+    pub pos: core.V3 = core.V3 {}
+    /// For so many ticks it has got no nearer to its goal.
+    pub idle: u32 = 0u32
+    /// It wants to get somewhere, and may.
+    pub moves: bool = false
+    /// Whom it waits for.
+    pub behind: Option<u64> = .None
+    /// It holds others and is held by them.
+    pub jammed: bool = false
+    pub turn: JamTurn = .None
+    pub until: u64 = 0u64
+    /// How often there was a turn for it lately, and how often it was the one to go.
+    pub turns: u32 = 0u32
+    pub went: u32 = 0u32
+    /// Only while a tick is worked out: the body at the end of its chain, and of those with the same end how many, and who goes.
+    pub end: u32 = 0u32
+    pub size: u32 = 0u32
+    pub first: u32 = 0u32
+}
+priv const UNKNOWN_END: u32 = 0xffff_ffffu32
+/// Somebody at the end of the chain gets on.
+priv const GETS_ON: u32 = 0xffff_fffeu32
+
+/// What all bodies on one mesh share: the slots of its links, and who waits for whom. One in the game's state.
+@derive(Eq, std.Json, core.HotState)
+pub struct NavCrowd {
+    pub links: LinkPool = LinkPool {}
+    priv opts: CrowdOptions = CrowdOptions {}
+    /// By id.
+    priv bodies: Vec<CrowdBody> = []
+}
+/// With memory for so many bodies. With more it asks for more.
+pub fn NavCrowd.with_capacity(bodies: u32) -> NavCrowd { NavCrowd { links: LinkPool.with_capacity(bodies), bodies: Vec.with_capacity<CrowdBody>(bodies.to_u64()) } }
+/// The same for a crowd that there is already. One that was loaded with the game's state has no spare room, and would ask for it later.
+pub fn NavCrowd.reserve(mut c: NavCrowd, bodies: u32) {
+    let n = bodies.to_u64()
+    if n > c.links.seats.len() { c.links.seats.reserve(n - c.links.seats.len()) }
+    if n > c.bodies.len() { c.bodies.reserve(n - c.bodies.len()) }
+}
+pub fn NavCrowd.new(bodies: u32, opts: CrowdOptions) -> NavCrowd fails { core.Diagnostic } {
+    opts.check()?
+    let c = NavCrowd.with_capacity(bodies)
+    c.opts = opts
+    c
+}
+/// For who is no more. Without it they are forgotten too, a little later.
+pub fn NavCrowd.forget(mut c: NavCrowd, id: u64) {
+    c.links.forget(id)
+    rest_body(mut c, id)
+}
+priv fn rest_body(mut c: NavCrowd, id: u64) { if crowd_place(c, id) is .Some(i) { for k in i + 1..c.bodies.len() { c.bodies[k - 1] = c.bodies[k] }; c.bodies.truncate(c.bodies.len() - 1) } }
+/// The first body whose id is not lower.
+priv fn crowd_place_for(c: NavCrowd, id: u64) -> u64 {
+    let (low, high) = (0u64, c.bodies.len())
+    while low < high { let mid = (low + high) / 2; if c.bodies[mid].id < id { low = mid + 1 } else { high = mid } }
+    low
+}
+priv fn crowd_place(c: NavCrowd, id: u64) -> Option<u64> { let i = crowd_place_for(c, id); if i < c.bodies.len() && c.bodies[i].id == id { .Some(i) } else { .None } }
+/// A body says how it is getting on.
+priv fn tell_crowd(mut c: NavCrowd, id: u64, pos: core.V3, idle: u32, moves: bool, behind: Option<u64>) {
+    let i = crowd_place_for(c, id)
+    if i == c.bodies.len() || c.bodies[i].id != id {
+        c.bodies.push(CrowdBody {})
+        let k = c.bodies.len() - 1
+        while k > i { c.bodies[k] = c.bodies[k - 1]; k -= 1 }
+        c.bodies[i] = CrowdBody { id }
+    }
+    c.bodies[i].seen = c.links.now
+    c.bodies[i].pos = pos
+    c.bodies[i].idle = idle
+    c.bodies[i].moves = moves
+    c.bodies[i].behind = behind
+}
+
+/// Once at the start of each tick, before the first `follow`: gives out the slots of links, and looks for those who hold each other.
+/// Without it nobody gets onto a link. With a `dt` that is none, time stands still.
+pub fn NavCrowd.tick(mut c: NavCrowd, m: NavMesh, dt: f32) {
+    if !(dt > 0.0f32 && dt <= STEER_LIMIT) { return }
+    c.links.tick(m)
+    let (now, kept) = (c.links.now, 0u64)
+    for i in 0..c.bodies.len() { if now - c.bodies[i].seen <= SILENT_TICKS { c.bodies[kept] = c.bodies[i]; kept += 1 } }
+    c.bodies.truncate(kept)
+    resolve_jams(mut c, ticks_in(c.opts.stuck_s, dt), ticks_in(c.opts.turn_s, dt))
+}
+priv fn ticks_in(seconds: f32, dt: f32) -> u64 { std.num.clamp(std.f32.ceil(seconds / dt), 1.0f32, 1.0e9f32).to_u64() }
+
+/// Each body that is stuck waits for at most one other, so whoever follows that comes to somebody who gets on, or to an end, or around in a
+/// circle. In the first case it is a queue, and it is left alone. Else all with the same end are one jam. One of them goes and the
+/// others step back: the one that has gone least often, and of those the one with the lowest id.
+priv fn resolve_jams(mut c: NavCrowd, stuck: u64, turn: u64) {
+    let (now, n) = (c.links.now, c.bodies.len())
+    for i in 0..n {
+        let b = c.bodies[i]
+        b.end = if b.idle.to_u64() < stuck { GETS_ON } else { UNKNOWN_END }
+        b.size = 0u32
+        b.first = UNKNOWN_END
+        if now >= b.until { b.turn = .None }
+        // Long after the last one all is forgotten.
+        if now >= b.until + turn * 8u64 { b.turns = 0u32; b.went = 0u32 }
+        c.bodies[i] = b
+    }
+    for i in 0..n {
+        if c.bodies[i].end != UNKNOWN_END { continue }
+        // `size` says from whom it was reached.
+        let (at, end, mark) = (i, UNKNOWN_END, i.to_u32() + 1u32)
+        loop {
+            c.bodies[at].size = mark
+            let next = if c.bodies[at].behind is .Some(id) { crowd_place(c, id) } else { Option.None<u64> }
+            let .Some(to) = next else { end = at.to_u32(); break }
+            if c.bodies[to].end != UNKNOWN_END { end = c.bodies[to].end; break }
+            if c.bodies[to].size == mark {
+                // Around: the lowest of them stands for all.
+                end = to.to_u32()
+                let k = crowd_place(c, c.bodies[to].behind ?? 0u64) ?? to
+                while k != to { end = std.num.min(end, k.to_u32()); k = crowd_place(c, c.bodies[k].behind ?? 0u64) ?? to }
+                break
+            }
+            at = to
+        }
+        at = i
+        while c.bodies[at].end == UNKNOWN_END && c.bodies[at].size == mark {
+            c.bodies[at].end = end
+            let .Some(id) = c.bodies[at].behind else { break }
+            let .Some(to) = crowd_place(c, id) else { break }
+            at = to
+        }
+    }
+    for i in 0..n { c.bodies[i].size = 0u32 }
+    for i in 0..n {
+        let b = c.bodies[i]
+        c.bodies[i].jammed = b.end != GETS_ON
+        if b.end == GETS_ON { continue }
+        let e = c.bodies[b.end.to_u64()]
+        // While one of them has a turn there is no other. Nor while somebody beside them gets on, as that may help them too, up to a point.
+        if b.end.to_u64() == i && b.idle.to_u64() < stuck * 4u64 && is_lively(c, b.pos, stuck) { e.size = UNKNOWN_END }
+        if now < b.until || e.size == UNKNOWN_END { e.size = UNKNOWN_END } else {
+            e.size += 1u32
+            if e.first == UNKNOWN_END { e.first = i.to_u32() } else { let f = c.bodies[e.first.to_u64()]; if b.went < f.went { e.first = i.to_u32() } }
+        }
+        c.bodies[b.end.to_u64()] = e
+    }
+    for i in 0..n {
+        let b = c.bodies[i]
+        if b.end == GETS_ON { continue }
+        let e = c.bodies[b.end.to_u64()]
+        if e.size == UNKNOWN_END { continue }
+        // Held by somebody who is not steered here, or by nobody: then it does not help to make room for each other.
+        let alone = e.size < 2u32 || e.behind.is_some() && crowd_place(c, e.behind ?? 0u64).is_none()
+        if alone && b.end.to_u64() != i { continue }
+        b.turn = if alone { .Look } else if e.first.to_u64() == i { .Go } else { .Back }
+        b.turns = std.num.min(b.turns + 1u32, 1000u32)
+        if b.turn == .Go { b.went += 1u32 }
+        // Longer for all alike, by the one who goes.
+        let often = if alone { b.turns - 1u32 } else { c.bodies[e.first.to_u64()].turns }
+        b.until = now + turn * (1u64 + std.num.min(often, 3u32).to_u64())
+        c.bodies[i] = b
+    }
+}
+
+/// So near to a jam, in metres.
+priv const BESIDE_JAM: f32 = 4.0f32
+priv fn is_lively(c: NavCrowd, at: core.V3, stuck: u64) -> bool {
+    for b in c.bodies { if b.moves && b.idle.to_u64() < stuck && b.pos.distance(at) < BESIDE_JAM { return true } }
+    false
+}
+
+// -------- one body --------
+
+/// Where a body is with a link.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct LinkTraversal {
+    pub phase: LinkPhase = .None
+    pub ahead: LinkAhead = LinkAhead {}
+    pub kind: LinkKind = .Step
+    /// It has a slot.
+    pub held: bool = false
+    /// Which one. With a lane of its own, `ahead` begins and ends in that.
+    pub slot: u16 = 0u16
+    /// Since it got the slot, or since it has been on the link.
+    pub elapsed_ticks: u32 = 0u32
+    /// How often in a row it ran out of time at a link.
+    pub misses: u32 = 0u32
+    /// A link where that was too often, and until when it looks for a way without it.
+    pub avoid: u32 = 0u32
+    pub avoid_until: u64 = 0u64
+}
+/// After so many times it looks for a way without the link, for so many ticks.
+priv const MOST_MISSES: u32 = 2u32
+priv const AVOID_TICKS: u64 = 1800u64
+
+/// Searches for a way that a body may do at once, and how many more each second. So it is never more than 36 in a minute, as
+/// one may take up to three.
+pub const MOST_CREDIT: f32 = 4.0f32
+pub const CREDIT_PER_S: f32 = 0.5f32
+
+/// One body on its way. One for each, in the game's state, and all that it needs from tick to tick but the feedback.
+@derive(std.Json, core.HotState)
+pub struct NavAgent {
+    pub link: LinkTraversal = LinkTraversal {}
+    pub way: NavCorridor = NavCorridor {}
+    pub memory: SteerMemory = SteerMemory {}
+    /// How often it has looked for a way.
+    pub searches: u32 = 0u32
+    priv id: u64 = 0u64
+    priv goal: core.V3 = core.V3 {}
+    /// It has nowhere to go, and `goal` is where it was then.
+    priv rests: bool = false
+    priv begun: bool = false
+    /// The way leads all the way to the goal, and it is for another goal.
+    priv whole: bool = false
+    priv outdated: bool = false
+    /// What the last search was made with.
+    priv asked: NavVersion = NavVersion { n: 0u32 }
+    priv asked_from: core.V3 = core.V3 {}
+    priv credit: f32 = 4.0f32
+    /// The least that was left so far, in polygons and in metres, and for how many ticks that is so.
+    priv polys: u32 = 0u32
+    priv best: f32 = -1.0f32
+    /// What was left in the last tick.
+    priv left: f32 = 0.0f32
+    priv idle: u32 = 0u32
+    /// The last turn in a jam that it knows of, and where it was when that began.
+    priv until: u64 = 0u64
+    priv turned_at: core.V3 = core.V3 {}
+    /// Its way ends at ground that is shut.
+    priv shut: bool = false
+    /// How often it turned around lately because another way was better, and until when it stays with the one that it has.
+    priv turnabouts: u32 = 0u32
+    priv stays_until: u64 = 0u64
+    /// Which lanes of the link ahead will do, how many it needs, and for which version of the mesh that is.
+    priv lanes: u32 = 0u32
+    priv lanes_wide: u16 = 0u16
+    priv lanes_of: NavVersion = NavVersion { n: 0u32 }
+}
+/// Who turns around for the second time stays with its way for so many seconds, whatever opens or shuts, and twice as long each time after that, up
+/// to `MOST_STAY`. So sooner or later it waits at a door for as long as that is shut. After `CALM` ticks without that, all is forgotten.
+priv const STAY_S: f32 = 2.0f32
+priv const MOST_STAY: f32 = 16.0f32
+priv const CALM: u64 = 1800u64
+/// Memory for ways through so many polygons. With 0 it takes room for 64 with its first way.
+pub fn NavAgent.with_capacity(max_polys: u32) -> NavAgent { NavAgent { way: NavCorridor.with_capacity(max_polys) } }
+/// Takes the memory again that it was made with, after it was loaded with the game's state. Else its next search does.
+pub fn NavAgent.reserve(mut a: NavAgent) { room_for(mut a.way) }
+
+/// Leaves the line, or gives its slot back.
+priv fn leave_link(mut a: NavAgent, mut crowd: NavCrowd) {
+    a.lanes_of = NavVersion { n: 0u32 }
+    if a.link.phase != .None { let _ = crowd.links.release(a.link.ahead.link_id, a.id) }
+    a.link = LinkTraversal { misses: a.link.misses, avoid: a.link.avoid, avoid_until: a.link.avoid_until }
+}
+priv fn count_miss(mut a: NavAgent, now: u64) {
+    let link_id = a.link.ahead.link_id
+    a.link.misses += 1u32
+    if a.link.misses >= MOST_MISSES { a.link.misses = 0u32; a.link.avoid = link_id; a.link.avoid_until = now + AVOID_TICKS; a.outdated = true }
+}
+/// Looks for a way anew in the next `follow`, or as soon as it may, and goes on by the old one until then. A way is kept as long as it holds. So
+/// say this when another one may be better now: a door on it became dear, or one beside it has opened.
+pub fn NavAgent.look_again(mut a: NavAgent) { a.outdated = true }
+priv fn begin_anew(mut a: NavAgent) { a.best = -1.0f32; a.polys = 0u32; a.idle = 0u32 }
+
+/// The controller takes over at the link that `NavIntent.active_link` names. False when the body is not there or has no slot any more.
+/// From now on nothing steers it until `end_link` or `abort_link`. Go on calling `follow`, which says when it was too long.
+pub fn NavAgent.begin_link(mut a: NavAgent, mut crowd: NavCrowd) -> bool {
+    if a.link.phase != .ReadyForHandoff || !crowd.links.begin(a.link.ahead.link_id, a.id) { return false }
+    a.link.phase = .Traversing
+    a.link.elapsed_ticks = 0u32
+    a.memory = SteerMemory {}
+    true
+}
+/// It is on the other side. The next `follow` goes on from wherever it is then. False when it was not on a link, or not any more.
+pub fn NavAgent.end_link(mut a: NavAgent, mut crowd: NavCrowd) -> bool {
+    if a.link.phase != .Traversing && a.link.phase != .ReadyForHandoff { return false }
+    let link_id = a.link.ahead.link_id
+    a.link.misses = 0u32
+    leave_link(mut a, mut crowd)
+    if !pass_link(mut a.way, link_id) { a.way.clear() }
+    begin_anew(mut a)
+    true
+}
+/// Something came between: it fell, or was carried off. In any phase, and also without a link. Its slot is free, its way is
+/// forgotten, and the next `follow` finds another one. Returns the ground nearest to `pos`, which is where to put the body if it is not
+/// to fall there by itself. `.None` when there is none near.
+pub fn NavAgent.abort_link(mut a: NavAgent, m: NavMesh, pos: core.V3, profile: AgentProfile, mut crowd: NavCrowd) -> Option<PolyHit> {
+    leave_link(mut a, mut crowd)
+    a.way.clear()
+    a.memory = SteerMemory {}
+    begin_anew(mut a)
+    m.nearest_footing(pos, profile)
+}
+/// The same for who cannot take the link, as something is in the way or it has tried and is still on this side. It counts as when the time was
+/// up: after two in a row at one link the body looks for a way without it.
+pub fn NavAgent.give_up_link(mut a: NavAgent, m: NavMesh, pos: core.V3, profile: AgentProfile, mut crowd: NavCrowd) -> Option<PolyHit> {
+    if a.link.phase == .Traversing { count_miss(mut a, crowd.links.now) }
+    a.abort_link(m, pos, profile, mut crowd)
+}
+/// The ground nearest to a place in the air or beside the mesh, where a body with this profile has room: up to 16 m to the side and 64 m
+/// below or above. Ground over its head is not the answer while there is any below.
+pub fn NavMesh.nearest_footing(m: NavMesh, pos: core.V3, profile: AgentProfile) -> Option<PolyHit> {
+    let .Some(w) = walker_of(m, profile) else { return .None }
+    for reach in [1.0f32, 4.0f32, 16.0f32] {
+        let far = core.V3.new(reach, reach * 4.0f32, reach)
+        let .Some(hit) = nearest_ground(m, pos, far, w) else { continue }
+        // Another one may be nearer, just outside of the box.
+        let d = hit.pos.distance(pos)
+        if d > reach { if nearest_ground(m, pos, core.V3.new(d, far.y, d), w) is .Some(other) { hit = other } }
+        let seen = Seen {}
+        let .Some((poly, at)) = make_room(m, w, hit.poly, flat(hit.pos), mut seen) else { continue }
+        return .Some(PolyHit { poly, pos: on_ground(m.polys[poly.to_u64()], at), over: hit.over && at == flat(hit.pos) })
+    }
+    .None
+}
+
+/// Looks for a way if it may. False when it may not now, or there is none at all.
+priv fn look_for_way(mut a: NavAgent, m: NavMesh, pos: core.V3, profile: AgentProfile, now: u64, dt: f32, mut scratch: QueryScratch) -> bool {
+    if a.credit < 1.0f32 { return false }
+    // One that is shut is better than none: it stays, unless there is another one all the way.
+    let (keeps, was) = (a.whole && ends_shut(a.way, m), if a.way.is_empty() { Option.None<(SteerTarget, bool)> } else { corridor_target(a.way, m, pos) })
+    if keeps { copy_way(a.way, mut scratch.kept) }
+    if a.way.room < 2u32 { a.way = NavCorridor.with_capacity(64u32) }
+    scratch.reserve(m.nodes(), 0u32)
+    let avoid = if now < a.link.avoid_until { a.link.avoid } else { 0u32 }
+    let status = searched(mut a, m, pos, a.goal, profile, avoid, mut scratch)
+    if avoid != 0u32 && status != .Found { status = searched(mut a, m, pos, a.goal, profile, 0u32, mut scratch) }
+    // A goal in a wall or beside the ground: as near as it gets.
+    let beside = status == .InvalidGoal
+    if beside { if m.find_nearest(a.goal, core.V3.one().scale(at_most_limit(profile.radius) * 2.0f32 + 2.0f32), profile) is .Some(hit) { status = searched(mut a, m, pos, hit.pos, profile, avoid, mut scratch) } }
+    if keeps && (status != .Found || beside) { copy_way(scratch.kept, mut a.way) } else {
+        a.whole = status == .Found && !beside
+        if was is .Some((old, _)) { if corridor_target(a.way, m, pos) is .Some((new, _)) { if a.whole && turns_around(old, new) { count_turnabout(mut a, now, dt) } } }
+    }
+    a.outdated = false
+    a.asked = m.version()
+    a.asked_from = pos
+    !a.way.is_empty()
+}
+/// Whether who goes to the first has to turn to go to the second. Who is there already does.
+priv fn turns_around(old: SteerTarget, new: SteerTarget) -> bool { new.left > 0.5f32 && (old.left < 0.5f32 || old.dir.normalized().dot(new.dir.normalized()) < 0.5f32) }
+priv fn count_turnabout(mut a: NavAgent, now: u64, dt: f32) {
+    a.turnabouts = if now > a.stays_until + CALM { 1u32 } else { std.num.min(a.turnabouts + 1u32, 16u32) }
+    let stay = if a.turnabouts < 2u32 { 0.0f32 } else { std.num.min(STAY_S * (1u32 << (a.turnabouts - 2u32)).to_f32(), MOST_STAY) }
+    a.stays_until = now + std.f32.ceil(stay / dt).to_u64()
+}
+priv fn searched(mut a: NavAgent, m: NavMesh, pos: core.V3, goal: core.V3, profile: AgentProfile, avoid: u32, mut scratch: QueryScratch) -> QueryStatus {
+    let status = find_corridor_without(m, pos, goal, profile, avoid, mut scratch, mut a.way)
+    // The others say so before they search.
+    if status == .Found || status == .Partial || status == .Unreachable { a.searches = a.searches.wrapping_add(1u32); a.credit -= 1.0f32 }
+    status
+}
+
+/// So far does who steps back in a jam go, in metres, and at this part of its highest speed.
+priv const STEP_BACK: f32 = 2.0f32
+priv const BACK_SPEED: f32 = 0.5f32
+
+/// What the body is to do in this tick. `goal` is `.None` for who has nowhere to go: it stays, and makes room for others.
+///
+/// It looks for a way when it has none, when the way does not hold any more, and when the goal has moved off it, but not more often
+/// than `MOST_CREDIT` says; until then it goes on by the old one, or stands. A goal that cannot be reached is gone to as near as
+/// possible, and there the answer is `.Stuck` with `.OffNav` for a reason, until the mesh or the goal is another one.
+///
+/// At a link the answer is `.OffMeshHandoff`: call `begin_link` and move the body. When `link.phase` is not `.Traversing` any more without
+/// your doing, it took too long or the link was shut: stop moving it, and put it on the ground.
+///
+/// Call it in every tick, for bodies that others steer and that fell too: with a `role` other than `.Steered` they give back what they had. Only
+/// on a link may somebody be `.Kinematic` or `.Locked`.
+pub fn NavAgent.follow(mut a: NavAgent, m: NavMesh, goal: Option<core.V3>, self_fb: NavAgentFeedback, neighbors: [NavAgentFeedback], profile: AgentProfile, opts: SteerOptions, dt: f32, mut crowd: NavCrowd, mut scratch: QueryScratch, mut ring: ContextSteer16) -> NavIntent {
+    if !(dt > 0.0f32 && dt <= STEER_LIMIT) || !opts.is_valid() { return standing(.Idle, .Clear) }
+    let (pos, now, late) = (self_fb.pos, crowd.links.now, false)
+    if a.id != self_fb.id { leave_link(mut a, mut crowd); a.id = self_fb.id }
+    // It may be less than 0, after two searches at once.
+    a.credit = if std.f32.is_finite(a.credit) { std.num.min(a.credit + dt * CREDIT_PER_S, MOST_CREDIT) } else { 0.0f32 }
+
+    if a.link.phase == .Traversing {
+        let able = self_fb.role == .Steered || self_fb.role == .Kinematic || self_fb.role == .Locked
+        if able && crowd.links.holds(a.link.ahead.link_id, a.id) {
+            a.link.elapsed_ticks += 1u32
+            tell_crowd(mut crowd, a.id, pos, 0u32, false, .None)
+            return at_link(a.link, pos, standing(.OffMeshHandoff, .Clear))
+        }
+        // Too late, or the link is no more.
+        if able { if m.link(a.link.ahead.link_id) is .Some(l) { late = is_open_link(l) } }
+        if late { count_miss(mut a, now) }
+        leave_link(mut a, mut crowd)
+        a.way.clear()
+        begin_anew(mut a)
+    }
+    if self_fb.role != .Steered || !pos.is_finite() {
+        leave_link(mut a, mut crowd)
+        rest_body(mut crowd, a.id)
+        a.memory = SteerMemory {}
+        begin_anew(mut a)
+        return if pos.is_finite() { NavIntent {} } else { standing(.OffNav, .OffNav) }
+    }
+
+    // Where to, and by which way.
+    let to = goal ?? (if a.rests { a.goal } else { pos })
+    let changed = !a.begun || to != a.goal || goal.is_none() != a.rests
+    // To another place, and not to where the old one has gone: that is a new errand.
+    if changed && !(to.distance(a.goal) < 1.0f32) { begin_anew(mut a) }
+    a.rests = goal.is_none()
+    a.goal = to
+    a.begun = true
+    let lost = advance_or_wait(mut a.way, m, pos, profile, true).needs_way()
+    let was_shut = !lost && ends_shut(a.way, m)
+    let (turn, until, jammed) = if crowd_place(crowd, a.id) is .Some(i) { (crowd.bodies[i].turn, crowd.bodies[i].until, crowd.bodies[i].jammed) } else { (JamTurn.None, 0u64, false) }
+    let again = turn != .None && turn != .Back && until != a.until
+    // After a turn it is measured anew.
+    if turn == .None && a.until != 0u64 { begin_anew(mut a) }
+    if turn != .None && until != a.until { a.turned_at = pos }
+    a.until = if turn == .None { 0u64 } else { until }
+    let ended = !a.whole && !lost && a.way.remaining() <= 1u32 && pos.distance(a.asked_from) > 0.5f32 && pos.distance(a.way.goal()) < 0.5f32
+    // What is left by the old way and by the new one, from the same place: so a goal that moves is no progress, nor is another way.
+    let (before, polys_before, better) = (a.left, a.way.remaining(), again || ended || (!a.whole || was_shut) && a.asked != m.version())
+    // Who has turned around too often lately stays with a way that leads to its goal.
+    let stays = a.whole && now < a.stays_until && !again
+    let other = changed || lost || a.outdated || better
+    if other && !lost { if corridor_target_by(a.way, m, pos, lane_start(lane_ahead(a, m, crowd, profile))) is .Some((old, _)) { before = old.left } }
+    if changed && !lost { if a.way.move_goal(m, to) { a.whole = true; a.outdated = false } else { a.outdated = true; stays = false; if was_shut { a.whole = false } } }
+    if lost || (a.outdated || better) && !stays { let _ = look_for_way(mut a, m, pos, profile, now, dt, mut scratch) }
+    let shut = ends_shut(a.way, m)
+    // What is left was up to the door, and now it is up to the goal, or the other way around.
+    if shut != a.shut { begin_anew(mut a); a.shut = shut }
+    if a.link.held && a.way.next_link(m) is .Some(l) && l.link_id == a.link.ahead.link_id && lane_ahead(a, m, crowd, profile).is_none() {
+        // The ground is another one now, and has no room at its lane.
+        leave_link(mut a, mut crowd)
+    }
+    let lane = lane_ahead(a, m, crowd, profile)
+    let found = if a.way.is_empty() { Option.None<(SteerTarget, bool)> } else { corridor_target_by(a.way, m, pos, lane_start(lane)) }
+    let .Some((target, seen_whole)) = found else {
+        leave_link(mut a, mut crowd)
+        a.way.clear()
+        a.memory = SteerMemory {}
+        tell_crowd(mut crowd, a.id, pos, 0u32, false, .None)
+        return standing(.OffNav, if late { .LinkTimeout } else { .OffNav })
+    }
+
+    // The link ahead: into the line when it is near, and up to it with a slot.
+    let (left, way, waits, next) = (target.left, target.dir, false, a.way.next_link(m))
+    let near = seen_whole && left <= crowd.opts.queue_radius * (if a.link.phase == .None { 2.0f32 } else { 4.0f32 }) + crowd.opts.enter_radius
+    if next is .Some(l) {
+        if a.link.phase != .None && (!near || a.link.ahead.link_id != l.link_id || a.link.ahead.back != l.back) { leave_link(mut a, mut crowd) }
+        if near {
+            let placed = m.link(l.link_id) ?? PlacedLink {}
+            if a.lanes_of != m.version() {
+                let (wide, fits) = if walker_of(m, profile) is .Some(w) { lanes_for(m, w, placed) } else { (1u16, 0xffff_ffffu32) }
+                a.lanes_wide = wide
+                a.lanes = fits
+                a.lanes_of = m.version()
+            }
+            let held = reserve_lane(mut crowd.links, l.link_id, a.id, a.lanes_wide, a.lanes)
+            // It had one, so its time to get there was up. It is behind all others now.
+            if a.link.held && !held { late = true; count_miss(mut a, now) }
+            if a.link.phase == .None || !held { a.link.phase = .Approaching }
+            a.link.ahead = if lane is .Some((enter, leave)) { LinkAhead { enter, leave, ..l } } else { l }
+            a.link.kind = placed.link.kind
+            a.link.slot = crowd.links.slot(l.link_id, a.id) ?? 0u16
+            a.link.elapsed_ticks = if held && a.link.held { a.link.elapsed_ticks + 1u32 } else { 0u32 }
+            a.link.held = held
+            if held { a.link.phase = if left <= crowd.opts.enter_radius * (if a.link.phase == .ReadyForHandoff { 2.0f32 } else { 1.0f32 }) { .ReadyForHandoff } else { .Approaching } }
+            waits = !held
+        }
+    } else { leave_link(mut a, mut crowd) }
+    if waits {
+        // It stands where it is, if that is far enough for others to come out.
+        let away = core.V2.new(pos.x - a.link.ahead.enter.x, pos.z - a.link.ahead.enter.z)
+        // Others come out of all of its lanes.
+        if m.link(a.link.ahead.link_id) is .Some(placed) && placed.link.width > 0.0f32 {
+            let (side, half) = (flat_v2(beside_link(placed.link)), std.num.max(placed.link.width * 0.5f32 - at_most_limit(self_fb.radius), 0.0f32))
+            away = away.sub(side.scale(std.num.clamp(away.dot(side), -half, half)))
+        }
+        let short = crowd.opts.queue_radius - away.len()
+        target = if short > 0.0f32 { SteerTarget { dir: if away.len() > 0.01f32 { away } else { target.dir.scale(-1.0f32) }, left: short } } else { SteerTarget { left: 0.0f32 } }
+    }
+
+    if other && a.best >= 0.0f32 {
+        a.best = std.num.max(a.best + left - before, 0.0f32)
+        a.polys = if lost { a.way.remaining() } else { (a.polys + a.way.remaining()).saturating_sub(polys_before) }
+    }
+    a.left = left
+    // How it gets on. Fewer polygons are always nearer, as `left` is not all that is left.
+    let polys = a.way.remaining()
+    let step = std.num.min(PROGRESS, at_most_limit(self_fb.max_speed) * 0.25f32)
+    // While it waits for a link nothing is counted. Nor is it measured anew then: who is in turn pushed out of the line and back into it would
+    // never be stuck.
+    if a.best < 0.0f32 || polys < a.polys || left < a.best - step { a.best = left; a.polys = polys; a.idle = 0u32 } else if !waits && !shut { a.idle = std.num.min(a.idle, 0xffff_fffeu32) + 1u32 }
+
+    // How large the crowd around its goal is does not matter before a link, nor for stepping back.
+    let (errand, how) = (a.id, opts)
+    if next.is_some() || turn == .Back { how.arrive_radius = std.num.min(opts.arrive_radius, crowd.opts.enter_radius * 0.5f32) }
+    if turn == .Go { errand = 0u64 }
+    // Backwards, slowly, and no further than makes room: a crowd that walks off at full speed looks as if it fled.
+    let who = self_fb
+    if turn == .Back {
+        target = SteerTarget { dir: way.scale(-1.0f32), left: std.num.max(STEP_BACK - pos.distance(a.turned_at), 0.0f32) }
+        who.max_speed = self_fb.max_speed * BACK_SPEED
+    }
+    let memory = a.memory
+    let out = steer_in_corridor(a.way, m, errand, who, target, neighbors, how, dt, mut memory, mut ring)
+    a.memory = memory
+    out.trace.remaining = left
+    if turn == .Back { out.speed_ratio *= BACK_SPEED }
+    if turn == .Back && way != core.V2.zero() { let d = way.normalized(); out.desired_facing = core.V3.new(d.x, 0.0f32, d.y) }
+
+    // Who has stepped back as far as it should is not where it wanted to get to.
+    let there = !waits && !shut && turn != .Back && next.is_none() && out.status == .Arrived
+    if waits {
+        out.status = if out.speed_ratio > 0.0f32 { .Moving } else { .Blocked }
+        out.trace.reason = .LinkWait
+        out.trace.blocker = if seat_of(crowd.links, a.link.ahead.link_id, a.id) is .Some(i) { crowd.links.seats[i].behind } else { .None }
+    } else if shut && turn == .None && !jammed {
+        out.status = if out.speed_ratio > 0.0f32 { .Moving } else { .Blocked }
+        if out.trace.reason != .NeighborYield { out.trace.reason = .WayShut }
+    } else if there {
+        if !a.whole { out.status = .Stuck; out.trace.reason = .OffNav } else if a.rests { out.status = .Idle }
+    } else if turn != .None || jammed {
+        out.status = .Stuck
+        if turn != .None { out.trace.reason = .StuckReplan }
+    } else if out.status == .Arrived { out.status = .Moving }
+    // At a link it is the controller's turn, and that has a time of its own.
+    let rests = there || a.link.phase == .ReadyForHandoff
+    if rests { a.idle = 0u32 }
+    tell_crowd(mut crowd, a.id, pos, a.idle, !waits && !rests && !shut, if out.trace.reason == .NeighborYield || turn != .None { out.trace.blocker } else { .None })
+    if late { out.trace.reason = .LinkTimeout }
+    if a.link.phase == .ReadyForHandoff { out = at_link(a.link, pos, out); out.status = .OffMeshHandoff }
+    if a.link.held { out.link_slot = .Some(a.link.slot) }
+    out.trace.status = out.status
+    out
+}
+priv fn lane_start(lane: Option<(core.V3, core.V3)>) -> Option<core.V3> { if lane is .Some((from, _)) { .Some(from) } else { .None } }
+/// Where the lane that it has of the next link begins and ends. `.None` when it has none, or no room there any more.
+priv fn lane_ahead(a: NavAgent, m: NavMesh, crowd: NavCrowd, profile: AgentProfile) -> Option<(core.V3, core.V3)> {
+    if a.link.phase == .None { return .None }
+    let .Some(l) = a.way.next_link(m) else { return .None }
+    let .Some(i) = seat_of(crowd.links, l.link_id, a.id) else { return .None }
+    let (.Some(w), .Some(placed)) = (walker_of(m, profile), m.link(l.link_id)) else { return .None }
+    let s = crowd.links.seats[i]
+    if s.held { lane_feet(m, w, placed, l.back, s.slot, s.wide) } else { .None }
+}
+/// With the link, and facing where it leads. It needs the ground where it comes down, and before all others, as it cannot give way on the link.
+priv fn at_link(l: LinkTraversal, pos: core.V3, intent: NavIntent) -> NavIntent {
+    let d = core.V2.new(l.ahead.leave.x - l.ahead.enter.x, l.ahead.leave.z - l.ahead.enter.z).normalized()
+    let out = NavIntent { active_link: .Some(LinkHandoff { ahead: l.ahead, kind: l.kind }), link_slot: if l.held { .Some(l.slot) } else { .None }, ..intent }
+    if d != core.V2.zero() { out.desired_facing = core.V3.new(d.x, 0.0f32, d.y) }
+    if pos.is_finite() { out.claim = NavClaim { ahead: core.V3.new(l.ahead.leave.x - pos.x, 0.0f32, l.ahead.leave.z - pos.z) } }
+    out
+}
+
+// -------- to look at --------
+
+@derive(std.Json)
+pub struct CrowdBodyView {
+    pub id: u64 = 0u64
+    pub idle_ticks: u32 = 0u32
+    pub behind: Option<u64> = .None
+    pub jammed: bool = false
+    pub turn: JamTurn = .None
+}
+@derive(std.Json)
+pub struct CrowdView {
+    pub links: LinkPoolView = LinkPoolView {}
+    pub bodies: Vec<CrowdBodyView> = []
+}
+pub fn NavCrowd.view(c: NavCrowd) -> CrowdView { CrowdView { links: c.links.view(), bodies: [CrowdBodyView { id: b.id, idle_ticks: b.idle, behind: b.behind, jammed: b.jammed, turn: b.turn } for b in c.bodies] } }
+/// As JSON.
+pub fn NavCrowd.inspect(c: NavCrowd) -> str { std.json.encode(c.view()) }
+/// One line.
+pub fn NavCrowd.inspect_text(c: NavCrowd) -> str {
+    let stuck = ["${b.id}" for b in c.bodies if b.jammed]
+    let who = if stuck.is_empty() { "nobody stuck" } else { "stuck: ${std.text.join(stuck, " ")}" }
+    "${c.bodies.len()} bodies, ${who}; ${c.links.inspect_text()}"
+}
+
+@derive(std.Json)
+pub struct AgentView {
+    pub goal: core.V3 = core.V3 {}
+    pub rests: bool = false
+    /// The way leads all the way there.
+    pub whole: bool = false
+    /// It ends at a door that is shut, and how often it turned around lately.
+    pub shut: bool = false
+    pub turnabouts: u32 = 0u32
+    pub searches: u32 = 0u32
+    pub idle_ticks: u32 = 0u32
+    pub link: LinkTraversal = LinkTraversal {}
+    pub way: CorridorView = CorridorView {}
+}
+pub fn NavAgent.view(a: NavAgent) -> AgentView { AgentView { goal: a.goal, rests: a.rests, whole: a.whole, shut: a.shut, turnabouts: a.turnabouts, searches: a.searches, idle_ticks: a.idle, link: a.link, way: a.way.view() } }
+/// As JSON.
+pub fn NavAgent.inspect(a: NavAgent) -> str { std.json.encode(a.view()) }
+/// One line.
+pub fn NavAgent.inspect_text(a: NavAgent) -> str {
+    let link = match a.link.phase {
+        .None => "no link near", .Approaching => if a.link.held { "walks up to link ${a.link.ahead.link_id}" } else { "waits for link ${a.link.ahead.link_id}" },
+        .ReadyForHandoff => "at link ${a.link.ahead.link_id}", .Traversing => "on link ${a.link.ahead.link_id} for ${a.link.elapsed_ticks} ticks",
+    }
+    "${link}, ${if a.whole { "all the way" } else { "not all the way" }}, ${a.searches} searches, ${a.way.inspect_text()}"
+}
+
+/// Links, slots and lines, `lift` above the ground, added to `out`. A link is lime when all slots are free, gold when some are taken, red when all
+/// are, and gray when it is shut. At its beginning there is a bar for each slot, up to 8, and in its lane if it has a width: red when taken. From each one who waits there is a
+/// white line to the one before, and to the link from the first. Around a link with a line is the circle that is kept free. Who is stuck has a red
+/// line to whom they wait for.
+pub fn links_debug_lines(m: NavMesh, c: NavCrowd, lift: f32, mut out: Vec<geo.LineSegment>) {
+    let up = core.V3.new(0.0f32, lift, 0.0f32)
+    for l in m.links {
+        let (held, waiting) = c.links.count(l.link.id)
+        let slots = l.link.slot_capacity.to_u32()
+        let color = if !is_open_link(l) { core.Color.rgb(0.5f32, 0.5f32, 0.5f32) } else if held == 0u32 { core.Color.lime() } else if slots > 0u32 && held >= slots { core.Color.crimson() } else { core.Color.gold() }
+        out.push(geo.LineSegment { a: l.link.start.add(up), b: l.link.end.add(up), color })
+        let beside = flat_v2(beside_link(l.link))
+        for i in 0u32..std.num.min(slots, 8u32) {
+            let far = if l.link.width > 0.0f32 { lane_offset(l.link, i.to_u16(), 1u16).to_f32() } else { 0.15f32 * (i.to_f32() + 1.0f32) }
+            let at = l.link.start.add(up).add(core.V3.new(beside.x, 0.0f32, beside.y).scale(far))
+            out.push(geo.LineSegment { a: at, b: at.add(core.V3.new(0.0f32, 0.4f32, 0.0f32)), color: if is_taken(c.links, l.link.id, i.to_u16()) { core.Color.crimson() } else { core.Color.white() } })
+        }
+        if waiting == 0u32 { continue }
+        for end in [l.link.start, l.link.end] {
+            for i in 0u32..16u32 {
+                let (p, q) = (spoke(i.to_u64()).scale(c.opts.queue_radius), spoke((i.to_u64() + 1) % 16).scale(c.opts.queue_radius))
+                out.push(geo.LineSegment { a: end.add(up).add(core.V3.new(p.x, 0.0f32, p.y)), b: end.add(up).add(core.V3.new(q.x, 0.0f32, q.y)), color: core.Color.gold() })
+            }
+        }
+        for i in first_seat(c.links, l.link.id)..c.links.seats.len() {
+            let s = c.links.seats[i]
+            if s.link_id != l.link.id { break }
+            if s.held { continue }
+            let .Some(at) = crowd_place(c, s.agent_id) else { continue }
+            let from = c.bodies[at].pos
+            let to = if from.distance(l.link.start) <= from.distance(l.link.end) { l.link.start } else { l.link.end }
+            if s.behind is .Some(id) { if !c.links.holds(s.link_id, id) { if crowd_place(c, id) is .Some(k) { to = c.bodies[k].pos } } }
+            out.push(geo.LineSegment { a: from.add(up), b: to.add(up), color: core.Color.white() })
+        }
+    }
+    for b in c.bodies {
+        if !b.jammed { continue }
+        if b.behind is .Some(id) { if crowd_place(c, id) is .Some(k) { out.push(geo.LineSegment { a: b.pos.add(up), b: c.bodies[k].pos.add(up), color: core.Color.crimson() }) } }
+    }
+}

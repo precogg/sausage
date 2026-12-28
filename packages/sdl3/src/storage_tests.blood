@@ -1,0 +1,378 @@
+namespace sdl3
+
+priv fn at(dir: str) -> platform.StoragePaths { platform.StoragePaths { mode: .Dev, save: "${dir}/saves" } }
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// Until nothing is left to write.
+priv fn settle() -> platform.SaveStatus needs { Raw, platform.SaveStore } {
+    for _ in 0..5000 {
+        let s = platform.SaveStore.poll_status()
+        if s != .Pending { return s }
+        delay_ms(1u32)
+    }
+    .Pending
+}
+
+priv fn write_all(slot: str, versions: Vec<str>) needs { Raw, platform.SaveStore } {
+    for v in versions {
+        assert platform.SaveStore.write_slot_atomic("default", slot, bytes(v))
+        // Never that there was no write.
+        assert platform.SaveStore.poll_status() is .Pending | .Ok
+        assert settle() == .Ok
+    }
+}
+
+test "a save takes the slot, and the one before it becomes the backup" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let d = SaveDisk.open(at(dir))?
+        defer { assert d.close() }
+        provide { SaveStore(d.handle) } {
+            // The folder is there for the lock, which Windows keeps elsewhere, and nothing else is made before it is needed.
+            assert platform.SaveStore.poll_status() == .Idle && platform.SaveStore.list_slots("default").is_empty() && (std.sys.Fs.list("${dir}/saves") ?? []).all({ f => f.name == ".lock" })
+            assert platform.SaveStore.read_slot("default", "one") is .None && platform.SaveStore.read_backup("default", "one") is .None
+            assert platform.SaveStore.paths() == at(dir)
+
+            write_all("one", ["first"])
+            assert platform.SaveStore.read_slot("default", "one") == .Some(bytes("first")) && platform.SaveStore.read_backup("default", "one") is .None
+            write_all("one", ["second, longer", "third"])
+            assert platform.SaveStore.read_slot("default", "one") == .Some(bytes("third")) && platform.SaveStore.read_backup("default", "one") == .Some(bytes("second, longer"))
+            assert std.sys.Fs.read("${dir}/saves/default/one.sav")? == bytes("third") && std.sys.Fs.read("${dir}/saves/default/one.sav.bak")? == bytes("second, longer")
+            assert std.sys.Fs.list("${dir}/saves/default")?.len() == 2
+
+            assert platform.SaveStore.read_header("default", "one", 2u64) == .Some(bytes("th"))
+            assert platform.SaveStore.read_header("default", "one", 4096u64) == .Some(bytes("third")) && platform.SaveStore.read_header("default", "two", 4u64) is .None
+
+            write_all("a-2", [""])
+            assert platform.SaveStore.read_slot("default", "a-2") == .Some([])
+            std.sys.Fs.write_atomic("${dir}/saves/default/notes.txt", bytes("mine"))?
+            assert platform.SaveStore.list_slots("default") == [platform.SlotInfo { slot: "a-2" }, platform.SlotInfo { slot: "one", bytes: 5u64, has_backup: true }]
+            assert platform.SaveStore.list_slots("other").is_empty()
+
+            assert platform.SaveStore.delete_slot("default", "one") && !platform.SaveStore.delete_slot("default", "one")
+            assert platform.SaveStore.read_slot("default", "one") is .None && platform.SaveStore.read_backup("default", "one") is .None
+        }
+        let s = d.stats()
+        assert s.written == 4u32 && s.failed == 0u32 && s.bytes == 24u64 && s.waiting == 0u32
+    }
+}
+
+test "a write is pending until it is done, and the newest for a slot wins" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let d = SaveDisk.open(at(dir))?
+        provide { SaveStore(d.handle) } {
+            d.hold(true)
+            for v in ["a", "b", "c"] { assert platform.SaveStore.write_slot_atomic("default", "one", bytes(v)) }
+            assert platform.SaveStore.write_slot_atomic("default", "two", bytes("x")) && platform.SaveStore.write_slot_atomic("p2", "one", bytes("y"))
+            delay_ms(5u32)
+            assert platform.SaveStore.poll_status() == .Pending && d.stats().waiting == 3u32 && d.stats().replaced == 2u32
+            assert platform.SaveStore.read_slot("default", "one") is .None
+            // What waits is deleted too.
+            assert platform.SaveStore.delete_slot("default", "two")
+            d.hold(false)
+            assert settle() == .Ok && platform.SaveStore.read_slot("default", "one") == .Some(bytes("c")) && platform.SaveStore.read_backup("default", "one") is .None
+            assert platform.SaveStore.read_slot("p2", "one") == .Some(bytes("y")) && platform.SaveStore.read_slot("default", "two") is .None
+
+            // Closing finishes what is left.
+            d.hold(true)
+            assert platform.SaveStore.write_slot_atomic("default", "one", bytes("last"))
+        }
+        assert d.close() && std.sys.Fs.read("${dir}/saves/default/one.sav")? == bytes("last")
+    }
+}
+
+/// As if it was written years ago.
+priv fn make_old(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(if std.path.host_flavor() is .Windows { "powershell" } else { "touch" })
+    cmd.args = if std.path.host_flavor() is .Windows { ["-NoProfile", "-Command", "(Get-Item -LiteralPath '${path}').LastWriteTime = '2020-01-01'"].to_vec() } else { ["-t", "202001010000", path.clone()].to_vec() }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "opening leaves the save that another copy of the game is just writing" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        std.sys.Fs.make_dir_all("${dir}/saves/default")?
+        std.sys.Fs.write_atomic("${dir}/saves/default/one.sav.tmp.17", bytes("half"))?
+        let d = SaveDisk.open(at(dir))?
+        defer { assert d.close() }
+        assert d.stats().cleaned == 0u32 && std.sys.Fs.exists("${dir}/saves/default/one.sav.tmp.17")?
+    }
+}
+
+test "two copies of the game that save one slot at once lose neither save" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let (a, b) = (SaveDisk.open(at(dir))?, SaveDisk.open(at(dir), SecondCopy { allowed: true })?)
+        defer { assert b.close() }
+        defer { assert a.close() }
+        provide { SaveStore(a.handle) } { write_all("one", ["the first"]) }
+        let bad: Vec<str> = []
+        for i in 0..400 {
+            let made = [bytes("a${i}"), bytes("b${i}")]
+            a.hold(true)
+            b.hold(true)
+            provide { SaveStore(a.handle) } { assert platform.SaveStore.write_slot_atomic("default", "one", made[0]) }
+            provide { SaveStore(b.handle) } { assert platform.SaveStore.write_slot_atomic("default", "one", made[1]) }
+            a.hold(false)
+            b.hold(false)
+            // Whoever looks meanwhile finds a save.
+            provide { SaveStore(a.handle) } {
+                while platform.SaveStore.poll_status() == .Pending { if platform.SaveStore.read_slot("default", "one") is .None { bad.push("${i}: no save while one is written") } }
+                if settle() is .Err(why) { bad.push("${i}: a: ${why}") }
+            }
+            provide { SaveStore(b.handle) } {
+                if settle() is .Err(why) { bad.push("${i}: b: ${why}") }
+                let (main, before) = (platform.SaveStore.read_slot("default", "one") ?? [], platform.SaveStore.read_backup("default", "one") ?? [])
+                if !(main == made[0] && before == made[1] || main == made[1] && before == made[0]) { bad.push("${i}: ${std.text.from_utf8_lossy(main)}, and before it ${std.text.from_utf8_lossy(before)}") }
+            }
+        }
+        assert std.text.join(bad, "\n") == ""
+    }
+}
+
+// Two processes, and one that is killed, are in `blood run examples/dev_proof -- --copies`.
+test "a copy of the game knows of another in the same folder of saves, until the last of them has ended" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let (one, other) = (bytes("${t.path()}/saves"), bytes("${t.path()}/other"))
+        let (a, b, c) = (Raw.save_open(one), Raw.save_open(one), Raw.save_open(other))
+        assert read_copies(a) == .Alone && read_copies(b) == .Another && read_copies(c) == .Alone
+        // The first ends. The second still plays, so the next is not alone.
+        assert Raw.save_close(a) == 1u32
+        let d = Raw.save_open(one)
+        assert read_copies(d) == .Another && Raw.save_close(d) == 1u32 && Raw.save_close(b) == 1u32 && Raw.save_close(c) == 1u32
+        let e = Raw.save_open(one)
+        assert read_copies(e) == .Alone && Raw.save_close(e) == 1u32
+    }
+}
+
+test "a second copy is told and saves as before, and the game can ask" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let first = Raw.save_open(bytes("${dir}/saves"))
+        let d = SaveDisk.open(at(dir), SecondCopy { allowed: true })?
+        defer { assert d.close() }
+        assert d.copies() == .Another && Raw.save_close(first) == 1u32
+        provide { SaveStore(d.handle) } {
+            assert platform.SaveStore.second_copy() && save.SaveManager.new().view().second_copy
+            write_all("one", ["b"])
+        }
+    }
+}
+
+test "a folder that takes no lock is no reason not to start, and developers read why" {
+    if std.path.host_flavor() is .Windows { return }
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        std.sys.Fs.make_dir_all("${dir}/saves/default")?
+        std.sys.Fs.write_atomic("${dir}/saves/default/one.sav", bytes("old"))?
+        let_change("${dir}/saves", false)?
+        // The administrator writes everywhere.
+        if (try { std.sys.Fs.write_atomic("${dir}/saves/x", bytes("x"))?; true } catch { std.sys.IoError { .. } => false }) { return }
+        let d = SaveDisk.open(at(dir))?
+        if d.copies() is .Unknown(why) { assert why.contains("saves/.lock") && why.contains("ermission") } else { assert false }
+        provide { SaveStore(d.handle) } { assert !platform.SaveStore.second_copy() && platform.SaveStore.read_slot("default", "one") == .Some(bytes("old")) }
+        assert d.close()
+        let_change("${dir}/saves", true)?
+    }
+}
+
+/// Takes away or gives back the right to make files in a folder. Not on Windows.
+priv fn let_change(path: str, on: bool) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = [if on { "700" } else { "500" }, path.clone()].to_vec()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Takes away or gives back the right to read a file. Not on Windows.
+priv fn let_read(path: str, on: bool) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = [if on { "600" } else { "000" }, path.clone()].to_vec()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "a save that cannot be read is not taken for none, and not replaced" {
+    if std.path.host_flavor() is .Windows { return }
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let d = SaveDisk.open(at(dir))?
+        defer { assert d.close() }
+        provide { SaveStore(d.handle) } {
+            let m = save.SaveManager.new()
+            assert save_level(mut m, 7u32)?
+            let main = "${dir}/saves/default/one.sav"
+            let_read(main, false)?
+            // The administrator reads everything.
+            if platform.SaveStore.read_slot("default", "one") is .Some(_) { return }
+            for code in [try { let _ = m.load<Progress>("default", "one")?; "" } catch { e => e.code }, try { let _ = save_level(mut m, 1u32)?; "" } catch { e => e.code }] { assert code == "save.unreadable" }
+            // Nor does the disk replace it, whoever asks.
+            assert platform.SaveStore.write_slot_atomic("default", "one", bytes("new"))
+            if settle() is .Err(why) { assert why.contains("one.sav") && why.contains("cannot be read") } else { assert false }
+            assert std.sys.Fs.list("${dir}/saves/default")?.len() == 1
+            let_read(main, true)?
+            assert m.load<Progress>("default", "one")?.data.level == 7u32
+        }
+    }
+}
+
+test "opening removes what a crash left, and only that" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        std.sys.Fs.make_dir_all("${dir}/saves/default")?
+        std.sys.Fs.make_dir_all("${dir}/saves/Holiday photos")?
+        for f in ["default/one.sav.tmp.17", "default/two.sav.tmp.1", "default/one.sav.bak", "default/three.sav.tmp.x", "Holiday photos/a.sav.tmp.1"] { std.sys.Fs.write_atomic("${dir}/saves/${f}", bytes("half"))?; make_old("${dir}/saves/${f}")? }
+        let d = SaveDisk.open(at(dir))?
+        defer { assert d.close() }
+        provide { SaveStore(d.handle) } {
+            assert d.stats().cleaned == 2u32 && std.sys.Fs.list("${dir}/saves/default")?.len() == 2 && std.sys.Fs.exists("${dir}/saves/Holiday photos/a.sav.tmp.1")?
+            // The crash came between the two names: the backup is all there is, and the menu must show it.
+            assert platform.SaveStore.list_slots("default") == [platform.SlotInfo { slot: "one", has_backup: true }]
+            assert platform.SaveStore.read_slot("default", "one") is .None && platform.SaveStore.read_backup("default", "one") == .Some(bytes("half"))
+        }
+    }
+}
+
+test "a write that fails says why, and leaves what was there" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let d = SaveDisk.open(at(dir))?
+        defer { assert d.close() }
+        provide { SaveStore(d.handle) } {
+            for name in ["", "../up", "a/b", "Loud", "a.b", "é"] {
+                assert !platform.SaveStore.write_slot_atomic("default", name, bytes("x"))
+                assert platform.SaveStore.poll_status() is .Err(_)
+                assert !platform.SaveStore.write_slot_atomic(name, "one", bytes("x")) && platform.SaveStore.read_slot(name, "one") is .None && !platform.SaveStore.delete_slot("default", name)
+            }
+            write_all("one", ["good"])
+            // A folder where the backup should go: the slot must survive.
+            std.sys.Fs.make_dir_all("${dir}/saves/default/one.sav.bak/x")?
+            assert platform.SaveStore.write_slot_atomic("default", "one", bytes("new"))
+            let s = settle()
+            assert s is .Err(_) && platform.SaveStore.poll_status() == s && platform.SaveStore.read_slot("default", "one") == .Some(bytes("good"))
+            assert std.sys.Fs.list("${dir}/saves/default")?.len() == 2 && d.stats().failed == 1u32
+            std.sys.Fs.write_atomic("${dir}/saves/p2", bytes("a file, not a folder"))?
+            assert platform.SaveStore.write_slot_atomic("p2", "one", bytes("new"))
+            if settle() is .Err(why) { assert why.contains("p2") } else { assert false }
+            write_all("two", ["fine again"])
+        }
+        let code = try { let x = SaveDisk.open(platform.StoragePaths {})?; let _ = x.close(); "opened" } catch { e => e.code }
+        assert code == "save.no_folder"
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct Progress { pub level: u32 = 0u32 }
+impl save.SaveSchema for Progress {
+    fn current_version() -> u32 { 1u32 }
+    fn migrate(_from_ver: u32, raw_json: str) -> str fails { core.Diagnostic } { raw_json.clone() }
+}
+priv fn save_level(mut m: save.SaveManager, level: u32) -> bool needs { Raw, platform.SaveStore } fails { core.Diagnostic } {
+    m.request_save("default", "one", save.SlotSummary<u32> { meta: level }, Progress { level })?
+    m.drain(5000u32) { => delay_ms(1u32) } && m.indicator.last_outcome == .Saved
+}
+
+test "packages/save works on a real disk, and a damaged save does not push out its backup" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let d = SaveDisk.open(at(dir))?
+        defer { assert d.close() }
+        let main = "${dir}/saves/default/one.sav"
+        provide { SaveStore(d.handle) } {
+            let m = save.SaveManager.new()
+            assert save_level(mut m, 1u32)? && save_level(mut m, 2u32)?
+            let torn = std.sys.Fs.read(main)?
+            torn[torn.len() - 1] = torn[torn.len() - 1] ^ 1u8
+            std.sys.Fs.write_atomic(main, torn)?
+            let old = m.load<Progress>("default", "one")?
+            assert old.data.level == 1u32 && old.warning is .Some(_)
+            // 1 is the last good one. It must still be there after the next save.
+            assert save_level(mut m, 3u32)? && m.load<Progress>("default", "one")?.data.level == 3u32
+            std.sys.Fs.write_atomic(main, bytes("SGSAVE01"))?
+            assert m.load<Progress>("default", "one")?.data.level == 1u32
+            assert save_level(mut m, 4u32)? && save_level(mut m, 5u32)?
+            std.sys.Fs.remove(main)?
+            assert m.load<Progress>("default", "one")?.data.level == 4u32
+        }
+    }
+}
+
+test "storage is the player's folders, or the project's own" {
+    provide { Raw } {
+        let env = storage_env()
+        assert !env.home.is_empty() || !env.user_profile.is_empty()
+        try {
+            let dev = find_storage(.Dev, "Org", "game", "/work/game")?.paths
+            assert dev.mode == .Dev && dev.save.contains("dev") && dev.save.ends_with("saves") && dev.log.ends_with("logs") && dev.config.starts_with("/work/game")
+            let ship = find_storage(.Ship, "Org", "game")?.paths
+            assert ship.mode == .Ship && ship.config.contains("game") && ship.config != ship.save && ship.cache != ship.log && !ship.save.contains(".sausage")
+            assert find_storage(.Ship, "Org", "game", "", "/media/stick")?.paths.save == "/media/stick"
+            assert find_storage(.Headless, "", "game")?.paths == platform.StoragePaths {}
+        } catch { _ => { assert false } }
+        let code = try { let _ = find_storage(.Ship, "Org", "a/b")?; "found" } catch { d => d.code }
+        assert code == "storage.bad_id"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet_disk(handle: u64) -> bool needs { Raw } { provide { SaveStore(handle) } { platform.SaveStore.poll_status() == .Idle } }
+
+test "asking how a save goes allocates nothing" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let d = SaveDisk.open(at(dir))?
+        defer { assert d.close() }
+        for _ in 0..3 { assert quiet_disk(d.handle) }
+    }
+}
+
+test "options are a file in the settings folder, which is made for the first of them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let folder = "${t.path()}/settings"
+        provide { OptionFile(folder) } {
+            assert platform.OptionStore.load() is .None && !std.sys.Fs.exists(folder)?
+            assert platform.OptionStore.save("master = 50\n") && platform.OptionStore.save("master = 60\n")
+            assert platform.OptionStore.load() == .Some("master = 60\n") && std.sys.Fs.list(folder)?.len() == 1
+        }
+        // What cannot be read is not lost: text from another age, or a file that is not the player's.
+        provide { OptionFile(folder) } {
+            std.sys.Fs.write_atomic("${folder}/options.toml", [0xffu8, 0xfeu8, 0x5bu8, 0u8])?
+            assert platform.OptionStore.load() is .None && platform.OptionStore.save("master = 60\n") && platform.OptionStore.load() == .Some("master = 60\n")
+            assert std.sys.Fs.read("${folder}/options.unread.toml")? == [0xffu8, 0xfeu8, 0x5bu8, 0u8].to_vec()
+            // A file with a mistake in it has perhaps been read in part. It is kept as it was too, and one without a mistake is not.
+            for (was, kept) in [("master = = 50\nsfx = 3 # quiet\n", true), ("\u{feff}master = 50\r\n", false)] {
+                std.sys.Fs.write_atomic("${folder}/options.unread.toml", [])?
+                std.sys.Fs.write_atomic("${folder}/options.toml", bytes(was))?
+                assert platform.OptionStore.save("sfx = 3\n") && platform.OptionStore.load() == .Some("sfx = 3\n")
+                assert std.sys.Fs.read("${folder}/options.unread.toml")? == if kept { bytes(was) } else { [] }
+            }
+        }
+        // A file where the folder should be.
+        provide { OptionFile("${folder}/options.toml") } { assert !platform.OptionStore.save("master = 70\n") && platform.OptionStore.load() is .None }
+    }
+}

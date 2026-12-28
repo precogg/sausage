@@ -1,0 +1,552 @@
+namespace runner
+
+// Every other instance is entered as for new code (ADR 0071): with tex.c, a game that keeps pictures in its state, and
+// game.c. A test for each fault of the last review, and a random walk through the runner's own `Play`.
+
+@derive(std.Json)
+priv struct Pictures { x: u64 = 0u64, ticks: u64 = 0u64, pics: Vec<u32> = [], widths: Vec<u32> = [], churn: u32 = 0u32, keys: u32 = 0u32 }
+priv fn pictures(p: Play) -> Pictures needs { host.Raw } fails { core.Diagnostic, std.json.Bad } { std.json.decode(p.game.inspect()?)? }
+
+/// The places whose picture is not there, or is not what the state thinks: empty when all are.
+priv fn wrong_pictures(p: Play, view: render.Session) -> str needs { host.Raw } fails { core.Diagnostic, std.json.Bad } {
+    let s = pictures(p)?
+    let out = ""
+    for k in 0u64..4u64 {
+        let id = s.pics[k]
+        if id == 0u32 { continue }
+        if render.texture_size(view.handle, platform.TextureId { raw: id }) != .Some((s.widths[k], 1u32)) { out.push(" ${k}:${id}x${s.widths[k]}") }
+    }
+    out
+}
+priv fn set_input(p: Play, w: u32) { std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.input.view_w = w } }
+priv fn rumble_left(p: Play) -> bool { std.hot.with_box<Kept, bool>(p.ctx) { k => k.rumble_due } }
+priv fn trap_request() -> Command { Command { cmd: "request", request: "t", message: "{\"trap\":1}" } }
+priv fn step_request() -> Command { Command { cmd: "request", request: "s", step: 1u64 } }
+
+/// Fault 1: a trap past the limit goes into a new generation, and the request is then undone to a checkpoint of the one
+/// before. That checkpoint names a changed picture that the new generation let go of: going back to it runs `on_reload`.
+priv fn play_undo_generation(mut p: Play, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    for t in 0u64..3u64 { p.tick(wide(t))? }
+    let _ = p.edit("{\"load\":0}")?
+    let _ = p.edit("{\"load\":0}")?
+    settle(p.ctx)
+    assert memory_of(p.ctx).changed == 1u64 && wrong_pictures(p, view)? == ""
+    // A tick that loads, gone back from: one load is undone, which is past a limit of none.
+    p.tick(platform.InputFrame { view_w: 801u32, view_h: 64u32 })?
+    p.tick(wide(1u64))?
+    stand_still(mut p)?
+    scrub_to(mut p, p.dvr.newest() - 2u64)?
+    go_on(mut p)?
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.most_undone = 0u64 }
+    assert std.hot.with_box<Kept, bool>(p.ctx) { k => k.over_limit() }
+    let r = p.request(trap_request())?
+    settle(p.ctx)
+    assert r.fields.contains("\"undone\":true") && !p.game.is_halted()
+    assert wrong_pictures(p, view)? == ""
+    assert p.game.instance() == p.instance
+}
+test "an undone request goes back to a checkpoint of the generation before with on_reload" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .UndoGeneration, dir.path())?
+    }
+}
+
+/// Fault 2: a game with a show, whose `on_reload` lets go of the picture its state keeps and loads another. A trapped
+/// request leaves the state that `on_reload` made, which names the new picture, and the old one goes.
+priv fn play_churn_trap(mut p: Play, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    for t in 0u64..3u64 { p.tick(wide(t))? }
+    let _ = p.edit("{\"load\":0}")?
+    let _ = p.edit("{\"churn\":1}")?
+    let before = pictures(p)?.pics[0]
+    let r = p.request(trap_request())?
+    settle(p.ctx)
+    assert r.fields.contains("\"undone\":true") && !p.game.is_halted()
+    assert wrong_pictures(p, view)? == ""
+    assert pictures(p)?.pics[0] != before
+    p.tick(wide(1u64))?
+    settle(p.ctx)
+    assert wrong_pictures(p, view)? == ""
+}
+test "a trapped request leaves the pictures that on_reload got, also when it let go of the one before" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .ChurnTrap, dir.path())?
+    }
+}
+
+/// Fault 3: steps that load and trap, in a game without a show. Each goes into a new instance, whose `on_reload` takes
+/// what the state names: what the trapped tick loaded is for the next load, and the memory does not grow.
+priv fn play_trapped_steps(mut p: Play, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError } {
+    for t in 0u64..3u64 { p.tick(wide(t))? }
+    for _ in 0u64..12u64 {
+        set_input(p, 820u32)
+        let r = p.request(step_request())?
+        assert r.fields.contains("\"undone\":true")
+    }
+    settle(p.ctx)
+    let m = memory_of(p.ctx)
+    assert m.held == 0u64
+    assert m.loaded <= 1u64 && view.stats().loaded_textures <= 1u32
+}
+test "steps that load and trap do not grow the memory of a game without a show" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .TrappedSteps, dir.path())?
+    }
+}
+
+/// Fault 4: an edit just before a recording, and the same one at its start, which traps when a pass makes it again. Every
+/// pass forgets only what the pass before made at the start, and the edit from before the recording stays.
+priv fn play_loop_edit(mut p: Play) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError } {
+    let n = p.dvr.newest()
+    let _ = p.edit("{\"brittle\":1}")?
+    p.set_tape(.Recording)?
+    let _ = p.edit("{\"brittle\":1}")?
+    for t in 0u64..3u64 { p.tick(wide(t))? }
+    let (_, changed) = p.edit("{\"break\":1}")?
+    assert !changed
+    p.set_tape(.Looping)?
+    p.pictures = ""
+    for _ in 0u64..12u64 { p.tick(wide(1u64))? }
+    assert p.tape.view().passes >= 3u64
+    assert p.dvr.asked_at(n) == ["{\"brittle\":1}"]
+    p.set_tape(.Off)?
+    let _ = p.edit("{\"mend\":1}")?
+}
+test "loop passes keep an edit from before the recording" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .LoopEdit, dir.path())?
+    }
+}
+
+/// Fault 5: ticks that the timeline runs again ask for rumble, which nobody feels; none of it is left for later.
+priv fn play_scrub_rumble(mut p: Play) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic } {
+    assert !rumble_left(p)
+    stand_still(mut p)?
+    scrub_to(mut p, p.dvr.newest() - 10u64)?
+    assert !rumble_left(p)
+    scrub_to(mut p, p.dvr.newest() - 9u64)?
+    assert !rumble_left(p)
+    go_on(mut p)?
+    assert !rumble_left(p)
+    // Nor from a tick that trapped.
+    let _ = try { p.tick(platform.InputFrame { view_w: 666u32, view_h: 64u32 })?; "" } catch { std.sys.IoError { .. } => "sys.io", d => d.code }
+    stand_still(mut p)?
+    assert !rumble_left(p)
+    go_on(mut p)?
+    assert !rumble_left(p)
+}
+test "ticks run again on the timeline leave no rumble for later" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .ScrubRumble, dir.path())?
+    }
+}
+
+/// Fault 6: a step binds keys and traps, and the `on_reload` that would undo it traps too. The keys, the seats and the
+/// pause are as before the step all the same, and the game stays stopped, as after new code that traps.
+priv fn play_failed_undo(mut p: Play, builds: str) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError } {
+    assert p.load("${builds}/show.so").ok
+    p.tick(wide(1u64))?
+    p.tick(binding(platform.BTN_NORTH))?
+    assert e_is(p) == platform.BTN_NORTH
+    let _ = p.edit("{\"set\":424242}")?
+    let (seating, paused) = (seating_now(p.ctx), p.scrub.on)
+    set_input(p, 721u32)
+    let r = p.request(step_request())?
+    assert r.fields.contains("hot.trap") && p.game.is_halted()
+    assert e_is(p) == platform.BTN_NORTH
+    assert p.scrub.on == paused
+    assert seating_now(p.ctx).seating.own == seating.seating.own
+}
+test "an undo whose on_reload traps leaves the keys and the pause as they were" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .FailedUndo, dir.path())?
+    }
+}
+
+/// A picture that is loaded at the very tick at which a pass of a loop begins, by a request that every pass makes again.
+priv fn play_loop_start(mut p: Play, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    // One that the state has throughout, beside the one of the show.
+    let _ = p.edit("{\"load\":3}")?
+    p.set_tape(.Recording)?
+    let _ = p.edit("{\"load\":0}")?
+    for t in 0u64..3u64 { p.tick(wide(t))? }
+    p.set_tape(.Looping)?
+    p.pictures = ""
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.most_undone = 8u64 }
+    let (most, instances) = (0u32, p.game.instance())
+    for _ in 0u64..600u64 {
+        p.tick(wide(1u64))?
+        settle(p.ctx)
+        assert wrong_pictures(p, view)? == ""
+        most = std.num.max(most, view.stats().loaded_textures)
+    }
+    let m = memory_of(p.ctx)
+    assert p.tape.view().passes >= 190u64
+    // 3 that are in use, and what the limit allows, with the pass that went over it and the one that noticed.
+    assert most <= 13u32
+    assert m.loaded == view.stats().loaded_textures.to_u64() && p.game.instance() > instances
+}
+test "a picture loaded at the tick where a loop starts over is counted, and a long loop stays as small as a short one" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .LoopStart, dir.path())?
+    }
+}
+
+/// A show that loads a picture whenever the game goes back: in a loop, and on the timeline between two checkpoints.
+priv fn play_rewind_loads(mut p: Play, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    let _ = p.edit("{\"load\":3}")?
+    let _ = p.edit("{\"rewinds\":1}")?
+    for t in 0u64..130u64 { p.tick(wide(t))? }
+    std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.most_undone = 8u64 }
+    let n = p.dvr.keys.len()
+    let (early, late) = (p.dvr.keys[n - 2u64].at.tick, p.dvr.keys[n - 1u64].at.tick)
+    let most = 0u32
+    stand_still(mut p)?
+    for _ in 0u64..100u64 {
+        for to in [early, late] {
+            scrub_to(mut p, to)?
+            settle(p.ctx)
+            assert p.game.tick_count() == to && wrong_pictures(p, view)? == ""
+            most = std.num.max(most, view.stats().loaded_textures)
+        }
+    }
+    assert most <= 13u32
+    go_on(mut p)?
+    p.set_tape(.Recording)?
+    for t in 0u64..2u64 { p.tick(wide(t))? }
+    p.set_tape(.Looping)?
+    p.pictures = ""
+    for _ in 0u64..400u64 {
+        p.tick(wide(1u64))?
+        settle(p.ctx)
+        assert wrong_pictures(p, view)? == ""
+        most = std.num.max(most, view.stats().loaded_textures)
+    }
+    assert most <= 13u32
+}
+test "a picture that a show loads whenever the game goes back is counted, on the timeline and in a loop" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+        defer dir.close() ?? ()
+        build_game(dir.path())?
+        with_play(200u64, .RewindLoads, dir.path())?
+    }
+}
+
+/// The seeds and steps of the random walk in the tests. By hand it ran 60 seeds of 1500 steps, with a show and without.
+priv const PLAY_SEEDS: [u64; 3] = [7u64, 20261224u64, 1000u64]
+priv const PLAY_STEPS: u64 = 200u64
+priv const PLAY_COPIES: u64 = 6u64
+
+/// A random walk through `Play` with tex.c. What it knows of the pictures: when each place got the id it has (in which
+/// generation, at which tick), and the checkpoints that requests and the like made beside the DVR's.
+priv struct Walk {
+    seed: u64
+    builds: str
+    show: bool
+    steps: u64 = 0u64
+    log: Vec<str> = []
+    ids: [u32; 4] = [0u32; 4]
+    born_gen: [u64; 4] = [0u64; 4]
+    born_tick: [u64; 4] = [0u64; 4]
+    marks: Vec<(u64, u64)> = []
+    armed: bool = false
+    /// New code: copies of the build, each loaded once.
+    copies: u64 = 0u64
+    /// What came about: traps, generations, loops, scrubs, and changes and releases of a picture the state kept.
+    trapped: u64 = 0u64
+    generations: u64 = 0u64
+    loops: u64 = 0u64
+    scrubs: u64 = 0u64
+    touched: u64 = 0u64
+}
+
+priv fn Walk.roll(mut w: Walk, n: u64) -> u64 {
+    w.seed = w.seed ^ (w.seed << 13)
+    w.seed = w.seed ^ (w.seed >> 7)
+    w.seed = w.seed ^ (w.seed << 17)
+    w.seed % n
+}
+priv fn Walk.wrong(w: Walk, what: str) -> core.Diagnostic {
+    let last = if w.log.len() > 12 { w.log[w.log.len() - 12..w.log.len()].to_vec() } else { w.log.clone() }
+    core.Diagnostic { code: "play.wrong", message: "show ${w.show} step ${w.steps}: ${what}; last: ${std.json.encode(last)}" }
+}
+priv fn code(w: u32) -> platform.InputFrame { platform.InputFrame { view_w: w, view_h: 64u32 } }
+
+/// Whether the game may change or let go of the picture in place `k` and no checkpoint that it may go back to in this
+/// instance names it: ADR 0071 does not undo releases and changes there.
+priv fn Walk.touchable(w: Walk, p: Play, s: Pictures, k: u64) -> bool {
+    if s.pics[k] == 0u32 || w.ids[k] != s.pics[k] || w.born_gen[k] != p.dvr.build || p.scrub.on || p.tape.mode != .Off { return false }
+    for key in p.dvr.keys { if key.build == p.dvr.build && key.at.tick >= w.born_tick[k] { return false } }
+    for m in w.marks { if m.0 == p.dvr.build && m.1 >= w.born_tick[k] { return false } }
+    true
+}
+priv fn empty_place(s: Pictures) -> Option<u64> {
+    for k in 0u64..4u64 { if s.pics[k] == 0u32 { return .Some(k) } }
+    .None
+}
+priv fn Walk.touch(mut w: Walk, p: Play, s: Pictures) -> Option<u64> {
+    let k = w.roll(4u64)
+    for i in 0u64..4u64 { if w.touchable(p, s, (k + i) % 4u64) { return .Some((k + i) % 4u64) } }
+    .None
+}
+priv fn Walk.ask(mut w: Walk, mut p: Play, body: str) -> Replying needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, core.Diagnostic } {
+    let keys = e_is(p)
+    let paused = p.scrub.on
+    let r = p.request(Command { cmd: "request", request: "r", message: body.clone() })?
+    w.after_request(p, r, keys, paused)?
+    r
+}
+priv fn Walk.after_request(mut w: Walk, p: Play, r: Replying, keys: u32, paused: bool) needs { sdl3.Raw } fails { core.Diagnostic } {
+    if r.fields.contains("dev.untracked_instance") { fail w.wrong("untracked instance: ${r.fields}") }
+    if r.fields.contains("request.not_undone") && !w.armed { fail w.wrong("not undone: ${r.fields}") }
+    if r.fields.contains("request.not_undone") { w.armed = false }
+    if r.fields.contains("\"undone\":true") || r.fields.contains("request.not_undone") {
+        if e_is(p) != keys { fail w.wrong("keys ${e_is(p)} after an undone request, not ${keys}") }
+        if p.scrub.on != paused { fail w.wrong("paused ${p.scrub.on} after an undone request") }
+    }
+}
+priv fn go_live(mut p: Play) needs { Raw, host.Raw, host.Outside, audio.Raw, sdl3.Raw, std.Unsafe } fails { core.Diagnostic } {
+    if p.scrub.on { go_on(mut p)? }
+}
+
+/// One step. Ticks with what tex.c does in them, requests, steps, a loop, the timeline, assets that need `on_reload`, new
+/// code, and the limit of what may be undone.
+priv fn Walk.step(mut w: Walk, mut p: Play) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    let s = if p.game.is_halted() { Pictures { pics: [0u32; 4].to_vec(), widths: [0u32; 4].to_vec() } } else { pictures(p)? }
+    let (gen, tick) = (p.dvr.build, p.game.tick_count())
+    let r = w.roll(100u64)
+    let ticked = r < 45u64
+    if r < 20u64 {
+        go_live(mut p)?
+        let n = 1u64 + w.roll(4u64)
+        w.log.push("ticks ${n}")
+        for _ in 0u64..n { p.tick(wide(w.roll(90u64)))? }
+    } else if r < 30u64 {
+        go_live(mut p)?
+        if w.touch(p, s) is .Some(k) {
+            let release = w.roll(2u64) == 0u64
+            w.log.push(if release { "release ${k}" } else { "change ${k}" })
+            w.touched += 1u64
+            p.tick(code(if release { 810u32 } else { 800u32 } + k.to_u32()))?
+        } else if empty_place(s) is .Some(k) {
+            // A picture that ticks load, change and let go of before any checkpoint names it.
+            w.log.push("load ${k}")
+            p.tick(code(800u32 + k.to_u32()))?
+            if p.tape.mode == .Off && w.roll(2u64) == 0u64 {
+                let born = p.game.tick_count()
+                let keys = p.dvr.keys.len()
+                for _ in 0u64..w.roll(3u64) { p.tick(wide(w.roll(90u64)))? }
+                let fresh = p.dvr.keys.len() == keys && p.dvr.keys.all({ key => key.at.tick < born })
+                if fresh && w.roll(2u64) == 0u64 { w.log.push("change ${k}"); w.touched += 1u64; p.tick(code(800u32 + k.to_u32()))? }
+                if fresh && w.roll(2u64) == 0u64 { w.log.push("release ${k}"); w.touched += 1u64; p.tick(code(810u32 + k.to_u32()))? }
+            }
+        } else { w.log.push("tick"); p.tick(wide(3u64))? }
+    } else if r < 35u64 {
+        go_live(mut p)?
+        let at = empty_place(s)
+        w.log.push("tick loads ${std.json.encode(at)} and traps")
+        w.trapped += 1u64
+        let _ = try { p.tick(code(if at is .Some(k) { 820u32 + k.to_u32() } else { 666u32 }))?; "" } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, d => d.code }
+    } else if r < 40u64 {
+        go_live(mut p)?
+        let b = w.roll(8u64).to_u32()
+        if p.tape.mode == .Off {
+            w.log.push("bind ${b}")
+            p.tick(code(840u32 + b))?
+        } else { p.tick(wide(5u64))? }
+    } else if r < 45u64 {
+        go_live(mut p)?
+        w.log.push("tick binds and traps")
+        w.trapped += 1u64
+        let _ = try { p.tick(code(860u32 + w.roll(8u64).to_u32()))?; "" } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, d => d.code }
+    } else if r < 55u64 {
+        let body = if w.touch(p, s) is .Some(k) {
+            w.touched += 1u64
+            if w.roll(2u64) == 0u64 { "{\"release\":${k}}" } else { "{\"load\":${k}}" }
+        } else if empty_place(s) is .Some(k) { "{\"load\":${k}}" } else { "{\"churn\":1}" }
+        w.log.push("request ${body}")
+        let _ = w.ask(mut p, body)?
+    } else if r < 62u64 {
+        w.log.push("request traps")
+        w.trapped += 1u64
+        let _ = w.ask(mut p, "{\"trap\":1}")?
+    } else if r < 66u64 {
+        let body = match w.roll(3u64) { 0u64 => "{\"churn\":1}", 1u64 => "{\"calm\":1}", _ => "{\"fragile\":1}" }
+        if body == "{\"fragile\":1}" { w.armed = true }
+        w.log.push("request ${body}")
+        let _ = w.ask(mut p, body)?
+    } else if r < 73u64 {
+        let input = match w.roll(4u64) {
+            0u64 => if empty_place(s) is .Some(k) { 820u32 + k.to_u32() } else { 666u32 },
+            1u64 => 860u32 + w.roll(8u64).to_u32(),
+            2u64 => if empty_place(s) is .Some(k) { 800u32 + k.to_u32() } else { 150u32 },
+            _ => 150u32,
+        }
+        w.log.push("step ${input}")
+        if input >= 820u32 { w.trapped += 1u64 }
+        set_input(p, input)
+        let keys = e_is(p)
+        let paused = p.scrub.on
+        let r = p.request(step_request())?
+        w.after_request(p, r, keys, paused)?
+        set_input(p, 150u32)
+    } else if r < 79u64 {
+        go_live(mut p)?
+        let n = 2u64 + w.roll(5u64)
+        w.log.push("loop of ${n}")
+        w.loops += 1u64
+        p.set_tape(.Recording)?
+        for _ in 0u64..n {
+            let now = if p.game.is_halted() { s } else { pictures(p)? }
+            let at = empty_place(now)
+            if w.roll(3u64) == 0u64 && at is .Some(k) { p.tick(code(800u32 + k.to_u32()))? } else { p.tick(wide(w.roll(90u64)))? }
+        }
+        if w.roll(3u64) == 0u64 && empty_place(pictures(p)?) is .Some(k) { let _ = p.edit("{\"load\":${k}}")? }
+        p.set_tape(.Looping)?
+        p.pictures = ""
+        for _ in 0u64..n * (1u64 + w.roll(3u64)) + 1u64 { p.tick(wide(1u64))? }
+        p.set_tape(.Off)?
+    } else if r < 88u64 {
+        w.log.push("scrub")
+        w.scrubs += 1u64
+        stand_still(mut p)?
+        for _ in 0u64..1u64 + w.roll(3u64) {
+            let oldest = p.dvr.oldest() ?? p.dvr.newest()
+            scrub_to(mut p, oldest + w.roll(p.dvr.newest() - oldest + 1u64))?
+        }
+        if w.roll(2u64) == 0u64 { go_on(mut p)? }
+    } else if r < 92u64 {
+        w.log.push("asset")
+        p.start_again()?
+    } else if r < 95u64 {
+        go_live(mut p)?
+        if w.copies < PLAY_COPIES {
+            w.copies += 1u64
+            w.log.push("code ${w.copies}")
+            let report = p.load("${w.builds}/code${w.copies}.so")
+            if !report.ok { fail w.wrong("new code refused: ${std.json.encode(report.diagnostics)}") }
+        }
+    } else {
+        let most = match w.roll(5u64) { 0u64 => 0u64, 1u64 => 1u64, 2u64 => 3u64, 3u64 => 8u64, _ => UNDONE_LOADS }
+        w.log.push("limit ${most}")
+        std.hot.with_box_mut<Kept, ()>(p.ctx) { mut k => k.most_undone = most }
+    }
+    if !ticked {
+        w.marks.push((gen, tick))
+        w.marks.push((p.dvr.build, p.game.tick_count()))
+    }
+}
+
+/// A game that a trap stopped goes on as `sausage dev` lets it: from its last good tick, on the timeline.
+priv fn Walk.recover(mut w: Walk, mut p: Play) needs { Raw, host.Raw, host.Outside, sdl3.Raw, audio.Raw, std.Unsafe } fails { core.Diagnostic } {
+    let tries = 0u64
+    while p.game.is_halted() && tries < 3u64 {
+        tries += 1u64
+        let code = try { stand_still(mut p)?; go_on(mut p)?; "" } catch { d => d.code }
+        if code == "dev.untracked_instance" { fail w.wrong("untracked instance") }
+        // An `on_reload` that trapped was the one that `fragile` asked for.
+        if !code.is_empty() { w.armed = false }
+        w.marks.push((p.dvr.build, p.game.tick_count()))
+    }
+    if p.game.is_halted() { fail w.wrong("the game stays stopped") }
+}
+
+/// What must hold after every step.
+priv fn Walk.check(mut w: Walk, p: Play, view: render.Session) needs { host.Raw, platform.Render, platform.Gpu } fails { core.Diagnostic, std.json.Bad } {
+    settle(p.ctx)
+    if p.game.instance() != p.instance { fail w.wrong("instance ${p.game.instance()}, not ${p.instance}") }
+    for key in p.dvr.keys { if key.build > p.dvr.build { fail w.wrong("a checkpoint of generation ${key.build} after ${p.dvr.build}") } }
+    if rumble_left(p) { fail w.wrong("rumble left over") }
+    let m = memory_of(p.ctx)
+    if view.stats().loaded_textures.to_u64() != m.loaded { fail w.wrong("the GPU has ${view.stats().loaded_textures}, the record ${m.loaded}") }
+    let most = std.hot.with_box<Kept, u64>(p.ctx) { k => k.most_undone }
+    if m.undone > most + 40u64 { fail w.wrong("undone ${m.undone} past ${most}") }
+    if p.scrub.on || p.game.is_halted() { return }
+    let wrong = wrong_pictures(p, view)?
+    if !wrong.is_empty() { fail w.wrong("pictures${wrong}") }
+    let s = pictures(p)?
+    let holders = [k for k in 0u64..4u64 if s.pics[k] != 0u32].len() + if w.show { 1u64 } else { 0u64 }
+    if m.held > holders + m.undone + 2u64 { fail w.wrong("held ${m.held}, for ${holders} holders and ${m.undone} undone") }
+    let gen = p.dvr.build
+    for k in 0u64..4u64 {
+        if s.pics[k] != w.ids[k] { w.ids[k] = s.pics[k]; w.born_gen[k] = gen; w.born_tick[k] = p.game.tick_count() }
+    }
+}
+
+priv fn play_pictures(mut p: Play, seed: u64, show: bool, builds: str, view: render.Session) needs { Raw, host.Raw, host.Outside, sdl3.Raw, jolt.Raw, audio.Raw, platform.Render, platform.Gpu, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { core.Diagnostic, std.sys.IoError, std.json.Bad } {
+    let w = Walk { seed: seed * 2654435761u64 + 1u64, builds: builds.clone(), show }
+    w.check(p, view)?
+    while w.steps < PLAY_STEPS {
+        w.steps += 1u64
+        let gen = p.dvr.build
+        let failed = try { w.step(mut p)?; Option<core.Diagnostic>.None } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, std.json.Bad { .. } => .Some(core.Diagnostic { code: "play.json" }), d => .Some(d) }
+        if failed is .Some(d) {
+            if d.code == "play.wrong" || d.code == "dev.untracked_instance" { fail d }
+            w.log.push("(${d.code})")
+        }
+        w.recover(mut p)?
+        if p.dvr.build != gen {
+            w.generations += 1u64
+            // `on_reload` ran to its end, so `fragile` asks for nothing now.
+            w.armed = false
+            // What on_reload took now is of this generation.
+            for k in 0u64..4u64 { w.ids[k] = 0u32 }
+        }
+        w.check(p, view)?
+    }
+    if w.trapped == 0u64 || w.loops == 0u64 || w.scrubs == 0u64 || w.generations == 0u64 { fail w.wrong("too little came about") }
+}
+priv fn check_play_pictures(seed: u64, show: bool) needs { std.test.Asserts, std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } fails { std.sys.IoError, std.sys.Nonzero, core.Diagnostic } {
+    let dir = std.r#test.TempDir.with_prefix("sausage-play")?
+    defer dir.close() ?? ()
+    build_game(dir.path())?
+    let run = "${dir.path()}/${seed}${show}"
+    std.sys.Fs.make_dir_all(run)?
+    let image = std.sys.Fs.read("${dir.path()}/${if show { "tex_show" } else { "tex" }}.so")?
+    std.sys.Fs.write_atomic("${run}/tex.so", image)?
+    for n in 1u64..=PLAY_COPIES { std.sys.Fs.write_atomic("${run}/code${n}.so", image)? }
+    let failed = try { with_play(200u64, .Pictures(seed, show), run)?; "" } catch {
+        std.sys.IoError { path, kind } => "${path}: ${kind}", std.Malformed { .. } => "malformed", std.json.Bad { .. } => "bad json", d => "seed ${seed}: ${d.code}: ${d.message}",
+    }
+    if !failed.is_empty() { std.sys.Stdio.eprintln(failed) }
+    assert failed.is_empty()
+}
+test "the pictures a state keeps are there through random walks (seed 0, plain)" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } { check_play_pictures(PLAY_SEEDS[0], false)? }
+}
+test "the pictures a state keeps are there through random walks (seed 0, show)" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } { check_play_pictures(PLAY_SEEDS[0], true)? }
+}
+test "the pictures a state keeps are there through random walks (seed 1, plain)" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } { check_play_pictures(PLAY_SEEDS[1], false)? }
+}
+test "the pictures a state keeps are there through random walks (seed 1, show)" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } { check_play_pictures(PLAY_SEEDS[1], true)? }
+}
+test "the pictures a state keeps are there through random walks (seed 2, plain)" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } { check_play_pictures(PLAY_SEEDS[2], false)? }
+}
+test "the pictures a state keeps are there through random walks (seed 2, show)" {
+    provide { std.sys.Host, Raw, sdl3.Raw, jolt.Raw, audio.Raw, host.Raw, std.Unsafe } { check_play_pictures(PLAY_SEEDS[2], true)? }
+}

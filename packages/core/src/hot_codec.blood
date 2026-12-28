@@ -1,0 +1,176 @@
+namespace core
+
+/// How a saved state is encoded.
+@derive(Copy, Eq, std.Json)
+pub enum SaveFormat {
+    /// `HotState.save`: exact bits, readable only by an image with the same layout.
+    Packed,
+    /// `std.Json`: readable by an image whose layout has changed. NaN and infinities are lost.
+    Text,
+}
+
+/// What carrying a state across a layout change did to it.
+@derive(std.Json)
+pub struct Migration {
+    pub ok: bool = false
+    /// Lines of the new layout that the old one lacks: these hold their defaults.
+    pub added: Vec<str> = []
+    /// Lines of the old layout that the new one lacks: their values are gone.
+    pub removed: Vec<str> = []
+    /// Problems met on the way; each names a field that went back to its default.
+    pub diagnostics: Vec<Diagnostic> = []
+}
+
+/// The layout of `T`, one line per field. It traps for a type that contains itself by way of others, as its layout has no end.
+pub fn layout_of<T: HotState>() -> str {
+    let out = layout_lines<T>()
+    refuse_state_that_contains_itself(!is_cyclic(out))
+    std.text.join(out, "\n")
+}
+priv fn layout_lines<T: HotState>() -> Vec<str> { let out: Vec<str> = []; HotState.describe<T>("state", mut out); out }
+/// A trap tells the name of the function, and `sausage dev` shows it.
+@inline(never)
+priv fn refuse_state_that_contains_itself(ok: bool) requires ok {}
+
+/// The exact bits of `state`. `hot_save` also makes sure that `unpack_state` will take them.
+pub fn pack_state<T: HotState>(state: T) -> Vec<u8> {
+    let w = HotWriter {}
+    HotState.save(state, mut w)
+    move w.bytes
+}
+
+/// Reads exactly one packed state; leftover bytes are malformed.
+pub fn unpack_state<T: HotState>(bytes: [u8]) -> T fails { std.Malformed } {
+    let r = HotReader.new(bytes)?
+    let state: T = HotState.load(bytes, mut r)?
+    if r.at != bytes.len() { fail std.Malformed { at: r.at } }
+    state
+}
+
+/// Reads a state written by an image with another layout. New fields get their defaults and
+/// removed fields are ignored. A field whose old value no longer fits goes back to its default,
+/// alone, with a diagnostic. `.None` only when `text` is not a readable state at all.
+pub fn migrate_state<T: std.Json + HotState>(text: str, old_layout: str) -> (Option<T>, Migration) {
+    let report = Migration {}
+    diff_layouts(old_layout, layout_of<T>(), mut report)
+    let source = text.clone()
+    // Every pass removes at least one field, so this ends.
+    loop {
+        let bad = try {
+            let state: T = std.json.decode(source)?
+            report.ok = true
+            return (.Some(move state), move report)
+        } catch { std.json.Bad { at, field, expected, found } => std.json.Bad { at, field, expected, found } }
+
+        let .Some(m) = field_around(source, bad.at) else {
+            report.diagnostics.push(Diagnostic {
+                code: "hot.unreadable_state",
+                message: "the saved state cannot be read",
+                expected: bad.expected.clone(),
+                fix: "start from a fresh state",
+            })
+            return (.None, move report)
+        }
+        report.diagnostics.push(Diagnostic {
+            code: "hot.field_reset",
+            severity: "warning",
+            path: "state${m.path}",
+            message: "the old value does not fit the new type; the field is back to its default",
+            expected: bad.expected.clone(),
+            actual: source[m.value_start..m.value_end].clone(),
+            fix: "give the field a new name to keep both, or ignore this if the default is fine",
+        })
+        source = "${source[..m.cut_start]}${source[m.cut_end..]}"
+    }
+}
+
+priv fn diff_layouts(old: str, new: str, mut report: Migration) {
+    let before = old.split("\n")
+    let after = new.split("\n")
+    for l in after { if !before.contains(l) { report.added.push(l.clone()) } }
+    for l in before { if !after.contains(l) { report.removed.push(l.clone()) } }
+}
+
+/// A `"key": value` member of some object in a JSON text.
+@derive(Copy, Eq)
+priv struct Span { pub start: u64 = 0u64, pub end: u64 = 0u64 }
+
+priv struct Member {
+    pub path: str = ""
+    pub value_start: u64 = 0u64
+    pub value_end: u64 = 0u64
+    /// What to cut to remove the member and one comma.
+    pub cut_start: u64 = 0u64
+    pub cut_end: u64 = 0u64
+}
+
+/// The innermost object member whose value covers byte `at`.
+priv fn field_around(src: str, at: u64) -> Option<Member> {
+    // Open containers: where each began, whether it is an object, and its current member.
+    let kinds: Vec<bool> = []
+    let paths: Vec<str> = []
+    let keys: Vec<Span> = []
+    let values: Vec<u64> = []
+    let n = src.len()
+    let i = 0u64
+    while i < n {
+        let c = src.byte(i)
+        if c == '"' {
+            let end = string_end(src, i)
+            let top = kinds.len()
+            if top > 0 && kinds[top - 1] && values[top - 1] == 0u64 { keys[top - 1] = Span { start: i, end } }
+            i = end
+            continue
+        }
+        let depth = kinds.len()
+        if c == ':' {
+            values[depth - 1] = i + 1
+        } else if c == '{' || c == '[' {
+            let path = if depth == 0 { "" }
+                else if kinds[depth - 1] { "${paths[depth - 1]}.${key_text(src, keys[depth - 1])}" }
+                else { "${paths[depth - 1]}[]" }
+            kinds.push(c == '{')
+            paths.push(path)
+            keys.push(Span {})
+            values.push(0u64)
+        } else if c == ',' || c == '}' || c == ']' {
+            if depth == 0 { return .None }
+            let start = values[depth - 1]
+            // Inner containers close first, so the first member that covers `at` is the innermost.
+            if start != 0u64 && start <= at && at <= i {
+                let key = keys[depth - 1]
+                let comma_after = c == ','
+                let comma_before = !comma_after && key.start > 0 && src.byte(key.start - 1) == ','
+                return .Some(Member {
+                    path: "${paths[depth - 1]}.${key_text(src, key)}",
+                    value_start: start,
+                    value_end: i,
+                    cut_start: if comma_before { key.start - 1 } else { key.start },
+                    cut_end: if comma_after { i + 1 } else { i },
+                })
+            }
+            values[depth - 1] = 0u64
+            if c != ',' {
+                let left = depth - 1
+                kinds.truncate(left)
+                paths.truncate(left)
+                keys.truncate(left)
+                values.truncate(left)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn key_text(src: str, key: Span) -> str { src[(key.start + 1)..(key.end - 1)].clone() }
+
+/// The index just past the closing quote of the string that starts at `at`.
+priv fn string_end(src: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == '\\' { i += 2 } else if c == '"' { return i + 1 } else { i += 1 }
+    }
+    src.len()
+}
