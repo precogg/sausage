@@ -1,0 +1,377 @@
+namespace save
+
+@derive(std.Json) priv struct Run { pub gold: u32 = 0u32 }
+@derive(std.Json) priv struct Place { pub name: str = "" }
+impl SaveSchema for Run {
+    fn current_version() -> u32 { 2u32 }
+    fn migrate(_from_ver: u32, raw_json: str) -> str fails { core.Diagnostic } { raw_json.clone() }
+}
+
+/// One computer of the player's: its own disk, and the cloud that all of them share.
+priv struct Computer { disk: u64 = 0u64, saves: SaveManager = SaveManager.new(), sync: CloudSync = CloudSync.new() }
+
+priv fn computer() -> Computer { Computer { disk: std.hot.box_new(platform.MemorySaveStoreState { paths: platform.StoragePaths { mode: .Headless } }) } }
+priv fn off(c: Computer) { let _ = std.hot.box_into_inner<platform.MemorySaveStoreState>(c.disk) }
+priv fn new_cloud() -> u64 { std.hot.box_new(MemoryCloudState {}) }
+priv fn end_cloud(id: u64) { let _ = std.hot.box_into_inner<MemoryCloudState>(id) }
+
+/// Starts the game anew on this computer.
+priv fn boot(mut c: Computer, cloud: u64, adopt: bool = false) -> () fails { core.Diagnostic } {
+    c.saves = SaveManager.new()
+    c.sync = CloudSync.new()
+    provide { platform.MemorySaveStore(c.disk), MemoryCloud(cloud) } { c.sync.start<Run>(mut c.saves, "default", adopt)? }
+}
+
+priv fn ticks(mut c: Computer, cloud: u64, n: u32, dt: f32 = 0.016f32) {
+    provide { platform.MemorySaveStore(c.disk), MemoryCloud(cloud) } { for _ in 0u32..n { c.saves.poll(dt); c.sync.poll(mut c.saves, dt) } }
+}
+
+priv fn save_run(mut c: Computer, slot: str, gold: u32) -> () fails { core.Diagnostic } {
+    let head = SlotSummary { playtime_secs: gold.to_u64() * 10u64, meta: Place { name: "place ${gold}" } }
+    provide { platform.MemorySaveStore(c.disk) } { c.saves.request_save("default", slot, head, Run { gold })? }
+}
+
+/// What the game would load. 0 for nothing.
+priv fn gold(mut c: Computer, slot: str) -> u32 { provide { platform.MemorySaveStore(c.disk) } { try { c.saves.load<Run>("default", slot)?.data.gold } catch { core.Diagnostic { .. } => 0u32 } } }
+priv fn state(c: Computer, slot: str) -> SlotState { if c.sync.place(slot) is .Some(i) { c.sync.rows[i].state } else { .Stuck } }
+pub fn bytes_of(r: CloudRead) -> Vec<u8> { match r { .Data(b) => b.clone(), _ => [] } }
+priv fn in_cloud(cloud: u64, slot: str) -> u32 {
+    provide { MemoryCloud(cloud) } { try { std.json.decode<Run>(open_file(bytes_of(Cloud.read(cloud_name("default", slot))), 9u32)?.text)?.gold } catch { BadFrame.Damaged(_) | BadFrame.Newer(_) | std.json.Bad { .. } => 0u32 } }
+}
+priv fn changed(cloud: u64) { std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.status.changes += 1u32 } }
+priv fn start_code(mut c: Computer, cloud: u64) -> str { try { boot(mut c, cloud)?; "" } catch { d => d.code } }
+
+priv fn kind(x: Option<u64>) -> Kind { if x is .Some(_) { .Sound } else { .None } }
+
+test "every case of here, there and the note has one answer" {
+    let (a, b, c) = (Option.Some(1u64), Option.Some(2u64), Option.Some(3u64))
+    let none: Option<u64> = .None
+    for (here, there, base, start, later) in [
+        (a, a, none, SlotState.InStep, SlotState.InStep), (a, a, b, .InStep, .InStep), (a, a, a, .InStep, .InStep),
+        (a, none, none, .ToSend, .ToSend), (a, none, b, .ToSend, .ToSend), (a, none, a, .GoneFromCloud, .GoneFromCloud),
+        (none, a, none, .Fetching, .NewerInCloud), (none, a, a, .Fetching, .NewerInCloud), (none, a, b, .Fetching, .NewerInCloud),
+        (a, b, a, .Fetching, .NewerInCloud), (a, b, b, .ToSend, .ToSend), (a, b, none, .Conflict, .Conflict), (a, b, c, .Conflict, .Conflict),
+        (none, none, a, .Stuck, .Stuck),
+    ] {
+        assert verdict(kind(here), here, kind(there), there, base, true) == start && verdict(kind(here), here, kind(there), there, base, false) == later
+    }
+    // The save here is damaged, and `here` is its backup.
+    for (here, there, base, start, later) in [
+        (a, a, a, SlotState.Fetching, SlotState.Stuck), (a, b, a, .Fetching, .NewerInCloud), (a, a, none, .Fetching, .NewerInCloud),
+        (a, b, b, .Conflict, .Conflict), (a, b, c, .Conflict, .Conflict), (a, b, none, .Conflict, .Conflict), (none, b, none, .Fetching, .NewerInCloud),
+    ] {
+        assert verdict(.Damaged, here, .Sound, there, base, true) == start && verdict(.Damaged, here, .Sound, there, base, false) == later
+        assert verdict(.Damaged, here, .None, .None, base, true) == .Stuck
+    }
+    // What cannot be read, or is of a newer build, is neither sent, fetched nor written over.
+    for odd in [Kind.Unreadable, Kind.Newer] {
+        for other in [Kind.None, .Sound, .Damaged, .Unreadable, .Newer] {
+            for base in [none, a, b] { for starting in [true, false] { assert verdict(odd, a, other, b, base, starting) == .Stuck && verdict(other, a, odd, b, base, starting) == .Stuck } }
+        }
+    }
+}
+
+test "a save goes from one computer to the other, and on" {
+    let cloud = new_cloud()
+    let (desk, deck) = (computer(), computer())
+    boot(mut desk, cloud)?
+    save_run(mut desk, "slot1", 5u32)?
+    save_run(mut desk, "slot2", 7u32)?
+    ticks(mut desk, cloud, 12u32)
+    assert desk.sync.is_idle() && in_cloud(cloud, "slot1") == 5u32 && in_cloud(cloud, "slot2") == 7u32 && state(desk, "slot1") == .InStep
+    boot(mut deck, cloud)?
+    // Before a single tick the menu has them.
+    assert gold(mut deck, "slot1") == 5u32 && state(deck, "slot1") == .Fetching && !deck.sync.is_idle()
+    let rows = provide { platform.MemorySaveStore(deck.disk) } { deck.saves.list_summaries<Run, Place>("default")? }
+    assert rows.len() == 2u64 && rows.all({ r => r.summary is .Some(_) })
+    ticks(mut deck, cloud, 8u32)
+    assert deck.sync.is_idle() && state(deck, "slot1") == .InStep
+    save_run(mut deck, "slot1", 6u32)?
+    ticks(mut deck, cloud, 8u32)
+    boot(mut desk, cloud)?
+    ticks(mut desk, cloud, 8u32)
+    assert gold(mut desk, "slot1") == 6u32 && gold(mut desk, "slot2") == 7u32
+    // The save that was replaced is the backup, and starting again changes nothing.
+    let old = provide { platform.MemorySaveStore(desk.disk) } { open_file(platform.SaveStore.read_backup("default", "slot1") ?? [], 9u32) ?? Opened { stamp: SlotStamp {}, text: "" } }
+    assert old.text.contains("5")
+    let writes = std.hot.with_box<MemoryCloudState, u32>(cloud) { s => s.writes }
+    boot(mut desk, cloud)?
+    ticks(mut desk, cloud, 8u32)
+    assert desk.sync.is_idle() && std.hot.with_box<MemoryCloudState, u32>(cloud) { s => s.writes } == writes
+    off(desk)
+    off(deck)
+    end_cloud(cloud)
+}
+
+/// Two computers that both saved slot1 since they were in step: 1 on both, then 2 on the desk and in the cloud, and 3 on the deck.
+priv fn parted(cloud: u64) -> (Computer, Computer) fails { core.Diagnostic } {
+    let (desk, deck) = (computer(), computer())
+    boot(mut desk, cloud)?
+    save_run(mut desk, "slot1", 1u32)?
+    ticks(mut desk, cloud, 8u32)
+    boot(mut deck, cloud)?
+    ticks(mut deck, cloud, 8u32)
+    save_run(mut desk, "slot1", 2u32)?
+    ticks(mut desk, cloud, 8u32)
+    // The deck plays without Steam.
+    save_run(mut deck, "slot1", 3u32)?
+    provide { platform.MemorySaveStore(deck.disk) } { deck.saves.poll(0.1f32) }
+    boot(mut deck, cloud)?
+    ticks(mut deck, cloud, 20u32)
+    (desk, deck)
+}
+
+test "in a conflict nothing moves until the player has chosen" {
+    for choice in ["here", "cloud", "both"] {
+        let cloud = new_cloud()
+        let (desk, deck) = parted(cloud)?
+        assert state(deck, "slot1") == .Conflict && gold(mut deck, "slot1") == 3u32 && in_cloud(cloud, "slot1") == 2u32
+        // Playing on is no choice.
+        save_run(mut deck, "slot1", 4u32)?
+        ticks(mut deck, cloud, 20u32)
+        assert state(deck, "slot1") == .Conflict && in_cloud(cloud, "slot1") == 2u32
+        provide { platform.MemorySaveStore(deck.disk), MemoryCloud(cloud) } {
+            let both = deck.sync.sides<Place>("slot1")?
+            let (here, there) = (both.here ?? fail core.Diagnostic {}, both.there ?? fail core.Diagnostic {})
+            assert here.meta.name == "place 4" && here.playtime_secs == 40u64 && there.meta.name == "place 2" && there.playtime_secs == 20u64
+            assert deck.sync.view().text().contains("slot1  conflict  here: played 40 s")
+            match choice {
+                "here" => deck.sync.settle(mut deck.saves, "slot1", .Here)?,
+                "cloud" => deck.sync.settle(mut deck.saves, "slot1", .Cloud)?,
+                _ => { assert deck.sync.keep_both<Place>(mut deck.saves, "slot1")? == "slot1-2" },
+            }
+            assert (try { deck.sync.settle(mut deck.saves, "slot1", .Here)?; "" } catch { d => d.code }) == "cloud.nothing_to_settle"
+        }
+        ticks(mut deck, cloud, 20u32)
+        let kept = if choice == "cloud" { 2u32 } else { 4u32 }
+        assert deck.sync.is_idle() && state(deck, "slot1") == .InStep && gold(mut deck, "slot1") == kept && in_cloud(cloud, "slot1") == kept
+        if choice == "both" {
+            assert gold(mut deck, "slot1-2") == 2u32 && in_cloud(cloud, "slot1-2") == 2u32
+            let rows = provide { platform.MemorySaveStore(deck.disk) } { deck.saves.list_summaries<Run, Place>("default")? }
+            for r in rows { if r.summary is .Some(x) { assert x.slot == r.info.slot } else { assert false } }
+        }
+        // The other computer is not asked too.
+        boot(mut desk, cloud)?
+        ticks(mut desk, cloud, 20u32)
+        assert desk.sync.is_idle() && gold(mut desk, "slot1") == kept && state(desk, "slot1") == .InStep
+        off(desk)
+        off(deck)
+        end_cloud(cloud)
+    }
+}
+
+test "what changes while the game runs is not fetched under the player, and saving over it is a conflict" {
+    let cloud = new_cloud()
+    let (desk, deck) = (computer(), computer())
+    boot(mut desk, cloud)?
+    boot(mut deck, cloud)?
+    save_run(mut desk, "slot1", 1u32)?
+    ticks(mut desk, cloud, 8u32)
+    changed(cloud)
+    ticks(mut deck, cloud, 8u32)
+    // A slot that was not there when it started, too.
+    assert state(deck, "slot1") == .NewerInCloud && gold(mut deck, "slot1") == 0u32
+    provide { platform.MemorySaveStore(deck.disk), MemoryCloud(cloud) } { deck.sync.settle(mut deck.saves, "slot1", .Cloud)? }
+    ticks(mut deck, cloud, 8u32)
+    assert state(deck, "slot1") == .InStep && gold(mut deck, "slot1") == 1u32
+    save_run(mut desk, "slot1", 2u32)?
+    ticks(mut desk, cloud, 8u32)
+    changed(cloud)
+    ticks(mut deck, cloud, 8u32)
+    assert state(deck, "slot1") == .NewerInCloud && gold(mut deck, "slot1") == 1u32
+    save_run(mut deck, "slot1", 3u32)?
+    ticks(mut deck, cloud, 8u32)
+    assert state(deck, "slot1") == .Conflict && in_cloud(cloud, "slot1") == 2u32
+    off(desk)
+    off(deck)
+    end_cloud(cloud)
+}
+
+test "a full cloud and a failing one lose nothing, and are tried again later" {
+    let cloud = new_cloud()
+    let c = computer()
+    boot(mut c, cloud)?
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.status.total = 100u64 }
+    save_run(mut c, "slot1", 1u32)?
+    ticks(mut c, cloud, 200u32)
+    let d = c.sync.last_diagnostic.clone() ?? core.Diagnostic {}
+    assert d.code == "cloud.full" && d.path == "default/slot1" && gold(mut c, "slot1") == 1u32 && state(c, "slot1") == .ToSend && !c.sync.is_idle()
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.status.total = 100000u64; s.fail_writes = 2u32 }
+    ticks(mut c, cloud, 31u32, 1.0f32)
+    assert (c.sync.last_diagnostic.clone() ?? core.Diagnostic {}).code == "cloud.not_sent" && in_cloud(cloud, "slot1") == 0u32
+    ticks(mut c, cloud, 200u32, 1.0f32)
+    let writes = std.hot.with_box<MemoryCloudState, u32>(cloud) { s => s.writes }
+    assert writes == 3u32 && in_cloud(cloud, "slot1") == 1u32 && c.sync.is_idle()
+    // The end of the game does not wait for a store that fails.
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.fail_writes = 9u32; s.latency = 3u32 }
+    save_run(mut c, "slot1", 2u32)?
+    let done = provide { platform.MemorySaveStore(c.disk), MemoryCloud(cloud) } { c.sync.drain(mut c.saves, 1000u32, { => }) }
+    assert !done && gold(mut c, "slot1") == 2u32
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.fail_writes = 0u32 }
+    boot(mut c, cloud)?
+    assert provide { platform.MemorySaveStore(c.disk), MemoryCloud(cloud) } { c.sync.drain(mut c.saves, 1000u32, { => }) }
+    assert in_cloud(cloud, "slot1") == 2u32
+    off(c)
+    end_cloud(cloud)
+}
+
+test "a slot that does not fit does not keep the others waiting" {
+    let cloud = new_cloud()
+    let c = computer()
+    boot(mut c, cloud)?
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.status.total = 200u64 }
+    provide { platform.MemorySaveStore(c.disk) } { c.saves.request_save("default", "big", SlotSummary { meta: Place { name: "a long name ".repeat(40u64) } }, Run { gold: 1u32 })? }
+    save_run(mut c, "small", 2u32)?
+    ticks(mut c, cloud, 60u32, 1.0f32)
+    assert in_cloud(cloud, "small") == 2u32 && in_cloud(cloud, "big") == 0u32 && state(c, "big") == .ToSend
+    off(c)
+    end_cloud(cloud)
+}
+
+test "the player is asked again when the cloud changed under the question, and turning the cloud off stops all" {
+    let cloud = new_cloud()
+    let (desk, deck) = parted(cloud)?
+    save_run(mut desk, "slot1", 7u32)?
+    ticks(mut desk, cloud, 8u32)
+    let code = provide { platform.MemorySaveStore(deck.disk), MemoryCloud(cloud) } { try { deck.sync.settle(mut deck.saves, "slot1", .Cloud)?; "" } catch { d => d.code } }
+    assert code == "cloud.changed_again" && gold(mut deck, "slot1") == 3u32
+    changed(cloud)
+    ticks(mut deck, cloud, 4u32)
+    provide { platform.MemorySaveStore(deck.disk), MemoryCloud(cloud) } { deck.sync.settle(mut deck.saves, "slot1", .Cloud)? }
+    ticks(mut deck, cloud, 8u32)
+    assert gold(mut deck, "slot1") == 7u32 && deck.sync.is_idle()
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.status.state = .PlayerOff }
+    save_run(mut deck, "slot1", 8u32)?
+    ticks(mut deck, cloud, 8u32)
+    assert deck.sync.is_idle() && in_cloud(cloud, "slot1") == 7u32
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.status.state = .On }
+    ticks(mut deck, cloud, 8u32)
+    assert in_cloud(cloud, "slot1") == 8u32
+    off(desk)
+    off(deck)
+    end_cloud(cloud)
+}
+
+test "an older build neither takes nor replaces a newer build's save" {
+    let cloud = new_cloud()
+    let newer = encode_container(3u32, std.json.encode(SlotStamp { slot: "slot1", schema_version: 3u32 }), "{}")?
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.put(cloud_name("default", "slot1"), newer) }
+    let c = computer()
+    provide { platform.MemorySaveStore(c.disk) } { save_run(mut c, "slot1", 1u32)?; c.saves.poll(0.1f32) }
+    boot(mut c, cloud)?
+    ticks(mut c, cloud, 20u32)
+    save_run(mut c, "slot1", 2u32)?
+    ticks(mut c, cloud, 20u32)
+    let i = c.sync.place("slot1") ?? 9u64
+    assert c.sync.rows[i].state == .Stuck && (c.sync.rows[i].problem.clone() ?? core.Diagnostic {}).code == "save.future_version" && gold(mut c, "slot1") == 2u32
+    assert provide { MemoryCloud(cloud) } { bytes_of(Cloud.read(cloud_name("default", "slot1"))) } == newer
+    off(c)
+    end_cloud(cloud)
+}
+
+test "a damaged save is not sent, is mended from the cloud, and a damaged one there is replaced" {
+    let cloud = new_cloud()
+    let c = computer()
+    boot(mut c, cloud)?
+    save_run(mut c, "slot1", 1u32)?
+    ticks(mut c, cloud, 8u32)
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(c.disk) { mut s => for i in 0u64..s.slots.len() { if s.slots[i].slot == "slot1" { s.slots[i].primary = [1u8, 2u8] } } }
+    boot(mut c, cloud)?
+    ticks(mut c, cloud, 8u32)
+    assert gold(mut c, "slot1") == 1u32 && state(c, "slot1") == .InStep && in_cloud(cloud, "slot1") == 1u32
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.put(cloud_name("default", "slot1"), [9u8]); s.put(cloud_name("default", "slot9"), [9u8]); s.put("default/../x.sav", [9u8]); s.put("other/slot1.sav", [9u8]) }
+    boot(mut c, cloud)?
+    ticks(mut c, cloud, 8u32)
+    assert in_cloud(cloud, "slot1") == 1u32 && state(c, "slot9") == .Stuck && c.sync.rows.len() == 2u64
+    // Damaged as it is written: it stays here.
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(c.disk) { mut s => s.inject_corrupt_next = true }
+    save_run(mut c, "slot2", 5u32)?
+    ticks(mut c, cloud, 8u32)
+    assert state(c, "slot2") == .Stuck && in_cloud(cloud, "slot2") == 0u32
+    off(c)
+    end_cloud(cloud)
+}
+
+test "nothing is deleted by guess" {
+    let cloud = new_cloud()
+    let c = computer()
+    boot(mut c, cloud)?
+    save_run(mut c, "slot1", 1u32)?
+    save_run(mut c, "slot2", 2u32)?
+    ticks(mut c, cloud, 12u32)
+    // Lost on this computer.
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(c.disk) { mut s => s.slots.retain { x => x.slot != "slot1" } }
+    // And gone from the cloud.
+    provide { MemoryCloud(cloud) } { let _ = Cloud.delete(cloud_name("default", "slot2")) }
+    boot(mut c, cloud)?
+    ticks(mut c, cloud, 12u32)
+    assert gold(mut c, "slot1") == 1u32 && gold(mut c, "slot2") == 2u32 && state(c, "slot2") == .GoneFromCloud && in_cloud(cloud, "slot2") == 0u32 && c.sync.is_idle()
+    save_run(mut c, "slot2", 3u32)?
+    ticks(mut c, cloud, 12u32)
+    assert in_cloud(cloud, "slot2") == 3u32
+    provide { platform.MemorySaveStore(c.disk), MemoryCloud(cloud) } { assert c.sync.delete(mut c.saves, "slot2")? }
+    ticks(mut c, cloud, 12u32)
+    boot(mut c, cloud)?
+    ticks(mut c, cloud, 12u32)
+    assert gold(mut c, "slot2") == 0u32 && in_cloud(cloud, "slot2") == 0u32 && c.sync.rows.len() == 1u64
+    off(c)
+    end_cloud(cloud)
+}
+
+test "a lost note asks only about what differs" {
+    let cloud = new_cloud()
+    let (desk, deck) = parted(cloud)?
+    save_run(mut deck, "same", 9u32)?
+    ticks(mut deck, cloud, 12u32)
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(deck.disk) { mut s => s.slots.retain { x => x.profile != NOTE_PROFILE } }
+    boot(mut deck, cloud)?
+    assert state(deck, "same") == .InStep && state(deck, "slot1") == .Conflict
+    off(desk)
+    off(deck)
+    end_cloud(cloud)
+}
+
+test "another account, the saves of `sausage dev`, and no cloud at all" {
+    let cloud = new_cloud()
+    let c = computer()
+    boot(mut c, cloud)?
+    save_run(mut c, "slot1", 1u32)?
+    ticks(mut c, cloud, 12u32)
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.files = []; s.status.account = 2u64 }
+    assert start_code(mut c, cloud) == "cloud.other_account"
+    ticks(mut c, cloud, 12u32)
+    assert in_cloud(cloud, "slot1") == 0u32 && gold(mut c, "slot1") == 1u32
+    boot(mut c, cloud, true)?
+    ticks(mut c, cloud, 12u32)
+    assert in_cloud(cloud, "slot1") == 1u32 && start_code(mut c, cloud) == ""
+
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(c.disk) { mut s => s.paths.mode = .Dev }
+    assert start_code(mut c, cloud) == "cloud.dev_saves"
+    std.hot.with_box_mut<MemoryCloudState, ()>(cloud) { mut s => s.status.state = .PlayerOff }
+    assert start_code(mut c, cloud) == "" && c.sync.is_idle() && c.sync.view().status.state == .PlayerOff
+    let writes = std.hot.with_box<MemoryCloudState, u32>(cloud) { s => s.writes }
+    save_run(mut c, "slot1", 8u32)?
+    ticks(mut c, cloud, 50u32)
+    assert std.hot.with_box<MemoryCloudState, u32>(cloud) { s => s.writes } == writes && c.saves.written.is_empty()
+    let bad = provide { platform.MemorySaveStore(c.disk), NullCloud } { try { c.sync.start<Run>(mut c.saves, NOTE_PROFILE)?; "" } catch { d => d.code } }
+    assert bad == "save.bad_profile_name"
+    off(c)
+    end_cloud(cloud)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady(mut c: Computer) needs { platform.SaveStore, Cloud } { for _ in 0u32..600u32 { c.saves.poll(0.016f32); c.sync.poll(mut c.saves, 0.016f32) } }
+
+test "a tick in which all is in step takes nothing from the heap" {
+    let cloud = new_cloud()
+    let c = computer()
+    boot(mut c, cloud)?
+    save_run(mut c, "slot1", 1u32)?
+    ticks(mut c, cloud, 80u32)
+    provide { platform.MemorySaveStore(c.disk), MemoryCloud(cloud) } { steady(mut c) }
+    provide { platform.MemorySaveStore(c.disk), NullCloud } { steady(mut c) }
+    let v = c.sync.view()
+    assert std.json.decode<CloudView>(std.json.encode(v))?.text() == v.text() && v.text().contains("slot1  in step  here: played 10 s")
+    off(c)
+    end_cloud(cloud)
+}

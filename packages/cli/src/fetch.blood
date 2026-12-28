@@ -1,0 +1,146 @@
+/// How a release gets here, and the programs of the system that look after it: `curl` for HTTPS, one for SHA-256, and `tar`
+/// (ADR 0104). Blood has TLS and hashes of its own, but says itself that nobody has audited them.
+namespace cli
+
+/// What one address answered.
+@derive(Eq)
+pub struct Fetched { pub status: u64 = 0u64, pub etag: str = "" }
+
+/// What answers in the place of the network. `main` provides `Internet`, which never does, so that `curl` goes there. Only tests
+/// have another. It is not `curl` itself, as a package in Ring 1 cannot provide a layer that starts programs.
+pub service Web default Internet {
+    /// The answer, and what is there.
+    fn stand_in(url: str, etag: str) -> Option<(Fetched, Vec<u8>)>
+}
+
+pub layer Internet: Web { fn stand_in(url: str, etag: str) -> Option<(Fetched, Vec<u8>)> { .None } }
+
+/// Writes what is at `url` to the file `to`, of at most `most` bytes. `etag` is that of the copy which is here already, or "":
+/// with one the answer may be 304, and then nothing is written. All other answers than 200 fail.
+pub fn fetch(url: str, to: str, most: u64, etag: str) -> Fetched needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    if Web.stand_in(url, etag) is .Some((said, bytes)) {
+        if bytes.len() > most { fail too_big(url, most) }
+        if said.status == 200u64 { try { std.sys.Fs.write_atomic(to, bytes)? } catch { e => fail no_access(e, "cannot keep what was downloaded") } }
+        return answered_well(url, said, etag)?
+    }
+    curl(url, to, most, etag)?
+}
+
+priv fn too_big(url: str, most: u64) -> core.Diagnostic { core.Diagnostic { code: "release.too_big", path: url.clone(), message: "there is more at this address than there can be", expected: "at most ${most} bytes", fix: ASK_AGAIN } }
+
+priv fn answered_well(url: str, said: Fetched, etag: str) -> Fetched fails { core.Diagnostic } {
+    if said.status == 200u64 || said.status == 304u64 && !etag.is_empty() { return said.clone() }
+    fail core.Diagnostic {
+        code: "release.unreachable", path: url.clone(), message: if said.status == 404u64 { "there is nothing at this address" } else { "this address does not give the file" }, expected: "200", actual: "${said.status}",
+        fix: if said.status == 404u64 { "check that there is such a release" } else { ASK_AGAIN },
+    }
+}
+
+/// A program of the system. On Windows by its whole path, as Git brings a `tar` of its own that knows no zip.
+pub fn system_program(name: str) -> str needs { std.sys.Env } {
+    if std.path.host_flavor() is .Windows { "${std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"}\\System32\\${name}.exe" } else { name.clone() }
+}
+
+/// `-q` has to be first: with it curl reads no ~/.curlrc.
+pub fn curl_args(url: str, to: str, most: u64, etag: str) -> Vec<str> {
+    let args = ["-q", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-L", "--max-redirs", "5", "--connect-timeout", "15", "--max-time", "600", "--retry", "3", "--retry-delay", "2", "-sS"].to_vec()
+    for a in ["--max-filesize", "${most}", "-A", "sausage/${ENGINE_VERSION} (${target_name()})", "-D", "${to}.head", "-o", to.clone(), "-w", "\\n%{http_code}"] { args.push(a.clone()) }
+    if !etag.is_empty() { args.push("-H"); args.push("If-None-Match: ${etag}") }
+    args.push("--url")
+    args.push(url.clone())
+    args
+}
+
+priv fn curl(url: str, to: str, most: u64, etag: str) -> Fetched needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let cmd = std.sys.command(system_program("curl"))
+    cmd.args = curl_args(url, to, most, etag)
+    let (code, errors, head) = ("${to}.code", "${to}.err", "${to}.head")
+    defer { for f in [code.clone(), errors.clone(), head.clone()] { std.sys.Fs.remove(f) ?? () } }
+    let ran = try { run_curl(cmd, to, most)? } catch { e => fail no_program("curl", e.kind) }
+    let ended = ran ?? fail too_big(url, most)
+    if exit_of(ended) == 63u8 { fail too_big(url, most) }
+    if exit_of(ended) != 0u8 {
+        // It says the same for each time that it tried.
+        let said = (std.sys.Fs.read_text(errors) ?? "").trim().split("\n")
+        fail core.Diagnostic {
+            code: "release.unreachable", path: url.clone(), message: "this address cannot be reached", expected: "an answer over HTTPS", actual: said[said.len() - 1].clone(),
+            fix: "check the connection and try again. An installed release works without one",
+        }
+    }
+    let status = std.num.parse_u64((std.sys.Fs.read_text(code) ?? "").trim()) ?? 0u64
+    let said = answered_well(url, Fetched { status, etag: etag_of(std.sys.Fs.read_text(head) ?? "") }, etag)?
+    if status == 304u64 { return said }
+    let len = size_of(to)
+    if len > most { fail too_big(url, most) }
+    // An empty file: some versions of curl make none.
+    if len == 0u64 && !file_exists(to) { std.sys.write_text(to, "") ?? () }
+    said
+}
+
+/// None: there was more than `most`, and it was stopped. An old curl does not keep to --max-filesize where the server does not
+/// say how much comes.
+priv fn run_curl(cmd: std.sys.Command, to: str, most: u64) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "${to}.code" }, stderr: .File { path: "${to}.err" }, own_group: false, reset_sigpipe: true })?
+    loop {
+        if size_of(to) > most { child.abort(); return .None }
+        let ended = try { child.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }
+        if ended { return .Some(child.wait()?) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+    }
+}
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 } }
+priv const ASK_AGAIN: str = "try again later"
+
+priv fn find_in(text: str, part: str) -> Option<u64> { .Some(text.find(part) ?? return .None) }
+
+/// The ETag of the last answer in what curl wrote of all of them, as a redirect is one too.
+pub fn etag_of(head: str) -> str {
+    let found = ""
+    for line in head.lines() {
+        if line.starts_with("HTTP/") { found = "" }
+        let .Some(at) = find_in(line, ":") else { continue }
+        if std.text.ascii_lower_str(line[0..at].trim()) == "etag" { found = line[at + 1..].trim().clone() }
+    }
+    // It is sent back as it is, so it has to be one word.
+    if found.len() > 200 || !std.bytes.of_str(found).all({ b => b > 32u8 && b < 127u8 }) { "" } else { found }
+}
+
+priv fn no_program(name: str, kind: std.sys.IoKind) -> core.Diagnostic {
+    core.Diagnostic { code: "release.no_program", path: name.clone(), message: "`${name}` does not start: ${kind}", expected: "${name}, which comes with the system", fix: "install ${name} and put it on PATH; `sausage doctor` looks for it" }
+}
+
+/// What a program of the system says on its standard output, for one that works in `dir`.
+priv fn told_by(name: str, move args: Vec<str>, dir: str, most: u64) -> str needs { std.sys.Env, std.sys.Process } fails { core.Diagnostic } {
+    let cmd = std.sys.command(system_program(name))
+    cmd.args = args
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(tool_env())
+    cmd.timeout_ns = 300_000_000_000u64
+    let out = try { std.sys.run_bytes(cmd, most)? } catch { std.sys.IoError { kind, .. } => fail no_program(name, kind) }
+    if out.truncated || exit_of(out.status) != 0u8 {
+        fail core.Diagnostic { code: "release.bad_archive", path: dir.clone(), message: "`${name}` cannot read what was downloaded", actual: if out.truncated { "it says too much" } else { std.text.from_utf8_lossy(out.stderr.view_of()).trim().clone() }, fix: ASK_AGAIN }
+    }
+    std.text.from_utf8_lossy(out.stdout.view_of())
+}
+
+/// This program's environment, in English and without what would add options to `tar` or modules to PowerShell.
+priv fn tool_env() -> Vec<str> needs { std.sys.Env } {
+    let env = plain_env()
+    env.retain { e => !["LC_ALL=", "TAR_OPTIONS=", "TAR_READER_OPTIONS=", "PSMODULEPATH="].any({ k => std.text.ascii_lower_str(e).starts_with(std.text.ascii_lower_str(k)) }) }
+    env.push("LC_ALL=C")
+    env
+}
+
+/// The SHA-256 of the file `name` in `dir`, as 64 small hexadecimal digits. The name is one of ours, without spaces.
+pub fn sha256_of(dir: str, name: str) -> str needs { std.sys.Env, std.sys.Process } fails { core.Diagnostic } {
+    let said = match std.os.target() {
+        .Windows => told_by("WindowsPowerShell\\v1.0\\powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-FileHash -Algorithm SHA256 -LiteralPath ${name}).Hash"].to_vec(), dir, 4096u64)?,
+        .MacOs => told_by("shasum", ["-a", "256", name.clone()].to_vec(), dir, 4096u64)?,
+        _ => told_by("sha256sum", [name.clone()].to_vec(), dir, 4096u64)?,
+    }
+    let hash = std.text.ascii_lower_str(said.trim().split(" ")[0])
+    if !is_sha256(hash) { fail core.Diagnostic { code: "release.bad_archive", path: join_path(dir, name), message: "the system's program for SHA-256 gives none", actual: said, fix: "check that this program of the system works" } }
+    hash
+}
+
+pub fn is_sha256(v: str) -> bool { v.len() == 64 && std.bytes.of_str(v).all({ b => b >= 48u8 && b <= 57u8 || b >= 97u8 && b <= 102u8 }) }

@@ -1,0 +1,273 @@
+/// Areas made of simple shapes, without a physics engine: hitboxes, pickups, zones, and what is seen.
+namespace time
+
+/// A new area, as people write it.
+@derive(Eq, std.Json, core.HotState)
+pub struct AreaDesc {
+    pub shape: AreaShape = .Sphere { radius: 0.5f32 }
+    /// In the world, or from `node` when that is set.
+    pub at: core.Transform = core.Transform {}
+    pub node: world.Handle<world.TransformEntry> = world.Handle { index: 0u32, gen: 0u32 }
+    /// What it is. Others detect it by these.
+    pub is_tags: Vec<str> = []
+    /// What it detects.
+    pub detects: Vec<str> = []
+    /// It detects nothing, and is only there for others. Without this, an empty `detects` is a mistake.
+    pub passive: bool = false
+    /// Whose it is: this number is `other` in the events of whoever detects it, and areas of one owner do not detect each
+    /// other. Several may have the same, and count as one. 0: it stands for itself, under its own id.
+    pub entity: u64 = 0u64
+    /// `dwell` counts on this one.
+    pub clock: Clock = .WORLD
+    pub active: bool = true
+}
+
+/// An area in the space. `AreaSpace.prepare` makes one from an `AreaDesc`.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Area {
+    pub shape: AreaShape = .Sphere { radius: 0.5f32 }
+    pub at: core.Transform = core.Transform {}
+    pub node: world.Handle<world.TransformEntry> = world.Handle { index: 0u32, gen: 0u32 }
+    pub is_tags: TagSet = TagSet {}
+    pub detects: TagSet = TagSet {}
+    pub passive: bool = false
+    pub entity: u64 = 0u64
+    pub clock: Clock = .WORLD
+    pub active: bool = true
+    /// Where it is in the world. For one on a node, `AreaSpace.follow` keeps it.
+    pub world: core.Transform = core.Transform {}
+    /// It is on a node that is gone, or that `follow` has not looked for yet, and takes no part.
+    pub lost: bool = false
+}
+
+/// How an area is doing: what a debug overlay picks its color by.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum AreaState {
+    /// Switched off.
+    Inactive
+    /// Its node is gone.
+    Lost
+    /// Only there for others.
+    Passive
+    /// Nobody is in it.
+    Armed
+    Occupied
+}
+
+@derive(std.Json, core.HotState)
+pub struct AreaSpace {
+    pub tags: TagTable = TagTable.new()
+    pub areas: world.Pool<Area> = world.Pool.new<Area>()
+    priv tracker: OverlapTracker = OverlapTracker {}
+    /// Only full during a step.
+    priv placed: Vec<Placed> = []
+    /// How many areas counted on a clock that is not there in the last step, and took `WORLD` instead.
+    pub missing_clocks: u32 = 0u32
+}
+
+/// Room for that many areas, and that many overlaps at once. With more it grows.
+pub fn AreaSpace.with_capacity(areas: u64, overlaps: u64) -> AreaSpace {
+    AreaSpace {
+        areas: world.Pool.with_capacity<Area>(areas), tracker: OverlapTracker.with_capacity(overlaps), placed: Vec.with_capacity<Placed>(areas),
+    }
+}
+/// Room for that many overlaps, as `with_capacity` made it. For on_reload: a loaded state has none left over.
+pub fn AreaSpace.reserve(mut s: AreaSpace, overlaps: u64) {
+    s.tracker.reserve(overlaps)
+    if s.areas.len() > s.placed.len() { s.placed.reserve(s.areas.len() - s.placed.len()) }
+}
+
+pub fn AreaId.of(h: world.Handle<Area>) -> AreaId { AreaId { raw: h.pack_u64() } }
+pub fn AreaId.handle(id: AreaId) -> world.Handle<Area> { world.Handle.unpack_u64<Area>(id.raw) }
+
+priv fn area_error(code: str, field: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: code.clone(), field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: fix.clone(),
+    }
+}
+priv fn check_detects(passive: bool, detects: TagSet) fails { core.Diagnostic } {
+    if passive || !detects.is_empty() { return }
+    fail area_error("area.empty_detects", "detects", "this area would never detect anything", "at least one tag", "none", "list what it detects, or set passive if it is only there to be detected")
+}
+priv fn check_place(at: core.Transform) fails { core.Diagnostic } {
+    if at.pos.is_finite() && at.scale.is_finite() && std.f32.is_finite(at.rot.dot(at.rot)) { return }
+    fail area_error("area.invalid_transform", "at", "an area cannot be there", "finite numbers", std.json.encode(at), "replace what is no number")
+}
+
+/// Checks everything and looks the tags up. The answer can be inserted again and again, without memory of its own.
+pub fn AreaSpace.prepare(s: AreaSpace, desc: AreaDesc) -> Area fails { core.Diagnostic } {
+    let is_tags = try { s.tags.set(desc.is_tags)? } catch { d => fail core.Diagnostic { field: "is_tags", ..d } }
+    let detects = try { s.tags.set(desc.detects)? } catch { d => fail core.Diagnostic { field: "detects", ..d } }
+    let a = Area {
+        shape: desc.shape, at: desc.at, node: desc.node, is_tags, detects, passive: desc.passive, entity: desc.entity, clock: desc.clock, active: desc.active,
+    }
+    a.check()?
+    a
+}
+pub fn Area.check(a: Area) fails { core.Diagnostic } {
+    a.shape.check()?
+    check_place(a.at)?
+    check_detects(a.passive, a.detects)?
+}
+
+/// It takes part from the next `step`.
+pub fn AreaSpace.insert(mut s: AreaSpace, area: Area) -> AreaId fails { core.Diagnostic } {
+    area.check()?
+    let own = area
+    own.world = own.at
+    own.lost = own.node.valid()
+    let id = AreaId.of(s.areas.insert(own))
+    if own.entity == 0u64 { s.areas.values[s.find(id)?].entity = id.raw }
+    id
+}
+pub fn AreaSpace.add(mut s: AreaSpace, desc: AreaDesc) -> AreaId fails { core.Diagnostic } { s.insert(s.prepare(desc)?)? }
+
+/// Whoever is in it exits in the next `step`. False when it was gone.
+pub fn AreaSpace.remove(mut s: AreaSpace, id: AreaId) -> bool { s.areas.remove(id.handle()) is .Some(_) }
+pub fn AreaSpace.get(s: AreaSpace, id: AreaId) -> Option<Area> { s.areas.get(id.handle()) }
+
+/// Where it is in the pool.
+priv fn AreaSpace.find(s: AreaSpace, id: AreaId) -> u64 fails { core.Diagnostic } {
+    if s.areas.dense_index(id.handle()) is .Some(i) { return i }
+    fail area_error("area.unknown_area", "area", "there is no such area", "an area of this space", "area ${id.raw}", "it was removed: drop its id when you remove it")
+}
+
+/// Its place in the world, or from its node. A jump is like any other move: whoever is no longer in it exits.
+pub fn AreaSpace.move_to(mut s: AreaSpace, id: AreaId, at: core.Transform) fails { core.Diagnostic } {
+    let i = s.find(id)?
+    check_place(at)?
+    s.areas.values[i].at = at
+    if !s.areas.values[i].node.valid() { s.areas.values[i].world = at }
+}
+pub fn AreaSpace.set_shape(mut s: AreaSpace, id: AreaId, shape: AreaShape) fails { core.Diagnostic } {
+    let i = s.find(id)?
+    shape.check()?
+    s.areas.values[i].shape = shape
+}
+pub fn AreaSpace.set_active(mut s: AreaSpace, id: AreaId, active: bool) fails { core.Diagnostic } {
+    let i = s.find(id)?
+    s.areas.values[i].active = active
+}
+/// Sets from `s.tags.set([..])`.
+pub fn AreaSpace.set_tags(mut s: AreaSpace, id: AreaId, is_tags: TagSet, detects: TagSet) fails { core.Diagnostic } {
+    let i = s.find(id)?
+    check_detects(s.areas.values[i].passive, detects)?
+    s.areas.values[i].is_tags = is_tags
+    s.areas.values[i].detects = detects
+}
+
+/// Active while that window of the timeline is open. Call it in every tick, after the timeline's `step` or `cancel`.
+pub fn AreaSpace.follow_window(mut s: AreaSpace, id: AreaId, tl: Timeline, window: str) fails { core.Diagnostic } {
+    let i = s.find(id)?
+    if !has_window(tl.def(), window) {
+        let names: Vec<str> = [w.name.clone() for w in tl.def().windows]
+        let near = core.suggest_closest(window, names) ?? ""
+        fail core.Diagnostic {
+            did_you_mean: near, ..area_error("area.unknown_window", "window", "the timeline '${tl.def().name}' has no window '${window}'", std.text.join(names, ", "), window, if near.is_empty() { "add the window to the timeline" } else { "use ${near}" })
+        }
+    }
+    s.areas.values[i].active = tl.in_window(window)
+}
+priv fn has_window(d: TimelineDef, name: str) -> bool {
+    for w in d.windows { if w.name == name { return true } }
+    false
+}
+
+/// Moves the areas that are on nodes to where those are. Call it after `graph.propagate`. One whose node is gone takes no
+/// part any more, so whoever was in it exits.
+pub fn AreaSpace.follow(mut s: AreaSpace, graph: world.TransformGraph) {
+    for i in 0..s.areas.len() {
+        let a = s.areas.values[i]
+        if !a.node.valid() { continue }
+        a.lost = true
+        if graph.world_of(a.node) is .Some(node) {
+            a.world = node.compose(a.at)
+            a.lost = false
+        }
+        s.areas.values[i] = a
+    }
+}
+
+/// One tick, after `clocks.step` and after everything has moved. Adds the events to `out`, by area and then by `other`.
+pub fn AreaSpace.step(mut s: AreaSpace, clocks: ClockTree, mut out: Vec<OverlapEvent>) {
+    let n = s.areas.len()
+    s.missing_clocks = 0u32
+    s.placed.clear()
+    for a in s.areas.values {
+        let p = Placed {}
+        if a.active && !a.lost { p = place(a.shape, a.world) }
+        s.placed.push(p)
+    }
+    // Every detector looks at everybody. For a few hundred areas that is cheap; for thousands, sort them along an axis first.
+    for i in 0..n {
+        let a = s.areas.values[i]
+        if a.detects.is_empty() || !s.placed[i].on { continue }
+        let step = clocks.step_of(a.clock)
+        if step.clock != a.clock { s.missing_clocks += 1u32 }
+        let id = AreaId.of(s.areas.handle_at_dense(i))
+        for k in 0..n {
+            if !s.placed[k].on || !a.detects.meets(s.areas.values[k].is_tags) || s.areas.values[k].entity == a.entity { continue }
+            if placed_overlap(s.placed[i], s.placed[k]) { s.tracker.add(id, s.areas.values[k].entity, step.dt) }
+        }
+    }
+    s.placed.clear()
+    s.tracker.finish(mut out)
+}
+
+/// Who is in which area, and for how long.
+pub fn AreaSpace.overlaps(s: AreaSpace) -> view OverlapTracker { s.tracker }
+
+/// None when it is gone.
+pub fn AreaSpace.state_of(s: AreaSpace, id: AreaId) -> Option<AreaState> {
+    let .Some(a) = s.get(id) else { return .None }
+    .Some(if !a.active { .Inactive } else if a.lost { .Lost } else if a.detects.is_empty() { .Passive } else if s.tracker.count(id) > 0 { .Occupied } else { .Armed })
+}
+
+@derive(std.Json)
+pub struct OccupantView {
+    pub other: u64 = 0u64
+    pub dwell_secs: f32 = 0.0f32
+}
+@derive(std.Json)
+pub struct AreaView {
+    pub area: u64 = 0u64
+    pub entity: u64 = 0u64
+    pub state: AreaState = .Armed
+    pub shape: AreaShape = .Sphere { radius: 0.0f32 }
+    pub world: core.Transform = core.Transform {}
+    pub is_tags: Vec<str> = []
+    pub detects: Vec<str> = []
+    pub clock: str = ""
+    pub occupants: Vec<OccupantView> = []
+}
+/// What `AreaSpace.inspect` shows, and what a debug overlay draws from.
+@derive(std.Json)
+pub struct AreaSpaceView {
+    pub areas: Vec<AreaView> = []
+    pub missing_clocks: u32 = 0u32
+}
+pub fn AreaSpace.view_of(s: AreaSpace) -> AreaSpaceView {
+    let out = AreaSpaceView { missing_clocks: s.missing_clocks }
+    for i in 0..s.areas.len() {
+        let a = s.areas.values[i]
+        let id = AreaId.of(s.areas.handle_at_dense(i))
+        out.areas.push(AreaView {
+            area: id.raw, entity: a.entity, state: s.state_of(id) ?? .Lost, shape: a.shape, world: a.world,
+            is_tags: s.tags.names_in(a.is_tags), detects: s.tags.names_in(a.detects), clock: a.clock.label(),
+            occupants: [OccupantView { other: o.other, dwell_secs: o.dwell.to_secs() } for o in s.tracker.inside() if o.area == id],
+        })
+    }
+    out
+}
+/// As a JSON object.
+pub fn AreaSpace.inspect(s: AreaSpace) -> str { std.json.encode(s.view_of()) }
+/// One line for each area.
+pub fn AreaSpace.inspect_text(s: AreaSpace) -> str {
+    let lines: Vec<str> = []
+    for a in s.view_of().areas {
+        let inside: Vec<str> = ["${o.other} for ${o.dwell_secs} s" for o in a.occupants]
+        let state = match a.state { .Inactive => "inactive", .Lost => "lost", .Passive => "passive", .Armed => "armed", .Occupied => "occupied" }
+        lines.push("area ${a.area} [${std.text.join(a.is_tags, ", ")}] detects [${std.text.join(a.detects, ", ")}] on ${a.clock}: ${state}; inside: ${std.text.join(inside, ", ")}")
+    }
+    std.text.join(lines, "\n")
+}

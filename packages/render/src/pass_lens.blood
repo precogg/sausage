@@ -1,0 +1,415 @@
+/// What a lens does to light before it is a picture: depth of field, rays from the sun, and bloom (ADR 0045). Each works on the
+/// linear scene, stays in its pane, and gives an id that is not valid when no pane wants it.
+///
+/// The textures are smaller than the scene, and every pane has whole texels of its own in them (`small_area`). So two panes that
+/// meet on an odd pixel share none, and reading clamps to the pane's own. Every pass is one draw for each pane that wants it.
+/// Lengths go by the height of the pane: the look is the same at any resolution, and in a quarter of the screen.
+namespace render
+
+@derive(Copy)
+priv struct LensPipes {
+    bloom_first: platform.PipelineId = platform.PipelineId {}
+    bloom_down: platform.PipelineId = platform.PipelineId {}
+    bloom_up: platform.PipelineId = platform.PipelineId {}
+    dof_first: platform.PipelineId = platform.PipelineId {}
+    dof_tile: platform.PipelineId = platform.PipelineId {}
+    dof_spread: platform.PipelineId = platform.PipelineId {}
+    dof_far: platform.PipelineId = platform.PipelineId {}
+    dof_near: platform.PipelineId = platform.PipelineId {}
+    dof_fill: platform.PipelineId = platform.PipelineId {}
+    dof_last: platform.PipelineId = platform.PipelineId {}
+    shafts_first: platform.PipelineId = platform.PipelineId {}
+    shafts_blur: platform.PipelineId = platform.PipelineId {}
+    copy: platform.PipelineId = platform.PipelineId {}
+    none: platform.PipelineId = platform.PipelineId {}
+}
+
+priv fn build_lens_pipes(mut d: gpu.Device) -> LensPipes needs { platform.Gpu } fails { core.Diagnostic } {
+    let light = platform.PipelineDesc { color: HDR }
+    let mask = platform.PipelineDesc { color: .R8 }
+    LensPipes {
+        bloom_first: build(mut d, "bloom first", FULLSCREEN_VERT, BLOOM_FIRST_FRAG, light, [])?,
+        bloom_down: build(mut d, "bloom down", FULLSCREEN_VERT, BLOOM_DOWN_FRAG, light, [])?,
+        bloom_up: build(mut d, "bloom up", FULLSCREEN_VERT, BLOOM_UP_FRAG, platform.PipelineDesc { blend: .PremultipliedAdditive, ..light }, [])?,
+        dof_first: build(mut d, "dof first", FULLSCREEN_VERT, DOF_FIRST_FRAG, light, [])?,
+        dof_tile: build(mut d, "dof tile", FULLSCREEN_VERT, DOF_TILE_FRAG, mask, [])?,
+        dof_spread: build(mut d, "dof spread", FULLSCREEN_VERT, DOF_SPREAD_FRAG, mask, [])?,
+        dof_far: build(mut d, "dof far", FULLSCREEN_VERT, DOF_FAR_FRAG, light, [])?,
+        dof_near: build(mut d, "dof near", FULLSCREEN_VERT, DOF_NEAR_FRAG, light, [])?,
+        dof_fill: build(mut d, "dof fill", FULLSCREEN_VERT, DOF_FILL_FRAG, light, [])?,
+        dof_last: build(mut d, "dof last", FULLSCREEN_VERT, DOF_LAST_FRAG, light, [])?,
+        shafts_first: build(mut d, "shafts first", FULLSCREEN_VERT, SHAFTS_FIRST_FRAG, light, [])?,
+        shafts_blur: build(mut d, "shafts blur", FULLSCREEN_VERT, SHAFTS_BLUR_FRAG, light, [])?,
+        copy: build(mut d, "lens copy", FULLSCREEN_VERT, LENS_COPY_FRAG, light, [])?,
+        none: build(mut d, "lens none", FULLSCREEN_VERT, LENS_NONE_FRAG, light, [])?,
+    }
+}
+
+/// Whole texels of a texture.
+@derive(Copy, Eq)
+priv struct Area { x: f32 = 0.0f32, y: f32 = 0.0f32, w: f32 = 0.0f32, h: f32 = 0.0f32 }
+
+/// The pixels of the scene that the pane covers.
+priv fn scene_area(view: [f32; 4], s: Sizes) -> Area {
+    let (x, y) = (std.f32.floor(std.num.max(view[0], 0.0f32)), std.f32.floor(std.num.max(view[1], 0.0f32)))
+    let (right, bottom) = (std.f32.floor(std.num.min(view[0] + view[2], s.scene_w.to_f32())), std.f32.floor(std.num.min(view[1] + view[3], s.scene_h.to_f32())))
+    Area { x, y, w: std.num.max(right - x, 1.0f32), h: std.num.max(bottom - y, 1.0f32) }
+}
+
+priv fn small_edge(edge: f32, small: u32, whole: u32) -> f32 { std.f32.floor(edge * small.to_f32() / whole.to_f32() + 0.49f32) }
+
+priv fn small_span(from: f32, size: f32, small: u32, whole: u32) -> (f32, f32) {
+    let low = std.num.min(small_edge(from, small, whole), small.to_f32() - 1.0f32)
+    (low, std.num.max(small_edge(from + size, small, whole) - low, 1.0f32))
+}
+
+/// The same pane in a texture of `w` by `h`. shaders/lens_read.part.saus.wgsl works it out for those who read it.
+priv fn small_area(a: Area, s: Sizes, w: u32, h: u32) -> Area {
+    let (x, across) = small_span(a.x, a.w, w, s.scene_w)
+    let (y, down) = small_span(a.y, a.h, h, s.scene_h)
+    Area { x, y, w: across, h: down }
+}
+
+priv fn meet(a: Area, b: Area) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+/// `n` divided by 2 for `times` times, never less than 1.
+priv fn halved(n: u32, times: u32) -> u32 { std.num.max(1u32, (n + (1u32 << times) - 1u32) >> times) }
+
+priv fn four(a: Area) -> [f32; 4] { [a.x, a.y, a.w, a.h] }
+
+priv const ZEROS: [f32; 4] = [0.0f32; 4]
+
+/// The uniform in shaders/lens.part.saus.wgsl.
+pub fn Renderer.lens_data(mut r: Renderer, from: Area, to: Area, a: [f32; 4], b: [f32; 4], c: [f32; 4]) -> platform.Words {
+    let at = r.graph.data.len()
+    for v in [four(from), four(to), a, b, c] { for x in v { r.graph.push(x) } }
+    r.graph.since(at)
+}
+
+/// Fills an area of the last pass.
+pub fn Renderer.fill_area(mut r: Renderer, pipeline: platform.PipelineId, to: Area, data: platform.Words, binds: [platform.TextureBind]) {
+    r.graph.draw(platform.DrawCall {
+        pipeline, fragment_data: [data, platform.Words {}], first_bind: r.graph.bind(binds), bind_count: binds.len().to_u32(), count: 3u32,
+        clip: [to.x.to_u32(), to.y.to_u32(), to.w.to_u32(), to.h.to_u32()],
+    })
+}
+
+/// Panes lie over each other in their order. One that wants none of it is black where it hides one that does.
+pub fn Renderer.black_over(mut r: Renderer, i: u64, s: Sizes, w: u32, h: u32) {
+    if r.covers_another(i, s) { r.fill_area(r.lens.none, small_area(scene_area(r.panes[i].view, s), s, w, h), platform.Words {}, []) }
+}
+
+/// Whether a pane lies over one before it.
+pub fn Renderer.covers_another(r: Renderer, i: u64, s: Sizes) -> bool {
+    let mine = scene_area(r.panes[i].view, s)
+    for k in 0..i { if meet(scene_area(r.panes[k].view, s), mine) { return true } }
+    false
+}
+
+priv fn bind_of(texture: platform.TextureId, sampler: platform.SamplerId) -> platform.TextureBind { platform.TextureBind { texture, sampler } }
+
+// Depth of field ---------------------------------------------------------------------------------------------------------------
+
+/// Half-size pixels along the side of a tile.
+priv const TILE: u32 = 8u32
+
+/// Half of what `PostProcess.dof_blur` says, in pixels of the scene: a radius.
+priv fn blur_radius(p: platform.PostProcess, pane_h: f32) -> f32 { p.dof_blur * 0.0005f32 * pane_h }
+
+/// How many tiles away something that is blurred that much may be and still reach into a tile. One more, as tiles are read smoothed.
+priv fn tiles_reached(half_radius: f32) -> f32 { std.f32.ceil(half_radius / TILE.to_f32()) + 1.0f32 }
+
+/// The scene with what is out of focus blurred, as large as the scene. Panes without it are copied.
+pub fn Renderer.draw_dof(mut r: Renderer, hdr: platform.TextureId, flat: platform.TextureId, s: Sizes) -> platform.TextureId fails { core.Diagnostic } {
+    let any = false
+    for p in r.panes { any = any || r.wants_dof(r.post_of(p.at)) }
+    if !any || flat == r.white { return platform.TextureId {} }
+    let (w, h) = (halved(s.scene_w, 1u32), halved(s.scene_h, 1u32))
+    let (tw, th) = (halved(w, 3u32), halved(h, 3u32))
+    let half = platform.TextureDesc { width: w, height: h, format: HDR }
+    let tile = platform.TextureDesc { width: tw, height: th, format: .R8 }
+    let first = r.graph.transient(half)
+    let tiles = r.graph.transient(tile)
+    let rows = r.graph.transient(tile)
+    let far = r.graph.transient(half)
+    let near = r.graph.transient(half)
+    let far_full = r.graph.transient(half)
+    let near_full = r.graph.transient(half)
+    let out = r.graph.transient(platform.TextureDesc { width: s.scene_w, height: s.scene_h, format: HDR })
+    // One pixel for the samples at an edge, and what an outline takes. It is not in the depth.
+    let ink = std.f32.clamp(std.f32.ceil(r.world().outlines.width_px * s.scene_h.to_f32() / s.h.to_f32()), 1.0f32, 3.0f32)
+    // Along the columns it goes back into `tiles`.
+    let steps = [
+        (DofStep.First, first), (DofStep.Tile, tiles), (DofStep.Rows, rows), (DofStep.Columns, tiles),
+        (DofStep.Far, far), (DofStep.Near, near), (DofStep.FillFar, far_full), (DofStep.FillNear, near_full), (DofStep.Last, out),
+    ]
+    for (step, target) in steps {
+        r.graph.pass(gpu.Pass { name: pass_name(step), color: target, clear_color: if step == .Last { [0.0f32, 0.0f32, 0.0f32, 1.0f32] } else { ZEROS } })
+        for i in 0..r.panes.len() {
+            let pane = r.panes[i]
+            let p = r.post_of(pane.at)
+            let whole = scene_area(pane.view, s)
+            if !r.wants_dof(p) {
+                if step == .Last { r.fill_area(r.lens.copy, whole, platform.Words {}, [bind_of(hdr, r.nearest)]) }
+                continue
+            }
+            let small = small_area(whole, s, w, h)
+            let tiny = small_area(whole, s, tw, th)
+            let cam = pane.seen.camera
+            let radius = blur_radius(p, pane.view[3])
+            let half_radius = radius * 0.5f32
+            let largest = [half_radius, ink, 0.0f32, 0.0f32]
+            let focus = [cam.near, cam.far, std.num.max(p.dof_distance - p.dof_range, 0.0f32), p.dof_distance + p.dof_range]
+            let reach = tiles_reached(half_radius)
+            match step {
+                .First => {
+                    let data = r.lens_data(whole, small, largest, focus, ZEROS)
+                    r.fill_area(r.lens.dof_first, small, data, [bind_of(hdr, r.nearest), bind_of(flat, r.nearest)])
+                }
+                .Tile => {
+                    let data = r.lens_data(small, tiny, largest, ZEROS, ZEROS)
+                    r.fill_area(r.lens.dof_tile, tiny, data, [bind_of(first, r.nearest)])
+                }
+                .Rows => {
+                    let data = r.lens_data(tiny, tiny, [1.0f32, 0.0f32, reach, 0.0f32], ZEROS, ZEROS)
+                    r.fill_area(r.lens.dof_spread, tiny, data, [bind_of(tiles, r.nearest)])
+                }
+                .Columns => {
+                    let data = r.lens_data(tiny, tiny, [0.0f32, 1.0f32, reach, 0.0f32], ZEROS, ZEROS)
+                    r.fill_area(r.lens.dof_spread, tiny, data, [bind_of(rows, r.nearest)])
+                }
+                .Far => {
+                    let data = r.lens_data(small, small, largest, ZEROS, ZEROS)
+                    r.fill_area(r.lens.dof_far, small, data, [bind_of(first, r.nearest)])
+                }
+                .Near => {
+                    let data = r.lens_data(small, small, largest, four(tiny), ZEROS)
+                    r.fill_area(r.lens.dof_near, small, data, [bind_of(first, r.nearest), bind_of(tiles, r.linear)])
+                }
+                .FillFar => {
+                    let data = r.lens_data(small, small, largest, four(tiny), ZEROS)
+                    r.fill_area(r.lens.dof_fill, small, data, [bind_of(far, r.nearest), bind_of(first, r.nearest), bind_of(tiles, r.linear)])
+                }
+                .FillNear => {
+                    let data = r.lens_data(small, small, [half_radius, 1.0f32, 0.0f32, 0.0f32], four(tiny), ZEROS)
+                    r.fill_area(r.lens.dof_fill, small, data, [bind_of(near, r.nearest), bind_of(first, r.nearest), bind_of(tiles, r.linear)])
+                }
+                .Last => {
+                    let data = r.lens_data(whole, whole, [radius, ink, 0.0f32, 0.0f32], focus, four(small))
+                    r.fill_area(r.lens.dof_last, whole, data, [bind_of(hdr, r.nearest), bind_of(flat, r.nearest), bind_of(far_full, r.linear), bind_of(near_full, r.linear)])
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq) priv enum DofStep { First, Tile, Rows, Columns, Far, Near, FillFar, FillNear, Last }
+
+priv fn pass_name(s: DofStep) -> str {
+    match s { .First => "dof half", .Tile => "dof tiles", .Rows => "dof tiles", .Columns => "dof tiles", .Far => "dof far", .Near => "dof near", .FillFar => "dof far", .FillNear => "dof near", .Last => "dof" }
+}
+
+// Rays from the sun ------------------------------------------------------------------------------------------------------------
+
+/// Where a camera sees the sun, 0 to 1 from the top left of its pane and beyond, and how much is left of its rays there: none
+/// when it is behind the camera, and ever less from the pane's edge on.
+@derive(Copy)
+priv struct SunPlace { x: f32 = 0.0f32, y: f32 = 0.0f32, left: f32 = 0.0f32 }
+
+priv fn eased(from: f32, to: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - from) / (to - from), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn sun_place(c: platform.Camera, aspect: f32, to_sun: core.V3) -> SunPlace {
+    let .Some(axes) = c.axes() else { return SunPlace {} }
+    let ahead = axes.forward.dot(to_sun)
+    if ahead <= 0.01f32 { return SunPlace {} }
+    let half = std.f32.tan(c.fov_deg * 0.5f32 * PI / 180.0f32) * ahead
+    let (x, y) = (axes.right.dot(to_sun) / (half * aspect), axes.up.dot(to_sun) / half)
+    let out = std.num.max(std.f32.abs(x), std.f32.abs(y))
+    SunPlace { x: x * 0.5f32 + 0.5f32, y: 0.5f32 - y * 0.5f32, left: (1.0f32 - eased(1.0f32, 1.7f32, out)) * eased(0.01f32, 0.15f32, ahead) }
+}
+
+/// Light to add, smaller than the scene. Black in panes without it.
+///
+/// It has `PostProcess.sun_shafts` and the sun's color in it, and is as bright as the scene is before the exposure. `lens_uv` of
+/// shaders/lens_read.part.saus.wgsl says where to read it, and what `draw_bloom` gives.
+pub fn Renderer.draw_shafts(mut r: Renderer, hdr: platform.TextureId, flat: platform.TextureId, s: Sizes) -> platform.TextureId fails { core.Diagnostic } {
+    let light = r.frame_light ?? r.light
+    let any = false
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        if !r.wants_shafts(r.post_of(pane.at)) { continue }
+        r.panes[i].sun = sun_place(pane.seen.camera, pane.view[2] / pane.view[3], light.to_sun)
+        any = any || r.panes[i].sun.left > 0.0f32
+    }
+    if !any || flat == r.white { return platform.TextureId {} }
+    let (w, h) = (halved(s.scene_w, 2u32), halved(s.scene_h, 2u32))
+    let desc = platform.TextureDesc { width: w, height: h, format: HDR }
+    let open = r.graph.transient(desc)
+    let coarse = r.graph.transient(desc)
+    let out = r.graph.transient(desc)
+    for (step, target) in [(0u32, open), (1u32, coarse), (2u32, out)] {
+        r.graph.pass(gpu.Pass { name: "shafts", color: target })
+        for i in 0..r.panes.len() {
+            if r.panes[i].sun.left <= 0.0f32 {
+                if step == 2u32 { r.black_over(i, s, w, h) }
+                continue
+            }
+            let pane = r.panes[i]
+            let p = r.post_of(pane.at)
+            let whole = scene_area(pane.view, s)
+            let small = small_area(whole, s, w, h)
+            let at = pane.sun
+            // Of the pane as far as it is in the picture, which is what the shaders go by.
+            let (x, y) = ((at.x * pane.view[2] + pane.view[0] - whole.x) / whole.w, (at.y * pane.view[3] + pane.view[1] - whole.y) / whole.h)
+            if step == 0u32 {
+                let data = r.lens_data(whole, small, [x, y, whole.w / whole.h, p.exposure], ZEROS, ZEROS)
+                r.fill_area(r.lens.shafts_first, small, data, [bind_of(hdr, r.linear), bind_of(flat, r.nearest)])
+                continue
+            }
+            let k = at.left * p.sun_shafts
+            let ways = [x, y, whole.w / whole.h, std.num.max(p.sun_shaft_length, 0.01f32)]
+            let data = if step == 1u32 { r.lens_data(small, small, ways, [1.0f32, 1.0f32, 1.0f32, 1.0f32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+                else { r.lens_data(small, small, ways, [light.sun[0] * k, light.sun[1] * k, light.sun[2] * k, 1.0f32 / 12.0f32], ZEROS) }
+            r.fill_area(r.lens.shafts_blur, small, data, [bind_of(if step == 1u32 { open } else { coarse }, r.linear)])
+        }
+    }
+    out
+}
+
+// Bloom ------------------------------------------------------------------------------------------------------------------------
+
+/// Six halvings for a scene of 1080 lines, one more for 2160, and up to two more for a streak.
+priv const BLOOM_LEVELS: u64 = 9
+
+/// How often a pane is halved, and how much each size counts. All of `shares` are 1 together.
+@derive(Copy)
+priv struct BloomPlan { levels: u64 = 0, shares: [f32; 9] = [0.0f32; 9] }
+
+/// A size counts by how large its texels are in the pane, not by how often it was halved. So a glow is as wide in a small pane
+/// or at a low resolution as in a large one, and sizes come in and go out smoothly between.
+priv fn bloom_plan(p: platform.PostProcess, area: Area) -> BloomPlan {
+    let plan = BloomPlan {}
+    let slope = (0.4f32 + 0.8f32 * p.bloom_spread) * (1.0f32 - 0.2f32 * p.bloom_streak)
+    let last = 7.0f32 + 2.0f32 * p.bloom_streak
+    let sum = 0.0f32
+    for k in 0..BLOOM_LEVELS {
+        // 1 for texels of a 540th of the height, and 1 more for every doubling.
+        let size = (k + 1).to_f32() + std.f32.log2(1080.0f32 / area.h)
+        let across = std.f32.pow(0.5f32, (k + 1).to_f32()) * std.num.min(area.w, area.h * 1.5f32)
+        if k > 0 && (size >= last || across < 2.0f32) { break }
+        // Never quite nothing: each is a multiple of the one before.
+        let share = std.f32.pow(slope, size - 1.0f32) * std.f32.clamp(std.num.min(size, last - size), 0.05f32, 1.0f32)
+        // The finest there are stand for those that the scene is too coarse for.
+        let finer = size - 1.0f32
+        while k == 0 && finer > 0.0f32 {
+            share += std.f32.pow(slope, finer - 1.0f32) * std.num.min(finer, 1.0f32)
+            finer -= 1.0f32
+        }
+        plan.shares[k] = share
+        plan.levels = k + 1
+        sum += share
+    }
+    for k in 0..plan.levels { plan.shares[k] /= sum }
+    plan
+}
+
+/// How much lower than the scene level `k` is. A streak keeps its height from the second on.
+priv fn bloom_drop(k: u64, streak: f32) -> f32 { std.f32.pow(2.0f32, 1.0f32 + k.to_f32() * (1.0f32 - streak)) }
+
+/// The pane in level `k`, whose texture has room for `streak`. Its own may be less, and then it needs fewer lines of its room.
+priv fn bloom_area(a: Area, s: Sizes, k: u64, w: u32, h: u32, own: f32, streak: f32) -> Area {
+    let area = small_area(a, s, w, h)
+    if own < streak { area.h = std.num.max(1.0f32, std.f32.round(area.h * bloom_drop(k, streak) / bloom_drop(k, own))) }
+    area
+}
+
+/// What glows, blurred, smaller than the scene. Black in panes without it. `PostProcess.bloom` is not in it yet.
+///
+/// It is as bright as the scene is before the exposure; `bloom_threshold` is meant after it.
+pub fn Renderer.draw_bloom(mut r: Renderer, hdr: platform.TextureId, s: Sizes) -> platform.TextureId fails { core.Diagnostic } {
+    let levels = 0u64
+    let streak = 0.0f32
+    let apart = true
+    for i in 0..r.panes.len() {
+        apart = apart && !r.covers_another(i, s)
+        let p = r.post_of(r.panes[i].at)
+        if !r.wants_bloom(p) { continue }
+        r.panes[i].glow = bloom_plan(p, scene_area(r.panes[i].view, s))
+        levels = std.num.max(levels, r.panes[i].glow.levels)
+        streak = std.num.max(streak, p.bloom_streak)
+    }
+    if levels == 0 { return platform.TextureId {} }
+    let textures = [platform.TextureId {}; 9]
+    let widths = [1u32; 9]
+    let heights = [1u32; 9]
+    for k in 0..levels {
+        widths[k] = halved(s.scene_w, k.to_u32() + 1u32)
+        heights[k] = if k == 0 { halved(s.scene_h, 1u32) } else { std.num.max(1u32, std.f32.ceil(s.scene_h.to_f32() / bloom_drop(k, streak)).to_u32()) }
+        textures[k] = r.graph.transient(platform.TextureDesc { width: widths[k], height: heights[k], format: HDR })
+    }
+    // All panes share the passes. Those over one another take turns, as a glow is added up and would come through from below.
+    let turn = if apart { r.panes.len() } else { 1u64 }
+    let first = 0u64
+    while first < r.panes.len() {
+        r.bloom_of(hdr, s, first, std.num.min(first + turn, r.panes.len()), BloomMaps { textures, widths, heights, levels, streak })
+        first += turn
+    }
+    textures[0]
+}
+
+/// The halvings, with room for `streak`.
+@derive(Copy)
+priv struct BloomMaps { textures: [platform.TextureId; 9], widths: [u32; 9], heights: [u32; 9], levels: u64, streak: f32 }
+
+/// Down and up again for the panes from `first` until before `end`.
+pub fn Renderer.bloom_of(mut r: Renderer, hdr: platform.TextureId, s: Sizes, first: u64, end: u64, maps: BloomMaps) {
+    let BloomMaps { textures, widths, heights, levels, streak } = maps
+    for k in 0..levels {
+        r.graph.pass(gpu.Pass { name: "bloom down", color: textures[k], color_load: if first == 0 { .Clear } else { .Load } })
+        for i in first..end {
+            let plan = r.panes[i].glow
+            if plan.levels == 0 && k == 0 { r.black_over(i, s, widths[0], heights[0]) }
+            if k >= plan.levels { continue }
+            let p = r.post_of(r.panes[i].at)
+            let whole = scene_area(r.panes[i].view, s)
+            let to = bloom_area(whole, s, k, widths[k], heights[k], p.bloom_streak, streak)
+            if k == 0 {
+                let light = std.num.max(p.exposure, 0.0001f32)
+                let knee = std.num.min(p.bloom_knee, p.bloom_threshold)
+                let data = r.lens_data(whole, to, [p.bloom_threshold / light, knee / light, plan.shares[0], light], ZEROS, ZEROS)
+                r.fill_area(r.lens.bloom_first, to, data, [bind_of(hdr, r.linear)])
+                continue
+            }
+            let from = bloom_area(whole, s, k - 1, widths[k - 1], heights[k - 1], p.bloom_streak, streak)
+            // Where a streak keeps its lines, taps from other lines would smear it.
+            let lines = std.num.max(from.h / to.h - 1.0f32, 0.0f32)
+            let data = r.lens_data(from, to, [from.w / to.w * 0.5f32, std.num.min(lines, 1.0f32), 0.0f32, 0.0f32], ZEROS, ZEROS)
+            r.fill_area(r.lens.bloom_down, to, data, [bind_of(textures[k - 1], r.linear)])
+        }
+    }
+    let k = levels - 1
+    while k > 0 {
+        k -= 1
+        r.graph.pass(gpu.Pass { name: "bloom up", color: textures[k], color_load: .Load })
+        for i in first..end {
+            let plan = r.panes[i].glow
+            if k + 1 >= plan.levels { continue }
+            let p = r.post_of(r.panes[i].at)
+            let whole = scene_area(r.panes[i].view, s)
+            let from = bloom_area(whole, s, k + 1, widths[k + 1], heights[k + 1], p.bloom_streak, streak)
+            let to = bloom_area(whole, s, k, widths[k], heights[k], p.bloom_streak, streak)
+            let lines = std.f32.clamp(to.h / from.h - 1.0f32, 0.0f32, 1.0f32)
+            let data = r.lens_data(from, to, [1.0f32, lines, plan.shares[k + 1] / plan.shares[k], 0.0f32], ZEROS, ZEROS)
+            r.fill_area(r.lens.bloom_up, to, data, [bind_of(textures[k + 1], r.linear)])
+        }
+    }
+}
+
+/// Whether the pane's look wants it and the quality allows it.
+pub fn Renderer.wants_dof(r: Renderer, p: platform.PostProcess) -> bool { r.quality.depth_of_field && p.dof_blur > 0.0f32 }
+pub fn Renderer.wants_shafts(r: Renderer, p: platform.PostProcess) -> bool { r.quality.sun_shafts && p.sun_shafts > 0.0f32 }
+pub fn Renderer.wants_bloom(r: Renderer, p: platform.PostProcess) -> bool { r.quality.bloom && p.bloom > 0.0f32 }

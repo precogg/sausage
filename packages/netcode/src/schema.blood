@@ -1,0 +1,446 @@
+/// What a game's rows are made of (ADR 0079, sections 3 and 4). A game describes them once, in code:
+///
+///     let schema = netcode.Schema {
+///         kinds: [
+///             netcode.Kind { name: "figure", slots: 22u32, fields: [
+///                 .Place { reach: 128.0f32, step: 0.00390625f32 }, .Turn { bits: 10u32 },    // the root
+///                 .Near { reach: 1.5f32, step: 0.003f32 }, .Turn { bits: 9u32 },             // a limb, and so on
+///             ] },
+///             netcode.Kind { name: "clock", fields: [.Uint { bits: 14u32 }, .Flag], on_change: true },
+///         ],
+///         command: [.Int { bits: 8u32 }, .Int { bits: 8u32 }, .Uint { bits: 8u32 }],
+///     }
+///     let plan = netcode.Plan.open(move schema)?      // checks it; see rows.blood
+///
+/// `Schema` is plain data with `std.Json`, so a file can hold it. `check` says what is wrong with one, and
+/// `plan.view().show()` prints what each field costs and how exact it is.
+namespace netcode
+
+pub const MAX_KINDS: u32 = 16u32
+pub const MAX_SLOTS: u32 = 256u32
+/// Players on one machine.
+pub const MAX_LOCALS: u32 = 4u32
+/// Commands of each player in one input packet.
+pub const MAX_COMMANDS: u32 = 8u32
+/// The largest packet, for state and for input.
+pub const PACKET_BYTES: u32 = 1180u32
+/// Before the rows of a state packet: tag 8, sequence 16, tick 16, newest command that came 16, how early it was 8.
+pub const STATE_HEAD_BITS: u32 = 64u32
+/// Before each row: 1, kind 4, slot 8, baseline age 5, life 2, gone 1. After the last row there is one 0 bit.
+pub const ROW_HEAD_BITS: u32 = 21u32
+/// Before the seats of an input packet: tag 8, sequence 16, newest state 16, the 32 before it, newest command 16, seats 3,
+/// commands 4, whether any state came 1.
+pub const INPUT_HEAD_BITS: u32 = 96u32
+/// The largest whole row: one alone in a packet, with the 0 bit after it.
+pub const MAX_ROW_BITS: u32 = 1180u32 * 8u32 - 64u32 - 21u32 - 1u32
+
+/// One value of a row, and how exact it is on the wire. An error is on an axis, and a sixteenth of a step more at worst, as
+/// an f32 cannot hold every step far from 0.
+@derive(Copy, Eq, std.Json)
+pub enum Field {
+    /// `put_flag`. 1 bit.
+    Flag
+    /// `put_uint`, exact, 0 to 2^bits - 1. 1 to 32 bits. A number that counts presses comes round in the game (`n & 255`):
+    /// what is larger is clamped here, and would stand still.
+    Uint { bits: u32 }
+    /// `put_int`, exact, -2^(bits-1) to 2^(bits-1) - 1. 2 to 32 bits.
+    Int { bits: u32 }
+    /// `put_f32` in radians, 2 to 20 bits for a full turn. It comes out from -pi up to pi. Error: pi / 2^bits.
+    Angle { bits: u32 }
+    /// `put_f32`. Both ends come out exactly. Error: half a step.
+    Scalar { min: f32, max: f32, step: f32 }
+    /// `put_v3`: where the row is, to `reach` each way on each axis. One in a row at most. Error: half a step. When
+    /// 2 * reach / step is a power of two, as for 128 and 1/256, +reach itself is left out, as it alone would cost a bit.
+    Place { reach: f32, step: f32 }
+    /// `put_v3`, given in the world as `Place` is, and sent as the way from the row's `Place`. Error: half a step, and
+    /// nothing from the place's own.
+    Near { reach: f32, step: f32 }
+    /// `put_quat`. 5 to 16 bits for each of three components, and 2 more. Error: 4.9 / (2^bits - 2) rad. No turn at all
+    /// comes out exactly.
+    Turn { bits: u32 }
+}
+
+/// Rows that are alike. A slot is one row: a figure, a door.
+@derive(Eq, std.Json)
+pub struct Kind {
+    pub name: str = ""
+    pub slots: u32 = 1u32
+    pub fields: Vec<Field> = []
+    /// Sent until it has arrived, and then only when it changes.
+    pub on_change: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Schema {
+    pub kinds: Vec<Kind> = []
+    /// What a player does in one tick. No fields for a game that is only watched.
+    pub command: Vec<Field> = []
+    /// Ticks in a second.
+    pub hz: u32 = 60u32
+    /// State goes out on every such tick.
+    pub send_every: u32 = 2u32
+    /// How many of a player's newest commands each input packet has.
+    pub commands: u32 = 4u32
+}
+
+/// Refuses the first thing that is wrong:
+///
+/// | Code | What |
+/// |---|---|
+/// | `netcode.bad_rate` | `hz`, `send_every` or `commands` |
+/// | `netcode.too_many` | kinds, slots or commands |
+/// | `netcode.bad_kind` | no name, a name used twice, no slots, no fields |
+/// | `netcode.bad_field` | a field's numbers; `path` is such as `kinds[0].fields[3]` |
+/// | `netcode.two_places`, `netcode.near_without_place` | |
+/// | `netcode.row_too_big` | a whole row, or the commands of a full machine, do not fit in a packet |
+pub fn Schema.check(s: Schema) fails { core.Diagnostic } {
+    if s.hz == 0u32 || s.hz > 1000u32 { fail bad_rate("hz", "1 to 1000 ticks a second", s.hz, "60 is usual") }
+    if s.send_every == 0u32 || s.send_every > s.hz { fail bad_rate("send_every", "1 to ${s.hz} ticks: at least one send a second", s.send_every, "2 sends on every second tick") }
+    if s.commands == 0u32 { fail bad_rate("commands", "1 to ${MAX_COMMANDS}", s.commands, "with 4, three packets in a row may be lost") }
+    if s.commands > MAX_COMMANDS { fail too_many("", "commands", "commands in a packet", MAX_COMMANDS.to_u64(), s.commands.to_u64()) }
+    if s.kinds.len() > MAX_KINDS.to_u64() { fail too_many("", "kinds", "kinds", MAX_KINDS.to_u64(), s.kinds.len()) }
+    for i in 0u64..s.kinds.len() { check_kind(s, i)? }
+    check_fields(s.command, "command", "command")?
+    let bits = input_bits(s)
+    if bits > PACKET_BYTES.to_u64() * 8u64 {
+        fail core.Diagnostic {
+            code: "netcode.row_too_big", path: "command", field: "command",
+            message: "${s.commands} commands of ${MAX_LOCALS} players do not fit in one packet",
+            expected: "at most ${PACKET_BYTES} bytes", actual: "${(bits + 7u64) / 8u64} bytes",
+            fix: "use fewer or smaller fields in `command`, or lower `commands`",
+        }
+    }
+}
+
+priv fn bad_rate(field: str, expected: str, actual: u32, hint: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "netcode.bad_rate", path: field.clone(), field: field.clone(), message: "`${field}` cannot be used",
+        expected: expected.clone(), actual: "${actual}", fix: "set `${field}` within that range; ${hint}",
+    }
+}
+
+priv fn too_many(path: str, field: str, what: str, most: u64, actual: u64) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "netcode.too_many", path: if path.is_empty() { field.clone() } else { path.clone() }, field: field.clone(),
+        message: "there are too many ${what}", expected: "at most ${most}", actual: "${actual}",
+        fix: "use at most ${most} ${what}",
+    }
+}
+
+priv fn bad_kind(move d: core.Diagnostic) -> core.Diagnostic { core.Diagnostic { code: "netcode.bad_kind", ..d } }
+
+priv fn check_kind(s: Schema, i: u64) fails { core.Diagnostic } {
+    let k = s.kinds[i]
+    let path = "kinds[${i}]"
+    if k.name.trim().is_empty() { fail bad_kind(core.Diagnostic { path: path.clone(), field: "name", message: "a kind has no name", expected: "a name", actual: k.name.clone(), fix: "name it after what a row is, such as \"figure\"" }) }
+    for j in 0u64..i {
+        if s.kinds[j].name == k.name { fail bad_kind(core.Diagnostic { path: path.clone(), field: "name", message: "two kinds have one name", expected: "a name that kinds[${j}] does not have", actual: k.name.clone(), fix: "rename one of them, or join them" }) }
+    }
+    if k.slots == 0u32 { fail bad_kind(core.Diagnostic { path: path.clone(), field: "slots", message: "'${k.name}' has no slots", expected: "1 to ${MAX_SLOTS}", actual: "0", fix: "give it a slot for each row there can be" }) }
+    if k.slots > MAX_SLOTS { fail too_many(path, "slots", "slots in '${k.name}'", MAX_SLOTS.to_u64(), k.slots.to_u64()) }
+    if k.fields.is_empty() { fail bad_kind(core.Diagnostic { path: path.clone(), field: "fields", message: "'${k.name}' has no fields", expected: "at least one field", actual: "none", fix: "add its fields, or leave the kind out" }) }
+    check_fields(k.fields, path, k.name)?
+    let bits = bits_of(k.fields)
+    if bits > MAX_ROW_BITS.to_u64() {
+        fail core.Diagnostic {
+            code: "netcode.row_too_big", path: path.clone(), field: "fields", message: "a whole row of '${k.name}' does not fit in one packet",
+            expected: "at most ${MAX_ROW_BITS} bits", actual: "${bits} bits", fix: "split it into two kinds, or give its fields fewer bits",
+        }
+    }
+}
+
+priv fn check_fields(fields: [Field], path: str, name: str) fails { core.Diagnostic } {
+    let place: Option<u64> = .None
+    let widest = 0.0f32
+    for i in 0u64..fields.len() {
+        let at = if name == "command" && path == "command" { "command[${i}]" } else { "${path}.fields[${i}]" }
+        check_field(fields[i], at, name)?
+        if fields[i] is .Place { reach, .. } {
+            if place is .Some(first) {
+                fail core.Diagnostic {
+                    code: "netcode.two_places", path: at, field: "Place", message: "'${name}' has two places",
+                    expected: "one Place in a row", actual: "fields ${first} and ${i}", did_you_mean: "Near",
+                    fix: "make the second a Near, or a kind of its own when it can be far from the first",
+                }
+            }
+            place = .Some(i)
+            widest = reach
+        }
+    }
+    for i in 0u64..fields.len() {
+        let .Near { reach, step } = fields[i] else { continue }
+        let at = if name == "command" && path == "command" { "command[${i}]" } else { "${path}.fields[${i}]" }
+        if place.is_none() {
+            fail core.Diagnostic {
+                code: "netcode.near_without_place", path: at, field: "Near", message: "'${name}' has a Near and nothing that it is near to",
+                expected: "a Place in the same row", actual: "none", did_you_mean: "Place", fix: "add a Place to '${name}', or make this one a Place",
+            }
+        }
+        // It comes out in the world, where the f32s are those of the place.
+        if (widest.to_f64() + reach.to_f64()) / step.to_f64() > FINEST {
+            fail bad_field(name, core.Diagnostic { path: at.clone(), field: "Near", expected: "a step of at least ${(widest.to_f64() + reach.to_f64()) / FINEST}, which is what an f32 can tell apart that far out", actual: "step ${step}", fix: "use a larger step, or a Place with less reach" })
+        }
+    }
+}
+
+priv fn bad_field(name: str, move d: core.Diagnostic) -> core.Diagnostic {
+    core.Diagnostic { code: "netcode.bad_field", message: "a field of '${name}' cannot be used", ..d }
+}
+
+priv fn check_field(f: Field, path: str, name: str) fails { core.Diagnostic } {
+    match f {
+        .Flag => {},
+        .Uint { bits } => check_bits(path, name, "Uint", bits, 1u32, 32u32)?,
+        .Int { bits } => check_bits(path, name, "Int", bits, 2u32, 32u32)?,
+        .Angle { bits } => check_bits(path, name, "Angle", bits, 2u32, 20u32)?,
+        .Turn { bits } => check_bits(path, name, "Turn", bits, 5u32, 16u32)?,
+        .Scalar { min, max, step } => {
+            let given = "min ${min}, max ${max}, step ${step}"
+            if !std.f32.is_finite(min) || !std.f32.is_finite(max) { fail bad_field(name, core.Diagnostic { path: path.clone(), field: "Scalar", expected: "finite ends", actual: given.clone(), fix: "give the least and the greatest value it can have" }) }
+            if min >= max {
+                let better = if min > max { "Scalar { min: ${max}, max: ${min}, step: ${step} }" } else { "" }
+                fail bad_field(name, core.Diagnostic { path: path.clone(), field: "Scalar", expected: "min below max", actual: given.clone(), did_you_mean: better.clone(), fix: "give the least value as min and the greatest as max" })
+            }
+            let far = std.f64.max(std.f64.abs(min.to_f64()), std.f64.abs(max.to_f64()))
+            check_step(path, name, "Scalar", given, step, max.to_f64() - min.to_f64(), far)?
+        },
+        .Place { reach, step } => check_reach(path, name, "Place", reach, step)?,
+        .Near { reach, step } => check_reach(path, name, "Near", reach, step)?,
+    }
+}
+
+priv fn check_bits(path: str, name: str, field: str, bits: u32, least: u32, most: u32) fails { core.Diagnostic } {
+    if bits >= least && bits <= most { return }
+    let nearest = if bits < least { least } else { most }
+    fail bad_field(name, core.Diagnostic { path: path.clone(), field: field.clone(), expected: "${least} to ${most} bits", actual: "${bits}", did_you_mean: "${field} { bits: ${nearest} }", fix: "give it a number of bits in that range" })
+}
+
+priv fn check_reach(path: str, name: str, field: str, reach: f32, step: f32) fails { core.Diagnostic } {
+    let given = "reach ${reach}, step ${step}"
+    if !(reach > 0.0f32) || !std.f32.is_finite(reach) { fail bad_field(name, core.Diagnostic { path: path.clone(), field: field.clone(), expected: "a reach above 0", actual: given.clone(), fix: "give how far it can be from the middle on an axis, in metres" }) }
+    check_step(path, name, field, given, step, reach.to_f64(), reach.to_f64())?
+}
+
+priv fn check_step(path: str, name: str, field: str, given: str, step: f32, length: f64, far: f64) fails { core.Diagnostic } {
+    if !(step > 0.0f32) || step.to_f64() > length { fail bad_field(name, core.Diagnostic { path: path.clone(), field: field.clone(), expected: "a step above 0 and at most ${length}", actual: given.clone(), fix: "give the smallest difference that matters; the error is half of it" }) }
+    if far / step.to_f64() > FINEST {
+        fail bad_field(name, core.Diagnostic { path: path.clone(), field: field.clone(), expected: "a step of at least ${far / FINEST}, which is what an f32 can tell apart at ${far}", actual: given.clone(), fix: "use a larger step or a smaller range" })
+    }
+}
+
+/// How many bits it takes, whole. 0 for one that `Schema.check` refuses.
+pub fn Field.bits(f: Field) -> u32 {
+    let ok = try { check_field(f, "", "")?; true } catch { core.Diagnostic { .. } => false }
+    if !ok { return 0u32 }
+    match f {
+        .Flag => 1u32,
+        .Uint { bits } | .Int { bits } | .Angle { bits } => bits,
+        .Scalar { min, max, step } => bits_for(grid_between(min, max, step).last),
+        .Place { reach, step } | .Near { reach, step } => 3u32 * bits_for(grid_around(reach, step).last),
+        .Turn { bits } => 2u32 + 3u32 * bits,
+    }
+}
+
+/// The largest error of a value within its range: on an axis for `Place` and `Near`, and in radians for `Angle` and `Turn`.
+/// 0 for what is exact.
+pub fn Field.error(f: Field) -> f32 {
+    match f {
+        .Flag | .Uint | .Int => 0.0f32,
+        .Angle { bits } => (std.f64.PI / (1u64 << std.num.min(bits, 32u32).to_u64()).to_f64()).to_f32(),
+        .Scalar { min, max, step } => (step.to_f64() * 0.5f64 + coarse(std.f64.max(std.f64.abs(min.to_f64()), std.f64.abs(max.to_f64())))).to_f32(),
+        .Place { reach, step } | .Near { reach, step } => (step.to_f64() * 0.5f64 + coarse(reach.to_f64())).to_f32(),
+        // Half a step in each of three components is at most sqrt(12) times that in all four, and a turn is twice as far.
+        .Turn { bits } => if bits < 2u32 || bits > 32u32 { 0.0f32 } else { (std.f64.sqrt(12.0f64) * HALF_SQRT / ((1u64 << (bits - 1u32).to_u64()) - 1u64).to_f64()).to_f32() },
+    }
+}
+
+/// What an f32 that far from 0 is off by itself.
+priv fn coarse(far: f64) -> f64 { far / 16777216.0f64 }
+
+priv fn bits_of(fields: [Field]) -> u64 {
+    let bits = 0u64
+    for f in fields { bits += f.bits().to_u64() }
+    bits
+}
+
+/// A whole row of that kind, without what is before it in a packet. 0 for a kind that there is not.
+pub fn Schema.row_bits(s: Schema, kind: u32) -> u32 {
+    if kind.to_u64() >= s.kinds.len() { return 0u32 }
+    std.num.min(bits_of(s.kinds[kind.to_u64()].fields), 0xFFFFFFFFu64).to_u32()
+}
+
+/// The largest input packet: a full machine, with every older command as long as it can be.
+priv fn input_bits(s: Schema) -> u64 {
+    let worst = 0u64
+    for f in s.command {
+        let bits = f.bits().to_u64()
+        worst += bits + if bits > 3u64 { 2u64 } else { 0u64 }
+    }
+    INPUT_HEAD_BITS.to_u64() + MAX_LOCALS.to_u64() * (2u64 + bits_of(s.command) + (s.commands.to_u64() - 1u64) * worst)
+}
+
+// -------- hashes: the same on every machine, and other ones for any other schema --------
+
+/// FNV-1a, 64 bits. Here and not from the standard library: two machines compare what comes out.
+@derive(Copy)
+priv struct Fnv { h: u64 = 0xcbf29ce484222325u64 }
+priv fn Fnv.byte(mut f: Fnv, b: u8) { f.h = (f.h ^ b.to_u64()).wrapping_mul(0x100000001b3u64) }
+priv fn Fnv.word(mut f: Fnv, n: u32) { for i in 0u32..4u32 { f.byte((n >> (i * 8u32) & 255u32).to_u8()) } }
+/// -0 is 0.
+priv fn Fnv.real(mut f: Fnv, v: f32) { f.word(std.f32.to_bits(if v == 0.0f32 { 0.0f32 } else { v })) }
+priv fn Fnv.fields(mut f: Fnv, fields: [Field]) {
+    f.word(fields.len().to_u32())
+    for field in fields {
+        match field {
+            .Flag => f.word(1u32),
+            .Uint { bits } => { f.word(2u32); f.word(bits) },
+            .Int { bits } => { f.word(3u32); f.word(bits) },
+            .Angle { bits } => { f.word(4u32); f.word(bits) },
+            .Scalar { min, max, step } => { f.word(5u32); f.real(min); f.real(max); f.real(step) },
+            .Place { reach, step } => { f.word(6u32); f.real(reach); f.real(step) },
+            .Near { reach, step } => { f.word(7u32); f.real(reach); f.real(step) },
+            .Turn { bits } => { f.word(8u32); f.word(bits) },
+        }
+    }
+}
+priv fn Fnv.short(f: Fnv) -> u32 { ((f.h ^ f.h >> 32u64) & 0xFFFFFFFFu64).to_u32() }
+
+/// Of texts and numbers in this order.
+priv fn hash_of(texts: [str], numbers: [u32]) -> u32 {
+    let f = Fnv {}
+    for text in texts {
+        f.word(text.len().to_u32())
+        for b in std.bytes.of_str(text) { f.byte(b) }
+    }
+    for n in numbers { f.word(n) }
+    f.short()
+}
+
+priv fn hash_kind(k: Kind) -> u32 {
+    let f = Fnv {}
+    f.word(k.name.len().to_u32())
+    for b in std.bytes.of_str(k.name) { f.byte(b) }
+    f.word(k.slots)
+    f.word(if k.on_change { 1u32 } else { 0u32 })
+    f.fields(k.fields)
+    f.short()
+}
+
+priv fn hash_command(s: Schema) -> u32 {
+    let f = Fnv {}
+    f.fields(s.command)
+    f.short()
+}
+
+/// Covers the names and order of the kinds, every field, the command and the rates. Two machines that differ in it cannot
+/// read each other. When all `Plan.kinds[i].hash` agree and this one does not, it is the command or a rate.
+pub fn Schema.hash(s: Schema) -> u64 {
+    let f = Fnv {}
+    f.word(s.kinds.len().to_u32())
+    for k in s.kinds { f.word(hash_kind(k)) }
+    f.word(hash_command(s))
+    f.word(s.hz)
+    f.word(s.send_every)
+    f.word(s.commands)
+    f.h
+}
+
+// -------- what a person or an agent looks at --------
+
+@derive(Eq, std.Json)
+pub struct FieldView {
+    /// As it is written in code, such as `Turn { bits: 9 }`.
+    pub field: str = ""
+    pub bits: u32 = 0u32
+    /// See `Field.error`.
+    pub error: f32 = 0.0f32
+}
+
+@derive(Eq, std.Json)
+pub struct KindView {
+    pub name: str = ""
+    pub slots: u32 = 0u32
+    pub on_change: bool = false
+    /// A whole row, without the 21 bits before it.
+    pub bits: u32 = 0u32
+    /// Whole rows in one packet. 0 for the command.
+    pub rows_in_packet: u32 = 0u32
+    /// In hexadecimal, as not every reader of JSON holds 64 bits.
+    pub hash: str = ""
+    pub fields: Vec<FieldView> = []
+}
+
+@derive(Eq, std.Json)
+pub struct SchemaView {
+    pub hash: str = ""
+    pub hz: u32 = 0u32
+    pub send_every: u32 = 0u32
+    pub commands: u32 = 0u32
+    /// An input packet of a machine with all its players, at most.
+    pub input_bytes: u32 = 0u32
+    pub kinds: Vec<KindView> = []
+    pub command: KindView = KindView {}
+}
+
+priv fn hex(n: u64, digits: u64) -> str {
+    let out = ""
+    for i in 0u64..digits {
+        let at = n >> ((digits - 1u64 - i) * 4u64) & 15u64
+        out.push("0123456789abcdef"[at..at + 1u64])
+    }
+    out
+}
+
+/// As it is written in code.
+pub fn Field.text(f: Field) -> str {
+    match f {
+        .Flag => "Flag",
+        .Uint { bits } => "Uint { bits: ${bits} }",
+        .Int { bits } => "Int { bits: ${bits} }",
+        .Angle { bits } => "Angle { bits: ${bits} }",
+        .Scalar { min, max, step } => "Scalar { min: ${min}, max: ${max}, step: ${step} }",
+        .Place { reach, step } => "Place { reach: ${reach}, step: ${step} }",
+        .Near { reach, step } => "Near { reach: ${reach}, step: ${step} }",
+        .Turn { bits } => "Turn { bits: ${bits} }",
+    }
+}
+
+priv fn view_fields(fields: [Field]) -> Vec<FieldView> { [FieldView { field: f.text(), bits: f.bits(), error: f.error() } for f in fields] }
+
+/// Works for a schema that `check` refuses too: what cannot be used takes 0 bits.
+pub fn Schema.view(s: Schema) -> SchemaView {
+    let kinds: Vec<KindView> = []
+    for k in s.kinds {
+        let bits = std.num.min(bits_of(k.fields), 0xFFFFFFFFu64)
+        let rows = ((PACKET_BYTES * 8u32 - STATE_HEAD_BITS - 1u32).to_u64() / (bits + ROW_HEAD_BITS.to_u64())).to_u32()
+        kinds.push(KindView { name: k.name.clone(), slots: k.slots, on_change: k.on_change, bits: bits.to_u32(), rows_in_packet: rows, hash: hex(hash_kind(k).to_u64(), 8u64), fields: view_fields(k.fields) })
+    }
+    let command = KindView { name: "command", slots: MAX_LOCALS, bits: std.num.min(bits_of(s.command), 0xFFFFFFFFu64).to_u32(), hash: hex(hash_command(s).to_u64(), 8u64), fields: view_fields(s.command) }
+    let input = if s.commands == 0u32 { 0u64 } else { (input_bits(s) + 7u64) / 8u64 }
+    SchemaView { hash: hex(s.hash(), 16u64), hz: s.hz, send_every: s.send_every, commands: s.commands, input_bytes: std.num.min(input, 0xFFFFFFFFu64).to_u32(), kinds, command }
+}
+
+/// A line for each kind and each field. Fields that repeat are told once, with their places.
+pub fn SchemaView.show(v: SchemaView) -> str {
+    let out = "schema ${v.hash}: ${v.hz} ticks/s, state every ${v.send_every}, ${v.commands} commands in an input packet of at most ${v.input_bytes} bytes\n"
+    for k in v.kinds {
+        out.push("${k.name} ${k.hash}: ${k.slots} slots, ${k.bits} bits, ${k.rows_in_packet} in a packet${if k.on_change { ", on change" } else { "" }}\n")
+        show_fields(k.fields, mut out)
+    }
+    out.push("${v.command.name} ${v.command.hash}: ${v.command.bits} bits\n")
+    show_fields(v.command.fields, mut out)
+    out
+}
+
+priv fn show_fields(fields: [FieldView], mut out: str) {
+    for i in 0u64..fields.len() {
+        let first = true
+        for j in 0u64..i { if fields[j] == fields[i] { first = false } }
+        if !first { continue }
+        let count = 0u64
+        for g in fields { if g == fields[i] { count += 1u64 } }
+        let f = fields[i]
+        let error = if f.error > 0.0f32 { ", error at most ${f.error}" } else { "" }
+        out.push("  [${i}]${if count > 1u64 { " and ${count - 1u64} more" } else { "" }} ${f.field}: ${f.bits} bits${error}\n")
+    }
+}

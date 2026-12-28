@@ -1,0 +1,128 @@
+/// Ground that is made up while somebody walks over it, a few rows in each tick (ADR 0100). There is no clock in it.
+namespace jobs
+
+priv const SIDE: u32 = 16u32
+/// A piece of ground on its way: first rough heights, row by row, and then each row again, smoothed over its neighbours. When it is done it is the
+/// ground itself, so it is the data of the job and what comes out of it.
+@derive(Eq, std.Json, core.HotState)
+priv struct Ground { pub x: i32 = 0i32, pub z: i32 = 0i32, pub row: u32 = 0u32, pub rough: Vec<u32> = [], pub smooth: Vec<u32> = [] }
+
+/// Never negative, for any place that is walked to here.
+priv fn plus(x: i32) -> u64 { (x + 1000000i32).to_u64() }
+priv fn height(seed: u64, x: i32, z: i32) -> u32 { let r = core.Rng.with_stream(seed ^ plus(x), plus(z)); r.next_u32() % 1000u32 }
+priv fn smoothed(rough: [u32], x: u32, z: u32) -> u32 {
+    let (sum, n) = (0u32, 0u32)
+    for dz in 0u32..3u32 { for dx in 0u32..3u32 {
+        let (px, pz) = (x + dx, z + dz)
+        if px == 0u32 || pz == 0u32 || px > SIDE || pz > SIDE { continue }
+        sum += rough[((pz - 1u32) * SIDE + px - 1u32).to_u64()]
+        n += 1u32
+    } }
+    sum / n
+}
+/// The plain way, all of it in one go.
+priv fn made_whole(seed: u64, x: i32, z: i32) -> Ground {
+    let g = Ground { x, z, row: SIDE * 2u32 }
+    for k in 0u32..SIDE * SIDE { g.rough.push(height(seed, x * 16i32 + (k % SIDE).to_i32(), z * 16i32 + (k / SIDE).to_i32())) }
+    for k in 0u32..SIDE * SIDE { g.smooth.push(smoothed(g.rough, k % SIDE, k / SIDE)) }
+    g
+}
+/// Some more of it, one row for each unit.
+priv fn make_rows(mut g: Ground, mut b: WorkBudget, info: StepInfo, seed: u64) -> StepOut {
+    // All that it has is in its own data, so there is nothing to give back.
+    if info.cancelled { return .Cancelled }
+    for _ in 0u64..b.take_up_to(std.num.min(5u64, (SIDE * 2u32 - g.row).to_u64())) {
+        for k in 0u32..SIDE {
+            if g.row < SIDE { g.rough.push(height(seed, g.x * 16i32 + k.to_i32(), g.z * 16i32 + g.row.to_i32())) } else { g.smooth.push(smoothed(g.rough, k, g.row - SIDE)) }
+        }
+        g.row += 1u32
+    }
+    if g.row == SIDE * 2u32 { .Done } else { .Working { done: g.row, total: SIDE * 2u32 } }
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Asked { pub id: JobId = JobId {}, pub x: i32 = 0i32, pub z: i32 = 0i32 }
+@derive(std.Json, core.HotState)
+priv struct Land {
+    pub seed: u64 = 0u64
+    pub r: core.Rng = core.Rng {}
+    pub x: i32 = 0i32
+    pub z: i32 = 0i32
+    pub work: JobQueue<Ground> = JobQueue.new_with_root(16u32, 1u32, 20u32)
+    pub asked: Vec<Asked> = []
+    pub ground: Vec<Ground> = []
+    pub made: u64 = 0u64
+    pub given_up: u64 = 0u64
+}
+priv fn far(l: Land, x: i32, z: i32) -> i32 { let (dx, dz) = (x - l.x, z - l.z); std.num.max(std.num.max(dx, 0i32 - dx), std.num.max(dz, 0i32 - dz)) }
+/// Returns how many rows it made.
+priv fn Land.tick(mut l: Land, rows: u64, walks: bool) -> u64 {
+    if walks && l.r.chance(0.06f32) { if l.r.chance(0.7f32) { l.x += 1i32 } else { l.z -= 1i32 } }
+    // What is far away is not wanted any more, whether it is made or on its way.
+    let k = 0u64
+    while k < l.asked.len() {
+        let a = l.asked[k]
+        if far(l, a.x, a.z) <= 2i32 { k += 1u64; continue }
+        assert l.work.cancel(a.id)
+        l.given_up += 1u64
+        l.asked.swap(k, l.asked.len() - 1u64)
+        l.asked.truncate(l.asked.len() - 1u64)
+    }
+    let (x, z) = (l.x, l.z)
+    l.ground.retain { g => std.num.max(g.x - x, x - g.x) <= 3i32 && std.num.max(g.z - z, z - g.z) <= 3i32 }
+    // The 9 around are wanted, what one stands on first. The key says which it is, so nobody has to remember what was asked for.
+    for i in 0i32..9i32 {
+        let (gx, gz) = (l.x + i % 3i32 - 1i32, l.z + i / 3i32 - 1i32)
+        if l.ground.any({ g => g.x == gx && g.z == gz }) { continue }
+        let key = plus(gx) << 32u64 | plus(gz)
+        let o = l.work.submit(Ground { x: gx, z: gz }, SubmitSpec { scope: l.work.root_scope(), priority: if i == 4i32 { .Interactive } else { .Background }, coalesce_key: key, coalesce: .DropDuplicate, overflow: .Reject })
+        if o is .Accepted(id) { l.asked.push(Asked { id, x: gx, z: gz }) }
+    }
+    l.work.advance_aging()
+    let (budget, seed) = (WorkBudget.new(.AtMost(rows)), l.seed)
+    l.work.pump(mut budget) { mut g, mut b, info => make_rows(mut g, mut b, info, seed) }
+    let i = 0u64
+    while i < l.asked.len() {
+        let .Some(g) = l.work.take(l.asked[i].id) else { i += 1u64; continue }
+        l.ground.push(move g)
+        l.made += 1u64
+        l.asked.swap(i, l.asked.len() - 1u64)
+        l.asked.truncate(l.asked.len() - 1u64)
+    }
+    budget.units_used
+}
+/// Whether all ground is as the plain way makes it.
+priv fn is_true(l: Land) -> bool { l.ground.all({ g => g == made_whole(l.seed, g.x, g.z) }) && fault(l.work) == "" }
+
+test "ground made in steps is the ground made in one go, and a run with loads in it is the same to the last bit" (seed: u64) {
+    let (l, dice) = (Land { seed, r: core.Rng.from_seed(seed) }, core.Rng.from_seed(seed ^ 0x33u64))
+    let (other, loads, begun) = (l.clone(), 0u64, 0u64)
+    for _ in 0..300 {
+        let rows = l.tick(7u64, true)
+        assert rows <= 7u64 && other.tick(7u64, true) == rows && core.pack_state(other) == core.pack_state(l)
+        if dice.chance(0.1f32) {
+            loads += 1
+            if l.asked.any({ a => l.work.progress(a.id).0 > 0u32 }) { begun += 1 }
+            other = if dice.chance(0.5f32) { std.json.decode<Land>(std.json.encode(other))? } else { core.unpack_state<Land>(core.pack_state(other))? }
+            assert other.work.ensure_room() is .None
+        }
+    }
+    assert is_true(l) && l.made > 20u64 && l.given_up > 0u64 && loads > 10 && begun > 5
+    // Whoever stands still has all 9 soon, and then nothing is left to do.
+    for _ in 0..60 { let _ = l.tick(7u64, false) }
+    assert l.work.is_idle() && l.tick(7u64, false) == 0u64 && l.asked.is_empty() && is_true(l)
+    for i in 0i32..9i32 { assert l.ground.any({ g => g.x == l.x + i % 3i32 - 1i32 && g.z == l.z + i / 3i32 - 1i32 }) }
+}
+
+test "however much is made in a tick, the ground is the same, and it is there sooner" (seed: u64) {
+    let last = 0u64
+    for rows in [1u64, 3u64, 16u64, 1000u64] {
+        let (l, ticks) = (Land { seed, x: -3i32, z: 40i32 }, 0u64)
+        while l.ground.len() < 9 { assert l.tick(rows, false) <= rows; ticks += 1 }
+        // 9 pieces with 32 rows each, and what one stands on is the first, unless all came in one tick.
+        assert is_true(l) && ticks == (288u64 + rows - 1u64) / rows
+        assert ticks == 1u64 || l.ground[0].x == l.x && l.ground[0].z == l.z
+        assert last == 0u64 || ticks < last
+        last = ticks
+    }
+}

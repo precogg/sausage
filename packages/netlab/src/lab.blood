@@ -1,0 +1,321 @@
+/// A host and its guests, played in one test process over a `Network`, and what each of them saw, side by side.
+///
+///     let lab = netlab.Lab.open(2u32, seed, netlab.Faults.link(100.0f32, 2.0f32))?
+///     defer lab.close()
+///     for _ in 0..600 {
+///         for node in 0u32..lab.nodes() {
+///             provide { netlab.Chaos(lab.net, node), platform.TelemetryProbe(lab.ear(node)) } { games[node].step() }
+///             lab.track(node, 1u32, games[node].ball)?
+///         }
+///         lab.advance()
+///     }
+///     let report = lab.report(netlab.Compare {})
+///
+/// Node 0 is the host; each guest has dialed it. The nodes share nothing but the network, as long as each has a state of its
+/// own. What a node tells with `observe.event` while its ear is provided is in its take, as are the places it `track`s.
+namespace netlab
+
+/// Where something was on one tick, as one node saw it.
+@derive(Copy, Eq, std.Json)
+pub struct Sample {
+    pub tick: u64 = 0u64
+    pub actor: u32 = 0u32
+    pub at: core.V3 = core.V3 {}
+}
+
+/// What one node saw.
+@derive(Eq, std.Json)
+pub struct Take {
+    pub node: u32 = 0u32
+    pub samples: Vec<Sample> = []
+    /// Its `observe.event`s, in the order it told them.
+    pub events: Vec<observe.TimelineRecord> = []
+}
+
+pub linear struct Lab {
+    /// The `Network` in its `std.hot` box, for `Chaos`.
+    pub net: u64
+    priv ears: Vec<u64>
+    priv takes: Vec<Take>
+    priv hz: u32
+    priv tick: u64
+}
+
+/// A host and `guests` that are connecting to it, `hz` ticks a second, every link with the same `faults`.
+pub fn Lab.open(guests: u32, seed: u64, faults: Faults, hz: u32 = 60u32) -> Lab fails { core.Diagnostic } {
+    if guests == 0u32 || guests >= MAX_NODES {
+        fail core.Diagnostic {
+            code: "netlab.bad_limit", field: "guests", message: "a lab cannot have ${guests} guests",
+            expected: "1 to ${MAX_NODES - 1u32}", actual: "${guests}", fix: "pick a number in that range",
+        }
+    }
+    if hz == 0u32 || hz > 1000u32 {
+        fail core.Diagnostic {
+            code: "netlab.bad_limit", field: "hz", message: "a lab cannot tick ${hz} times a second",
+            expected: "1 to 1000", actual: "${hz}", fix: "use the rate of the game's fixed tick, such as 60",
+        }
+    }
+    let net = Network.new(guests + 1u32, seed)?
+    net.set_all(faults)?
+    for g in 1u32..=guests { net.connect(g, 0u32)? }
+    let lab = Lab { net: std.hot.box_new(move net), ears: [], takes: [], hz, tick: 0u64 }
+    for node in 0u32..=guests {
+        lab.ears.push(std.hot.box_new(platform.TelemetryProbeState {}))
+        lab.takes.push(Take { node })
+    }
+    lab
+}
+
+pub fn Lab.close(move l: Lab) {
+    let Lab { net, ears, .. } = l
+    std.hot.box_drop<Network>(net)
+    for e in ears { std.hot.box_drop<platform.TelemetryProbeState>(e) }
+}
+
+pub fn Lab.nodes(l: Lab) -> u32 { l.takes.len().to_u32() }
+pub fn Lab.tick(l: Lab) -> u64 { l.tick }
+
+/// The `platform.TelemetryProbe` box of a node: what it tells there goes into its take.
+pub fn Lab.ear(l: Lab, node: u32) -> u64 { l.ears[node.to_u64()] }
+
+/// Ends the tick: what the nodes told is put in their takes, and the network's clock moves on by one tick.
+pub fn Lab.advance(mut l: Lab) {
+    l.listen()
+    let step = tick_us(l.tick + 1u64, l.hz) - tick_us(l.tick, l.hz)
+    l.tick += 1u64
+    let tick = l.tick
+    std.hot.with_box_mut<Network, ()>(l.net) { mut n => n.advance(step) }
+    for e in l.ears { std.hot.with_box_mut<platform.TelemetryProbeState, ()>(e) { mut s => s.tick = tick } }
+}
+
+/// When a tick starts, in whole microseconds that add up to whole seconds.
+priv fn tick_us(tick: u64, hz: u32) -> u64 { tick * 1_000_000u64 / hz.to_u64() }
+
+priv fn Lab.listen(mut l: Lab) {
+    for node in 0..l.ears.len() {
+        let logs = std.hot.with_box_mut<platform.TelemetryProbeState, Vec<platform.LogEntry>>(l.ears[node]) { mut s => std.mem.take(mut s.logs) }
+        for g in logs {
+            if !observe.is_event(g.message()) { continue }
+            l.takes[node].events.push(observe.read_record(g.tick, g.code, std.text.from_utf8_lossy(g.message())))
+        }
+    }
+}
+
+/// Where a node sees `actor` now. A place that is not a number is refused, so that no `NaN` gets into a comparison.
+pub fn Lab.track(mut l: Lab, node: u32, actor: u32, at: core.V3) fails { core.Diagnostic } {
+    l.check_node(node)?
+    if !(std.f32.is_finite(at.x) && std.f32.is_finite(at.y) && std.f32.is_finite(at.z)) {
+        fail core.Diagnostic {
+            code: "netlab.bad_sample", field: "at", message: "node ${node} saw actor ${actor} nowhere on tick ${l.tick}",
+            expected: "a finite place", actual: "${at.x}, ${at.y}, ${at.z}", fix: "track what the node shows, after it is computed",
+        }
+    }
+    l.takes[node.to_u64()].samples.push(Sample { tick: l.tick, actor, at })
+}
+
+/// An event a node saw now, for code that does not tell it with `observe.event`.
+pub fn Lab.event(mut l: Lab, node: u32, tag: str, actor: u32, detail: str) fails { core.Diagnostic } {
+    l.check_node(node)?
+    // What the node told before, with observe.event, comes first.
+    l.listen()
+    l.takes[node.to_u64()].events.push(observe.TimelineRecord { tick: l.tick, kind: .Event, name: tag.clone(), actor, detail: detail.clone() })
+}
+
+priv fn Lab.check_node(l: Lab, node: u32) fails { core.Diagnostic } {
+    if node.to_u64() < l.takes.len() { return }
+    fail core.Diagnostic {
+        code: "netlab.bad_node", field: "node", message: "the lab has no node ${node}",
+        expected: "0 to ${l.takes.len() - 1u64}", actual: "${node}", fix: "node 0 is the host, the guests come after it",
+    }
+}
+
+/// Changes a link while the lab runs; see `Network.set_faults`.
+pub fn Lab.set_faults(mut l: Lab, from: u32, to: u32, faults: Faults) fails { core.Diagnostic } {
+    let refused = std.hot.with_box_mut<Network, Option<core.Diagnostic>>(l.net) { mut n => try { n.set_faults(from, to, faults)?; .None } catch { d => .Some(d) } }
+    if refused is .Some(d) { fail d }
+}
+
+/// A guest drops off; both sides hear it now.
+pub fn Lab.disconnect(mut l: Lab, guest: u32) fails { core.Diagnostic } {
+    let refused = std.hot.with_box_mut<Network, Option<core.Diagnostic>>(l.net) { mut n => try { n.disconnect(guest, 0u32)?; .None } catch { d => .Some(d) } }
+    if refused is .Some(d) { fail d }
+}
+
+/// The guest dials the host again; each gets a new peer id for the other.
+pub fn Lab.reconnect(mut l: Lab, guest: u32) fails { core.Diagnostic } {
+    let refused = std.hot.with_box_mut<Network, Option<core.Diagnostic>>(l.net) { mut n => try { n.connect(guest, 0u32)?; .None } catch { d => .Some(d) } }
+    if refused is .Some(d) { fail d }
+}
+
+pub fn Lab.network(l: Lab) -> NetworkView { std.hot.with_box<Network, NetworkView>(l.net) { n => n.view() } }
+
+pub fn Lab.take(l: Lab, node: u32) -> Take { l.takes[node.to_u64()].clone() }
+
+/// Everything the lab knows, for a person, a tool, or two runs that should be the same to the byte.
+@derive(Eq, std.Json)
+pub struct LabView {
+    pub tick: u64 = 0u64
+    pub hz: u32 = 0u32
+    pub network: NetworkView = NetworkView {}
+    pub takes: Vec<Take> = []
+}
+
+pub fn Lab.view(mut l: Lab) -> LabView {
+    l.listen()
+    LabView { tick: l.tick, hz: l.hz, network: l.network(), takes: l.takes.clone() }
+}
+
+/// What to compare.
+@derive(Copy, Eq, std.Json)
+pub struct Compare {
+    /// Earlier ticks are left out, while the guests are still joining.
+    pub from_tick: u64 = 0u64
+    /// A guest's place on tick t is compared with the host's on t less this: a game that shows the past on purpose, to
+    /// smooth it, says how far.
+    pub lag_ticks: u64 = 0u64
+    /// The fewest events the host must have told for a guest to have converged: agreeing on nothing proves nothing. 0 when
+    /// none are expected.
+    pub min_events: u64 = 1u64
+}
+
+/// How far one guest was from the host.
+@derive(Eq, std.Json)
+pub struct GuestReport {
+    pub node: u32 = 0u32
+    /// Its samples that had one of the host's to compare with, those that did not, and the host's that it had none for.
+    pub compared: u64 = 0u64
+    pub unmatched: u64 = 0u64
+    pub missing: u64 = 0u64
+    /// In the units of the places: metres in most games.
+    pub mean_error: f32 = 0.0f32
+    pub p95_error: f32 = 0.0f32
+    pub max_error: f32 = 0.0f32
+    pub host_events: u64 = 0u64
+    pub events: u64 = 0u64
+    /// How many of the host's events the guest has, the same and in the same order, from the first on.
+    pub agreed: u64 = 0u64
+    /// Events that look the same but whose details were too long to keep whole, so that nobody can say.
+    pub inconclusive: u64 = 0u64
+    /// It has all of the host's events and no others, at least `Compare.min_events` of them, none inconclusive, and a sample
+    /// for each of the host's and no others.
+    pub converged: bool = false
+    /// The first event where they part, as each of them has it, or empty.
+    pub host_said: str = ""
+    pub guest_said: str = ""
+    /// How many ticks after the host the guest had each event it agreed on; less than 0 when it was sooner.
+    pub mean_lag_ticks: f32 = 0.0f32
+    pub max_lag_ticks: i64 = 0i64
+}
+
+/// What one direction of a link carried, a second.
+@derive(Eq, std.Json)
+pub struct LinkUse {
+    pub from: u32 = 0u32
+    pub to: u32 = 0u32
+    /// The bytes the game sent, and what went over the wire for them with every copy and header (1 KB is 1000 bytes).
+    pub payload_kbps: f32 = 0.0f32
+    pub wire_kbps: f32 = 0.0f32
+    pub stats: LinkStats = LinkStats {}
+}
+
+@derive(Eq, std.Json)
+pub struct Report {
+    pub ticks: u64 = 0u64
+    pub seconds: f32 = 0.0f32
+    pub guests: Vec<GuestReport> = []
+    pub links: Vec<LinkUse> = []
+}
+
+/// Every guest saw every event of the host's, and nothing else.
+pub fn Report.converged(r: Report) -> bool { r.guests.all { g => g.converged } }
+
+/// The most any guest's link carried each way, as the game sent it.
+pub fn Report.max_payload_kbps(r: Report) -> f32 { r.links.fold(0.0f32) { m, l => std.num.max(m, l.payload_kbps) } }
+
+pub fn Lab.report(mut l: Lab, c: Compare) -> Report {
+    l.listen()
+    let seconds = l.tick.to_f32() / l.hz.to_f32()
+    let out = Report { ticks: l.tick, seconds }
+    let host = l.takes[0]
+    let truth = Map.new<u64, core.V3>()
+    for s in host.samples { truth.insert(s.tick << 32u64 | s.actor.to_u64(), s.at) }
+    for node in 1..l.takes.len() {
+        out.guests.push(guest_report(host, l.takes[node], truth, c, l.tick))
+    }
+    let view = l.network()
+    for link in view.links {
+        let per_s = if seconds > 0.0f32 { 1.0f32 / (seconds * 1000.0f32) } else { 0.0f32 }
+        out.links.push(LinkUse {
+            from: link.from, to: link.to, stats: link.stats,
+            payload_kbps: link.stats.sent_bytes.to_f32() * per_s, wire_kbps: link.stats.wire_bytes.to_f32() * per_s,
+        })
+    }
+    out
+}
+
+/// Samples are compared where both could have one: a host's tick from `from_tick` on, and the guest's `lag_ticks` later, up to
+/// the last tick on which either side recorded one. The same boundary holds for both: a sample of the tick not yet ended
+/// counts when one side has it.
+priv fn guest_report(host: Take, guest: Take, truth: Map<u64, core.V3>, c: Compare, end: u64) -> GuestReport {
+    let out = GuestReport { node: guest.node }
+    let errors = Vec.new<f32>()
+    let seen = Set.new<u64>()
+    let last = std.num.min(end, std.num.max(host.samples.fold(0u64) { m, s => std.num.max(m, s.tick) }, guest.samples.fold(0u64) { m, s => std.num.max(m, s.tick) }))
+    for s in guest.samples {
+        if s.tick < c.lag_ticks || s.tick - c.lag_ticks < c.from_tick { continue }
+        let key = (s.tick - c.lag_ticks) << 32u64 | s.actor.to_u64()
+        let _ = seen.insert(key)
+        let .Some(at) = truth.get_view(key) else { out.unmatched += 1u64; continue }
+        errors.push(at.distance(s.at))
+    }
+    for s in host.samples {
+        if s.tick < c.from_tick || s.tick + c.lag_ticks > last { continue }
+        if !seen.contains(s.tick << 32u64 | s.actor.to_u64()) { out.missing += 1u64 }
+    }
+    out.compared = errors.len()
+    if !errors.is_empty() {
+        errors.sort_by({ (a: f32, b: f32) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        out.mean_error = errors.fold(0.0f64) { sum, e => sum + e.to_f64() }.to_f32() / errors.len().to_f32()
+        out.p95_error = errors[(errors.len() * 95u64 + 99u64) / 100u64 - 1u64]
+        out.max_error = errors[errors.len() - 1u64]
+    }
+    let (said, heard) = ([e.clone() for e in host.events if e.tick >= c.from_tick], [e.clone() for e in guest.events if e.tick >= c.from_tick])
+    out.host_events = said.len()
+    out.events = heard.len()
+    let lag_sum = 0i64
+    for i in 0..std.num.min(said.len(), heard.len()) {
+        let a = said[i]
+        let b = heard[i]
+        if a.name != b.name || a.actor != b.actor || a.detail != b.detail || a.cut != b.cut { break }
+        if a.cut > 0u32 { out.inconclusive += 1u64 }
+        let lag = b.tick.to_i64() - a.tick.to_i64()
+        lag_sum += lag
+        out.max_lag_ticks = if out.agreed == 0u64 { lag } else { std.num.max(out.max_lag_ticks, lag) }
+        out.agreed += 1u64
+    }
+    if out.agreed > 0u64 { out.mean_lag_ticks = lag_sum.to_f32() / out.agreed.to_f32() }
+    let events_agree = out.agreed == said.len() && said.len() == heard.len() && said.len() >= c.min_events && out.inconclusive == 0u64
+    out.converged = events_agree && out.missing == 0u64 && out.unmatched == 0u64
+    if !out.converged {
+        out.host_said = if out.agreed < said.len() { said[out.agreed].show() } else { "" }
+        out.guest_said = if out.agreed < heard.len() { heard[out.agreed].show() } else { "" }
+    }
+    out
+}
+
+/// A few lines, as `sausage` prints things.
+pub fn Report.show(r: Report) -> str {
+    let out = "${r.ticks} ticks, ${r.seconds} s: ${if r.converged() { "converged" } else { "NOT converged" }}\n"
+    for g in r.guests {
+        out.push("  guest ${g.node}: error mean ${g.mean_error} p95 ${g.p95_error} max ${g.max_error} over ${g.compared} samples")
+        if g.unmatched > 0u64 { out.push(" (${g.unmatched} without the host's)") }
+        if g.missing > 0u64 { out.push(" (${g.missing} of the host's without its)") }
+        out.push("; events ${g.agreed}/${g.host_events} agreed, ${g.events} heard, lag mean ${g.mean_lag_ticks} max ${g.max_lag_ticks} ticks\n")
+        if g.inconclusive > 0u64 { out.push("    ${g.inconclusive} events were cut too short to compare\n") }
+        if !g.converged { out.push("    first apart: host '${g.host_said}', guest '${g.guest_said}'\n") }
+    }
+    for l in r.links {
+        out.push("  ${l.from} -> ${l.to}: ${l.payload_kbps} KB/s sent, ${l.wire_kbps} KB/s on the wire, ${l.stats.lost} lost, ${l.stats.resent} resent\n")
+    }
+    out
+}

@@ -1,0 +1,243 @@
+/// Puts releases into `toolchains/`, says which is the default, and takes them away (ADR 0104). A release is there whole or not at
+/// all, whenever a command is cut off. The installers use the same locks, which are therefore folders: a shell can make one too.
+///
+/// The lock on the default always goes before that on a version, and nothing is downloaded under one.
+namespace cli
+
+pub const NOT_INSTALLED: str = "toolchain.not_installed"
+
+/// Whether a process runs. One that belongs to somebody else does.
+priv fn runs(pid: u64) -> bool needs { std.sys.Process } { try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH } }
+
+/// Whether whoever made this lock is gone. Without a process in it, it is one that was only just made, for a while.
+priv fn is_left(path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = std.num.parse_u64((std.sys.Fs.read_text("${path}/pid") ?? "").trim()) ?? 0u64
+    if pid != 0u64 { return !runs(pid) }
+    let made = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => return false }
+    std.sys.Clock.wall().ns - made > 10_000_000_000i64
+}
+
+/// Waits for a lock, which is a folder, and takes it. `free_lock` gives it back.
+pub fn take_lock(path: str, seconds: u64 = 60u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    loop {
+        let made = try { std.sys.Fs.create_dir_mode(path, 448u32)?; true } catch { e => { if e.kind != .Exists { fail no_access(e, "cannot lock the installed releases") }; false } }
+        if made {
+            try { std.sys.write_text("${path}/pid", "${std.sys.Process.pid()}\n")? } catch { e => { free_lock(path); fail no_access(e, "cannot lock the installed releases") } }
+            return
+        }
+        if is_left(path) {
+            // One at a time, and it looks again: else a second one would take away the lock of the first.
+            let held = hold_file("${std.path.parent(path) ?? "."}/.stale.lock")?
+            if is_left(path) { std.sys.Fs.remove_tree(path) ?? () }
+            free_requests(held)
+            if !file_exists(path) { continue }
+        }
+        if std.sys.Clock.now() >= until {
+            fail core.Diagnostic {
+                code: "toolchain.locked", path: path.clone(), message: "another command changes the installed releases", expected: "that it ends", actual: "process ${(std.sys.Fs.read_text("${path}/pid") ?? "unknown").trim()}",
+                fix: "wait for it and try again. If there is none, delete that folder",
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+    }
+}
+pub fn free_lock(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }
+
+pub fn Place.default_lock(p: Place) -> str { "${p.install}/.default.lock.d" }
+pub fn Place.version_lock(p: Place, version: str) -> str { "${p.install}/toolchains/.install-${version}.lock.d" }
+
+/// Whether that release is there, with all that says so.
+pub fn Place.has(p: Place, version: str) -> bool needs { std.sys.Fs } {
+    let home = p.toolchain(version)
+    (std.sys.Fs.read_text("${home}/${RELEASE_MARK}") ?? "").trim() == version && file_exists("${home}/${program_name("sausage")}")
+}
+/// The version of the default release; "" for none.
+pub fn Place.default_version(p: Place) -> str needs { std.sys.Fs } { (std.path.file_name(p.standard()) ?? "").strip_prefix("v") ?? "" }
+
+/// Less than 0: `a` is before `b`. Both are plain versions.
+pub fn version_order(a: str, b: str) -> i32 {
+    let (x, y) = ([std.num.parse_u64(n) ?? 0u64 for n in a.split(".")], [std.num.parse_u64(n) ?? 0u64 for n in b.split(".")])
+    for i in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return if x[i] < y[i] { -1i32 } else { 1i32 } } }
+    0i32
+}
+
+/// The installed releases, the oldest first.
+pub fn Place.versions(p: Place) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list("${p.install}/toolchains") ?? [] {
+        let v = e.name.strip_prefix("v") ?? continue
+        if !is_plain_version(v) || !p.has(v) { continue }
+        let at = all.find_index({ o => version_order(v, o) < 0i32 }) ?? all.len()
+        all.insert(at, v.clone()) ?? ()
+    }
+    all
+}
+
+/// What commands that were cut off left of a version: `.trash` is one that was about to be replaced, `.removed` one that was not
+/// wanted any more, and `.staging` one that was not there yet.
+priv fn Place.leavings(p: Place, kind: str, version: str) -> Vec<str> needs { std.sys.Fs } {
+    [e.name.clone() for e in std.sys.Fs.list("${p.install}/toolchains") ?? [] if e.name.starts_with("${kind}-${version}-")]
+}
+
+/// Brings back the release whose replacement did not come, and clears away the rest. Call it under the lock on the version.
+priv fn Place.mend(p: Place, version: str) needs { std.sys.Fs, std.sys.Process } {
+    let home = p.toolchain(version)
+    for t in p.leavings(".trash", version) {
+        let from = "${p.install}/toolchains/${t}"
+        if !file_exists(home) && (std.sys.Fs.read_text("${from}/${RELEASE_MARK}") ?? "").trim() == version { std.sys.Fs.rename(from, home) ?? () }
+    }
+    if file_exists(home) { for t in p.leavings(".trash", version) { std.sys.Fs.remove_tree("${p.install}/toolchains/${t}") ?? () } }
+    for t in p.leavings(".removed", version) { std.sys.Fs.remove_tree("${p.install}/toolchains/${t}") ?? () }
+    for t in p.leavings(".staging", version) {
+        // That of another command which still downloads stays.
+        let pid = std.num.parse_u64(t.strip_prefix(".staging-${version}-") ?? "") ?? 0u64
+        if pid == 0u64 || !runs(pid) { std.sys.Fs.remove_tree("${p.install}/toolchains/${t}") ?? () }
+    }
+}
+
+/// Looks whether a `--force` was cut off between its two renames, and brings that release back.
+pub fn Place.recover(p: Place, version: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    if file_exists(p.toolchain(version)) || p.leavings(".trash", version).is_empty() { return }
+    let lock = p.version_lock(version)
+    take_lock(lock)?
+    defer free_lock(lock)
+    p.mend(version)
+}
+
+pub fn offline(what: str) -> core.Diagnostic {
+    core.Diagnostic { code: "release.offline", message: "${what} needs the network, and this is to be offline", expected: "no --offline and no SAUSAGE_OFFLINE=1", fix: "run it again without that" }
+}
+
+priv fn in_use(home: str) -> core.Diagnostic {
+    core.Diagnostic { code: "toolchain.in_use", path: home.clone(), message: "this program is of that release, and Windows does not replace one that runs", fix: "run it with the `sausage` of another release, and end every `sausage dev` first" }
+}
+
+@derive(Eq, std.Json)
+pub struct InstallReport {
+    pub ok: bool = true
+    pub version: str = ""
+    pub path: str = ""
+    /// It was there before, and nothing was downloaded.
+    pub already: bool = false
+    /// It is the default now.
+    pub default: bool = false
+    /// What is still to be done for its version of Blood, line by line.
+    pub next: Vec<str> = []
+}
+
+/// Installs `version`. With `latest`, which came from the present stable.json, that alone says what the archive has to be.
+pub fn install_release(p: Place, s: Source, version: str, latest: Option<Release>, force: bool, windows: bool) -> InstallReport needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    let home = p.toolchain(version)
+    try { std.sys.Fs.make_dir_all("${p.install}/toolchains")? } catch { e => fail no_access(e, "cannot make the folder for releases") }
+    p.recover(version)?
+    if !force && p.has(version) { return InstallReport { version: version.clone(), path: home, already: true } }
+    if !force && file_exists(home) { fail core.Diagnostic { code: "toolchain.damaged", path: home, message: "there is something in the place of that release which is no whole one", fix: "run `sausage toolchain install ${version} --force`, which replaces it" } }
+    if windows && force && p.release == home { fail in_use(home) }
+    let scratch = "${p.install}/toolchains/.staging-${version}-${std.sys.Process.pid()}"
+    std.sys.Fs.remove_tree(scratch) ?? ()
+    try { std.sys.Fs.create_dir_mode(scratch, 448u32)? } catch { e => fail no_access(e, "cannot make a folder for the download") }
+    defer std.sys.Fs.remove_tree(scratch) ?? ()
+    let (r, url) = if latest is .Some(l) { (l.clone(), s.policy.clone()) } else { fetch_release(s, version, scratch)? }
+    std.sys.Stdio.eprintln("sausage: downloading ${archive_name(version)} (${(r.build(url)?.size + 999_999u64) / 1_000_000u64} MB) from ${s.name}")
+    let b = fetch_archive(s, r, url, scratch)?
+    unpack(scratch, "archive", "tree", version)?
+    try {
+        // `Fs.write` makes files that only their owner reads.
+        std.sys.Fs.write("${scratch}/tree/.archive-sha256", std.bytes.of_str("${b.sha256}\n"))?
+        std.sys.Fs.write("${scratch}/tree/.source-repo", std.bytes.of_str("${s.name}\n"))?
+    } catch { e => fail no_access(e, "cannot write into the release") }
+    if force {
+        take_lock(p.default_lock())?
+        defer free_lock(p.default_lock())
+        commit(p, version, "${scratch}/tree", true)?
+    } else { commit(p, version, "${scratch}/tree", false)? }
+    InstallReport { version: version.clone(), path: home }
+}
+
+/// Puts the unpacked `tree` in the place of the release.
+priv fn commit(p: Place, version: str, tree: str, force: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let (home, lock) = (p.toolchain(version), p.version_lock(version))
+    take_lock(lock)?
+    defer free_lock(lock)
+    p.mend(version)
+    // Another command was faster.
+    if !force && p.has(version) { return }
+    let trash = "${p.install}/toolchains/.trash-${version}-${std.sys.Process.pid()}"
+    let replaces = file_exists(home)
+    if replaces { try { std.sys.Fs.rename(home, trash)? } catch { e => fail no_access(e, "cannot replace the release; does something of it still run?") } }
+    try { std.sys.Fs.rename(tree, home)? } catch { e => {
+        if replaces { std.sys.Fs.rename(trash, home) ?? () }
+        fail no_access(e, "cannot put the release in its place")
+    } }
+    if replaces { std.sys.Fs.remove_tree(trash) ?? () }
+}
+
+priv fn missing_version(p: Place, version: str) -> core.Diagnostic needs { std.sys.Fs } {
+    let all = p.versions()
+    core.Diagnostic { code: NOT_INSTALLED, path: p.toolchain(version), message: "Sausage ${version} is not installed", expected: if all.is_empty() { "an installed release" } else { std.text.join(all, ", ") }, actual: version.clone(), fix: "run `sausage toolchain install ${version}`" }
+}
+
+/// Makes `version` the release for whatever names none. With `only_first` one that is chosen already stays. Whether it is now.
+pub fn set_default(p: Place, version: str, only_first: bool, windows: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    if !p.has(version) { fail missing_version(p, version) }
+    let lock = p.default_lock()
+    take_lock(lock)?
+    defer free_lock(lock)
+    if only_first && !p.standard().is_empty() { return p.default_version() == version }
+    if !p.has(version) { fail missing_version(p, version) }
+    try {
+        std.sys.Fs.make_dir_all("${p.install}/bin")?
+        if windows { launch_windows(p, version)? } else { launch_posix(p, version)? }
+    } catch { e => fail no_access(e, "cannot change the default release") }
+    true
+}
+
+priv fn launch_posix(p: Place, version: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let link = "${p.install}/.default.${std.sys.Process.pid()}"
+    std.sys.Fs.remove(link) ?? ()
+    std.sys.Fs.symlink("toolchains/v${version}", link)?
+    try { std.sys.Fs.rename(link, "${p.install}/default")? } catch { e => { std.sys.Fs.remove(link) ?? (); fail e } }
+    let program = "${p.install}/bin/sausage"
+    // A program that somebody put there is left alone.
+    if !file_exists(program) { std.sys.Fs.symlink("../default/sausage", program)? }
+}
+
+/// Windows has a copy of the program in bin\, as not everybody may make links. One that runs can be renamed, and not replaced. The
+/// copy is whole before anything changes, so there is a program at any moment but one, between two renames.
+priv fn launch_windows(p: Place, version: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pid = std.sys.Process.pid()
+    let (exe, next, old) = ("${p.install}/bin/sausage.exe", "${p.install}/bin/sausage.${pid}.next", "${p.install}/bin/sausage.${pid}.old")
+    sweep_launchers(p)
+    std.sys.Fs.write(next, std.sys.Fs.read("${p.toolchain(version)}/${program_name("sausage")}")?)?
+    std.sys.Fs.write("${p.install}/default.txt", std.bytes.of_str("${version}\n"))?
+    let replaces = file_exists(exe)
+    if replaces { std.sys.Fs.rename(exe, old)? }
+    try { std.sys.Fs.rename(next, exe)? } catch { e => { if replaces { std.sys.Fs.rename(old, exe) ?? () }; fail e } }
+    std.sys.Fs.remove(old) ?? ()
+}
+
+/// Those that did not run any more when they were looked at last could not be deleted then.
+priv fn sweep_launchers(p: Place) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("${p.install}/bin") ?? [] { if e.name.starts_with("sausage.") && (e.name.ends_with(".old") || e.name.ends_with(".next")) { std.sys.Fs.remove("${p.install}/bin/${e.name}") ?? () } }
+}
+
+/// Takes a release away. The default stays, as `bin/sausage` would lead nowhere without it.
+pub fn uninstall_release(p: Place, version: str, windows: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    p.recover(version)?
+    let (home, lock) = (p.toolchain(version), p.version_lock(version))
+    if !file_exists(home) { fail missing_version(p, version) }
+    take_lock(p.default_lock())?
+    defer free_lock(p.default_lock())
+    take_lock(lock)?
+    defer free_lock(lock)
+    p.mend(version)
+    if !file_exists(home) { fail missing_version(p, version) }
+    if p.default_version() == version {
+        fail core.Diagnostic { code: "toolchain.is_default", path: home, message: "Sausage ${version} is the default, and `sausage` itself would be gone with it", fix: "choose another one first: `sausage toolchain default <version>`, or `sausage update`" }
+    }
+    if windows && p.release == home { fail in_use(home) }
+    // It has another name than what `--force` puts aside, which would be brought back.
+    let gone = "${p.install}/toolchains/.removed-${version}-${std.sys.Process.pid()}"
+    try { std.sys.Fs.rename(home, gone)?; std.sys.Fs.remove_tree(gone)? } catch { e => fail no_access(e, "cannot delete the release") }
+}
