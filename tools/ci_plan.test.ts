@@ -62,11 +62,11 @@ test("another image is tried before main has it, and again there", () => {
   expect(plan(["packages/jolt/csrc/a.cpp"], { event: "main" }).jobs).toEqual(["checks", "test", "images", "windows", "macos"]);
 });
 
-test("ci.yml has each job that a plan can name, and ci-ok waits for all of them", () => {
+test("ci.yml has each job that a plan can name, and ci-ok waits for all of them but the Mac", () => {
   const { jobs } = Bun.YAML.parse(readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8")) as { jobs: Record<string, { needs?: string[]; if?: string }> };
   const named = ["checks", "test", "images", "smoke", "image-check", "release-container", "windows", "macos"];
   expect(Object.keys(jobs).sort()).toEqual(["plan", "ci-ok", ...named].sort());
-  expect([...jobs["ci-ok"].needs!].sort()).toEqual(["plan", ...named].sort());
+  expect([...jobs["ci-ok"].needs!].sort()).toEqual(["plan", ...named.filter((job) => job !== "macos")].sort());
   for (const name of named) expect(jobs[name].if).toContain(`'${name}'`);
 });
 

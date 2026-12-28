@@ -7,7 +7,7 @@ export type Shard = { name: string; packages: string };
 /** On Windows and macOS: the packages to test, and whether voice, the installers and the tests of tools/ come too. */
 export type Native = { packages: string; voice: boolean; installers: boolean; tools: boolean };
 export type Plan = {
-  /** The jobs of ci.yml that have to run. `ci-ok` fails when one of them did not pass. */
+  /** The jobs of ci.yml that have to run. `ci-ok` fails when one of them did not pass, unless it is `macos`. */
   jobs: string[];
   shards: Shard[];
   native: Native;

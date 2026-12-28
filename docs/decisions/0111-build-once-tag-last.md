@@ -10,7 +10,7 @@
 
 1. **Publish with a command of its own, or at the end of the run that builds?** A command of its own (`publish.yml`) lets a maintainer inspect a green candidate run first and avoids rebuilding when a trial passes. An input `publish: true` on `release.yml` is one step less, but must be chosen before anybody knows whether the build is green. *(Recommended: a command of its own.)*
 2. **Keep the GitHub `release` environment manual approval gate?** [ADR 0104](0104-releases-versioning-and-installation.md) puts an environment `release` on `publish` so an approver checks `bun tools/compat.ts` and the latest `dev_proof` of the commit before publishing ([release.yml](../../.github/workflows/release.yml)). Removing the `release` environment removes GitHub's enforced mid-workflow approval pause; instead, publication itself requires manual `publish.yml` dispatch naming both a green run ID and explicit version, and both `bun tools/release.ts ship` and `publish.yml`'s job summary print the candidate commit's `compat.ts` status and `dev_proof` reminder (and the `release` environment had no protection rules configured when `0.0.1` shipped). *(Recommended: remove it.)*
-3. **Scope of Windows and macOS checks on pull requests:** Answered on 2026-12-27 by the user — run Linux-only fast CI by default on PRs, trigger targeted Windows/macOS checks on PRs that touch Ring 2 native packages or installer/build tooling, and run cross-platform verification on releases and the scheduled run.
+3. **Scope of Windows and macOS checks on pull requests:** Answered on 2026-12-27 by the user — run Linux-only fast CI by default on PRs, trigger targeted Windows/macOS checks on PRs that touch Ring 2 native packages or installer/build tooling, and run cross-platform verification on releases and the scheduled run. Amended on 2026-12-28 by the user: macOS is optional on PRs, as GitHub cancelled three Mac jobs in one day for lack of runners. It still runs there, but `ci-ok` does not wait for it; on `main`, the scheduled run and releases it has to pass.
 
 ## Context
 
@@ -140,7 +140,7 @@ Create `.github/workflows/ci.yml` on `pull_request`, `push` to `main`, `schedule
       - **Shared build tooling (`build_deps.ts`, `tools/lib/**`, `tools/release.ts`, `tools/mac.ts`, `workspace.blood`, `package.lock`):** run `bun tools/build_deps.ts --with voice`, `bun test ./tools/`, and the platform native subset above on both Windows and macOS.
 - **Step 2 — `checks`, `test`, `pr-image-check`, `release-container-check`, `windows-native`, `macos-native`, and final `ci-ok` aggregator:**
   - `checks` (`fetch-depth: 0`, including tags so `release.ts check` is never masked by shallow clones): runs `.github/actions/ci-setup`, `bun tools/release.ts check`, `blood check`, `blood lint`, and triggered `tools` tests, `site/build.ts`, `build/sausage` + `sync_guides.ts --check`, and `games/ragball` tests.
-  - `ci-ok` (`if: always()`, `needs: [...]`): fails if any required job failed or was unexpectedly skipped, providing one clean branch-protection status check.
+  - `ci-ok` (`if: always()`, `needs: [...]`): fails if any required job failed or was unexpectedly skipped, providing one clean branch-protection status check. It leaves out `macos-native` (question 3).
 
 ### 4. Build-Once Release Candidate (`release.yml`)
 
