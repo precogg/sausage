@@ -84,7 +84,7 @@ beforeAll(() => {
       return new Response(body, { headers: { etag } });
     },
   });
-}, 120_000);
+}, 600_000); // Building the CLI from nothing takes over two minutes on a Mac of GitHub.
 afterAll(() => { server?.stop(true); rmSync(base, { recursive: true, force: true }); });
 beforeEach(() => {
   count += 1;

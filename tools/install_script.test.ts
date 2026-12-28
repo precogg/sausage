@@ -57,7 +57,7 @@ beforeAll(() => {
   if (WINDOWS) return;
   run(["blood", "build", "packages/cli", "-o", "build/sausage"], { cwd: ROOT });
   server = mirror(base, (path) => site.get(path));
-}, 120_000);
+}, 600_000); // Building the CLI from nothing takes over two minutes on a Mac of GitHub.
 afterAll(() => { server?.stop(); rmSync(base, { recursive: true, force: true }); });
 beforeEach(() => {
   root = join(base, `root ${++count}`);
