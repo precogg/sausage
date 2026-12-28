@@ -6,6 +6,10 @@ To go back, use the older version again: both stay installed.
 
 Every release needs a section here. `bun tools/release.ts package` puts this file into the release, as share/migrations/UPGRADE.md.
 
+## 0.0.2
+
+Nothing that a game has to change so far.
+
 ## 0.0.1
 
 The first release. A game that was made with a checkout of the engine has `path = "..."` under `[engine]` in sausage.toml.
