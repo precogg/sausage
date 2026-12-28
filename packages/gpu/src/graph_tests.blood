@@ -1,0 +1,149 @@
+namespace gpu
+
+/// A cooked shader with these counts and no real code; the probe does not look.
+priv fn fake(stage: u32, samplers: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for x in [SHADER_MAGIC, stage, samplers, 0u32, 0u32] { out.push_u32_le(x) }
+    out
+}
+
+priv fn pipeline(mut d: Device, samplers: u32, desc: platform.PipelineDesc) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
+    let v = d.shader(fake(0u32, 0u32).view_of())?
+    let f = d.shader(fake(1u32, samplers).view_of())?
+    d.pipeline(platform.PipelineDesc { vertex: v, fragment: f, ..desc }, [])?
+}
+
+priv const IMAGE: platform.TextureDesc = platform.TextureDesc { width: 64u32, height: 64u32 }
+
+/// Draws `from` onto `to`.
+priv fn blit(mut g: Graph, p: platform.PipelineId, from: platform.TextureId, to: platform.TextureId) {
+    g.pass(Pass { name: "blit", color: to })
+    let at = g.bind([platform.TextureBind { texture: from }])
+    g.draw(platform.DrawCall { pipeline: p, first_bind: at, bind_count: 1u32, count: 3u32 })
+}
+
+priv fn refusal(mut g: Graph, mut d: Device) -> str needs { platform.Gpu } { try { g.submit(mut d)?; "" } catch { e => e.code } }
+
+test "a transient is kept only while a later pass needs it" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let copy = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Rgba8 })?
+        let show = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Screen })?
+        let g = Graph.new()
+        g.begin()
+        let many = g.transient(platform.TextureDesc { samples: 4u32, ..IMAGE })
+        let depth = g.transient(platform.TextureDesc { samples: 4u32, format: .Depth32, ..IMAGE })
+        let flat = g.transient(IMAGE)
+        let second = g.transient(IMAGE)
+        g.pass(Pass { name: "left", color: many, depth })
+        g.pass(Pass { name: "right", color: many, depth, color_load: .Load, resolve: flat })
+        blit(mut g, copy, flat, second)
+        blit(mut g, show, second, platform.SCREEN)
+        g.submit(mut d)?
+        std.hot.with_box<ProbeState, ()>(probe) { s =>
+            assert s.passes[0].keep_color == 1u32 && s.passes[0].keep_depth == 0u32
+            assert s.passes[1].keep_color == 0u32 && s.passes[1].keep_depth == 0u32
+            assert s.passes[2].keep_color == 1u32 && s.passes[3].keep_color == 1u32
+            assert s.passes[1].resolve == s.binds[0].texture && s.passes[2].color == s.binds[1].texture
+            assert s.passes[2].color != s.passes[1].resolve && s.passes[3].color == platform.SCREEN
+        }
+        let view = g.view()
+        assert view.passes[1].name == "right" && view.passes[2].samples.len() == 1 && view.pooled == 4
+    }
+}
+
+test "mistakes between passes are named before anything is drawn" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let copy = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Rgba8 })?
+        let real = d.texture(IMAGE, [])?
+        let g = Graph.new()
+
+        g.begin()
+        let a = g.transient(IMAGE)
+        let b = g.transient(IMAGE)
+        blit(mut g, copy, a, b)
+        let e = try { g.submit(mut d)?; core.Diagnostic {} } catch { e => e }
+        assert e.code == "gpu.read_before_write" && e.path == "pass 0 (blit)" && e.fix.len() > 0
+
+        g.begin()
+        let c = g.transient(IMAGE)
+        g.pass(Pass { color: c, color_load: .Load })
+        assert refusal(mut g, mut d) == "gpu.read_before_write"
+
+        g.begin()
+        let same = g.transient(IMAGE)
+        blit(mut g, copy, same, same)
+        assert refusal(mut g, mut d) == "gpu.feedback"
+
+        g.begin()
+        blit(mut g, copy, real, platform.SCREEN)
+        assert refusal(mut g, mut d) == "gpu.format_mismatch"
+
+        g.begin()
+        let many = g.transient(platform.TextureDesc { samples: 4u32, ..IMAGE })
+        g.pass(Pass { color: many })
+        blit(mut g, copy, many, g.transient(IMAGE))
+        assert refusal(mut g, mut d) == "gpu.unreadable"
+
+        g.begin()
+        g.pass(Pass { color: g.transient(IMAGE) })
+        g.draw(platform.DrawCall { pipeline: copy, count: 3u32 })
+        assert refusal(mut g, mut d) == "gpu.binding_count"
+
+        g.begin()
+        g.pass(Pass { color: platform.TextureId { raw: 12345u32 } })
+        assert refusal(mut g, mut d) == "gpu.unknown"
+
+        g.begin()
+        g.pass(Pass {})
+        assert refusal(mut g, mut d) == "gpu.no_target"
+
+        d.release_texture(real)
+        g.begin()
+        blit(mut g, copy, real, g.transient(IMAGE))
+        assert refusal(mut g, mut d) == "gpu.unknown"
+        assert std.hot.with_box<ProbeState, u32>(probe) { s => s.submits } == 0u32
+    }
+}
+
+test "the pool reuses textures and lets go of sizes nobody asks for" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let g = Graph.new()
+        for i in 0..20 {
+            g.begin()
+            let size = if i < 10 { 64u32 } else { 32u32 }
+            g.pass(Pass { color: g.transient(platform.TextureDesc { width: size, ..IMAGE }) })
+            g.pass(Pass { color: g.transient(platform.TextureDesc { width: size, ..IMAGE }) })
+            g.submit(mut d)?
+            let alive = std.hot.with_box<ProbeState, u32>(probe) { s => s.alive[1] }
+            assert alive == if i >= 10 && i < 13 { 4u32 } else { 2u32 }
+        }
+        g.close(mut d)
+        assert std.hot.with_box<ProbeState, u32>(probe) { s => s.alive[1] } == 0u32
+    }
+}
+
+test "a cooked shader is checked, and failures carry the driver's words" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let code = try { let _ = d.shader([1u8, 2u8])?; "" } catch { e => e.code }
+        assert code == "shader.bad_format"
+        let desc = shader_desc(fake(1u32, 3u32).view_of())?
+        assert desc.stage == .Fragment && desc.samplers == 3u32
+        let wide = try { let _ = d.shader_as(platform.ShaderDesc { samplers: 2u32, ..desc }, fake(1u32, 3u32).view_of())?; "" } catch { e => e.code }
+        assert wide == "shader.interface"
+        std.hot.with_box_mut<ProbeState, ()>(probe) { mut s => s.broken = true }
+        let e = try { let _ = d.texture(IMAGE, [])?; core.Diagnostic {} } catch { e => e }
+        assert e.code == "gpu.out_of_memory" && e.message == "the probe was told to fail"
+    }
+}

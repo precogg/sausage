@@ -1,0 +1,426 @@
+/// Finds surfaces that lie in one plane and fight over the same pixels. Which of them shows changes with every move of the
+/// camera, so the picture flickers, and no single picture tells of it. This does, from one frame.
+///
+/// The solid things are drawn twice more, with one sample per pixel: first the nearest of each pixel with its number, then
+/// all of them again, where each that lies as deep as the nearest is added up. Two or more are a fight.
+/// `DebugView.Fights` shows where; `Session.scan_fights` also reads it back, and says who fights with whom.
+namespace render
+
+/// The longer side of the maps, in pixels. A larger picture is looked at in this size.
+priv const FIGHT_SIZE: u32 = 1280u32
+/// Pixels that fight, for it to be told. Fewer are the rim of something.
+priv const FIGHT_LEAST: u32 = 12u32
+/// As many are told, the largest first.
+priv const FIGHTS_TOLD: u64 = 16
+/// Up to so many things each get a number of their own. In a scene of more, those that share a draw call share a number.
+priv const FIGHT_ONES: u32 = 8192u32
+
+/// One of those that fight.
+@derive(Copy, std.Json)
+pub struct Fighter {
+    pub kind: FighterKind = .Several
+    /// Its place among the boxes of the frame, or among the meshes that are drawn alike. For a kept one that of its set.
+    pub index: u32 = 0u32
+    pub mesh: u32 = 0u32
+    pub material: u32 = 0u32
+    /// Where in the mesh's own coordinates, as it was modelled. None for what is skinned or kept.
+    pub own: Option<core.V3> = .None
+}
+
+@repr(C, u32) @derive(Copy, Eq, std.Json)
+pub enum FighterKind {
+    /// Three or more lie there, so the second one is not known.
+    Several
+    Box
+    Mesh
+    /// Of `set_frame_kept`.
+    Kept
+}
+
+/// Two that fight. When `same`, it is one thing: two of its own faces lie in one plane.
+@derive(Copy, std.Json)
+pub struct Fight {
+    pub a: Fighter = Fighter {}
+    pub b: Fighter = Fighter {}
+    pub same: bool = false
+    /// The frame's viewport where it is seen.
+    pub viewport: u32 = 0u32
+    /// Pixels of the picture, about; and in it one of them, near the middle.
+    pub pixels: u32 = 0u32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    /// Where in the world that is.
+    pub place: core.V3 = core.V3 {}
+}
+
+@derive(std.Json)
+pub struct FightReport {
+    /// Whether a picture was looked at. Without one, no fights are no good news.
+    pub looked: bool = false
+    pub fights: Vec<Fight> = []
+    /// How many were found, also those past the ones that are told.
+    pub found: u32 = 0u32
+}
+
+/// What a number stands for.
+@derive(Copy)
+priv struct Known { who: Fighter, pos: core.V3 = core.V3 {}, rot: core.Quat = core.Quat {}, size: core.V3 = core.V3 {} }
+
+/// Of the built-in vertex shader, or of a surface's own. Of the sides that face the eye, then of both.
+@derive(Copy)
+priv struct FightPair {
+    vertex: platform.ShaderId = platform.ShaderId {}
+    front: [platform.PipelineId; 2] = [platform.PipelineId {}; 2]
+    sum: [platform.PipelineId; 2] = [platform.PipelineId {}; 2]
+}
+
+/// The maps of one pane, and the picture that is read back.
+@derive(Copy)
+priv struct FightMap { sums: platform.TextureId = platform.TextureId {}, read: platform.TextureId = platform.TextureId {}, w: u32 = 0u32, h: u32 = 0u32, scale: f32 = 1.0f32 }
+
+/// Nothing of it is made before somebody looks for fights.
+pub struct Fights {
+    priv box_front: platform.PipelineId = platform.PipelineId {}
+    priv box_sum: platform.PipelineId = platform.PipelineId {}
+    priv report: platform.PipelineId = platform.PipelineId {}
+    /// The first is that of the built-in vertex shader.
+    priv pairs: Vec<FightPair> = []
+    /// Whether the next frame is looked at.
+    priv scan: bool = false
+    /// One for each pane of this frame. Without maps where nobody wants one.
+    priv maps: Vec<FightMap> = []
+    /// By number, less one.
+    priv known: Vec<Known> = []
+    priv last: FightReport = FightReport {}
+}
+
+/// The next frame, or picture of `render_to`, is searched for surfaces that fight. It waits for the GPU, so it is for tools.
+pub fn scan_fights(handle: u64) { std.hot.with_box_mut<Renderer, ()>(handle) { mut r => r.fights.scan = true; r.fights.last = FightReport {} } }
+pub fn Session.scan_fights(s: Session) { scan_fights(s.handle) }
+
+/// What that found. Asking forgets it.
+pub fn take_fights(handle: u64) -> FightReport { std.hot.with_box_mut<Renderer, FightReport>(handle) { mut r => std.mem.replace(mut r.fights.last, FightReport {}) } }
+pub fn Session.take_fights(s: Session) -> FightReport { take_fights(s.handle) }
+
+priv fn build_fight_pair(mut d: gpu.Device, vertex: platform.ShaderId) -> FightPair needs { platform.Gpu } fails { core.Diagnostic } {
+    let v = if vertex.valid() { vertex } else { d.shader(MESH_VERT)? }
+    defer { if !vertex.valid() { d.release_shader(v) } }
+    let (f, s) = (d.shader(FIGHT_FRONT_FRAG)?, d.shader(FIGHT_MESH_FRAG)?)
+    defer { d.release_shader(f); d.release_shader(s) }
+    let out = FightPair { vertex }
+    errdefer drop_fight_pair(mut d, out)
+    for i in 0..2 {
+        let desc = platform.PipelineDesc { vertex: v, strides: MESH_STRIDES, per_instance: MESH_STEPS, cull: if i == 0 { .Back } else { .None } }
+        out.front[i] = d.pipeline(platform.PipelineDesc { fragment: f, color: .Rgba8, depth: DEPTH, depth_test: 1u32, depth_write: 1u32, depth_compare: .Greater, ..desc }, mesh_attrs(), "fights, nearest")?
+        out.sum[i] = d.pipeline(platform.PipelineDesc { fragment: s, color: HDR, blend: .PremultipliedAdditive, ..desc }, mesh_attrs(), "fights, sum")?
+    }
+    // Waited for, as the picture is wanted at once.
+    for i in 0..2 { let _ = d.settle(mut out.front[i], true)?; let _ = d.settle(mut out.sum[i], true)? }
+    out
+}
+
+priv fn drop_fight_pair(mut d: gpu.Device, p: FightPair) needs { platform.Gpu } { for i in 0..2 { d.release_pipeline(p.front[i]); d.release_pipeline(p.sum[i]) } }
+
+/// Makes what a look for fights takes, so that the first one holds up no frame. The rest comes when a surface needs it.
+pub fn Session.prepare_fights(s: Session) needs { platform.Gpu } fails { core.Diagnostic } {
+    let failed = std.hot.with_box_mut<Renderer, Option<core.Diagnostic>>(s.handle) { mut r => try { r.prepare_fights()?; .None } catch { d => .Some(d) } }
+    if failed is .Some(d) { fail d }
+}
+
+/// Makes the pipelines that this frame takes and that are not there.
+priv fn Renderer.prepare_fights(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    let boxes = platform.PipelineDesc { strides: [BOX_WORDS * 4u32, 0u32, 0u32], per_instance: [1u32, 0u32, 0u32], cull: .Back }
+    if !r.fights.box_front.valid() {
+        r.fights.box_front = build(mut r.device, "fights, nearest box", BOX_VERT, FIGHT_FRONT_FRAG, platform.PipelineDesc { color: .Rgba8, depth: DEPTH, depth_test: 1u32, depth_write: 1u32, depth_compare: .Greater, ..boxes }, box_attrs())?
+        let _ = r.device.settle(mut r.fights.box_front, true)?
+    }
+    if !r.fights.box_sum.valid() {
+        r.fights.box_sum = build(mut r.device, "fights, sum of boxes", BOX_VERT, FIGHT_BOX_FRAG, platform.PipelineDesc { color: HDR, blend: .PremultipliedAdditive, ..boxes }, box_attrs())?
+        let _ = r.device.settle(mut r.fights.box_sum, true)?
+    }
+    if !r.fights.report.valid() {
+        r.fights.report = build(mut r.device, "fights, report", FULLSCREEN_VERT, FIGHT_REPORT_FRAG, platform.PipelineDesc { color: .Rgba8 }, [])?
+        let _ = r.device.settle(mut r.fights.report, true)?
+    }
+    // Those of a surface that was reloaded or released since.
+    let i = 1u64
+    while i < r.fights.pairs.len() {
+        let p = r.fights.pairs[i]
+        if r.surfaces.any({ s => s is .Some(x) && x.vertex == p.vertex }) { i += 1; continue }
+        drop_fight_pair(mut r.device, p)
+        let _ = r.fights.pairs.remove(i) ?? p
+    }
+    if r.fights.pairs.is_empty() { r.fights.pairs.push(build_fight_pair(mut r.device, platform.ShaderId {})?) }
+    for i in 0..r.surfaces.len() {
+        let .Some(s) = r.surfaces[i] else { continue }
+        if !s.vertex.valid() || r.fights.pairs.any({ p => p.vertex == s.vertex }) { continue }
+        r.fights.pairs.push(build_fight_pair(mut r.device, s.vertex)?)
+    }
+}
+
+/// What a mesh is drawn with, in the first pass or the second.
+pub fn Renderer.fight_pipe(r: Renderer, vertex: platform.ShaderId, both: u64, front: bool) -> platform.PipelineId {
+    for p in r.fights.pairs { if p.vertex == vertex { return if front { p.front[both] } else { p.sum[both] } } }
+    platform.PipelineId {}
+}
+
+/// Which of the two passes, and what the second one reads.
+@derive(Copy)
+priv enum FightPass { Front, Sum(u32) }
+
+/// The words of the number that comes next, for the shaders.
+priv fn push_number(mut g: gpu.Graph, n: u32) -> platform.Words {
+    let at = g.data.len()
+    for x in [(n & 255u32).to_f32() / 255.0f32, (n >> 8u32 & 255u32).to_f32() / 255.0f32, 0.0f32, 0.0f32] { g.push(x) }
+    g.since(at)
+}
+
+/// Numbers past what two bytes hold stand for nobody.
+priv fn numbered(n: u32) -> u32 { if n > 0xffffu32 { 0u32 } else { n } }
+
+/// `alone` is false when the number is that of all that share a draw call.
+priv fn known_mesh(r: Renderer, d: platform.DrawMesh, index: u32, alone: bool) -> Known {
+    let still = if !alone { false } else if d.mesh > 0u32 && r.meshes[d.mesh.to_u64() - 1] is .Some(m) { m.joints == 0u32 } else { false }
+    Known {
+        who: Fighter { kind: .Mesh, index, mesh: d.mesh, material: d.material }, pos: core.V3.new(d.pos_x, d.pos_y, d.pos_z), rot: core.Quat.new(d.rot_x, d.rot_y, d.rot_z, d.rot_w),
+        size: if still { core.V3.new(d.stretch_x, d.stretch_y, d.stretch_z).scale(d.scale) } else { core.V3 {} },
+    }
+}
+
+/// A solid mesh of the frame, from the words that go to the GPU.
+priv fn Renderer.instance_at(r: Renderer, i: u32) -> platform.DrawMesh {
+    let at = r.casters.words + i.to_u64() * MESH_WORDS.to_u64()
+    // Without the mesh and the material, which are no floats: from the place on.
+    let x = [0.0f32; 11]
+    for k in 0..11 { x[k] = std.f32.from_bits(r.graph.data[at + 2 + k]) }
+    platform.DrawMesh { material: r.graph.data[at + 1], pos_x: x[0], pos_y: x[1], pos_z: x[2], rot_x: x[3], rot_y: x[4], rot_z: x[5], rot_w: x[6], scale: x[7], stretch_x: x[8], stretch_y: x[9], stretch_z: x[10] }
+}
+
+/// Everything solid, each with its number, and in the second pass also what is seen through: it fights with what is behind
+/// it. Both passes count alike, and the first keeps what each number stands for.
+priv fn Renderer.draw_fighters(mut r: Renderer, i: u64, pass: FightPass, skinned: [platform.Words; 2]) {
+    let pane = r.panes[i]
+    let none = Maps { shadow: r.white, occlusion: r.white, sky: r.white, lamps: r.white }
+    let front = pass is .Front
+    let (first_bind, bind_count) = match pass { .Front => (0u32, 0u32), .Sum(bind) => (bind, 1u32) }
+    if front { r.fights.known.clear() }
+    let n = 0u32
+    let total = r.stats.boxes + r.stats.meshes + r.stats.kept_meshes
+    let ones = r.fights.scan && total <= FIGHT_ONES
+    let step = if ones { 1u32 } else { std.num.max(r.stats.boxes, 1u32) }
+    let k = 0u32
+    while k < r.stats.boxes {
+        n += 1u32
+        if front { r.fights.known.push(Known { who: Fighter { kind: .Box, index: k } }) }
+        r.graph.draw(platform.DrawCall {
+            pipeline: if front { r.fights.box_front } else { r.fights.box_sum }, vertex_data: [pane.camera, platform.Words {}, platform.Words {}], fragment_data: [push_number(mut r.graph, numbered(n)), platform.Words {}],
+            first_bind, bind_count, instances: step, first_instance: k, ..r.boxes_call()
+        })
+        k += step
+    }
+    let from = r.this_frame(MESHES, skinned)
+    for j in 0..r.runs.len() {
+        let run = r.runs[j]
+        let step = if ones { 1u32 } else { std.num.max(run.count, 1u32) }
+        let k = 0u32
+        while k < run.count {
+            n += 1u32
+            if front { r.fights.known.push(known_mesh(r, platform.DrawMesh { mesh: run.mesh.to_u32() + 1u32, ..r.instance_at(run.first + k) }, k, ones)) }
+            r.draw_run(.Fight(push_number(mut r.graph, numbered(n)), first_bind, front), Run { first: run.first + k, count: step, ..run }, from, pane.camera, none)
+            k += step
+        }
+    }
+    if !r.kept_draws.panes.is_empty() {
+        for j in r.kept_draws.panes[i]..r.kept_draws.panes[i + 1] {
+            let near = r.kept_draws.parts[j]
+            if !near.seen { continue }
+            let d = r.kept_draws.draws[near.draw.to_u64()]
+            let p = r.kept[d.kept.to_u64() - 1].parts[near.part.to_u64()]
+            let run = Run { mesh: p.mesh.to_u64() - 1, material: (if d.material != 0u32 { d.material } else { p.material }).to_u64() - 1, first: p.first, count: p.count }
+            let step = if ones { 1u32 } else { std.num.max(p.count, 1u32) }
+            let k = 0u32
+            while k < p.count {
+                n += 1u32
+                if front { r.fights.known.push(Known { who: Fighter { kind: .Kept, index: p.first + k, mesh: p.mesh, material: run.material.to_u32() + 1u32 } }) }
+                r.draw_kept_run(.Fight(push_number(mut r.graph, numbered(n)), first_bind, front), Run { first: p.first + k, count: step, ..run }, near.draw, pane.camera, none)
+                k += step
+            }
+        }
+    }
+    let veils = r.glass.draws.len()
+    for k in 0..veils {
+        n += 1u32
+        let at = r.glass.order[i * veils + k].at
+        let d = r.glass.draws[at.to_u64()]
+        if front { r.fights.known.push(known_mesh(r, d, at, true)); continue }
+        r.draw_run(.Fight(push_number(mut r.graph, numbered(n)), first_bind, false), Run { mesh: d.mesh.to_u64() - 1, material: d.material.to_u64() - 1, first: (i * veils + k).to_u32(), count: 1u32 }, r.this_frame(SORTED, skinned), pane.camera, none)
+    }
+}
+
+/// Where a pane lies in a map of the scene that is `k` times as large.
+priv fn shrunk(v: [f32; 4], k: f32) -> [f32; 4] { [v[0] * k, v[1] * k, v[2] * k, v[3] * k] }
+
+/// The passes for every pane that is scanned or shows its fights. Each has maps of its own, as panes may lie over each other.
+pub fn Renderer.draw_fights(mut r: Renderer, s: Sizes, skinned: [platform.Words; 2]) needs { platform.Gpu } fails { core.Diagnostic } {
+    r.fights.maps.clear()
+    let wanted = r.fights.scan
+    for pane in r.panes { if r.post_of(pane.at).view == .Fights { wanted = true } }
+    if !wanted { return }
+    // Whoever looks for fights asked for it, and the game cannot make these earlier: none is told to be late.
+    r.device.set_drawing(false)
+    defer r.device.set_drawing(true)
+    r.prepare_fights()?
+    let k = std.num.min(1.0f32, FIGHT_SIZE.to_f32() / std.num.max(s.scene_w, s.scene_h).to_f32())
+    let (width, height) = (scaled_px(s.scene_w, k), scaled_px(s.scene_h, k))
+    for i in 0..r.panes.len() {
+        let pane = r.panes[i]
+        if !r.fights.scan && r.post_of(pane.at).view != .Fights { r.fights.maps.push(FightMap {}); continue }
+        let view = shrunk(pane.view, k)
+        let depth = r.graph.transient(platform.TextureDesc { width, height, format: DEPTH })
+        let nearest = r.graph.transient(platform.TextureDesc { width, height, format: .Rgba8 })
+        let sums = r.graph.transient(platform.TextureDesc { width, height, format: HDR })
+        r.graph.pass(gpu.Pass { name: "fights nearest", color: nearest, depth, clear_color: [0.0f32; 4], clear_depth: 0.0f32, view })
+        r.draw_fighters(i, .Front, skinned)
+        r.graph.pass(gpu.Pass { name: "fights sum", color: sums, clear_color: [0.0f32; 4], view })
+        let bind = r.graph.bind([platform.TextureBind { texture: depth, sampler: r.nearest }])
+        r.draw_fighters(i, .Sum(bind), skinned)
+        let map = FightMap { sums, w: width, h: height, scale: k }
+        if r.fights.scan {
+            map.read = r.device.texture(platform.TextureDesc { width, height: height * 3u32, format: .Rgba8, usage: platform.TEX_TARGET | platform.TEX_SAMPLED }, [])?
+            r.graph.pass(gpu.Pass { name: "fights report", color: map.read })
+            r.graph.draw(platform.DrawCall {
+                pipeline: r.fights.report, count: 3u32, bind_count: 3u32,
+                first_bind: r.graph.bind([platform.TextureBind { texture: depth, sampler: r.nearest }, platform.TextureBind { texture: nearest, sampler: r.nearest }, platform.TextureBind { texture: sums, sampler: r.nearest }]),
+            })
+        }
+        r.fights.maps.push(map)
+    }
+}
+
+/// How many surfaces lie in the nearest plane of each pixel of a pane.
+pub fn Renderer.fight_sums(r: Renderer, pane: Pane) -> platform.TextureId {
+    for i in 0..r.panes.len() { if r.panes[i].at == pane.at && i < r.fights.maps.len() { return r.fights.maps[i].sums } }
+    platform.TextureId {}
+}
+
+/// Pixels that the same two fight over.
+@derive(Copy)
+priv struct Patch { a: u32, b: u32, pane: u64, pixels: u32 = 0u32, x: u64 = 0, y: u64 = 0, at_x: u32 = 0u32, at_y: u32 = 0u32, off: f32 = 1.0e30f32, depth: f32 = 0.0f32 }
+
+/// After the frame was sent: reads the maps of a scan. A scan is over with its frame, also when that failed.
+pub fn Renderer.read_fights(mut r: Renderer, s: Sizes) needs { platform.Gpu } {
+    if !r.fights.scan { return }
+    r.fights.scan = false
+    let patches: Vec<Patch> = []
+    let found = FightReport { looked: !r.fights.maps.is_empty() }
+    for i in 0..r.fights.maps.len() {
+        let m = r.fights.maps[i]
+        let bytes = Vec.filled<u8>(m.w.to_u64() * m.h.to_u64() * 12, 0u8)
+        if platform.Gpu.read_texture(m.read, mut bytes.slice_mut(0, bytes.len())) == 0 { found.looked = false }
+        else { r.find_patches(i, m, bytes.view_of(), mut patches) }
+        r.device.release_texture(m.read)
+        r.fights.maps[i].read = platform.TextureId {}
+    }
+    patches.retain { p => p.pixels >= FIGHT_LEAST }
+    patches.sort_by { a, b => b.pixels.cmp(a.pixels) }
+    found.found = patches.len().to_u32()
+    for p in patches {
+        if found.fights.len() == FIGHTS_TOLD { break }
+        found.fights.push(r.fight_of(p, s))
+    }
+    r.fights.last = move found
+}
+
+/// Drops the pictures of a scan whose frame was never sent.
+pub fn Renderer.drop_fights(mut r: Renderer) needs { platform.Gpu } {
+    if !r.fights.scan { return }
+    r.fights.scan = false
+    for m in r.fights.maps { if m.read.valid() { r.device.release_texture(m.read) } }
+    r.fights.maps.clear()
+}
+
+/// Gathers the pixels of a map by who fights there. One counts only as part of a square of two by two: where two surfaces cross
+/// there is a line at most one pixel wide, which nobody sees flicker.
+priv fn Renderer.find_patches(r: Renderer, pane: u64, m: FightMap, b: [u8], mut out: Vec<Patch>) {
+    let (w, h) = (m.w.to_u64(), m.h.to_u64())
+    let row = w * 4
+    let from = out.len()
+    let places: Map<u64, u64> = Map.new<u64, u64>()
+    // First how many and where, then the pixel nearest to their middle.
+    for turn in 0..2 {
+        for y in 0..h {
+            for x in 0..w {
+                let at = y * row + x * 4
+                if b[at + 2] < 2u8 { continue }
+                let left = x > 0 && b[at - 2] >= 2u8
+                let right = x + 1 < w && b[at + 6] >= 2u8
+                let up = y > 0 && (left && b[at + 2 - row] >= 2u8 && b[at - 2 - row] >= 2u8 || right && b[at + 2 - row] >= 2u8 && b[at + 6 - row] >= 2u8)
+                let down = y + 1 < h && (left && b[at + 2 + row] >= 2u8 && b[at - 2 + row] >= 2u8 || right && b[at + 2 + row] >= 2u8 && b[at + 6 + row] >= 2u8)
+                if !up && !down || r.is_covered(pane, x, y, m) { continue }
+                let other = at + h * row
+                let one = b[at].to_u32() | (b[at + 1].to_u32() << 8u32)
+                let two = if b[at + 2] == 2u8 { b[other].to_u32() | (b[other + 1].to_u32() << 8u32) } else { 0u32 }
+                // Which is nearer changes from pixel to pixel.
+                let (lo, hi) = (std.num.min(one, two), std.num.max(one, two))
+                let key = lo.to_u64() << 32u64 | hi.to_u64()
+                if turn == 0 {
+                    let k = match places.get_cloned(key) { .Some(k) => k, .None => {
+                        places.insert(key, out.len())
+                        out.push(Patch { a: lo, b: hi, pane })
+                        out.len() - 1
+                    } }
+                    out[k].pixels += 1u32
+                    out[k].x += x
+                    out[k].y += y
+                } else if places.get_cloned(key) is .Some(k) {
+                    let p = out[k]
+                    let (dx, dy) = (x.to_f32() - p.x.to_f32() / p.pixels.to_f32(), y.to_f32() - p.y.to_f32() / p.pixels.to_f32())
+                    let off = dx * dx + dy * dy
+                    if off < p.off {
+                        out[k].off = off
+                        out[k].at_x = x.to_u32()
+                        out[k].at_y = y.to_u32()
+                        out[k].depth = std.f32.from_bits(std.bytes.load_u32_le(b, other + h * row))
+                    }
+                }
+            }
+        }
+        if out.len() == from { return }
+    }
+}
+
+/// Whether a later pane lies over that pixel of the map.
+priv fn Renderer.is_covered(r: Renderer, pane: u64, x: u64, y: u64, m: FightMap) -> bool {
+    if pane + 1 == r.panes.len() { return false }
+    let (px, py) = (x.to_f32() + 0.5f32, y.to_f32() + 0.5f32)
+    for i in pane + 1..r.panes.len() {
+        let v = shrunk(r.panes[i].view, m.scale)
+        if px >= v[0] && py >= v[1] && px < v[0] + v[2] && py < v[1] + v[3] { return true }
+    }
+    false
+}
+
+/// Of what a number stands for, with the place in its own coordinates.
+priv fn Renderer.fighter(r: Renderer, n: u32, place: core.V3) -> Fighter {
+    if n == 0u32 || n.to_u64() > r.fights.known.len() { return Fighter {} }
+    let k = r.fights.known[n.to_u64() - 1]
+    if k.size.x == 0.0f32 || k.size.y == 0.0f32 || k.size.z == 0.0f32 { return k.who }
+    let p = k.rot.conjugated().rotate(place.sub(k.pos))
+    Fighter { own: .Some(core.V3.new(p.x / k.size.x, p.y / k.size.y, p.z / k.size.z)), ..k.who }
+}
+
+priv fn Renderer.fight_of(r: Renderer, p: Patch, s: Sizes) -> Fight {
+    let (m, pane) = (r.fights.maps[p.pane], r.panes[p.pane])
+    let (c, v) = (pane.seen.camera, pane.view)
+    let (x, y) = ((p.at_x.to_f32() + 0.5f32) / m.scale, (p.at_y.to_f32() + 0.5f32) / m.scale)
+    let sight = sight_of(pane.seen)
+    let metres = c.near * c.far / (c.near + p.depth * (c.far - c.near))
+    let (across, down) = ((x - v[0]) / v[2] * 2.0f32 - 1.0f32, (y - v[1]) / v[3] * 2.0f32 - 1.0f32)
+    let ray = sight.axes.forward.add(sight.axes.right.scale(across * sight.wide)).sub(sight.axes.up.scale(down * sight.high))
+    let place = sight.eye.add(ray.scale(metres))
+    let (kx, ky) = (s.w.to_f32() / s.scene_w.to_f32(), s.h.to_f32() / s.scene_h.to_f32())
+    Fight {
+        a: r.fighter(p.a, place), b: r.fighter(p.b, place), same: p.a == p.b, viewport: pane.at.to_u32(),
+        pixels: std.f32.round(p.pixels.to_f32() * kx * ky / (m.scale * m.scale)).to_u32(), x: x * kx, y: y * ky, place,
+    }
+}

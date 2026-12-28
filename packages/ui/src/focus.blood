@@ -1,0 +1,478 @@
+/// Who has the focus, what the pointer is on, and which messages come of it. Four seats at once, each with its own focus; the
+/// mouse is seat 0's. Directions and distances are those on the target, whatever stage or transform a widget is in.
+namespace ui
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum Dir { Up, Down, Left, Right }
+
+/// Who sent a message of `finish`: a seat, and what it pressed.
+@derive(Copy, Eq, std.Json)
+pub struct Sent { pub seat: u32 = 0u32, pub id: u64 = 0u64 }
+
+/// Something a seat can focus, and what it does. The parts are nodes, 0 for none.
+@derive(Copy)
+priv struct FocusEntry<Msg: Copy> {
+    id: u64
+    node_idx: u64
+    /// The seats that may have it, a bit each; the set it is in, in `Context.sets` from 1; and the dialog, from 1.
+    seats: u32 = ALL_SEATS
+    set: u32 = 0u32
+    layer: u32 = 0u32
+    /// By confirm or a click; `confirm` is by the first alone.
+    press: Option<Msg> = .None
+    confirm: Option<Msg> = .None
+    /// Instead of moving the focus on.
+    left: Option<Msg> = .None
+    right: Option<Msg> = .None
+    less: u32 = 0u32
+    more: u32 = 0u32
+    /// Where a value is dragged along.
+    track: u32 = 0u32
+    edits: bool = false
+    /// Left and right never lead away, also where there is no message for them.
+    holds: bool = false
+    /// Its track can be taken a little beside it, as the engine's slider.
+    slack: bool = false
+    /// In a space that is flat: nobody can reach it.
+    gone: bool = false
+}
+
+/// A focus set of `View.focus_set`.
+@derive(Copy)
+priv struct SetRec { id: u64, rule: NavRule, alone: bool }
+
+/// Whether a seat may have this one now: it is open to the seat and under no dialog of it, and in a set for one seat at a time,
+/// no other seat is on it.
+priv fn can_land<Msg: Copy>(ctx: Context<Msg>, i: u64, seat: u64) -> bool {
+    let e = ctx.focus_items[i]
+    if !fits(ctx, i, seat) { return false }
+    if e.set > 0u32 && ctx.sets[e.set.to_u64() - 1].alone {
+        for o in 0..4 { if o != seat && ctx.focus[o] == e.id { return false } }
+    }
+    true
+}
+
+/// The same, whoever else is on it.
+priv fn fits<Msg: Copy>(ctx: Context<Msg>, i: u64, seat: u64) -> bool {
+    let e = ctx.focus_items[i]
+    !e.gone && e.seats & seat_bit(seat.to_u32()) != 0u32 && e.layer >= ctx.top[seat]
+}
+
+priv fn is_alone<Msg: Copy>(ctx: Context<Msg>, i: u64) -> bool { let set = ctx.focus_items[i].set; set > 0u32 && ctx.sets[set.to_u64() - 1].alone }
+
+@derive(Copy)
+priv struct FocusLink { from: u64, dir: Dir, to: u64 }
+
+/// How far a scroll was when it was declared, and where it is now. The next frame hands the difference to its owner.
+@derive(Copy)
+priv struct ScrollRec { id: u64, node: u64, layer: u32 = 0u32, seats: u32 = ALL_SEATS, from_x: f32 = 0.0f32, from_y: f32 = 0.0f32, to_x: f32 = 0.0f32, to_y: f32 = 0.0f32, max_x: f32 = 0.0f32, max_y: f32 = 0.0f32 }
+
+/// Pixels of content, in its own units, to a notch of the wheel.
+priv const WHEEL_STEP: f32 = 60.0f32
+
+priv fn find_open<Msg: Copy>(ctx: Context<Msg>, id: u64, seat: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    for i in 0..ctx.focus_items.len() {
+        if ctx.focus_items[i].id == id && can_land(ctx, i, seat) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn first_open<Msg: Copy>(ctx: Context<Msg>, seat: u64) -> Option<u64> {
+    for i in 0..ctx.focus_items.len() {
+        if can_land(ctx, i, seat) { return .Some(i) }
+    }
+    .None
+}
+
+/// A node's box on the target, upright, where it belongs: what glides is where it goes. Directions from there do not depend on
+/// how far a frame is on the way, and a seat goes where the thing will be.
+priv fn target_box(nodes: [Node], spaces: [Space], idx: u64) -> core.Rect { let n = nodes[idx]; bounds_through(spaces[n.space.to_u64()].rest, node_rect(n)) }
+
+/// What can be focused, as `nav_step` has it: where it is on the target, and whether this seat may have it.
+priv fn fill_spots<Msg: Copy>(mut ctx: Context<Msg>, seat: u64) {
+    ctx.spots.clear()
+    for i in 0..ctx.focus_items.len() {
+        let e = ctx.focus_items[i]
+        let spot = NavSpot {
+            id: e.id, rect: target_box(ctx.nodes, ctx.spaces, e.node_idx), seats: if can_land(ctx, i, seat) { seat_bit(seat.to_u32()) } else { 0u32 },
+            set: if e.set > 0u32 { ctx.sets[e.set.to_u64() - 1].id } else { 0u64 },
+        }
+        ctx.spots.push(spot)
+    }
+}
+
+priv fn rule_of<Msg: Copy>(ctx: Context<Msg>, i: u64) -> NavRule {
+    let set = ctx.focus_items[i].set
+    if set > 0u32 { ctx.sets[set.to_u64() - 1].rule } else { NavRule {} }
+}
+
+/// Where a seat goes whose focus cannot stay. Into a dialog that came over it: its first. From what is there but is another
+/// seat's now, or from what a dialog gave back and is gone: to what is nearest to where it was. Else, as when a page changed: to
+/// the first it may have.
+priv fn landing<Msg: Copy>(mut ctx: Context<Msg>, seat: u64, before: u64) -> Option<u64> {
+    let (covered, taken) = (false, false)
+    for e in ctx.focus_items {
+        if before != 0u64 && e.id == before && !e.gone { if e.layer < ctx.top[seat] { covered = true } else { taken = true } }
+    }
+    if !covered && (taken || ctx.given_back[seat]) && ctx.focus_at[seat] is .Some(p) {
+        fill_spots(mut ctx, seat)
+        if nearest_spot(ctx.spots, p, seat.to_u32()) is .Some(i) { return .Some(i) }
+    }
+    first_open(ctx, seat)
+}
+
+/// A message, and who sent it.
+priv fn send<Msg: Copy>(mut ctx: Context<Msg>, mut msgs: Vec<Msg>, m: Msg, seat: u64, id: u64) {
+    msgs.push(m.clone())
+    ctx.sent.push(Sent { seat: seat.to_u32(), id })
+}
+/// Whether the pointer is on a node, where it shows: inside its clips and in the shapes of its masks.
+priv fn is_under<Msg: Copy>(ctx: Context<Msg>, idx: u64, p: core.V2) -> bool {
+    let n = ctx.nodes[idx]
+    if !is_inside_clip(ctx, n.clip, p) { return false }
+    // What has no area on the screen, such as a thing that grows in from nothing, cannot be pressed.
+    let sp = ctx.spaces[n.space.to_u64()]
+    if !(std.f32.abs(sp.to_target.determinant()) * n.w * n.h >= 1.0f32) { return false }
+    let .Some(at) = into_space(ctx.spaces, n.space, p) else { return false }
+    node_rect(n).contains(at.x, at.y)
+}
+
+priv fn is_inside_clip<Msg: Copy>(ctx: Context<Msg>, clip: u32, p: core.V2) -> bool {
+    if clip == 0u32 { return true }
+    let .Some(r) = ctx.clips[clip.to_u64()].left else { return false }
+    if !r.contains(p.x, p.y) { return false }
+    let at = clip
+    while at > 0u32 {
+        let c = ctx.clips[at.to_u64()]
+        if c.canvas > 0u32 {
+            let n = ctx.nodes[c.node.to_u64()]
+            let k = ctx.pen.done[c.canvas.to_u64() - 1]
+            let .Some(q) = into_space(ctx.spaces, n.space, p) else { return false }
+            if !drawing_covers(ctx.pen, k, core.V2.new((q.x - n.x) * share(k.w, n.w), (q.y - n.y) * share(k.h, n.h))) { return false }
+        }
+        at = c.parent
+    }
+    true
+}
+
+/// `a` to `b`, or 1 when that makes no sense.
+priv fn share(a: f32, b: f32) -> f32 { let s = a / b; if std.f32.is_finite(s) && s > 0.0f32 { s } else { 1.0f32 } }
+
+priv fn resolve<Msg: Copy>(mut ctx: Context<Msg>) {
+    resolve_spaces(ctx.nodes.view_of(), mut ctx.spaces, mut ctx.clips, ctx.view_w, ctx.view_h, ctx.groups.view_of(), mut ctx.glides, ctx.motion_in.view_of())
+}
+
+/// Moves the content of a scroll by so much, as far as it goes. False when it is there already.
+priv fn scroll_by<Msg: Copy>(mut ctx: Context<Msg>, node: u64, dx: f32, dy: f32) -> bool {
+    let (room_x, room_y) = scroll_reach(ctx.nodes.view_of(), ctx.spaces, node)
+    let n = ctx.nodes[node]
+    let (x, y) = (std.f32.clamp(n.pin_x + dx, 0.0f32, room_x), std.f32.clamp(n.pin_y + dy, 0.0f32, room_y))
+    let (by_x, by_y) = (n.pin_x - x, n.pin_y - y)
+    if by_x == 0.0f32 && by_y == 0.0f32 { return false }
+    ctx.nodes[node].pin_x = x
+    ctx.nodes[node].pin_y = y
+    let count = ctx.nodes.len()
+    shift_children(mut ctx.nodes.slice_mut(0, count), node, by_x, by_y)
+    resolve(mut ctx)
+    true
+}
+
+/// The innermost scroll under the pointer that can still go that way takes the wheel.
+priv fn turn_wheel<Msg: Copy>(mut ctx: Context<Msg>, nav: SeatNav) {
+    let (wx, wy) = (nav.scroll_x, nav.scroll_y)
+    if wx == 0.0f32 && wy == 0.0f32 || !std.f32.is_finite(wx + wy) { return }
+    let k = ctx.scrolls.len()
+    while k > 0 {
+        k -= 1
+        let node = ctx.scrolls[k].node
+        if ctx.scrolls[k].layer < ctx.top[0] || ctx.scrolls[k].seats & 1u32 == 0u32 { continue }
+        if !is_under(ctx, node, core.V2.new(nav.mouse_x, nav.mouse_y)) { continue }
+        // A list that lies on its side turns with the ordinary wheel.
+        let (room_x, room_y) = scroll_reach(ctx.nodes.view_of(), ctx.spaces, node)
+        let (dx, dy) = if room_y <= 0.0f32 && room_x > 0.0f32 { (wx - wy, 0.0f32) } else { (wx, 0.0f32 - wy) }
+        if scroll_by(mut ctx, node, dx * WHEEL_STEP, dy * WHEEL_STEP) { return }
+    }
+}
+
+/// Scrolls until a node that got the focus can be seen, in every scroll around it.
+priv fn reveal<Msg: Copy>(mut ctx: Context<Msg>, idx: u64) {
+    let at = ctx.nodes[idx].parent
+    while at >= 0i32 {
+        let s = ctx.nodes[at.to_u64()]
+        let up = s.parent
+        if s.kind == .Scroll && ctx.spaces[s.space.to_u64()].rest.inverse() is .Some(back) {
+            let r = bounds_through(back.mul(ctx.spaces[ctx.nodes[idx].space.to_u64()].rest), node_rect(ctx.nodes[idx]))
+            let pad = s.box_cfg.pad
+            let dx = needed(r.x, r.w, s.x + pad.left, s.w - pad.horiz())
+            let dy = needed(r.y, r.h, s.y + pad.top, s.h - pad.vert())
+            let _ = scroll_by(mut ctx, at.to_u64(), dx, dy)
+        }
+        at = up
+    }
+}
+
+/// How far to go for `at .. at + size` to be in `from .. from + room`. What is too large shows its beginning.
+priv fn needed(at: f32, size: f32, from: f32, room: f32) -> f32 {
+    if at < from || size > room { at - from } else if at + size > from + room { at + size - from - room } else { 0.0f32 }
+}
+
+/// Where the pointer is along a slider, 0 to 1.
+priv fn dragged_to<Msg: Copy>(ctx: Context<Msg>, e: FocusEntry<Msg>, p: core.V2) -> Option<f32> {
+    let n = ctx.nodes[e.track.to_u64()]
+    let at = into_space(ctx.spaces, n.space, p)?
+    if n.w > 0.0f32 { .Some(std.f32.clamp((at.x - n.x) / n.w, 0.0f32, 1.0f32)) } else { .None }
+}
+
+priv fn use_mouse<Msg: Copy>(mut ctx: Context<Msg>, nav: SeatNav, mut msgs: Vec<Msg>) {
+    let p = core.V2.new(nav.mouse_x, nav.mouse_y)
+    let moved = nav.mouse_x != ctx.mouse_x || nav.mouse_y != ctx.mouse_y
+    ctx.mouse_x = nav.mouse_x
+    ctx.mouse_y = nav.mouse_y
+    if !nav.mouse_down { ctx.grabbed = 0u64 }
+    if ctx.grabbed != 0u64 {
+        let .Some(i) = find_open(ctx, ctx.grabbed, 0) else { ctx.grabbed = 0u64; return }
+        ctx.hovered = ctx.grabbed
+        if dragged_to(ctx, ctx.focus_items[i], p) is .Some(t) { ctx.dragged = .Some((ctx.grabbed, t)) }
+        return
+    }
+    if nav.mouse_clicked { ctx.writing.boxes[0] = 0u64 }
+    let .Some(i) = mouse_on_item(ctx, p) else { return }
+    press_item(mut ctx, i, p, moved, nav, mut msgs)
+}
+
+/// What the mouse may have at `p`: the last one declared is on top.
+priv fn mouse_on_item<Msg: Copy>(ctx: Context<Msg>, p: core.V2) -> Option<u64> {
+    let i = ctx.focus_items.len()
+    while i > 0 {
+        i -= 1
+        if can_land(ctx, i, 0) && is_under(ctx, ctx.focus_items[i].node_idx, p) { return .Some(i) }
+    }
+    .None
+}
+
+/// A click that waited for the keys of its frame: on what it hit then, if the mouse may still have that, at the same place of it,
+/// wherever that is now. A click on nothing ends the writing and does nothing else.
+priv fn press_held<Msg: Copy>(mut ctx: Context<Msg>, c: HeldClick, mut msgs: Vec<Msg>) {
+    ctx.writing.boxes[0] = 0u64
+    let .Some(i) = find_open(ctx, c.id, 0) else { return }
+    let n = ctx.nodes[ctx.focus_items[i].node_idx]
+    let p = ctx.spaces[n.space.to_u64()].to_target.point(core.V2.new(n.x + c.u * n.w, n.y + c.v * n.h))
+    press_item(mut ctx, i, p, false, SeatNav { active: true, mouse_x: p.x, mouse_y: p.y, mouse_clicked: true }, mut msgs)
+}
+
+/// What the mouse does to what it is on.
+priv fn press_item<Msg: Copy>(mut ctx: Context<Msg>, i: u64, p: core.V2, moved: bool, nav: SeatNav, mut msgs: Vec<Msg>) {
+    let e = ctx.focus_items[i]
+    ctx.hovered = e.id
+    // What the pointer goes to is in view already. While the seat writes, only a click takes its focus away: hovering shows.
+    if moved && ctx.writing.boxes[0] == 0u64 || nav.mouse_clicked { ctx.focus[0] = e.id; ctx.shown[0] = e.id }
+    if !nav.mouse_clicked { return }
+    // Of two parts that lie on each other, the one declared later is on top, and alone is hit.
+    let on_less = e.less > 0u32 && is_under(ctx, e.less.to_u64(), p)
+    let on_more = e.more > 0u32 && is_under(ctx, e.more.to_u64(), p)
+    if on_less && on_more { if e.more > e.less { on_less = false } else { on_more = false } }
+    if !(on_less && e.left is .Some(_)) && !(on_more && e.right is .Some(_)) { if e.press is .Some(m) { send(mut ctx, mut msgs, m.clone(), 0, e.id) } }
+    if on_less { if e.left is .Some(m) { send(mut ctx, mut msgs, m.clone(), 0, e.id) } }
+    if on_more { if e.right is .Some(m) { send(mut ctx, mut msgs, m.clone(), 0, e.id) } }
+    if e.track > 0u32 {
+        let n = ctx.nodes[e.track.to_u64()]
+        if into_space(ctx.spaces, n.space, p) is .Some(q) {
+            // The engine's thin bar can be taken a little beside its ends, anywhere on its row; a track of the game's only where it is.
+            let hit = if e.slack { q.x >= n.x - n.h && q.x <= n.x + n.w + n.h } else { is_under(ctx, e.track.to_u64(), p) }
+            if hit && dragged_to(ctx, e, p) is .Some(t) {
+                ctx.grabbed = if nav.mouse_down { e.id } else { 0u64 }
+                ctx.dragged = .Some((e.id, t))
+            }
+        }
+    }
+    if e.edits && ctx.typing == .Some(0u32) {
+        ctx.writing.boxes[0] = e.id
+        if into_space(ctx.spaces, ctx.nodes[e.node_idx].space, p) is .Some(q) { let n = ctx.nodes[e.node_idx]; ctx.writing.pointed = .Some(PointedAt { id: e.id, x: q.x - n.x, w: n.w }) }
+    }
+}
+
+/// What a click hits, and where on it, as a share of its box.
+priv fn held_click<Msg: Copy>(ctx: Context<Msg>, p: core.V2) -> HeldClick {
+    let .Some(i) = mouse_on_item(ctx, p) else { return HeldClick {} }
+    let n = ctx.nodes[ctx.focus_items[i].node_idx]
+    let .Some(q) = into_space(ctx.spaces, n.space, p) else { return HeldClick {} }
+    HeldClick { id: ctx.focus_items[i].id, u: share_of(q.x - n.x, n.w), v: share_of(q.y - n.y, n.h) }
+}
+priv fn share_of(a: f32, whole: f32) -> f32 { if whole > 0.0f32 && std.f32.is_finite(a / whole) { a / whole } else { 0.5f32 } }
+
+/// A seat's pad or keyboard.
+priv fn use_pad<Msg: Copy>(mut ctx: Context<Msg>, s: u64, nav: SeatNav, mut msgs: Vec<Msg>) {
+    // Where the mouse put it, or where it was, also when `decide_reach` took that from it.
+    let before = if ctx.focus[s] == 0u64 { ctx.evicted[s] } else { ctx.focus[s] }
+    let found = find_open(ctx, before, s)
+    if found is .None { found = landing(mut ctx, s, before) }
+    ctx.given_back[s] = false
+    let .Some(cur) = found else {
+        ctx.focus[s] = 0u64
+        ctx.writing.boxes[s] = 0u64
+        return
+    }
+    ctx.focus[s] = ctx.focus_items[cur].id
+    // Keys that a text box takes are no moves. Those that ended it are not either.
+    let writes = ctx.writing.boxes[s]
+    let typed = ctx.swallow[s] || writes != 0u64 && writes == ctx.focus[s]
+    // Confirm or cancel of a pad ends it too, and the box hears of it in the next frame, after the keys of this one.
+    if typed && writes != 0u64 && writes == ctx.focus[s] && (nav.confirm || nav.cancel) { ctx.writing.ended_for[s] = writes; ctx.writing.ended[s] = if nav.cancel { .Cancelled } else { .Submitted } }
+    if typed && (nav.cancel || nav.confirm) || writes != ctx.focus[s] { ctx.writing.boxes[s] = 0u64 }
+    if !typed {
+        let e = ctx.focus_items[cur]
+        let dir: Option<Dir> = if nav.right { .Some(.Right) } else if nav.left { .Some(.Left) } else if nav.down { .Some(.Down) } else if nav.up { .Some(.Up) } else { .None }
+        if dir is .Some(d) {
+            let own: Option<Msg> = match d { .Left => e.left, .Right => e.right, .Up | .Down => .None }
+            if own is .Some(m) { send(mut ctx, mut msgs, m.clone(), s, e.id) } else if !(e.holds && (d == .Left || d == .Right)) {
+                cur = next_focus(mut ctx, cur, s, d, nav)
+                ctx.focus[s] = ctx.focus_items[cur].id
+            }
+        }
+        if nav.confirm {
+            let now = ctx.focus_items[cur]
+            if now.press is .Some(m) { send(mut ctx, mut msgs, m.clone(), s, now.id) } else if now.confirm is .Some(m) { send(mut ctx, mut msgs, m.clone(), s, now.id) }
+            if now.edits && ctx.typing == .Some(s.to_u32()) { ctx.writing.boxes[s] = now.id }
+        }
+    }
+    // Also where the game put it, or a dialog gave it back.
+    if ctx.focus[s] != ctx.shown[s] { reveal(mut ctx, ctx.focus_items[cur].node_idx) }
+    ctx.shown[s] = ctx.focus[s]
+    ctx.focus_at[s] = .Some(mid(target_box(ctx.nodes, ctx.spaces, ctx.focus_items[cur].node_idx)))
+}
+
+/// Where a link leads, or else where `nav_step` would go.
+priv fn next_focus<Msg: Copy>(mut ctx: Context<Msg>, cur: u64, seat: u64, d: Dir, nav: SeatNav) -> u64 {
+    for l in ctx.links { if l.from == ctx.focus_items[cur].id && l.dir == d { if find_open(ctx, l.to, seat) is .Some(i) { return i } } }
+    fill_spots(mut ctx, seat)
+    let dx = if nav.right { 1.0f32 } else if nav.left { -1.0f32 } else { 0.0f32 }
+    let dy = if nav.down { 1.0f32 } else if nav.up { -1.0f32 } else { 0.0f32 }
+    step_spot(ctx.spots, cur, d, dx, dy, seat.to_u32(), rule_of(ctx, cur))
+}
+
+/// Layout; then what each seat and the mouse may reach this frame; then what they did, only with that.
+priv fn settle<Msg: Copy>(mut ctx: Context<Msg>, seats: [SeatNav], mut msgs: Vec<Msg>) {
+    let count = ctx.nodes.len()
+    measure_node(mut ctx.nodes.slice_mut(0, count), ctx.text_buf.view_of(), ctx.mono, ctx.fonts, 0u64)
+    place_node(mut ctx.nodes.slice_mut(0, count), 0u64, 0.0f32, 0.0f32, ctx.view_w, ctx.view_h, ctx.safe)
+    count_staying(mut ctx)
+    resolve(mut ctx)
+    reach_scrolls(mut ctx)
+    decide_reach(mut ctx, seats)
+
+    // A slider that was dragged a frame ago, if the mouse may still have it.
+    for i in 0..ctx.queued.len() { let (m, id) = ctx.queued[i]; if find_open(ctx, id, 0) is .Some(_) { send(mut ctx, mut msgs, m.clone(), 0, id) } }
+    ctx.queued.clear()
+    // The mouse belongs to seat 0. At rest it leaves the focus to that seat's pad or keyboard.
+    ctx.hovered = 0u64
+    ctx.dragged = .None
+    ctx.writing.pointed = .None
+    ctx.writing.ended_for = [0u64; 4]
+    // A click that waited for the keys of its frame comes now, after them, and before what is new.
+    let mouse_on = !seats.is_empty() && seats[0].active
+    if ctx.writing.click is .Some(c) && mouse_on { press_held(mut ctx, c, mut msgs) }
+    ctx.writing.click = .None
+
+    // The keys of a text box that is still there for its writer go to it, in the next frame; one that is not stops.
+    drop_held(mut ctx.writing)
+    for s in 0..4 {
+        let id = ctx.writing.boxes[s]
+        if id == 0u64 { continue }
+        // What is not a text box any more, as after a reload that put a button there, is written in by nobody.
+        let open = find_open(ctx, id, s)
+        if open is .None || !ctx.focus_items[open ?? 0].edits { ctx.writing.boxes[s] = 0u64; continue }
+        if ctx.typing is .None {
+            tell(mut ctx, core.Diagnostic {
+                code: "ui.no_keyboard", path: "${id}", field: "keyboard", message: "seat ${s} writes in a text box, but this frame gave the view no keys", expected: "v.keyboard(input, seat) after begin, each frame", actual: "no call",
+                fix: "call v.keyboard after begin; until then nothing typed reaches the box",
+            })
+        }
+        if ctx.typing == .Some(s.to_u32()) {
+            ctx.writing.held_for = id
+            ctx.writing.held_seat = s
+            ctx.swallow[s] = true
+            ctx.writing.held_keys = ctx.keys
+            ctx.writing.held_key_count = ctx.key_count
+            ctx.writing.held_text = ctx.typed
+            ctx.writing.held_text_len = ctx.typed_len
+        }
+    }
+
+    if mouse_on {
+        turn_wheel(mut ctx, seats[0])
+        // The keys of seat 0 wait a frame, and so does its click: what a frame did keeps its order.
+        let nav = seats[0]
+        if nav.mouse_clicked && ctx.writing.held_for != 0u64 && ctx.writing.held_seat == 0 && (ctx.key_count > 0 || ctx.typed_len > 0) {
+            // What it hit is found now, in the frame of the click: by the next one something may have moved there.
+            ctx.writing.click = .Some(held_click(ctx, core.V2.new(nav.mouse_x, nav.mouse_y)))
+            nav = SeatNav { mouse_clicked: false, ..nav }
+        }
+        use_mouse(mut ctx, nav, mut msgs)
+    }
+    // In the order of the seats: of two that go to one place of a set that is for one at a time, the first has it.
+    for s in 0..4 { if s < seats.len() && seats[s].active { use_pad(mut ctx, s, seats[s], mut msgs) } }
+    for i in 0..ctx.scrolls.len() {
+        let node = ctx.scrolls[i].node
+        let (max_x, max_y) = scroll_reach(ctx.nodes, ctx.spaces, node)
+        ctx.scrolls[i] = ScrollRec { to_x: ctx.nodes[node].pin_x, to_y: ctx.nodes[node].pin_y, max_x, max_y, ..ctx.scrolls[i] }
+    }
+    // In which dialog each seat is, for one that comes over it.
+    for s in 0..4 {
+        ctx.focus_dialog[s] = 0u64
+        if find_open(ctx, ctx.focus[s], s) is .Some(i) { let l = ctx.focus_items[i].layer; if l > 0u32 { ctx.focus_dialog[s] = ctx.open_now[l.to_u64() - 1] } }
+    }
+    end_motions(mut ctx)
+    ctx.frames += 1u64
+    ctx.typing = .None
+    ctx.key_count = 0u64
+    ctx.typed_len = 0u64
+    ctx.swallow = [false; 4]
+}
+
+/// What each seat may reach, before anybody moves: what is gone or flat, what is one seat's, the dialog on top for each, and
+/// who has to leave where they are. A seat that is not there has no focus and takes nobody's place. One whose focus it may not
+/// have now gives it up, and of two in one place of a set for one at a time the second does, so that the first moves freely.
+priv fn decide_reach<Msg: Copy>(mut ctx: Context<Msg>, seats: [SeatNav]) {
+    for i in 0..ctx.focus_items.len() {
+        ctx.focus_items[i].gone = ctx.spaces[ctx.nodes[ctx.focus_items[i].node_idx].space.to_u64()].rest_flat
+    }
+    for (id, seat) in ctx.owns {
+        for i in 0..ctx.focus_items.len() { if ctx.focus_items[i].id == id { ctx.focus_items[i].seats = ctx.focus_items[i].seats & seat_bit(seat) } }
+    }
+    ctx.top = [0u32; 4]
+    for k in 0..ctx.dialogs.len() {
+        for s in 0..4 { if ctx.dialogs[k] & seat_bit(s.to_u32()) != 0u32 { ctx.top[s] = (k + 1).to_u32() } }
+    }
+    ctx.evicted = [0u64; 4]
+    for s in 0..4 {
+        if !(s < seats.len() && seats[s].active) {
+            ctx.focus[s] = 0u64
+            ctx.shown[s] = 0u64
+            ctx.given_back[s] = false
+            ctx.writing.boxes[s] = 0u64
+            continue
+        }
+        let id = ctx.focus[s]
+        if id == 0u64 { continue }
+        let keep = false
+        for i in 0..ctx.focus_items.len() {
+            if ctx.focus_items[i].id != id || !fits(ctx, i, s) { continue }
+            keep = true
+            if is_alone(ctx, i) { for o in 0..s { if ctx.focus[o] == id { keep = false } } }
+            break
+        }
+        if !keep { ctx.evicted[s] = id; ctx.focus[s] = 0u64 }
+    }
+}
+
+/// A scroll whose content reaches further than layout knew, as where a transform moved it, goes as far as it was asked to.
+priv fn reach_scrolls<Msg: Copy>(mut ctx: Context<Msg>) {
+    for i in 0..ctx.scrolls.len() {
+        let (node, want_x, want_y) = (ctx.scrolls[i].node, ctx.scrolls[i].from_x, ctx.scrolls[i].from_y)
+        let (room_x, room_y) = scroll_reach(ctx.nodes, ctx.spaces, node)
+        let n = ctx.nodes[node]
+        let (dx, dy) = (std.f32.clamp(want_x, 0.0f32, room_x) - n.pin_x, std.f32.clamp(want_y, 0.0f32, room_y) - n.pin_y)
+        if dx > 0.0f32 || dy > 0.0f32 { let _ = scroll_by(mut ctx, node, dx, dy) }
+    }
+}

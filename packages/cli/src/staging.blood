@@ -1,0 +1,144 @@
+/// Which engine a project's `.sausage/packages` came from, and who relies on that (ADR 0104). A `sausage dev` was built from what
+/// is staged, so nothing may put another engine there while it runs.
+namespace cli
+
+@derive(Copy, Eq, std.Json)
+pub enum EngineKind { Checkout, Toolchain }
+
+/// One engine: a release, or a checkout, which may change under the same version.
+@derive(Eq, std.Json)
+pub struct EngineId {
+    pub version: str = ""
+    pub kind: EngineKind = .Checkout
+    /// Its folder, a whole path.
+    pub root: str = ""
+}
+
+/// In one line, as a game's library and the program around it say it to each other.
+pub fn EngineId.text(e: EngineId) -> str { "${if e.version.is_empty() { "?" } else { e.version }} ${if e.kind == .Toolchain { "toolchain" } else { "checkout" }} ${e.root}" }
+
+pub fn engine_id(root: str) -> EngineId needs { std.sys.Fs } {
+    let installed = file_exists("${root}/${RELEASE_MARK}")
+    let version = (std.sys.Fs.read_text("${root}/${if installed { RELEASE_MARK } else { "VERSION" }}") ?? "").trim().clone()
+    EngineId { version, kind: if installed { .Toolchain } else { .Checkout }, root: slashes(std.sys.Fs.resolve(root) ?? root) }
+}
+
+/// Written when a full sync is through, and gone while one brings another engine.
+pub const STAGED_ENGINE: str = ".sausage/staged-engine.json"
+/// Whoever changes what is staged holds a lock on it. Like the other files with locks it is never removed.
+pub const SYNC_LOCK: str = ".sausage/sync.lock"
+/// A file for each `sausage dev` that runs, which it holds a lock on, with its engine in it.
+pub const SESSIONS: str = ".sausage/dev/sessions"
+
+/// None: nothing is staged, or a sync did not get to its end.
+pub fn staged_engine(dir: str) -> Option<EngineId> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<EngineId>(std.sys.Fs.read_text(join_path(dir, STAGED_ENGINE))?)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+}
+
+/// The same for a library or a program that is built from what is staged. It is read, and not taken from this program, as only
+/// the sync knows.
+pub fn engine_text(dir: str) -> str needs { std.sys.Fs } { if staged_engine(dir) is .Some(e) { e.text() } else { "" } }
+
+pub fn write_staged_engine(dir: str, id: EngineId) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if staged_engine(dir) == .Some(id.clone()) { return }
+    std.sys.Fs.write_atomic(join_path(dir, STAGED_ENGINE), std.bytes.of_str("${std.json.encode(id)}\n"))?
+}
+
+/// Waits until nobody else syncs this project, and keeps others from it until `free_requests`. The system lets go of the lock when
+/// the process ends.
+pub fn hold_sync(dir: str) -> i32 needs { std.sys.Fs } fails { core.Diagnostic } {
+    let path = join_path(dir, SYNC_LOCK)
+    try {
+        std.sys.Fs.make_dir_all(join_path(dir, ".sausage"))?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        try { std.sys.Fs.lock(fd, .Exclusive)? } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+        std.os.into_raw(move fd)
+    } catch { std.sys.IoError { kind, .. } => fail core.Diagnostic {
+        code: "sync.no_lock", path, message: "this file cannot be locked, and without that two commands could change .sausage/packages at once: ${kind}", expected: "a folder that you may write to", actual: "${kind}",
+        fix: "check that you may write to .sausage/, and that the project is not on a network drive without locks",
+    } }
+}
+
+/// The first `sausage dev` of the project that runs with another engine than `id`: its process id, and its engine. Call it while
+/// you hold the sync: it takes away what ended ones left.
+pub fn other_session(dir: str, id: EngineId) -> Option<(str, str)> needs { std.sys.Fs } {
+    let folder = join_path(dir, SESSIONS)
+    let found = Option<(str, str)>.None
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.ends_with(".lock") { continue }
+        let path = "${folder}/${e.name}"
+        // One that cannot be looked at counts as running: to refuse a sync does no harm.
+        let runs = try {
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            let mine = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.close_quiet(move fd)
+            !mine
+        } catch { std.sys.IoError { kind, .. } => kind != .NotFound }
+        if !runs { std.sys.Fs.remove(path) ?? (); continue }
+        let its = try { std.json.decode<EngineId>(std.sys.Fs.read_text(path)?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => EngineId {} }
+        if its != id && found is .None { found = .Some((e.name.replace(".lock", ""), its.text())) }
+    }
+    found
+}
+
+/// Refuses to put the engine `id` in place of the one that a running `sausage dev` was built from.
+pub fn check_sessions(dir: str, id: EngineId) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let .Some((pid, its)) = other_session(dir, id) else { return }
+    fail core.Diagnostic {
+        code: "sync.dev_running", path: join_path(dir, "${SESSIONS}/${pid}.lock"), message: "a `sausage dev` of this project (process ${pid}) runs with another engine, and this would change the engine under it",
+        expected: its, actual: id.text(), fix: "stop it first with `sausage dev --stop`, or run this in a copy of the project",
+    }
+}
+
+/// Registers this `sausage dev`, so that no sync brings another engine until it ends. What is staged has to be `id` by then.
+/// Give the descriptor to `end_session`.
+pub fn begin_session(dir: str, id: EngineId) -> i32 needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic, std.sys.IoError } {
+    let held = hold_sync(dir)?
+    defer free_requests(held)
+    check_staged(dir, id)?
+    std.sys.Fs.make_dir_all(join_path(dir, SESSIONS))?
+    let fd = std.sys.Fs.open(session_file(dir), .ReadWriteCreate)?
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        std.sys.Fs.truncate(fd, 0u64)?
+        let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str("${std.json.encode(id)}\n"))?
+    } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    std.os.into_raw(move fd)
+}
+
+priv fn session_file(dir: str) -> str needs { std.sys.Process } { join_path(dir, "${SESSIONS}/${std.sys.Process.pid()}.lock") }
+
+pub fn end_session(dir: str, held: i32) needs { std.sys.Fs, std.sys.Process } {
+    free_requests(held)
+    std.sys.Fs.remove(session_file(dir)) ?? ()
+}
+
+pub const OTHER_ENGINE: str = "dev.other_engine"
+
+/// Refuses to go on with a `sausage dev` of the engine `id` when another is staged.
+pub fn check_staged(dir: str, id: EngineId) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let now = staged_engine(dir)
+    if now == .Some(id.clone()) { return }
+    fail core.Diagnostic {
+        code: OTHER_ENGINE, path: join_path(dir, STAGED_ENGINE), message: "the project's packages are not those of the engine that this `sausage dev` runs with", expected: id.text(),
+        actual: if now is .Some(e) { e.text() } else { "a sync that did not end" }, fix: "restart `sausage dev`",
+    }
+}
+
+/// The pin that a project has right now, whatever else its sausage.toml says. A file that is no TOML at the moment has none.
+pub fn pin_now(dir: str) -> Option<EnginePin> needs { std.sys.Fs } {
+    let file = join_path(dir, "sausage.toml")
+    read_engine_pin(std.sys.Fs.read_text(file) ?? "", file)
+}
+
+/// Refuses it too when sausage.toml names another engine than it did at the start.
+pub fn check_pin(was: Option<EnginePin>, now: Option<EnginePin>) fails { core.Diagnostic } {
+    if was == now { return }
+    fail core.Diagnostic {
+        code: OTHER_ENGINE, path: "sausage.toml", field: "engine", message: "sausage.toml names another engine than when this `sausage dev` began", expected: told_pin(was), actual: told_pin(now), fix: "restart `sausage dev`, or put the old line back",
+    }
+}
+priv fn told_pin(p: Option<EnginePin>) -> str {
+    let .Some(x) = p else { return "no [engine]" }
+    std.text.join([w.clone() for w in [if x.version.is_empty() { "" } else { "version = \"${x.version}\"" }, if x.path.is_empty() { "" } else { "path = \"${x.path}\"" }] if !w.is_empty()], ", ")
+}

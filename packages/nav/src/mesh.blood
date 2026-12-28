@@ -1,0 +1,1058 @@
+/// A map of convex polygons, for ground of any shape and floors above one another. See ADR 0082.
+///
+/// Polygons turn counter-clockwise for who looks down on them, so their inside is on the left of each edge. Where two of them
+/// share a part of an edge there is a portal from each to the other. The rest of the edges are walls.
+namespace nav
+
+/// Edges of different tiles or layers this near to one another, in metres, are one: twice the grain that both were moved to.
+priv const WELD: f64 = 0.001953125f64
+/// Portals of one polygon, and polygons, vertices and links of a mesh, at most.
+pub const MOST_PORTALS: u64 = 255u64
+pub const MOST_POLYS: u64 = 1_048_576u64
+pub const MOST_VERTICES: u64 = 4_194_304u64
+pub const MOST_LINKS: u64 = 65_536u64
+/// The ends of a link may be this far from the ground, along it and up or down.
+pub const LINK_REACH: f32 = 1.0f32
+
+/// What the mesh is made from, and what is written to a file: a part of the ground that is exchanged as a whole.
+@derive(Eq, std.Json, core.HotState)
+pub struct NavTile {
+    pub id: u32 = 0u32
+    pub vertices: Vec<core.V3> = []
+    /// Places in `vertices`, those of the first polygon first, counter-clockwise from above.
+    pub corners: Vec<u32> = []
+    pub polys: Vec<TilePoly> = []
+}
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct TilePoly {
+    /// 3 to `MOST_CORNERS`.
+    pub corners: u8 = 3u8
+    pub area_id: u8 = 0u8
+    pub layer: u16 = 0u16
+    /// `FLAG_BLOCKED`, and 31 bits for the caller.
+    pub flags: u32 = 0u32
+}
+
+/// A polygon as the queries use it.
+@derive(Copy, std.Json, core.HotState)
+priv struct Poly {
+    pub first: u32 = 0u32
+    /// 0 for a number that no polygon has.
+    pub corners: u32 = 0u32
+    pub first_portal: u32 = 0u32
+    pub portals: u32 = 0u32
+    pub first_wall: u32 = 0u32
+    pub walls: u32 = 0u32
+    /// Its height is `rise_x` * x + `rise_z` * z + `base`.
+    pub rise_x: f64 = 0.0f64
+    pub rise_z: f64 = 0.0f64
+    pub base: f64 = 0.0f64
+    pub low: core.V3 = core.V3 {}
+    pub high: core.V3 = core.V3 {}
+    /// The cosine of its slope.
+    pub up: f32 = 1.0f32
+    /// How far any point of it is, at least, from the end of a wall that is not one of its own corners. See `find_corridor`.
+    pub quiet: f32 = 0.0f32
+    /// A bit for each corner where a wall ends, of its own or of a neighbour.
+    pub posts: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub area: u8 = 0u8
+    pub layer: u16 = 0u16
+    /// The tile, and which of its polygons it is.
+    pub tile: u32 = 0u32
+    pub place: u32 = 0u32
+    /// The version of the mesh when it came. With its number that tells it from all others that ever had this number.
+    pub born: NavVersion = NavVersion {}
+    /// Whether a link begins or ends here.
+    pub linked: bool = false
+}
+
+/// A way out of a polygon, over an edge or a part of one. The left end is on the left for who leaves.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct NavPortal {
+    pub from: u32 = 0u32
+    pub to: u32 = 0u32
+    /// Of the polygon that is left. The other side has the same x and z, and its own height.
+    pub left: core.V3 = core.V3 {}
+    pub right: core.V3 = core.V3 {}
+    /// Metres from end to end.
+    pub width: f32 = 0.0f32
+    /// No body with a larger radius gets through. One with a smaller one may still not, if there is something near.
+    pub clearance: f32 = 0.0f32
+    /// The highest step on it, up or down.
+    pub step: f32 = 0.0f32
+    /// Which edge it is on.
+    pub edge: u8 = 0u8
+}
+/// A piece of an edge where the ground ends. The ground is on the left of the way from a to b, seen from above.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct WallSegment {
+    pub a: core.V3 = core.V3 {}
+    pub b: core.V3 = core.V3 {}
+}
+
+/// A link and the polygons that its ends are on. `NO_NODE` when there is no ground.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct PlacedLink {
+    pub link: OffMeshLink = OffMeshLink {}
+    pub start_poly: u32 = 0xffff_ffffu32
+    pub end_poly: u32 = 0xffff_ffffu32
+}
+
+/// A box around polygons, for finding them. Those in it come after it; `skip` is behind the last of them.
+@derive(Copy, std.Json, core.HotState)
+priv struct Box {
+    pub low: core.V3 = core.V3 {}
+    pub high: core.V3 = core.V3 {}
+    pub skip: u32 = 0u32
+    /// `NO_NODE` when it has boxes in it.
+    pub poly: u32 = 0xffff_ffffu32
+}
+
+/// Convex polygons with what is between them. Make one with `build_2d`, `build_from_polygons`, `from_tiles` or `decode`.
+///
+/// Its first version is a checksum of what is in it, so that who kept something from another mesh sees that it is of another one.
+@derive(std.Json, core.HotState)
+pub struct NavMesh {
+    priv join_step: f32 = 0.5f32
+    /// In order of their ids.
+    priv tiles: Vec<NavTile> = []
+    priv polys: Vec<Poly> = []
+    /// Of all polygons, one after the other.
+    priv points: Vec<core.V3> = []
+    priv portals: Vec<NavPortal> = []
+    priv walls: Vec<WallSegment> = []
+    priv boxes: Vec<Box> = []
+    priv links: Vec<PlacedLink> = []
+    /// How many polygons are of each area.
+    priv used: Vec<u32> = []
+    /// The least that a metre on a link costs, if that is less than 1.
+    priv link_ratio: f64 = 1.0f64
+    /// How many polygons are blocked, the highest step of a portal, and the cosine of the steepest slope.
+    priv shut: u32 = 0u32
+    priv tallest: f32 = 0.0f32
+    priv steepest: f32 = 1.0f32
+    priv version: NavVersion = NavVersion {}
+    /// What it was made of and each change since, in one number. Two meshes with the same one are the same, also in two plays that parted, where
+    /// the same version can be of two changes.
+    priv trail: u64 = 0u64
+}
+
+/// No ground at all: what a state begins with, before there is a level.
+pub fn NavMesh.empty() -> NavMesh { NavMesh {} }
+
+/// How the parts of a mesh are put together.
+@derive(Copy, Eq, std.Json)
+pub struct MeshOptions {
+    /// Where edges of two polygons lie on one another and their heights differ by no more than this, there is a portal. Each
+    /// body still takes only steps up to its own `max_climb`.
+    pub join_step: f32 = 0.5f32
+}
+
+/// Level ground at height `y`: what is in any of `walkable` and in none of `obstacles`. The outlines are x and z in metres, in
+/// either direction, and may touch and overlap.
+pub fn NavMesh.build_2d(walkable: [[core.V2]], obstacles: [[core.V2]], y: f32) -> NavMesh fails { core.Diagnostic } {
+    let ground = Vec.with_capacity<NavSurface>(walkable.len())
+    for i in 0..walkable.len() { ground.push(NavSurface.flat(walkable[i], y)) }
+    let walls = Vec.with_capacity<NavObstacle>(obstacles.len())
+    for i in 0..obstacles.len() { walls.push(NavObstacle { outline: obstacles[i].to_vec() }) }
+    build_from_polygons(ground.view_of(), walls.view_of())?
+}
+/// Ground of several kinds, with slopes and floors above one another. Floors are joined where an edge of one lies on an edge of
+/// the other at the same height, as at the ends of a ramp.
+pub fn build_from_polygons(surfaces: [NavSurface], obstacles: [NavObstacle], opts: MeshOptions = MeshOptions {}) -> NavMesh fails { core.Diagnostic } {
+    if surfaces.is_empty() { fail bad_nav("no_ground", "surfaces", "surfaces", "there is nothing to walk on", "at least one surface", "none", "pass the outline of the floor") }
+    NavMesh.from_tiles([NavTile.build(0u32, surfaces, obstacles, [])?], opts)?
+}
+/// Several parts that were built one by one. They are joined where their edges lie on one another, so cut the ground between
+/// tiles along the same line in both, best along x or z.
+pub fn NavMesh.from_tiles(tiles: [NavTile], opts: MeshOptions = MeshOptions {}) -> NavMesh fails { core.Diagnostic } {
+    if !(opts.join_step >= 0.0f32 && opts.join_step <= FARTHEST) { fail bad_nav("bad_join_step", "opts", "join_step", "floors cannot be joined over a step of ${opts.join_step}", "0 to ${FARTHEST}", "${opts.join_step}", "use the highest step that anybody takes") }
+    let m = NavMesh { join_step: opts.join_step, used: Vec.filled<u32>(AREAS.to_u64(), 0u32) }
+    let order = [(tiles[i].id.to_u64() << 32u64) | i for i in 0..tiles.len()]
+    order.sort()
+    for i in 0..order.len() {
+        let t = tiles[order[i] & 0xffff_ffffu64]
+        if i > 0 && order[i - 1] >> 32u64 == order[i] >> 32u64 { fail bad_nav("tile_id_taken", "tiles[${t.id}]", "id", "two tiles have the number ${t.id}", "a number of its own for each", "${t.id} twice", "number them, such as by row and column") }
+        check_tile(t)?
+        m.tiles.push(t.clone())
+    }
+    settle_tiles(mut m)?
+    seal(mut m)
+    m
+}
+/// Works out all that is not in the tiles.
+priv fn settle_tiles(mut m: NavMesh) fails { core.Diagnostic } {
+    let n = 0u64
+    for t in m.tiles { n += t.polys.len() }
+    if n == 0 { fail bad_nav("no_ground", "tiles", "polys", "there is nothing to walk on", "at least one polygon", "none", "obstacles may cover all of the ground, or their layer may be a wrong one") }
+    if n > MOST_POLYS { fail bad_nav("too_many_polygons", "tiles", "polys", "${n} polygons are too many for one mesh", "at most ${MOST_POLYS}", "${n}", "use a mesh for each part of the world") }
+    m.polys.reserve(n)
+    for i in 0..m.tiles.len() { place_tile(mut m, i, NavVersion {}) }
+    let dirty = Vec.filled<bool>(m.polys.len(), true)
+    join_up(mut m, dirty.view_of())?
+}
+
+/// `actual` is what is wrong with it.
+priv fn bad_poly(tile: u32, poly: u64, field: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    bad_nav("bad_polygon", "tiles[${tile}].polys[${poly}]", field, message, expected, actual, "build tiles with NavTile.build, or give convex polygons counter-clockwise from above")
+}
+/// That a tile is only convex polygons with an area, on numbers that can be counted with.
+priv fn check_tile(t: NavTile) fails { core.Diagnostic } {
+    if t.vertices.len() > MOST_VERTICES || t.polys.len() > MOST_POLYS { fail bad_nav("too_many_polygons", "tiles[${t.id}]", "polys", "the tile is too large", "at most ${MOST_POLYS} polygons and ${MOST_VERTICES} vertices", "${t.polys.len()} and ${t.vertices.len()}", "cut it into several") }
+    for i in 0..t.vertices.len() {
+        let v = t.vertices[i]
+        if !(std.f32.abs(v.x) <= FARTHEST && std.f32.abs(v.y) <= FARTHEST && std.f32.abs(v.z) <= FARTHEST) {
+            fail bad_nav("bad_vertex", "tiles[${t.id}].vertices[${i}]", "vertices", "a vertex is no number or too far from 0", "within ${FARTHEST} of 0", "${v.x}, ${v.y}, ${v.z}", "move the origin of the world nearer")
+        }
+    }
+    let first = 0u64
+    for i in 0..t.polys.len() {
+        let p = t.polys[i]
+        let n = p.corners.to_u64()
+        if n < 3 || n > MOST_CORNERS { fail bad_poly(t.id, i, "corners", "a polygon cannot have ${n} corners", "3 to ${MOST_CORNERS}", "${n}") }
+        if p.area_id.to_u32() >= AREAS { fail bad_poly(t.id, i, "area_id", "there is no area ${p.area_id}", "0 to 31", "${p.area_id}") }
+        if first + n > t.corners.len() { fail bad_poly(t.id, i, "corners", "the list of corners ends before this polygon does", "${first + n} corners", "${t.corners.len()}") }
+        for k in first..first + n { if t.corners[k].to_u64() >= t.vertices.len() { fail bad_poly(t.id, i, "corners", "a corner is a vertex that there is not", "less than ${t.vertices.len()}", "${t.corners[k]}") } }
+        // Every corner left of or on every edge, and not all on one: that is convex, and once around.
+        for k in 0..n {
+            let (a, b, inside) = (flat(t.vertices[t.corners[first + k].to_u64()]), flat(t.vertices[t.corners[first + (k + 1) % n].to_u64()]), 0.0f64)
+            let long = std.f64.abs(b.x - a.x) + std.f64.abs(b.z - a.z)
+            for j in 0..n {
+                let d = left_of(a, b, flat(t.vertices[t.corners[first + j].to_u64()]))
+                // For a polygon that was not made here, what a f32 leaves out.
+                if d < -1.0e-3f64 * long { fail bad_poly(t.id, i, "corners", "a polygon is not convex, or turns clockwise", "corners that are all left of each edge", "corner ${j} is right of edge ${k}") }
+                inside = std.num.max(inside, d)
+            }
+            if !(inside > 0.0f64) { fail bad_poly(t.id, i, "corners", "a polygon has no area", "corners around an area", "all corners in the line of edge ${k}") }
+        }
+        first += n
+    }
+    if first != t.corners.len() { fail bad_nav("bad_tile", "tiles[${t.id}].corners", "corners", "there are corners of no polygon", "${first} corners", "${t.corners.len()}", "list the corners of each polygon once") }
+}
+
+// -------- the ground as seen from above --------
+
+/// A place in the ground plane. An f64 holds what two f32 give when multiplied.
+@derive(Copy, Eq)
+priv struct P2 {
+    x: f64 = 0.0f64
+    z: f64 = 0.0f64
+}
+@inline
+priv fn flat(p: core.V3) -> P2 { P2 { x: p.x.to_f64(), z: p.z.to_f64() } }
+@inline
+priv fn flat2(p: core.V2) -> P2 { P2 { x: p.x.to_f64(), z: p.y.to_f64() } }
+/// Twice the area of a triangle: above 0 when p is left of the way from a to b for who looks from above. There z goes down.
+@inline
+priv fn left_of(a: P2, b: P2, p: P2) -> f64 { (b.z - a.z) * (p.x - a.x) - (b.x - a.x) * (p.z - a.z) }
+@inline
+priv fn mix(a: P2, b: P2, t: f64) -> P2 { P2 { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t } }
+@inline
+priv fn between(a: P2, b: P2) -> f64 { std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.z - a.z) * (b.z - a.z)) }
+/// The place on a line from a to b that is nearest to p, from 0 to 1.
+@inline
+priv fn nearest_on(a: P2, b: P2, p: P2) -> f64 {
+    let (dx, dz) = (b.x - a.x, b.z - a.z)
+    let len = dx * dx + dz * dz
+    if len > 0.0f64 { std.num.clamp(((p.x - a.x) * dx + (p.z - a.z) * dz) / len, 0.0f64, 1.0f64) } else { 0.0f64 }
+}
+@inline
+priv fn apart2(a: P2, b: P2) -> f64 { (b.x - a.x) * (b.x - a.x) + (b.z - a.z) * (b.z - a.z) }
+
+@inline
+priv fn height_at(p: Poly, at: P2) -> f64 { p.rise_x * at.x + p.rise_z * at.z + p.base }
+priv fn on_ground(p: Poly, at: P2) -> core.V3 { core.V3.new(at.x.to_f32(), std.num.clamp(height_at(p, at), p.low.y.to_f64(), p.high.y.to_f64()).to_f32(), at.z.to_f32()) }
+@inline
+priv fn point_of(m: NavMesh, p: Poly, k: u32) -> P2 { flat(m.points[(p.first + (if k >= p.corners { k - p.corners } else { k })).to_u64()]) }
+/// The place in the polygon that is nearest to a point, seen from above: the point itself when it is over it.
+priv fn nearest_in(m: NavMesh, p: Poly, at: P2) -> P2 {
+    let (best, found, outside) = (0.0f64, at, false)
+    for k in 0u32..p.corners {
+        let (a, b) = (point_of(m, p, k), point_of(m, p, k + 1u32))
+        if left_of(a, b, at) >= 0.0f64 { continue }
+        let near = mix(a, b, nearest_on(a, b, at))
+        let d = apart2(near, at)
+        if !outside || d < best { best = d; found = near }
+        outside = true
+    }
+    found
+}
+
+// -------- putting it together --------
+
+/// Gives numbers to the polygons of a tile, first those that are free.
+priv fn place_tile(mut m: NavMesh, tile: u64, born: NavVersion) {
+    let (free, first) = (0u64, 0u64)
+    for i in 0..m.tiles[tile].polys.len() {
+        let t = m.tiles[tile].polys[i]
+        while free < m.polys.len() && m.polys[free].corners > 0u32 { free += 1 }
+        if free == m.polys.len() { m.polys.push(Poly {}) }
+        // Newell's: exact for a flat polygon, and the best plane for one that is not quite.
+        let (n, sum, mid, low, high) = (t.corners.to_u64(), (0.0f64, 0.0f64, 0.0f64), (0.0f64, 0.0f64, 0.0f64), core.V3 {}, core.V3 {})
+        for k in 0..n {
+            let (a, b) = (m.tiles[tile].vertices[m.tiles[tile].corners[first + k].to_u64()], m.tiles[tile].vertices[m.tiles[tile].corners[first + (k + 1) % n].to_u64()])
+            let (ax, ay, az, bx, by, bz) = (a.x.to_f64(), a.y.to_f64(), a.z.to_f64(), b.x.to_f64(), b.y.to_f64(), b.z.to_f64())
+            sum = (sum.0 + (ay - by) * (az + bz), sum.1 + (az - bz) * (ax + bx), sum.2 + (ax - bx) * (ay + by))
+            mid = (mid.0 + ax, mid.1 + ay, mid.2 + az)
+            low = if k == 0 { a } else { low.min(a) }
+            high = if k == 0 { a } else { high.max(a) }
+        }
+        // It has an area from above, so the middle one is not 0.
+        let (rise_x, rise_z, count) = (0.0f64 - sum.0 / sum.1, 0.0f64 - sum.2 / sum.1, n.to_f64())
+        m.polys[free] = Poly {
+            corners: n.to_u32(), rise_x, rise_z, base: (mid.1 - rise_x * mid.0 - rise_z * mid.2) / count, low, high,
+            up: (1.0f64 / std.f64.sqrt(1.0f64 + rise_x * rise_x + rise_z * rise_z)).to_f32(), flags: t.flags, area: t.area_id, layer: t.layer,
+            tile: tile.to_u32(), place: i.to_u32(), born,
+        }
+        first += n
+    }
+}
+
+/// Brings points, portals, walls, boxes, counts and links up to date. Portals and walls only where `dirty`.
+priv fn join_up(mut m: NavMesh, dirty: [bool]) fails { core.Diagnostic } {
+    let firsts: Vec<Vec<u32>> = []
+    for t in m.tiles {
+        let (list, first) = (Vec.with_capacity<u32>(t.polys.len()), 0u32)
+        for p in t.polys { list.push(first); first += p.corners.to_u32() }
+        firsts.push(list)
+    }
+    m.points.clear()
+    for n in mut m.used { n = 0u32 }
+    for i in 0..m.polys.len() {
+        let p = m.polys[i]
+        if p.corners == 0u32 { continue }
+        m.polys[i].first = m.points.len().to_u32()
+        m.used[p.area.to_u64()] += 1u32
+        let from = firsts[p.tile.to_u64()][p.place.to_u64()].to_u64()
+        for k in from..from + p.corners.to_u64() {
+            let v = m.tiles[p.tile.to_u64()].vertices[m.tiles[p.tile.to_u64()].corners[k].to_u64()]
+            m.points.push(v)
+        }
+    }
+    box_up(mut m)
+    let (portals, walls) = (Vec.with_capacity<NavPortal>(m.portals.len()), Vec.with_capacity<WallSegment>(m.walls.len()))
+    for i in 0..m.polys.len() {
+        let p = m.polys[i]
+        let (first_portal, first_wall) = (portals.len(), walls.len())
+        if dirty[i] && p.corners > 0u32 { find_portals(m, i.to_u32(), mut portals, mut walls)? } else {
+            for k in p.first_portal..p.first_portal + p.portals { portals.push(m.portals[k.to_u64()]) }
+            for k in p.first_wall..p.first_wall + p.walls { walls.push(m.walls[k.to_u64()]) }
+        }
+        m.polys[i].first_portal = first_portal.to_u32()
+        m.polys[i].portals = (portals.len() - first_portal).to_u32()
+        m.polys[i].first_wall = first_wall.to_u32()
+        m.polys[i].walls = (walls.len() - first_wall).to_u32()
+    }
+    m.portals = move portals
+    m.walls = move walls
+    place_links(mut m)
+    measure_gaps(mut m, dirty)
+}
+
+/// Boxes in boxes, halving the polygons in the order of a curve that keeps neighbours together.
+priv fn box_up(mut m: NavMesh) {
+    let (low, high, any) = (core.V3 {}, core.V3 {}, false)
+    for p in m.polys { if p.corners > 0u32 { low = if any { low.min(p.low) } else { p.low }; high = if any { high.max(p.high) } else { p.high }; any = true } }
+    let size = std.num.max(std.num.max(high.x - low.x, high.z - low.z), 0.001f32).to_f64()
+    let order = Vec.with_capacity<u64>(m.polys.len())
+    for i in 0..m.polys.len() {
+        let p = m.polys[i]
+        if p.corners == 0u32 { continue }
+        let (x, z) = ((p.low.x.to_f64() + p.high.x.to_f64()) * 0.5f64 - low.x.to_f64(), (p.low.z.to_f64() + p.high.z.to_f64()) * 0.5f64 - low.z.to_f64())
+        order.push((spread_bits((x / size * 65535.0f64).to_u64()) | spread_bits((z / size * 65535.0f64).to_u64()) << 1u64) << 32u64 | i)
+    }
+    order.sort()
+    m.boxes.clear()
+    if order.len() > 0 { let _ = add_boxes(mut m, order.view_of(), 0, order.len()) }
+}
+priv fn add_boxes(mut m: NavMesh, order: [u64], from: u64, to: u64) -> (core.V3, core.V3) {
+    let at = m.boxes.len()
+    if to - from == 1 {
+        let poly = order[from] & 0xffff_ffffu64
+        let p = m.polys[poly]
+        m.boxes.push(Box { low: p.low, high: p.high, skip: at.to_u32() + 1u32, poly: poly.to_u32() })
+        return (p.low, p.high)
+    }
+    m.boxes.push(Box {})
+    let mid = (from + to) / 2
+    let (a, b) = (add_boxes(mut m, order, from, mid), add_boxes(mut m, order, mid, to))
+    let (low, high) = (a.0.min(b.0), a.1.max(b.1))
+    m.boxes[at] = Box { low, high, skip: m.boxes.len().to_u32() }
+    (low, high)
+}
+/// The next polygon whose box meets this one, going on from `at`. `NO_NODE` when there is no more.
+@inline
+priv fn next_in_box(m: NavMesh, low: core.V3, high: core.V3, mut at: u64) -> u32 {
+    while at < m.boxes.len() {
+        let b = m.boxes[at]
+        if b.low.x > high.x || b.high.x < low.x || b.low.z > high.z || b.high.z < low.z || b.low.y > high.y || b.high.y < low.y { at = b.skip.to_u64(); continue }
+        at += 1
+        if b.poly != NO_NODE { return b.poly }
+    }
+    NO_NODE
+}
+
+/// Whether an edge a to b and an edge c to d of another polygon are the same one, with heights that can be joined.
+priv fn same_edge(a: core.V3, b: core.V3, c: core.V3, d: core.V3, step: f32) -> bool {
+    a.x == d.x && a.z == d.z && b.x == c.x && b.z == c.z && std.f32.abs(a.y - d.y) <= step && std.f32.abs(b.y - c.y) <= step
+}
+/// Whether there is an edge that is the same as this one of polygon `i`.
+priv fn has_same(m: NavMesh, i: u32, a: core.V3, b: core.V3) -> bool {
+    let (reach, at) = (core.V3.new(0.0f32, m.join_step, 0.0f32), 0u64)
+    loop {
+        let j = next_in_box(m, a.min(b).sub(reach), a.max(b).add(reach), mut at)
+        if j == NO_NODE { return false }
+        if j == i { continue }
+        let q = m.polys[j.to_u64()]
+        for l in 0u32..q.corners { if same_edge(a, b, corner_of_poly(m, q, l), corner_of_poly(m, q, l + 1u32), m.join_step) { return true } }
+    }
+}
+@inline
+priv fn corner_of_poly(m: NavMesh, p: Poly, k: u32) -> core.V3 { m.points[(p.first + (if k >= p.corners { k - p.corners } else { k })).to_u64()] }
+priv fn lift(a: core.V3, b: core.V3, at: P2) -> f64 {
+    let t = nearest_on(flat(a), flat(b), at)
+    a.y.to_f64() * (1.0f64 - t) + b.y.to_f64() * t
+}
+/// The part that two edges have in common though their corners differ, as where a tile ends in the middle of another one's edge.
+/// The same two points whichever of them is asked first, in the direction from a to b.
+priv fn shared_part(a: core.V3, b: core.V3, c: core.V3, d: core.V3, step: f32) -> Option<(P2, P2)> {
+    // One of the two is the one that is looked along, whoever asks.
+    if c.x < a.x || c.x == a.x && (c.z < a.z || c.z == a.z && (d.x < b.x || d.x == b.x && d.z < b.z)) {
+        let .Some((p, q)) = shared_part_along(c, d, a, b, step) else { return .None }
+        return .Some((q, p))
+    }
+    shared_part_along(a, b, c, d, step)
+}
+priv fn shared_part_along(a: core.V3, b: core.V3, c: core.V3, d: core.V3, step: f32) -> Option<(P2, P2)> {
+    let (p, q, r, s) = (flat(a), flat(b), flat(c), flat(d))
+    let long = between(p, q)
+    let (tr, ts) = (((r.x - p.x) * (q.x - p.x) + (r.z - p.z) * (q.z - p.z)) / long, ((s.x - p.x) * (q.x - p.x) + (s.z - p.z) * (q.z - p.z)) / long)
+    // The other edge has to go the other way, and lie on this one where they are beside one another.
+    if !(ts < tr) { return .None }
+    let (from, to) = (if ts > 0.0f64 { s } else { p }, if tr < long { r } else { q })
+    if std.num.min(tr, long) - std.num.max(ts, 0.0f64) <= WELD * 2.0f64 { return .None }
+    for x in [from, to] {
+        if apart2(x, mix(p, q, nearest_on(p, q, x))) > WELD * WELD || apart2(x, mix(r, s, nearest_on(r, s, x))) > WELD * WELD { return .None }
+        if std.f64.abs(lift(a, b, x) - lift(c, d, x)) > step.to_f64() { return .None }
+    }
+    .Some((from, to))
+}
+
+/// The portals and walls of a polygon, added to the lists. An edge that has the very same one across it is joined to that. Only
+/// where there is none, parts of it are joined to edges that lie on it, if those have none either.
+priv fn find_portals(m: NavMesh, i: u32, mut portals: Vec<NavPortal>, mut walls: Vec<WallSegment>) fails { core.Diagnostic } {
+    let (p, first) = (m.polys[i.to_u64()], portals.len())
+    let reach = core.V3.new(WELD.to_f32() * 2.0f32, m.join_step + 0.001f32, WELD.to_f32() * 2.0f32)
+    for k in 0u32..p.corners {
+        let (a, b, begin) = (corner_of_poly(m, p, k), corner_of_poly(m, p, k + 1u32), portals.len())
+        for exact in [true, false] {
+            if !exact && portals.len() > begin { break }
+            let at = 0u64
+            loop {
+                let j = next_in_box(m, a.min(b).sub(reach), a.max(b).add(reach), mut at)
+                if j == NO_NODE { break }
+                if j == i { continue }
+                let q = m.polys[j.to_u64()]
+                for l in 0u32..q.corners {
+                    let (c, d) = (corner_of_poly(m, q, l), corner_of_poly(m, q, l + 1u32))
+                    let (from, to) = (flat(a), flat(b))
+                    if exact {
+                        if !same_edge(a, b, c, d, m.join_step) { continue }
+                    } else {
+                        // The builder gives neighbours in one layer the same corners, and what is thin between two others is a wall.
+                        if p.tile == q.tile && p.layer == q.layer { continue }
+                        let .Some((x, y)) = shared_part(a, b, c, d, m.join_step) else { continue }
+                        if has_same(m, j, c, d) { continue }
+                        from = x
+                        to = y
+                    }
+                    let step = std.num.max(std.f64.abs(lift(a, b, from) - lift(c, d, from)), std.f64.abs(lift(a, b, to) - lift(c, d, to)))
+                    portals.push(NavPortal {
+                        from: i, to: j, left: raised(to, lift(a, b, to)), right: raised(from, lift(a, b, from)), width: between(from, to).to_f32(), step: step.to_f32(), edge: k.to_u8(),
+                    })
+                    if portals.len() - first > MOST_PORTALS {
+                        fail bad_nav("too_many_portals", "tiles[${m.tiles[p.tile.to_u64()].id}].polys[${p.place}]", "corners", "too many polygons lie on the edges of one", "at most ${MOST_PORTALS}", "more", "do not put the same ground into two tiles")
+                    }
+                }
+            }
+        }
+        // In order from b to a, which is from left to right, and what is between them.
+        let n = portals.len()
+        for x in begin + 1..n {
+            let y = x
+            while y > begin && nearest_on(flat(a), flat(b), flat(portals[y].left)) > nearest_on(flat(a), flat(b), flat(portals[y - 1].left)) {
+                let other = portals[y - 1]
+                portals[y - 1] = portals[y]
+                portals[y] = other
+                y -= 1
+            }
+        }
+        let free = b
+        for x in begin..n {
+            if nearest_on(flat(a), flat(b), flat(portals[x].left)) < nearest_on(flat(a), flat(b), flat(free)) && between(flat(portals[x].left), flat(free)) > WELD { walls.push(WallSegment { a: portals[x].left, b: free }) }
+            if nearest_on(flat(a), flat(b), flat(portals[x].right)) < nearest_on(flat(a), flat(b), flat(free)) { free = portals[x].right }
+        }
+        if n == begin || nearest_on(flat(a), flat(b), flat(free)) > 0.0f64 && between(flat(free), flat(a)) > WELD { walls.push(WallSegment { a, b: free }) }
+    }
+}
+priv fn raised(p: P2, y: f64) -> core.V3 { core.V3.new(p.x.to_f32(), y.to_f32(), p.z.to_f32()) }
+
+/// Finds the ground at the ends of the links again.
+priv fn place_links(mut m: NavMesh) {
+    for p in mut m.polys { p.linked = false }
+    m.link_ratio = 1.0f64
+    for i in 0..m.links.len() {
+        let l = m.links[i].link
+        let (a, b) = (ground_at(m, l.start), ground_at(m, l.end))
+        m.links[i] = PlacedLink { link: l, start_poly: a ?? NO_NODE, end_poly: b ?? NO_NODE }
+        count_link(mut m, m.links[i])
+    }
+}
+priv fn count_link(mut m: NavMesh, l: PlacedLink) {
+    for p in [l.start_poly, l.end_poly] { if p != NO_NODE { m.polys[p.to_u64()].linked = true } }
+    let far = l.link.start.distance(l.link.end).to_f64()
+    if far > 0.0f64 { m.link_ratio = std.num.min(m.link_ratio, l.link.cost.to_f64() / far) }
+}
+/// The polygon under the end of a link, whoever may be there.
+priv fn ground_at(m: NavMesh, at: core.V3) -> Option<u32> {
+    let .Some(hit) = nearest_ground(m, at, core.V3.new(LINK_REACH, LINK_REACH, LINK_REACH), anybody()) else { return .None }
+    .Some(hit.poly)
+}
+
+// -------- who walks --------
+
+/// A profile, made ready for this mesh.
+@derive(Copy)
+priv struct Walker {
+    /// No less than `THINNEST`, so that a way never touches a corner.
+    radius: f64
+    climb: f32
+    height: f32
+    /// The cosine of the steepest slope.
+    up: f32
+    allowed: u32
+    /// Flags of ground that it may not be on.
+    shuns: u32
+    skills: u32
+    costs: [f64; 32]
+    /// The least that a metre costs anywhere.
+    least: f64
+    /// Whether some polygon or portal is closed to them, so that what was measured for everybody does not say enough.
+    look: bool
+    /// A link that it does not take, or 0.
+    avoid: u32 = 0u32
+    /// How far its ground may go up for each metre, and half its height. See `floor_apart`.
+    rise: f64 = 0.0f64
+    half: f64 = 1.0e30f64
+}
+/// A body counts as at least this wide to each side.
+pub const THINNEST: f32 = 0.01f32
+/// So much higher and steeper, in metres and degrees, may a step and a slope of a `NavMesh` be than the profile says. Heights in a file
+/// are rounded, and a step that equals the climb must not come and go with that.
+pub const CLIMB_SLACK: f32 = 0.001f32
+pub const SLOPE_SLACK: f32 = 0.1f32
+priv fn anybody() -> Walker { Walker { radius: 0.0f64, climb: std.f32.MAX, height: std.f32.MAX, up: 0.0f32, allowed: 0xffff_ffffu32, shuns: 0u32, skills: 0xffff_ffffu32, costs: [1.0f64; 32], least: 1.0f64, look: false } }
+priv fn walker_of(m: NavMesh, p: AgentProfile) -> Option<Walker> {
+    if !p.is_valid() { return .None }
+    let climb = p.max_climb + CLIMB_SLACK
+    let w = Walker {
+        radius: std.num.max(p.radius, THINNEST).to_f64(), climb, height: p.height, up: if p.max_slope_deg + SLOPE_SLACK >= 90.0f32 { 0.0f32 } else { std.f32.cos((p.max_slope_deg + SLOPE_SLACK) * 0.017453292f32) },
+        allowed: p.area_mask.bits(), shuns: FLAG_BLOCKED, skills: p.capability_mask, costs: [1.0f64; 32], least: 1.0e30f64, look: m.shut > 0u32 || m.tallest > climb,
+    }
+    if m.steepest < w.up { w.look = true }
+    for a in 0..m.used.len() {
+        w.costs[a] = p.area_costs.by_area[a].to_f64()
+        if m.used[a] == 0u32 { continue }
+        if (w.allowed >> a.to_u32()) & 1u32 == 1u32 { w.least = std.num.min(w.least, w.costs[a]) } else { w.look = true }
+    }
+    if w.least == 1.0e30f64 { w.least = 0.0f64 }
+    // The tangent of that slope, of 60 degrees at most.
+    let up = std.num.max(w.up, 0.5f32).to_f64()
+    w.rise = std.f64.sqrt(std.num.max(1.0f64 - up * up, 0.0f64)) / up
+    w.half = p.height.to_f64() * 0.5f64
+    .Some(w)
+}
+@inline
+priv fn may_stand(w: Walker, p: Poly) -> bool { p.flags & w.shuns == 0u32 && (w.allowed >> p.area.to_u32()) & 1u32 == 1u32 && p.up >= w.up }
+@inline
+priv fn may_pass(m: NavMesh, w: Walker, g: NavPortal) -> bool { g.step <= w.climb && (!w.look || may_stand(w, m.polys[g.to.to_u64()])) }
+
+// -------- what is near --------
+
+/// How far above or below the ground of this body something still is on its floor, when it is `reach` away: half the height of the body, or as
+/// far as the ground may go up on the way there if that is more. Another floor is a whole body above or below at least.
+@inline
+priv fn floor_apart(w: Walker, reach: f64) -> f64 { std.num.max(w.half, w.climb.to_f64() + reach * w.rise) }
+/// Whether all between these two heights is further than `far` above or below `y`.
+@inline
+priv fn is_off(one: f32, two: f32, y: f64, far: f64) -> bool { std.num.min(one, two).to_f64() - y > far || y - std.num.max(one, two).to_f64() > far }
+
+/// Polygons around something, each with the place in this list that it was reached from.
+@derive(Copy)
+priv struct Seen {
+    n: u64 = 0
+    poly: [u32; 96] = [0u32; 96]
+    from: [u8; 96] = [0u8; 96]
+    /// How high the ground is where the line that was asked for begins.
+    y: f64 = 0.0f64
+}
+priv fn has_seen_poly(s: Seen, poly: u32) -> bool {
+    for i in 0..s.n { if s.poly[i] == poly { return true } }
+    false
+}
+/// The squared distance between two pieces of line.
+priv fn line_apart(a: P2, b: P2, c: P2, d: P2) -> f64 {
+    let (p, q, r, s) = (left_of(a, b, c), left_of(a, b, d), left_of(c, d, a), left_of(c, d, b))
+    if (p > 0.0f64 && q < 0.0f64 || p < 0.0f64 && q > 0.0f64) && (r > 0.0f64 && s < 0.0f64 || r < 0.0f64 && s > 0.0f64) { return 0.0f64 }
+    let one = std.num.min(apart2(c, mix(a, b, nearest_on(a, b, c))), apart2(d, mix(a, b, nearest_on(a, b, d))))
+    let two = std.num.min(apart2(a, mix(c, d, nearest_on(c, d, a))), apart2(b, mix(c, d, nearest_on(c, d, b))))
+    std.num.min(one, two)
+}
+/// All polygons that this walker can get to from `start` without going further than `reach` from the line from a to b. False when
+/// there are too many: then only some are in the list. It never looks through a wall.
+///
+/// It does not go on to another floor either, as around a thin pole. Along a line the ground may go up steeply, by a step on each
+/// eighth of a metre, so from a long line it may still see one. Who asks for less at a time does not.
+priv fn gather(m: NavMesh, w: Walker, start: u32, a: P2, b: P2, reach: f64, mut seen: Seen) -> bool {
+    seen.n = 1
+    seen.poly[0] = start
+    seen.from[0] = 0u8
+    let (i, far) = (0u64, reach * reach)
+    let (x0, x1, z0, z1) = (std.num.min(a.x, b.x) - reach, std.num.max(a.x, b.x) + reach, std.num.min(a.z, b.z) - reach, std.num.max(a.z, b.z) + reach)
+    let y = on_ground(m.polys[start.to_u64()], a).y.to_f64()
+    seen.y = y
+    let floor = floor_apart(w, reach) + (std.f64.abs(b.x - a.x) + std.f64.abs(b.z - a.z)) * (w.rise + w.climb.to_f64() * 8.0f64)
+    while i < seen.n {
+        let p = m.polys[seen.poly[i].to_u64()]
+        for k in p.first_portal.to_u64()..(p.first_portal + p.portals).to_u64() {
+            let g = m.portals[k]
+            let (l, r) = (flat(g.left), flat(g.right))
+            if std.num.max(l.x, r.x) < x0 || std.num.min(l.x, r.x) > x1 || std.num.max(l.z, r.z) < z0 || std.num.min(l.z, r.z) > z1 { continue }
+            if has_seen_poly(seen, g.to) || line_apart(a, b, l, r) > far || !may_pass(m, w, g) || is_off(g.left.y, g.right.y, y, floor) { continue }
+            if seen.n == 96 { return false }
+            seen.poly[seen.n] = g.to
+            seen.from[seen.n] = i.to_u8()
+            seen.n += 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// How far `quiet` is measured, in metres.
+priv const FARTHEST_QUIET: f64 = 2.0f64
+/// Works out what the queries would otherwise ask again and again: which corners are posts, how far it is to the next ones, and
+/// how wide a body gets through each portal.
+priv fn measure_gaps(mut m: NavMesh, dirty: [bool]) {
+    let (seen, all) = (Seen {}, anybody())
+    m.shut = 0u32
+    m.tallest = 0.0f32
+    m.steepest = 1.0f32
+    for i in 0..m.polys.len() {
+        let p = m.polys[i]
+        if p.corners == 0u32 { continue }
+        if p.flags & FLAG_BLOCKED != 0u32 { m.shut += 1u32 }
+        m.steepest = std.num.min(m.steepest, p.up)
+        for k in p.first_portal.to_u64()..(p.first_portal + p.portals).to_u64() { m.tallest = std.num.max(m.tallest, m.portals[k].step) }
+        // What is new may also be near to one that is not beside it.
+        let (reach, posts, quiet) = (FARTHEST_QUIET, 0u32, 0.0f64)
+        if !dirty[i] { if !near_dirty(m, p, dirty) { continue } }
+        for k in 0u32..p.corners {
+            let at = point_of(m, p, k)
+            if !gather(m, all, i.to_u32(), at, at, WELD, mut seen) || is_post(m, seen, at) { posts = posts | (1u32 << k) }
+        }
+        while reach > 0.02f64 {
+            if gather_around(m, i.to_u32(), reach, mut seen) { quiet = nearest_post(m, p, seen, reach); break }
+            reach *= 0.5f64
+        }
+        m.polys[i].posts = posts
+        m.polys[i].quiet = quiet.to_f32()
+        for k in p.first_portal.to_u64()..(p.first_portal + p.portals).to_u64() {
+            let (g, both) = (m.portals[k], true)
+            for at in [flat(g.left), flat(g.right)] { if gather(m, all, i.to_u32(), at, at, WELD, mut seen) && !is_post(m, seen, at) { both = false } }
+            m.portals[k].clearance = if both { g.width * 0.5f32 } else { FARTHEST }
+        }
+    }
+}
+priv fn near_dirty(m: NavMesh, p: Poly, dirty: [bool]) -> bool {
+    let (far, at) = (core.V3.new(FARTHEST_QUIET.to_f32(), FARTHEST, FARTHEST_QUIET.to_f32()), 0u64)
+    loop {
+        let j = next_in_box(m, p.low.sub(far), p.high.add(far), mut at)
+        if j == NO_NODE { return false }
+        if dirty[j.to_u64()] { return true }
+    }
+}
+/// Whether a wall of these polygons begins or ends at this point.
+priv fn is_post(m: NavMesh, seen: Seen, at: P2) -> bool {
+    for i in 0..seen.n {
+        let p = m.polys[seen.poly[i].to_u64()]
+        for k in p.first_wall..p.first_wall + p.walls {
+            let s = m.walls[k.to_u64()]
+            if apart2(flat(s.a), at) <= WELD * WELD || apart2(flat(s.b), at) <= WELD * WELD { return true }
+        }
+    }
+    false
+}
+/// Like `gather`, for what is around a whole polygon.
+priv fn gather_around(m: NavMesh, start: u32, reach: f64, mut seen: Seen) -> bool {
+    let p = m.polys[start.to_u64()]
+    seen.n = 1
+    seen.poly[0] = start
+    let (i, x0, x1, z0, z1) = (0u64, 1.0e30f64, -1.0e30f64, 1.0e30f64, -1.0e30f64)
+    for e in 0u32..p.corners { let c = point_of(m, p, e); x0 = std.num.min(x0, c.x); x1 = std.num.max(x1, c.x); z0 = std.num.min(z0, c.z); z1 = std.num.max(z1, c.z) }
+    // A little more than the reach, so that what is skipped by its box would have been skipped by its distance too.
+    let wide = reach * 1.0001f64
+    while i < seen.n {
+        let q = m.polys[seen.poly[i].to_u64()]
+        for k in q.first_portal.to_u64()..(q.first_portal + q.portals).to_u64() {
+            let g = m.portals[k]
+            if has_seen_poly(seen, g.to) { continue }
+            let (l, r, best) = (flat(g.left), flat(g.right), 1.0e30f64)
+            if std.num.min(l.x, r.x) > x1 + wide || std.num.max(l.x, r.x) < x0 - wide || std.num.min(l.z, r.z) > z1 + wide || std.num.max(l.z, r.z) < z0 - wide { continue }
+            for e in 0u32..p.corners { best = std.num.min(best, line_apart(point_of(m, p, e), point_of(m, p, e + 1u32), l, r)) }
+            if best > reach * reach { continue }
+            if seen.n == 96 { return false }
+            seen.poly[seen.n] = g.to
+            seen.n += 1
+        }
+        i += 1
+    }
+    true
+}
+/// How far it is from a polygon to the nearest end of a wall that is not one of its corners, up to `reach`.
+priv fn nearest_post(m: NavMesh, p: Poly, seen: Seen, reach: f64) -> f64 {
+    let best = reach * reach
+    for i in 0..seen.n {
+        let q = m.polys[seen.poly[i].to_u64()]
+        for k in q.first_wall..q.first_wall + q.walls {
+            let s = m.walls[k.to_u64()]
+            for end in [flat(s.a), flat(s.b)] {
+                let own = false
+                for c in 0u32..p.corners { if apart2(point_of(m, p, c), end) <= WELD * WELD { own = true } }
+                if !own { best = std.num.min(best, apart2(end, nearest_in(m, p, end))) }
+            }
+        }
+    }
+    std.f64.sqrt(best)
+}
+
+// -------- changes --------
+
+pub fn NavMesh.version(m: NavMesh) -> NavVersion { m.version }
+/// Each change comes through here, and says what it was.
+priv fn note_change(mut m: NavMesh, what: [u64; 3]) {
+    m.version = m.version.next()
+    for x in what { m.trail = scramble(m.trail ^ x) }
+}
+/// SplitMix64: another number for another one.
+priv fn scramble(x: u64) -> u64 {
+    let a = x.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let b = (a ^ (a >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let c = (b ^ (b >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    c ^ (c >> 31u64)
+}
+/// Another area or other flags for a polygon, such as a door that shuts. It counts at once. False when there is no such polygon
+/// or area, and then nothing changes. A change to what is there already is none.
+pub fn NavMesh.set_poly_area(mut m: NavMesh, poly: u32, area_id: u8, flags: u32) -> bool {
+    if poly.to_u64() >= m.polys.len() || area_id.to_u32() >= AREAS || m.polys[poly.to_u64()].corners == 0u32 { return false }
+    let p = m.polys[poly.to_u64()]
+    if p.area == area_id && p.flags == flags { return true }
+    m.used[p.area.to_u64()] -= 1u32
+    m.used[area_id.to_u64()] += 1u32
+    if p.flags & FLAG_BLOCKED != 0u32 { m.shut -= 1u32 }
+    if flags & FLAG_BLOCKED != 0u32 { m.shut += 1u32 }
+    m.polys[poly.to_u64()].area = area_id
+    m.polys[poly.to_u64()].flags = flags
+    note_change(mut m, [1u64, poly.to_u64() << 8u64 | area_id.to_u64(), flags.to_u64()])
+    true
+}
+/// The same for all ground of a zone, whatever tiles it lies in: the polygons whose middle is inside of its outline and between its
+/// heights. Returns how many there are. 0 is no ground of this zone, such as with a wrong height or the zone of another level, or no such
+/// area. The version goes up once, and not at all when nothing changes.
+///
+/// It is right for a mesh that was cut along the zone, as `packages/nav_bake` does, or `NavTile.build` with a `NavPaint`. It does not see
+/// who stands there. After `replace_tile` the zone is as the new tile has it.
+pub fn NavMesh.set_zone(mut m: NavMesh, zone: NavZone, area_id: u8, flags: u32) -> u32 {
+    if zone.outline.len() < 3 || area_id.to_u32() >= AREAS { return 0u32 }
+    let (low, high) = (core.V3.new(zone.outline[0].x, zone.low, zone.outline[0].y), core.V3.new(zone.outline[0].x, zone.high, zone.outline[0].y))
+    for p in zone.outline { low = low.min(core.V3.new(p.x, zone.low, p.y)); high = high.max(core.V3.new(p.x, zone.high, p.y)) }
+    low = low.sub(core.V3.one().scale(GRAIN))
+    high = high.add(core.V3.one().scale(GRAIN))
+    let (before, look, n) = (m.version, 0u64, 0u32)
+    loop {
+        let i = next_in_box(m, low, high, mut look)
+        if i == NO_NODE { break }
+        if !is_in_zone(m, m.polys[i.to_u64()], zone) { continue }
+        n += 1u32
+        let _ = m.set_poly_area(i, area_id, flags)
+    }
+    if m.version != before { m.version = before.next() }
+    n
+}
+priv fn is_in_zone(m: NavMesh, p: Poly, zone: NavZone) -> bool {
+    let (x, y, z, n, inside) = (0.0f64, 0.0f64, 0.0f64, p.corners.to_f64(), false)
+    for k in 0u32..p.corners { let c = corner_of_poly(m, p, k); x += c.x.to_f64(); y += c.y.to_f64(); z += c.z.to_f64() }
+    x = x / n
+    z = z / n
+    // A box that stands on the floor begins at the height of the floor, so a grain does not count.
+    if !(y / n >= zone.low.to_f64() - GRAIN.to_f64() && y / n <= zone.high.to_f64() + GRAIN.to_f64()) { return false }
+    let b = on_grain(zone.outline[zone.outline.len() - 1])
+    for q in zone.outline {
+        let a = on_grain(q)
+        if (a.1 > z) != (b.1 > z) && x < a.0 + (b.0 - a.0) * (z - a.1) / (b.1 - a.1) { inside = !inside }
+        b = a
+    }
+    inside
+}
+/// Where the builder puts a corner.
+priv fn on_grain(p: core.V2) -> (f64, f64) { (std.f64.floor(p.x.to_f64() * 1024.0f64 + 0.5f64) / 1024.0f64, 0.0f64 - std.f64.floor(p.y.to_f64() * -1024.0f64 + 0.5f64) / 1024.0f64) }
+/// A way that is not walked. Its ends have to be within `LINK_REACH` of the ground. With an `id` of 0 it gets the next free one.
+/// Returns its id.
+pub fn NavMesh.add_link(mut m: NavMesh, link: OffMeshLink) -> u32 fails { core.Diagnostic } {
+    let id = 1u32
+    for l in m.links { id = std.num.max(id, l.link.id.wrapping_add(1u32)) }
+    let l = OffMeshLink { id: if link.id == 0u32 { id } else { link.id }, ..link }
+    check_link(m, l, id)?
+    // As in the bytes of a mesh.
+    l.width = std.f32.round(l.width * 256.0f32) / 256.0f32
+    let (.Some(start_poly), .Some(end_poly)) = (ground_at(m, l.start), ground_at(m, l.end)) else {
+        let start = ground_at(m, l.start).is_none()
+        fail bad_nav("link_off_mesh", "links[${l.id}]", if start { "start" } else { "end" }, "a link ends where there is no ground", "within ${LINK_REACH} of a polygon", std.json.encode(if start { l.start } else { l.end }), "ask NavMesh.find_nearest for a place on the ground")
+    }
+    m.links.push(PlacedLink { link: l, start_poly, end_poly })
+    count_link(mut m, m.links[m.links.len() - 1])
+    note_change(mut m, [2u64, l.id.to_u64(), hash_of_link(l)])
+    l.id
+}
+priv fn check_link(m: NavMesh, l: OffMeshLink, free: u32) fails { core.Diagnostic } {
+    let path = "links[${l.id}]"
+    if l.id == 0u32 { fail bad_nav("bad_link", path, "id", "a link has no number", "1 or more", "0", "give it one") }
+    if m.links.len() >= MOST_LINKS { fail bad_nav("too_many_links", path, "links", "the mesh has too many links", "at most ${MOST_LINKS}", "${m.links.len()}", "make portals where bodies can walk") }
+    if index_of_link(m, l.id).is_some() {
+        let d = bad_nav("link_id_taken", path, "id", "there is a link ${l.id} already", "a number of its own for each", "${l.id}", "use 0 for the next free one")
+        d.did_you_mean = "${free}"
+        fail d
+    }
+    for (field, p) in [("start", l.start), ("end", l.end)] {
+        if !(std.f32.abs(p.x) <= FARTHEST && std.f32.abs(p.y) <= FARTHEST && std.f32.abs(p.z) <= FARTHEST) { fail bad_nav("bad_link", path, field, "a link ends at no place", "within ${FARTHEST} of 0", std.json.encode(p), "check what it is worked out from") }
+    }
+    if !(l.cost >= 0.0f32 && l.cost <= 1.0e6f32) { fail bad_nav("bad_link", path, "cost", "a link cannot cost ${l.cost}", "0 to 1000000 metres", "${l.cost}", "give it as so many metres of usual ground") }
+    if !(l.width >= 0.0f32 && l.width <= WIDEST_LINK) { fail bad_nav("bad_link", path, "width", "a link cannot be ${l.width} wide", "0 to ${WIDEST_LINK} metres", "${l.width}", "give the whole width that bodies may use") }
+    if l.width > 0.0f32 && (l.slot_capacity == 0u16 || l.slot_capacity > MOST_LANES) { fail bad_nav("bad_link", path, "slot_capacity", "the lanes of a link with a width are its slots", "1 to ${MOST_LANES}", "${l.slot_capacity}", "say how many can be side by side, or leave the width out") }
+}
+priv fn index_of_link(m: NavMesh, id: u32) -> Option<u64> {
+    for i in 0..m.links.len() { if m.links[i].link.id == id { return .Some(i) } }
+    .None
+}
+/// False when there is no such link.
+pub fn NavMesh.set_link_enabled(mut m: NavMesh, link_id: u32, enabled: bool) -> bool {
+    let .Some(i) = index_of_link(m, link_id) else { return false }
+    if m.links[i].link.enabled != enabled {
+        m.links[i].link.enabled = enabled
+        note_change(mut m, [3u64, link_id.to_u64(), if enabled { 1u64 } else { 0u64 }])
+    }
+    true
+}
+pub fn NavMesh.links(m: NavMesh) -> [PlacedLink] { m.links.view_of() }
+pub fn NavMesh.link(m: NavMesh, link_id: u32) -> Option<PlacedLink> {
+    let .Some(i) = index_of_link(m, link_id) else { return .None }
+    .Some(m.links[i])
+}
+
+/// Puts another tile where one with this number is, or adds it. The number of the new one does not matter. Polygons of other
+/// tiles keep their numbers. When it fails nothing has changed. An empty tile takes the ground away.
+///
+/// The ends of links look for ground again. One that finds none stays in the mesh, and nobody can take it until there is some.
+pub fn NavMesh.replace_tile(mut m: NavMesh, tile_id: u32, tile: NavTile) fails { core.Diagnostic } {
+    let t = tile.clone()
+    t.id = tile_id
+    check_tile(t)?
+    let (at, count) = (0u64, t.polys.len())
+    while at < m.tiles.len() && m.tiles[at].id < tile_id { at += 1 }
+    let old = at < m.tiles.len() && m.tiles[at].id == tile_id
+    for i in 0..m.tiles.len() { if !(old && i == at) { count += m.tiles[i].polys.len() } }
+    if count == 0 { fail bad_nav("no_ground", "tiles[${tile_id}]", "polys", "without this tile there is nothing to walk on", "at least one polygon in the mesh", "none", "keep a tile, or drop the mesh") }
+    if count > MOST_POLYS { fail bad_nav("too_many_polygons", "tiles[${tile_id}]", "polys", "${count} polygons are too many for one mesh", "at most ${MOST_POLYS}", "${count}", "use a mesh for each part of the world") }
+    // In a copy, as it can still turn out that too much ground lies on the same edges.
+    let n = m.clone()
+    note_change(mut n, [4u64, tile_id.to_u64(), hash_of_tile(t)])
+    let touched: Vec<(core.V3, core.V3)> = []
+    if old {
+        for i in 0..n.polys.len() { if n.polys[i].corners > 0u32 && n.polys[i].tile.to_u64() == at { touched.push((n.polys[i].low, n.polys[i].high)); n.polys[i] = Poly {} } }
+        n.tiles[at] = move t
+    } else {
+        n.tiles.push(NavTile {})
+        let i = n.tiles.len() - 1
+        while i > at { n.tiles.swap(i, i - 1); i -= 1 }
+        n.tiles[at] = move t
+        for i in 0..n.polys.len() { if n.polys[i].tile.to_u64() >= at { n.polys[i].tile += 1u32 } }
+    }
+    let born = n.version
+    place_tile(mut n, at, born)
+    // The portals of those that are new, and of all that touch one that is new or was there.
+    for p in n.polys { if p.corners > 0u32 && p.born == born { touched.push((p.low, p.high)) } }
+    let (dirty, reach) = (Vec.filled<bool>(n.polys.len(), false), core.V3.new(WELD.to_f32() * 2.0f32, n.join_step + 0.001f32, WELD.to_f32() * 2.0f32))
+    for (low, high) in touched {
+        // The boxes are still those from before, which have all but the new ones.
+        let look = 0u64
+        loop {
+            let j = next_in_box(m, low.sub(reach), high.add(reach), mut look)
+            if j == NO_NODE { break }
+            dirty[j.to_u64()] = true
+        }
+    }
+    for i in 0..n.polys.len() { if n.polys[i].born == born { dirty[i] = true } }
+    join_up(mut n, dirty.view_of())?
+    m = move n
+}
+
+// -------- questions --------
+
+/// What a scratch needs room for: `QueryScratch.with_capacity(m.nodes(), ..)`. A search goes over portals and not polygons, as
+/// the same polygon may be wide for who comes in on one side and too narrow for who comes in on another. More links or another
+/// tile can make it more.
+pub fn NavMesh.nodes(m: NavMesh) -> u32 { m.portals.len().to_u32() + m.links.len().to_u32() * 2u32 + 2u32 }
+/// Polygon numbers are below this. Some may be of none, after tiles were replaced.
+pub fn NavMesh.poly_count(m: NavMesh) -> u32 { m.polys.len().to_u32() }
+
+/// A place on the mesh.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct PolyHit {
+    pub poly: u32 = 0u32
+    pub pos: core.V3 = core.V3 {}
+    /// Whether it is just below or above what was asked for, and not to the side of it.
+    pub over: bool = false
+}
+/// The place on the ground nearest to `pos` that is within `extents` of it, each way. Only polygons that the profile may be on;
+/// walls are not looked at, so its body may not have room there.
+///
+/// `pos` is where the feet are. Ground no higher than they can climb comes before any that is higher, however near that is. Ground
+/// over their head is that of another floor, and never the answer. So below a bridge it is what is below the bridge.
+pub fn NavMesh.find_nearest(m: NavMesh, pos: core.V3, extents: core.V3, profile: AgentProfile) -> Option<PolyHit> {
+    let .Some(w) = walker_of(m, profile) else { return .None }
+    nearest_ground(m, pos, extents, w)
+}
+priv fn nearest_ground(m: NavMesh, pos: core.V3, extents: core.V3, w: Walker) -> Option<PolyHit> {
+    if !pos.is_finite() || !(extents.x >= 0.0f32 && extents.y >= 0.0f32 && extents.z >= 0.0f32) { return .None }
+    let (at, look, best, high_best, found) = (flat(pos), 0u64, 0.0f64, false, Option.None<PolyHit>)
+    loop {
+        let j = next_in_box(m, pos.sub(extents), pos.add(extents), mut look)
+        if j == NO_NODE { break }
+        let p = m.polys[j.to_u64()]
+        if !may_stand(w, p) { continue }
+        let near = nearest_in(m, p, at)
+        let ground = on_ground(p, near)
+        let up = ground.y - pos.y
+        if std.f64.abs(near.x - at.x) > extents.x.to_f64() || std.f64.abs(near.z - at.z) > extents.z.to_f64() || std.f32.abs(up) > extents.y || up >= w.height && up > w.climb { continue }
+        let (high, d) = (up > w.climb, apart2(near, at) + up.to_f64() * up.to_f64())
+        if found.is_none() || !high && high_best || high == high_best && (d < best || d == best && j < (found ?? PolyHit {}).poly) {
+            found = .Some(PolyHit { poly: j, pos: ground, over: near == at })
+            best = d
+            high_best = high
+        }
+    }
+    found
+}
+
+/// What is known of a polygon.
+@derive(Copy, Eq, std.Json)
+pub struct NavPoly {
+    pub area_id: u8 = 0u8
+    pub flags: u32 = 0u32
+    pub layer: u16 = 0u16
+    pub tile_id: u32 = 0u32
+    pub corners: u32 = 0u32
+    /// The box around it.
+    pub min: core.V3 = core.V3 {}
+    pub max: core.V3 = core.V3 {}
+}
+/// `.None` for a number that no polygon has.
+pub fn NavMesh.poly(m: NavMesh, poly: u32) -> Option<NavPoly> {
+    if poly.to_u64() >= m.polys.len() { return .None }
+    let p = m.polys[poly.to_u64()]
+    if p.corners == 0u32 { return .None }
+    .Some(NavPoly { area_id: p.area, flags: p.flags, layer: p.layer, tile_id: m.tiles[p.tile.to_u64()].id, corners: p.corners, min: p.low, max: p.high })
+}
+/// The corners of a polygon, counter-clockwise from above. Empty for a number that no polygon has.
+pub fn NavMesh.corners(m: NavMesh, poly: u32) -> [core.V3] {
+    if poly.to_u64() >= m.polys.len() { return m.points[0..0] }
+    let p = m.polys[poly.to_u64()]
+    m.points[p.first.to_u64()..(p.first + p.corners).to_u64()]
+}
+/// The ways out of a polygon.
+pub fn NavMesh.portals(m: NavMesh, poly: u32) -> [NavPortal] {
+    if poly.to_u64() >= m.polys.len() { return m.portals[0..0] }
+    let p = m.polys[poly.to_u64()]
+    m.portals[p.first_portal.to_u64()..(p.first_portal + p.portals).to_u64()]
+}
+/// Where the ground ends at a polygon.
+pub fn NavMesh.walls(m: NavMesh, poly: u32) -> [WallSegment] {
+    if poly.to_u64() >= m.polys.len() { return m.walls[0..0] }
+    let p = m.polys[poly.to_u64()]
+    m.walls[p.first_wall.to_u64()..(p.first_wall + p.walls).to_u64()]
+}
+
+// -------- to look at --------
+
+@derive(std.Json)
+pub struct MeshView {
+    pub version: u32 = 0u32
+    pub tiles: u64 = 0u64
+    pub polygons: u64 = 0u64
+    pub vertices: u64 = 0u64
+    pub portals: u64 = 0u64
+    pub walls: u64 = 0u64
+    pub blocked: u64 = 0u64
+    pub layers: u64 = 0u64
+    /// Square metres, as seen from above.
+    pub area: f32 = 0.0f32
+    pub min: core.V3 = core.V3 {}
+    pub max: core.V3 = core.V3 {}
+    /// Polygons of each area that there is.
+    pub areas: Vec<AreaCount> = []
+    pub links: Vec<PlacedLink> = []
+}
+pub fn NavMesh.view(m: NavMesh) -> MeshView {
+    let v = MeshView {
+        version: m.version.n, tiles: m.tiles.len(), portals: m.portals.len(), walls: m.walls.len(), links: m.links.clone(),
+        areas: [AreaCount { area_id: a.to_u8(), cells: m.used[a] } for a in 0..m.used.len() if m.used[a] > 0u32],
+    }
+    let (layers, area) = (Vec.new<u16>(), 0.0f64)
+    for p in m.polys {
+        if p.corners == 0u32 { continue }
+        v.min = if v.polygons == 0 { p.low } else { v.min.min(p.low) }
+        v.max = if v.polygons == 0 { p.high } else { v.max.max(p.high) }
+        v.polygons += 1
+        if p.flags & FLAG_BLOCKED != 0u32 { v.blocked += 1 }
+        if !layers.contains(p.layer) { layers.push(p.layer) }
+        for k in 1u32..p.corners - 1u32 { area += left_of(point_of(m, p, 0u32), point_of(m, p, k), point_of(m, p, k + 1u32)) * 0.5f64 }
+    }
+    for t in m.tiles { v.vertices += t.vertices.len() }
+    v.layers = layers.len()
+    v.area = area.to_f32()
+    v
+}
+/// As JSON.
+pub fn NavMesh.inspect(m: NavMesh) -> str { std.json.encode(m.view()) }
+/// One line.
+pub fn NavMesh.inspect_text(m: NavMesh) -> str {
+    let v = m.view()
+    "${v.polygons} polygons, ${v.vertices} vertices, ${v.portals / 2} portals, ${v.walls} walls, ${v.tiles} tiles, ${v.layers} layers, ${v.areas.len()} areas, ${v.links.len()} links, ${v.blocked} blocked, ${v.area} m2, version ${v.version}"
+}
+/// Lines `lift` above the ground, added to `out`: walls in white, portals in blue, what is blocked in red, and links in yellow,
+/// or gray when nobody can take them.
+pub fn mesh_debug_lines(m: NavMesh, lift: f32, mut out: Vec<geo.LineSegment>) {
+    let up = core.V3.new(0.0f32, lift, 0.0f32)
+    for p in m.polys {
+        let shut = p.flags & FLAG_BLOCKED != 0u32
+        for k in p.first_wall..p.first_wall + p.walls { out.push(geo.LineSegment { a: m.walls[k.to_u64()].a.add(up), b: m.walls[k.to_u64()].b.add(up), color: if shut { core.Color.crimson() } else { core.Color.white() } }) }
+        for k in p.first_portal..p.first_portal + p.portals {
+            let g = m.portals[k.to_u64()]
+            // Once for both, but where only one of them is blocked from that one.
+            let other = m.polys[g.to.to_u64()].flags & FLAG_BLOCKED != 0u32
+            if shut && !other || shut == other && g.from < g.to { out.push(geo.LineSegment { a: g.left.add(up), b: g.right.add(up), color: if shut { core.Color.crimson() } else { core.Color.cobalt() } }) }
+        }
+    }
+    for l in m.links { out.push(geo.LineSegment { a: l.link.start.add(up), b: l.link.end.add(up), color: if l.link.enabled && l.start_poly != NO_NODE && l.end_poly != NO_NODE { core.Color.gold() } else { core.Color.rgb(0.5f32, 0.5f32, 0.5f32) } }) }
+}

@@ -1,0 +1,252 @@
+/// Tells the store what a ledger says (ADR 0094). app/ has one for the run:
+///
+///     let teller = awards.Teller.new(game.catalog())?
+///     provide { steam.Awards(session.handle), platform.NoKeeper } {
+///         ...
+///         teller.step(state.awards, frame_seconds)      // after the ticks of a frame
+///         ...
+///         teller.finish(state.awards)                   // before the session closes
+///     }
+namespace awards
+
+/// How long things take, in seconds.
+@derive(Copy, Eq, std.Json)
+pub struct Limits {
+    /// Between two sendings when there is a new award. The first goes at once.
+    pub award_s: f64 = 10.0f64
+    /// Between two when there are only stats.
+    pub stats_s: f64 = 120.0f64
+    /// After one that failed; twice as long after each more, up to `longest_s`.
+    pub retry_s: f64 = 30.0f64
+    pub longest_s: f64 = 600.0f64
+    /// No answer for so long is a failure.
+    pub answer_s: f64 = 30.0f64
+    /// How long names that the store does not know may still come.
+    pub settle_s: f64 = 10.0f64
+}
+
+/// Between two looks at the stats and at names that the store did not know.
+priv const LOOK_S: f64 = 1.0f64
+/// Between two looks for a name once `settle_s` is over.
+priv const LATE_LOOK_S: f64 = 60.0f64
+/// Of the keys that the engine has for itself: a teller keeps nothing under it.
+priv const KEY: u32 = 0xFFFF_0094u32
+
+priv struct AwardSeen { name: str = "", known: Known = .Unknown }
+priv struct StatSeen { name: str = "", known: bool = false, told: Option<f64> = .None }
+
+pub struct Teller {
+    pub limits: Limits = Limits {}
+    /// The last thing that went wrong, for a log. Take it out when it is written there.
+    pub last_diagnostic: Option<core.Diagnostic> = .None
+    priv catalog: Catalog = Catalog {}
+    priv awards: Vec<AwardSeen> = []
+    priv stats: Vec<StatSeen> = []
+    priv status: StorefrontStatus = StorefrontStatus {}
+    priv begun: bool = false
+    /// Since the store came on.
+    priv age_s: f64 = 0.0f64
+    priv look_in_s: f64 = 0.0f64
+    priv names_in_s: f64 = 0.0f64
+    priv complained: bool = false
+    /// How many of the ledger's awards were looked at. A rewind can only make it look once more.
+    priv seen_unlocked: u64 = 0u64
+    priv award_due: bool = false
+    priv stat_due: bool = false
+    priv soon: bool = false
+    priv since_send_s: f64 = 1.0e9f64
+    /// Set while a sending has no answer yet: how long.
+    priv waiting_s: Option<f64> = .None
+    /// Whether an award is in the last sending.
+    priv waiting_award: bool = false
+    priv retry_in_s: f64 = 0.0f64
+    priv fails: u32 = 0u32
+}
+
+pub fn Teller.new(catalog: Catalog, limits: Limits = Limits {}) -> Teller fails { core.Diagnostic } {
+    catalog.check()?
+    let t = Teller { limits, catalog: catalog.clone() }
+    t.begin_anew()
+    t
+}
+
+/// Forgets what the store has said: at the start, and when another account plays.
+priv fn Teller.begin_anew(mut t: Teller) {
+    let catalog = std.mem.replace(mut t.catalog, Catalog {})
+    let awards = [AwardSeen { name: a.store_name() } for a in catalog.awards]
+    let stats = [StatSeen { name: s.store_name() } for s in catalog.stats]
+    t = Teller { limits: t.limits, last_diagnostic: std.mem.take(mut t.last_diagnostic), catalog, awards, stats }
+}
+
+/// Tells the store what is new, and sends it when it is time. Call it once a frame, with the seconds since the last call. In a
+/// tick of `sausage dev` that runs again it does nothing. Without news it takes nothing from the heap.
+pub fn Teller.step(mut t: Teller, ledger: Ledger, dt_s: f64) needs { Storefront, platform.Keeper } {
+    let none = [0u8]
+    if platform.Keeper.tick(KEY, mut none).source != .Live { return }
+    let now = Storefront.status()
+    if !t.greet(now) { return }
+    let dt = if dt_s > 0.0f64 && dt_s < 3600.0f64 { dt_s } else { 0.0f64 }
+    t.age_s += dt
+    t.since_send_s += dt
+    t.look_in_s -= dt
+    t.names_in_s -= dt
+    t.retry_in_s -= dt
+    if t.waiting_s is .Some(s) { t.waiting_s = .Some(s + dt) }
+    t.hear(now)
+    if ledger.unlocked.len() != t.seen_unlocked || t.look_in_s <= 0.0f64 { t.look(ledger) }
+    if t.due() { t.send() }
+}
+
+/// For the end of a round, or before a long pause: the next step sends what there is, unless one failed just now.
+pub fn Teller.send_soon(mut t: Teller) { t.soon = true }
+
+/// Sends what is left, without waiting its turn. Call it before the store closes.
+pub fn Teller.finish(mut t: Teller, ledger: Ledger) needs { Storefront, platform.Keeper } {
+    let none = [0u8]
+    if platform.Keeper.tick(KEY, mut none).source != .Live { return }
+    let now = Storefront.status()
+    if !t.greet(now) { return }
+    t.hear(now)
+    t.names_in_s = 0.0f64
+    t.look(ledger)
+    if t.award_due || t.stat_due { t.send() }
+}
+
+/// False without a store. Begins anew for another account.
+priv fn Teller.greet(mut t: Teller, now: StorefrontStatus) -> bool {
+    if !now.on { t.status = now; return false }
+    if !t.begun || !t.status.on || now.account != t.status.account {
+        if t.begun { t.begin_anew() }
+        t.begun = true
+        t.status = now
+    }
+    true
+}
+
+priv fn Teller.hear(mut t: Teller, now: StorefrontStatus) needs { Storefront } {
+    let was = t.status
+    t.status = now
+    if now.refused != was.refused { t.answered(); t.name_refused() }
+    else if now.failed != was.failed { t.failed("the store did not keep it") }
+    else if now.sent != was.sent { t.answered() }
+    else if t.waiting_s is .Some(s) { if s > t.limits.answer_s { t.failed("the store did not answer in ${shown(t.limits.answer_s)} s") } }
+}
+
+priv fn Teller.answered(mut t: Teller) {
+    t.waiting_s = .None
+    t.fails = 0u32
+    t.retry_in_s = 0.0f64
+}
+
+priv fn Teller.failed(mut t: Teller, why: str) {
+    // The store's memory still has it all, so it only has to be sent again.
+    if t.waiting_award { t.award_due = true } else { t.stat_due = true }
+    t.waiting_s = .None
+    let wait = t.limits.retry_s
+    for _ in 0u32..std.num.min(t.fails, 16u32) { wait = std.num.min(wait * 2.0f64, t.limits.longest_s) }
+    t.fails += 1u32
+    t.retry_in_s = wait
+    t.last_diagnostic = .Some(core.Diagnostic {
+        code: "awards.not_sent", severity: "warning", message: "awards and stats were not sent: ${why}", expected: "an answer that they are kept", actual: why.clone(),
+        fix: "nothing is lost: it is tried again in ${shown(wait)} s, and at the next start",
+    })
+}
+
+/// Which stats the store put back to its own value.
+priv fn Teller.name_refused(mut t: Teller) needs { Storefront } {
+    let named: Vec<str> = []
+    for i in 0u64..t.stats.len() {
+        let .Some(told) = t.stats[i].told else { continue }
+        let has = Storefront.stat(t.stats[i].name, t.catalog.stats[i].kind) ?? told
+        if has != told { named.push("${t.catalog.stats[i].id}: ${shown(told)}, and the store has ${shown(has)}") }
+    }
+    t.last_diagnostic = .Some(core.Diagnostic {
+        code: "awards.stat_refused", path: if named.is_empty() { "" } else { named[0].split(":")[0].clone() }, field: "stats", message: "the store refused a stat that breaks a rule set for it there",
+        expected: "values within the stat's rules in the store: smallest, largest, largest change, only rising", actual: std.text.join(named, "; "),
+        fix: "make the rule on the store's page fit the game, or give the stat `may_fall`; it is not sent again until its value changes",
+    })
+}
+
+/// Compares the ledger with what the store has been told.
+priv fn Teller.look(mut t: Teller, ledger: Ledger) needs { Storefront } {
+    t.look_in_s = LOOK_S
+    t.seen_unlocked = ledger.unlocked.len()
+    if t.names_in_s <= 0.0f64 { t.look_for_names() }
+    for i in 0u64..t.awards.len() {
+        if t.awards[i].known != .Locked || !ledger.has(t.catalog.awards[i].id) { continue }
+        if Storefront.unlock(t.awards[i].name) { t.awards[i].known = .Unlocked; t.award_due = true }
+    }
+    for i in 0u64..t.stats.len() {
+        if !t.stats[i].known { continue }
+        let .Some(at) = ledger.place(t.catalog.stats[i].id) else { continue }
+        let value = fitting(ledger.stats[at].value, t.catalog.stats[i].kind)
+        if t.stats[i].told == .Some(value) { continue }
+        let has = Storefront.stat(t.stats[i].name, t.catalog.stats[i].kind) ?? value
+        let news = if t.catalog.stats[i].may_fall { value != has } else { value > has }
+        if news {
+            if !Storefront.set_stat(t.stats[i].name, t.catalog.stats[i].kind, value) { continue }
+            t.stat_due = true
+        }
+        t.stats[i].told = .Some(value)
+    }
+}
+
+/// A value as the store can hold it, so that it compares equal when it comes back.
+priv fn fitting(v: f64, kind: StatKind) -> f64 {
+    match kind {
+        .Whole => std.num.clamp(v, -2147483648.0f64, 2147483647.0f64).to_i64().to_f64(),
+        .Decimal => std.num.clamp(v, -3.4e38f64, 3.4e38f64).to_f32().to_f64(),
+    }
+}
+
+/// Asks for the names that the store did not know. Says once which are still missing when it had its time.
+priv fn Teller.look_for_names(mut t: Teller) needs { Storefront } {
+    let (known, missing) = (0u64, 0u64)
+    for i in 0u64..t.awards.len() {
+        if t.awards[i].known == .Unknown { t.awards[i].known = Storefront.award(t.awards[i].name) }
+        if t.awards[i].known == .Unknown { missing += 1u64 } else { known += 1u64 }
+    }
+    for i in 0u64..t.stats.len() {
+        if !t.stats[i].known { t.stats[i].known = Storefront.stat(t.stats[i].name, t.catalog.stats[i].kind) is .Some(_) }
+        if t.stats[i].known { known += 1u64 } else { missing += 1u64 }
+    }
+    let late = t.age_s >= t.limits.settle_s
+    t.names_in_s = if missing == 0u64 { 1.0e18f64 } else if late { LATE_LOOK_S } else { LOOK_S }
+    if missing == 0u64 || !late || t.complained { return }
+    t.complained = true
+    let names = std.text.join(t.missing_names(), ", ")
+    t.last_diagnostic = .Some(if known == 0u64 {
+        core.Diagnostic {
+            code: "awards.none_known", message: "the store knows none of the game's awards and stats", expected: "the names in the Catalog", actual: "none of: ${names}",
+            fix: "check the app id, and publish the achievements and stats on the store's page; what the player earns waits in the ledger",
+        }
+    } else {
+        core.Diagnostic {
+            code: "awards.not_in_store", message: "the store does not know ${missing} of the game's awards and stats", expected: "names as on the store's page, with the same capitals, and stats of the same kind",
+            actual: names, fix: "correct `store` in the Catalog, or add them on the store's page and publish it",
+        }
+    })
+}
+
+priv fn Teller.missing_names(t: Teller) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in t.awards { if a.known == .Unknown { out.push(a.name.clone()) } }
+    for s in t.stats { if !s.known { out.push(s.name.clone()) } }
+    out
+}
+
+priv fn Teller.due(t: Teller) -> bool {
+    if t.waiting_s is .Some(_) || t.retry_in_s > 0.0f64 { return false }
+    if !t.award_due && !t.stat_due { return false }
+    if t.fails > 0u32 { return true }
+    (t.award_due && t.since_send_s >= t.limits.award_s) || t.since_send_s >= t.limits.stats_s || (t.soon && t.since_send_s >= t.limits.award_s)
+}
+
+priv fn Teller.send(mut t: Teller) needs { Storefront } {
+    t.waiting_award = t.award_due
+    t.award_due = false
+    t.stat_due = false
+    t.soon = false
+    t.since_send_s = 0.0f64
+    if Storefront.send() { t.waiting_s = .Some(0.0f64) } else { t.failed("the store refused at once") }
+}

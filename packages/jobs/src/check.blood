@@ -1,0 +1,154 @@
+/// What must be true of a `JobQueue` between any two calls, and what to do after a load.
+namespace jobs
+
+/// Call it in `on_reload`: a state that was loaded has no spare memory, so the next submits would take some. It also looks at the
+/// whole queue. One that cannot be right, as after a file that somebody edited, begins anew without its jobs, and the answer says so.
+///
+///     if s.work.ensure_room() is .Some(d) { platform.Log.warn(d.format_human()) }
+pub fn JobQueue.ensure_room<J>(mut q: JobQueue<J>) -> Option<core.Diagnostic> {
+    let d = q.problem()
+    if d is .Some(_) { start_over(mut q, if q.room == 0u32 { DEFAULT_ROOM } else { q.room }, if q.scope_room < 2u32 { 8u32 } else { q.scope_room - 1u32 }) } else { reserve(mut q) }
+    d
+}
+
+/// The first thing that is wrong with the queue. There is none, unless its state was changed from outside. It looks at every job.
+pub fn JobQueue.problem<J>(q: JobQueue<J>) -> Option<core.Diagnostic> {
+    let what = wrong_sizes(q)
+    if what.is_empty() { what = wrong_places(q) }
+    if what.is_empty() { what = wrong_lanes(q) }
+    if what.is_empty() { what = wrong_scopes(q) }
+    if what.is_empty() { what = wrong_keys(q) }
+    if what.is_empty() { return .None }
+    .Some(core.Diagnostic {
+        code: "jobs.broken_queue", field: "slots", message: "this is not the state of a queue: ${what}", expected: "a state that the queue saved", actual: what,
+        fix: "do not edit the queue in a saved state; start from a fresh one, and submit its jobs again",
+    })
+}
+
+/// Counts that no game gets to. Beyond them the next one could be too large for its number.
+priv const MOST_COUNTED: u64 = 0x4000_0000_0000_0000u64
+
+priv fn wrong_sizes<J>(q: JobQueue<J>) -> str {
+    let t = q.totals
+    for n in [q.age_tick, q.next_turn, t.accepted, t.coalesced, t.duplicates, t.refused, t.steps, t.done, t.failed, t.cancelled, t.evicted] { if n > MOST_COUNTED { return "it counted too far" } }
+    if q.room == 0u32 || q.room > MAX_ROOM || q.scope_room == 0u32 || q.scope_room > MAX_ROOM + 1u32 { return "it has no room, or too much" }
+    if q.slots.is_empty() || q.slots.len() > q.room.to_u64() + 1u64 || q.scopes.is_empty() || q.scopes.len() > q.scope_room.to_u64() + 1u64 { return "more places than it has room for" }
+    if q.lanes.len() != LANES || q.table.len() != table_size(q.room) { return "a list has the wrong length" }
+    ""
+}
+
+/// Each place by itself, the free ones and the job that runs.
+priv fn wrong_places<J>(q: JobQueue<J>) -> str {
+    let (used, running) = (0u64, 0u64)
+    for i in 1u64..q.slots.len() {
+        let s = q.slots[i]
+        if s.gen == 0u32 || !links_inside(q, i) { return "place ${i} points outside" }
+        // Half an id is worse than none, as some calls ask for the place and some for the number.
+        if (s.scope.gen == 0u32) != (s.scope.slot == 0u32) || (s.successor.gen == 0u32) != (s.successor.slot == 0u32) || (s.predecessor.gen == 0u32) != (s.predecessor.slot == 0u32) { return "place ${i} names half a job or scope" }
+        if !(s.state is .Free) { used += 1u64 }
+        if s.state is .Running { running += 1u64 }
+        let begun = s.state is .Started | .Yielded | .Running
+        let parked = s.state is .Parked
+        if s.cancelled && !begun || s.successor.valid() && !begun || s.predecessor.valid() != parked { return "place ${i} has marks that its state cannot have" }
+        if s.scope.gen == 0u32 && !(s.state is .Free) && !(begun && s.cancelled && s.key == 0u64) { return "place ${i} is in no scope" }
+        if parked {
+            let first = q.slots[s.predecessor.slot.to_u64()]
+            if first.gen != s.predecessor.gen || first.successor != (JobId { slot: i.to_u32(), gen: s.gen }) || first.key != s.key || first.scope != s.scope || s.key == 0u64 { return "place ${i} waits for a job that does not know it" }
+            if rank_of(first.priority) < rank_of(s.priority) { return "place ${i} waits for a less urgent job" }
+        }
+        if s.successor.valid() && !(q.slots[s.successor.slot.to_u64()].state is .Parked && q.slots[s.successor.slot.to_u64()].predecessor == (JobId { slot: i.to_u32(), gen: s.gen })) { return "place ${i} holds up a job that does not know it" }
+    }
+    if used != q.used.to_u64() { return "it counts ${q.used} jobs and has ${used}" }
+    if running != (if q.active.valid() { 1u64 } else { 0u64 }) || q.active.valid() && (place_of(q, q.active) == 0u32 || !(q.slots[q.active.slot.to_u64()].state is .Running)) { return "it lost the job that runs" }
+    let (free, at) = (0u64, q.free)
+    while at != 0u32 {
+        if at.to_u64() >= q.slots.len() || !(q.slots[at.to_u64()].state is .Free) || free >= q.slots.len() { return "its free places are not in one row" }
+        free += 1u64
+        at = q.slots[at.to_u64()].next
+    }
+    if free + used + 1u64 != q.slots.len() { return "it lost free places" }
+    ""
+}
+priv fn links_inside<J>(q: JobQueue<J>, i: u64) -> bool {
+    let s = q.slots[i]
+    let n = q.slots.len()
+    s.prev.to_u64() < n && s.next.to_u64() < n && s.scope_prev.to_u64() < n && s.scope_next.to_u64() < n && s.successor.slot.to_u64() < n && s.predecessor.slot.to_u64() < n
+}
+
+/// Each lane from its head to its tail and back, with those in it that belong there, the one that waits longest first.
+priv fn wrong_lanes<J>(q: JobQueue<J>) -> str {
+    let queued = 0u64
+    for lane in 0u64..LANES {
+        let (n, last, at) = (0u64, 0u32, q.lanes[lane].head)
+        while at != 0u32 {
+            if at.to_u64() >= q.slots.len() || n >= q.slots.len() { return "lane ${lane} has no end" }
+            let s = q.slots[at.to_u64()]
+            if s.prev != last { return "lane ${lane} does not lead back" }
+            if lane == YIELDED { if !(s.state is .Yielded) { return "lane ${lane} has a job that did not yield" } } else {
+                if !(s.state is .Pending | .Started) || rank_of(s.priority) != lane { return "lane ${lane} has a job of another" }
+                if s.since > q.age_tick || s.turn >= q.next_turn || last != 0u32 && (s.since < q.slots[last.to_u64()].since || s.turn <= q.slots[last.to_u64()].turn) { return "lane ${lane} is not in order" }
+            }
+            n += 1u64
+            last = at
+            at = s.next
+        }
+        if q.lanes[lane].tail != last || q.lanes[lane].len.to_u64() != n { return "lane ${lane} has another end" }
+        queued += n
+    }
+    let want = 0u64
+    for i in 1u64..q.slots.len() { if q.slots[i].state is .Pending | .Started | .Yielded { want += 1u64 } }
+    if queued != want { return "a job that waits is in no lane" }
+    ""
+}
+
+priv fn wrong_scopes<J>(q: JobQueue<J>) -> str {
+    let members = 0u64
+    let closed = 0u64
+    for t in 1u64..q.scopes.len() {
+        let scope = q.scopes[t]
+        if scope.gen == 0u32 || !scope.open && (scope.head != 0u32 || scope.len != 0u32) { return "scope ${t} is closed and has jobs" }
+        if !scope.open { closed += 1u64 }
+        let (n, last, at) = (0u64, 0u32, scope.head)
+        while at != 0u32 {
+            if at.to_u64() >= q.slots.len() || n >= q.slots.len() { return "scope ${t} has no end" }
+            let s = q.slots[at.to_u64()]
+            if s.scope_prev != last || s.scope != (ScopeToken { slot: t.to_u32(), gen: scope.gen }) || s.state is .Free { return "scope ${t} has a job of another" }
+            n += 1u64
+            last = at
+            at = s.scope_next
+        }
+        if scope.len.to_u64() != n { return "scope ${t} counts its jobs wrong" }
+        members += n
+    }
+    let want = 0u64
+    for i in 1u64..q.slots.len() { if q.slots[i].scope.gen != 0u32 { want += 1u64 } }
+    if members != want { return "a job is in no scope" }
+    let (free, at) = (0u64, q.free_scope)
+    while at != 0u32 {
+        if at.to_u64() >= q.scopes.len() || q.scopes[at.to_u64()].open || free >= q.scopes.len() { return "its free scopes are not in one row" }
+        free += 1u64
+        at = q.scopes[at.to_u64()].next
+    }
+    if free != closed || !q.is_scope_alive(q.root) { return "it lost a free scope, or the root" }
+    ""
+}
+
+/// Every key that counts is found, once, and nothing else is in the table.
+priv fn wrong_keys<J>(q: JobQueue<J>) -> str {
+    let kept = 0u64
+    for i in q.table {
+        if i == 0u32 { continue }
+        if i.to_u64() >= q.slots.len() || q.slots[i.to_u64()].key == 0u64 || !(q.slots[i.to_u64()].state is .Pending | .Started | .Yielded | .Running) { return "its table has a job without a key" }
+        kept += 1u64
+    }
+    if kept * 2u64 > q.table.len() { return "its table is too full" }
+    let want = 0u64
+    for i in 1u64..q.slots.len() {
+        if q.slots[i].key == 0u64 || q.slots[i].state is .Parked { continue }
+        if q.slots[i].state is .Free | .Done | .Failed(_) { return "place ${i} still has its key" }
+        if find_key(q, q.slots[i].scope, q.slots[i].key) != i.to_u32() { return "the key of place ${i} is not found" }
+        want += 1u64
+    }
+    if kept != want { return "its table has a job twice" }
+    ""
+}

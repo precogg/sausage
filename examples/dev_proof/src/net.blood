@@ -1,0 +1,239 @@
+/// A game that hosts over packages/net keeps its sockets when its code changes: this program is its peer, over one real ENet
+/// connection, through an edit, a new state field and a trap (ADR 0074).
+namespace dev_proof
+
+priv const APP_PACKAGE: str = "build/dev_proof/game/app/package.blood"
+priv const SHIPPED: str = "build/dev_proof/game/app/src/main.blood"
+priv const PLAYED: str = "build/dev_proof/game/tests/src/play_tests.blood"
+priv const HOST_PROGRAM: str = "build/dev_proof/game/.sausage/dev/host"
+priv const STAGED_NET: str = "build/dev_proof/game/.sausage/packages/net"
+priv const APP_DEP: str = "        Dep { name: \"core\", source: .Path { path: \"../.sausage/packages/core\" } }\n"
+priv const NET_DEP: str = "        Dep { name: \"net\", source: .Path { path: \"../.sausage/packages/net\" }, allow_ffi: true }\n"
+priv const NET_FIELDS: str = "    pub link: u32 = 0u32\n    pub joined: u32 = 0u32\n    pub left: u32 = 0u32\n    pub heard: u32 = 0u32\n    pub fault: str = \"\"\n"
+priv const BUILD: str = "priv const BUILD: u8 = 1u8\n"
+
+/// The host answers each packet with its build, how many it heard, whom it heard, and how often anybody joined and left: over
+/// an unordered packet when it was asked with 85, and else reliably. After 88 it drops who asked.
+priv const HOSTS: str = """
+    priv const BUILD: u8 = 1u8
+
+    priv fn answer(mut s: sim.GameState) needs { platform.Net } {
+        let got = [0u8; 16]
+        loop {
+            let e = platform.Net.receive(mut got)
+            match e.kind {
+                .None => { return },
+                .Connected => { s.joined += 1u32 },
+                .Disconnected => { s.left += 1u32 },
+                .Packet => {
+                    if got[0] == 84u8 { let none: Vec<u32> = []; s.heard = none[3] }
+                    s.heard += 1u32
+                    let said = [BUILD, s.heard.to_u8(), e.peer_id.to_u8(), s.joined.to_u8(), s.left.to_u8()]
+                    if got[0] == 85u8 { platform.Net.send_unordered(e.peer_id, 0u8, said) } else { platform.Net.send_reliable(e.peer_id, 0u8, said) }
+                    if got[0] == 88u8 { platform.Net.drop_peer(e.peer_id) }
+                },
+            }
+        }
+    }
+
+    pub fn on_reload(mut s: sim.GameState) needs { platform.Render, platform.Assets, platform.Audio, platform.Sockets } {
+        if s.link == 0u32 {
+            try { s.link = platform.Sockets.host(0u16, 4u32, 2u32)?.raw } catch { d => { s.fault = d.code } }
+        }
+
+    """
+priv const NET_TICK: str = "pub fn tick(mut s: sim.GameState, input: platform.InputFrame) needs { platform.Audio, platform.Sockets } {\n    provide { platform.NetOver(platform.LinkId { raw: s.link }) } { answer(mut s) }\n"
+
+@derive(Copy, std.Json)
+priv struct LinkSeen { link: u32 = 0u32, port: u32 = 0u32, peers: u32 = 0u32, failed_sends: u32 = 0u32, packets_sent: u32 = 0u32, waiting: u32 = 0u32, waiting_bytes: u32 = 0u32 }
+@derive(std.Json)
+priv struct NetSeen { links: Vec<LinkSeen> = [] }
+@derive(std.Json)
+priv struct ModulesSeen { net: NetSeen = NetSeen {} }
+@derive(std.Json)
+priv struct WithModules { modules: ModulesSeen = ModulesSeen {} }
+
+priv fn links_seen(site: str = "game") -> Vec<LinkSeen> needs { std.sys.Fs } fails { core.Diagnostic } {
+    let text = read(state_of(site))?
+    let seen: WithModules = try { std.json.decode(text)? } catch { std.json.Bad { .. } => fail stop("the state file is not JSON: ${text}") }
+    seen.modules.net.links
+}
+
+/// The peer: what it heard, by kind.
+priv struct Peer { handle: u64, connected: u32 = 0u32, disconnected: u32 = 0u32, answers: Vec<Vec<u8>> = [] }
+
+/// Polls until there are `want` answers in all, for at most `ns`.
+priv fn Peer.listen(mut c: Peer, want: u64, ns: u64) needs { net.Raw, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ns
+    while c.answers.len() < want && std.sys.Clock.now() < deadline {
+        loop {
+            let e = provide { net.Live(c.handle) } { platform.Net.poll() }
+            match e.kind { .None => break, .Connected => { c.connected += 1u32 }, .Disconnected => { c.disconnected += 1u32 }, .Packet => c.answers.push(e.data.clone()) }
+        }
+        sleep_ms(2i64)
+    }
+}
+
+/// The next `reloaded`, while the peer goes on as one that plays. ENet gives up one that is silent for 5 seconds, and a build
+/// can take longer.
+priv fn Peer.reloaded(mut c: Peer, mut d: Dev) -> Event needs { net.Raw, std.sys.Clock } fails { core.Diagnostic } {
+    let deadline = std.sys.Clock.now() + 120u64 * SECOND
+    let skipped = ""
+    loop {
+        if d.look_for(["reloaded"], SECOND / 50u64, mut skipped)? is .Some(e) { return e }
+        c.listen(c.answers.len() + 1u64, SECOND / 100u64)
+        if std.sys.Clock.now() > deadline { fail stop("no `reloaded` in two minutes, only: ${skipped}") }
+    }
+}
+
+/// Sends one packet and waits for its answer; empty when none came.
+priv fn Peer.ask(mut c: Peer, what: u8) -> Vec<u8> needs { net.Raw, std.sys.Clock } {
+    let want = c.answers.len() + 1u64
+    provide { net.Live(c.handle) } { platform.Net.send_reliable(0u32, 0u8, [what]) }
+    c.listen(want, 5u64 * SECOND)
+    if c.answers.len() < want { [] } else { c.answers[want - 1u64].clone() }
+}
+
+pub fn Proof.play_net(mut p: Proof, headless: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, net.Raw } fails { core.Diagnostic } {
+    let (sim, game, app, shipped, played) = (read(SIM)?, read(GAME)?, read(APP_PACKAGE)?, read(SHIPPED)?, read(PLAYED)?)
+    let hosting = edit(edit(game, ON_RELOAD, HOSTS)?, TICK, NET_TICK)?
+
+    // A game without the module plays in the engine's own runner. One that begins to use it meanwhile is told what to do.
+    let _ = tool(["sync"])?
+    let d = start(headless)?
+    let failed = try {
+        let _ = d.wait("started")?
+        p.check("without packages/net nothing is generated or staged for it", !there(HOST_PROGRAM) && !there(STAGED_NET), "")
+        save(APP_PACKAGE, edit(app, APP_DEP, "${APP_DEP}${NET_DEP}")?)?
+        save(SIM, edit(sim, FIELD, "${FIELD}${NET_FIELDS}")?)?
+        save(GAME, hosting)?
+        // The two files of the game may come as two builds, and the glue asks for the module in either.
+        let r = d.wait("reloaded")?.report
+        let why = if r.diagnostics.is_empty() { core.Diagnostic {} } else { r.diagnostics[0].clone() }
+        let before = see()?
+        let after = see_after(before.tick)?
+        p.check("a module added while the game plays is refused by name, and the game goes on", !r.ok && r.diagnostics.len() == 1 && why.code == "dev.module_not_mounted" && why.expected == "net" && why.fix.contains("restart") && !after.halted, "${why.code}: ${why.message}")
+        ""
+    } catch { e => e.format_human() }
+    d.child.abort()
+    if !failed.is_empty() { fail stop(failed) }
+
+    let d = start(headless)?
+    let failure = try { p.net_dev(mut d, hosting)?; "" } catch { e => e.format_human() }
+    d.child.abort()
+    if !failure.is_empty() { fail stop(failure) }
+    // The program that ships has the sockets in itself.
+    save(SHIPPED, shipped.replace("sdl3.Raw, audio.Raw", "sdl3.Raw, audio.Raw, net.Raw").replace("platform.TelemetryNoop }", "platform.TelemetryNoop, net.Sockets }"))?
+    // Its tests stay offline.
+    save(PLAYED, played.replace("platform.TelemetryNoop }", "platform.TelemetryNoop, platform.NullSockets }"))?
+    let checked = try { tool(["check"])? } catch { e => e.format_human() }
+    p.check("`sausage check` accepts the project: its app with net.Sockets, its tests with none, and what was generated", there(HOST_PROGRAM) && checked.contains("ok"), checked)
+
+    save(APP_PACKAGE, app)?
+    save(SHIPPED, shipped)?
+    save(PLAYED, played)?
+    save(SIM, sim)?
+    save(GAME, game)?
+    let checked = try { tool(["check"])? } catch { e => e.format_human() }
+    p.check("and once nothing uses it, it is gone and the project is as before", checked.contains("ok") && !there(HOST_PROGRAM) && !there(STAGED_NET), checked)
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn Proof.net_dev(mut p: Proof, mut d: Dev, hosting: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, net.Raw } fails { core.Diagnostic } {
+    let pid = d.wait("started")?.pid
+    let _ = see_after(1u64)?
+    let links = links_seen()?
+    if links.len() != 1u64 { fail stop("the game has ${links.len()} links: ${read(STATE)?}") }
+    let end = net.Endpoint.connect("127.0.0.1", links[0].port.to_u16())?
+    defer end.close()
+    let c = Peer { handle: end.handle }
+
+    // The connection takes some polls; a packet before it has nobody to go to.
+    let deadline = std.sys.Clock.now() + 5u64 * SECOND
+    while c.connected == 0u32 && std.sys.Clock.now() < deadline { c.listen(1u64, SECOND / 50u64) }
+    let first = c.ask(1u8)
+    p.check("a peer reaches the socket that the game opened under `sausage dev`", c.connected == 1u32 && first.len() == 5 && first[0] == 1u8 && first[1] == 1u8, "port ${links[0].port}, ${std.json.encode(first)}")
+    if first.len() != 5 { fail stop("the game does not answer: ${read(STATE)?}") }
+
+    // New code, and then a new layout of the state, which holds the link.
+    save(GAME, edit(hosting, BUILD, "priv const BUILD: u8 = 2u8\n")?)?
+    let r2 = c.reloaded(mut d)?.report
+    let second = c.ask(2u8)
+    p.check("after a reload the same connection still carries packets, both ways", r2.ok && r2.unloaded && second == [2u8, 2u8, first[2], 1u8, 0u8].to_vec() && c.connected == 1u32 && c.disconnected == 0u32,
+        "${std.json.encode(first)}, then ${std.json.encode(second)}")
+    let loose = c.ask(85u8)
+    p.check("so does an unordered one", loose == [2u8, 3u8, first[2], 1u8, 0u8].to_vec(), std.json.encode(loose))
+    let sim = read(SIM)?
+    save(SIM, edit(sim, FIELD, "${FIELD}    pub another: u64 = 0u64\n")?)?
+    let r3 = c.reloaded(mut d)?.report
+    let third = c.ask(3u8)
+    p.check("and across a new field of the state", r3.ok && r3.added.contains("state.another: u64") && third == [2u8, 4u8, first[2], 1u8, 0u8].to_vec(), std.json.encode(third))
+    let still = links_seen()?
+    p.check("it is the one socket all the time", still.len() == 1 && still[0].link == links[0].link && still[0].port == links[0].port, "link ${links[0].link} on port ${links[0].port}")
+
+    // This game keeps nothing of what it hears. A tick that heard something is not run again to look at a later one, and any
+    // other is. The answers below still count, so nothing was taken from the peer.
+    // Ticks from before the last reload cannot run again, so all of this is behind a checkpoint of the new code.
+    let _ = see_after(r3.tick + 70u64)?
+    let (runs, refused) = (0u64, 0u64)
+    let why = core.Diagnostic {}
+    // How often it was asked. A packet that is heard in the very tick of a checkpoint is in it, and then no tick is refused:
+    // one time in 60. So it is asked again, a few times at most, and each time counts in the answers.
+    let asks = 0u8
+    let right = true
+    while asks < 3u8 && refused == 0u64 {
+        asks += 1u8
+        let asked = see()?.tick
+        let heard = c.ask(6u8)
+        right = right && heard == [2u8, 4u8 + asks, first[2], 1u8, 0u8].to_vec()
+        let now = see_after(see()?.tick + 70u64)?.tick
+        // Back to when it was asked, however long ago that is on a busy machine. In steps of 5 first, then those in between:
+        // only the ticks from the one that heard it up to the next checkpoint are refused, and they can be few.
+        let span = now - asked
+        for i in 0u64..span / 5u64 * 5u64 {
+            c.listen(c.answers.len() + 1u64, SECOND / 1000u64)
+            let back = i % (span / 5u64) * 5u64 + i / (span / 5u64)
+            let (text, code) = dvr(["state", "tick", "--at", "${now - 1u64 - back}"])?
+            if code == 0i64 { runs += 1u64 } else { refused += 1u64; why = told_why(text)? }
+            if runs > 0u64 && refused > 0u64 { break }
+        }
+    }
+    p.check("a tick of the past can be read while a peer is connected, unless a tick on the way heard something that the game did not keep",
+        right && runs >= 1u64 && refused >= 1u64 && why.code == "dvr.not_repeatable" && why.message.contains("over link ${links[0].link} ") && whole_answer(why), "${runs} read, ${refused} refused, asked ${asks} times: ${std.json.encode(why)}")
+
+    // A checkpoint is at most a second old, and has to know the peer.
+    c.listen(99u64, 1500u64 * 1_000_000u64)
+    provide { net.Live(c.handle) } { platform.Net.send_reliable(0u32, 0u8, [84u8]) }
+    let trap = d.wait("trap")?.diagnostic.code
+    // The game polls no more. The program around it still acknowledges what comes, without which ENet gives a peer up after
+    // 5 to 30 seconds, and keeps it for the game.
+    provide { net.Live(c.handle) } { platform.Net.send_reliable(0u32, 0u8, [4u8]) }
+    let deadline = std.sys.Clock.now() + 3u64 * SECOND
+    loop {
+        c.listen(99u64, SECOND / 10u64)
+        if end.peers().all({ q => q.bytes_in_flight == 0u32 }) || std.sys.Clock.now() > deadline { break }
+    }
+    let acknowledged = end.peers().len() == 1u64 && end.peers()[0].bytes_in_flight == 0u32 && c.answers.len() == 4u64 + asks.to_u64()
+    save(GAME, edit(hosting, BUILD, "priv const BUILD: u8 = 3u8\n")?)?
+    let r4 = c.reloaded(mut d)?.report
+    let all = 5u64 + asks.to_u64()
+    c.listen(all, 5u64 * SECOND)
+    let fourth = if c.answers.len() == all { c.answers[all - 1u64].clone() } else { [] }
+    p.check("while a trap has stopped the game its peer is still acknowledged, and the fix answers what came meanwhile", acknowledged && trap == "hot.trap" && r4.ok && fourth == [3u8, 5u8 + asks, first[2], 1u8, 0u8].to_vec() && c.disconnected == 0u32,
+        "${trap}, acknowledged: ${acknowledged}, then ${std.json.encode(fourth)}, ${c.disconnected} disconnected")
+
+    // The third build drops a peer that joined under the first, and takes the next one on the same socket.
+    let last = c.ask(88u8)
+    let deadline = std.sys.Clock.now() + 5u64 * SECOND
+    while c.disconnected == 0u32 && std.sys.Clock.now() < deadline { c.listen(99u64, SECOND / 50u64) }
+    let again = net.Endpoint.connect("127.0.0.1", links[0].port.to_u16())?
+    defer again.close()
+    let next = Peer { handle: again.handle }
+    let deadline = std.sys.Clock.now() + 5u64 * SECOND
+    while next.connected == 0u32 && std.sys.Clock.now() < deadline { next.listen(1u64, SECOND / 50u64) }
+    let new = next.ask(5u8)
+    p.check("a peer that the game drops gets its answer first, and another joins over the same socket", last == [3u8, 6u8 + asks, first[2], 1u8, 0u8].to_vec() && c.disconnected == 1u32 && new == [3u8, 7u8 + asks, first[2] + 1u8, 2u8, 1u8].to_vec(),
+        "${std.json.encode(last)}, ${c.disconnected} disconnected, then ${std.json.encode(new)}")
+    p.check("all of it in one process, which is no fault of the module", alive(pid), "pid ${pid}")
+}

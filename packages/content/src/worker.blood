@@ -1,0 +1,434 @@
+/// The part of a `LocalDelivery` that takes time: it copies packs, and looks at each byte of them.
+///
+/// A pack becomes a file of the game in this order, and a crash or a power cut after any of these steps leaves nothing that a game
+/// would read: the copy has a name that no game looks for (`.part`), all of it is on the disk, all of it was compared, it gets its
+/// name, and a note says that it was looked at. Only one copy of the game does this at a time, by a lock on a file in the folder.
+namespace content
+
+/// How much `bring` copies or compares before it looks whether something else is wanted.
+pub const PIECE: u64 = 262_144u64
+/// How often a pack that arrives damaged is fetched, before it is `Corrupt`.
+pub const MOST_TRIES: u32 = 3u32
+priv const PART: str = ".part"
+priv const SEEN: str = ".seen"
+priv const LOCK_FILE: str = "packs.lock"
+priv const SECOND: u64 = 1_000_000_000u64
+/// How long it waits after something went wrong: twice as long each time, up to about a minute.
+priv const FIRST_REST: u64 = 2_000_000_000u64
+priv const MOST_REST: u64 = 64_000_000_000u64
+/// How often it looks whether files came or went that it did not bring.
+priv const LOOK_AGAIN: u64 = 2_000_000_000u64
+priv const NAP: i64 = 50_000_000i64
+
+/// What the worker knows of one pack.
+pub struct Job {
+    pub wish: Wish = Wish {}
+    /// Its file is in the folder, and was looked at.
+    pub whole: bool = false
+    /// There is a file that nobody has looked at.
+    pub unseen: bool = false
+    pub tries: u32 = 0u32
+    pub fails: u32 = 0u32
+    pub rest_until: u64 = 0u64
+    /// It is of no use to go on: what it is now, and why.
+    pub over: Option<(PackState, core.Diagnostic)> = .None
+    /// What lies in the source folder, and the stamp of it when that was seen.
+    pub source: Source = .Missing
+    pub stamp: str = "?"
+}
+pub enum Source { Missing, Right, Wrong(core.Diagnostic) }
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Copying, Checking, CheckingOld }
+
+pub linear struct Worker {
+    pub board: std.sync.Shared<std.sync.Mutex<Board>>
+    pub packs: Vec<assets.LaterPack>
+    pub jobs: Vec<Job>
+    pub from: str
+    pub to: str
+    pub phase: Phase = .Idle
+    /// The pack that it works on, unless it is idle.
+    pub at: u64 = 0u64
+    pub done: u64 = 0u64
+    pub source: Option<std.os.Fd> = .None
+    pub file: Option<std.os.Fd> = .None
+    pub check: Option<assets.PackCheck> = .None
+    pub lock: Option<std.os.Fd> = .None
+    pub looked_at: Option<u64> = .None
+}
+
+pub fn Worker.new(move start: Start) -> Worker {
+    let Start { board, packs, from, to } = start
+    let jobs = [Job {} for _ in packs]
+    Worker { board: move board, packs: move packs, jobs: move jobs, from: move from, to: move to }
+}
+
+pub fn Worker.stopped(w: Worker) -> bool { std.tasks.scope_cancelled() || w.board.with_mutex({ mut b => b.stop }) }
+
+/// Gives up what it is at, and takes away the part of it that is there.
+pub fn Worker.close(move w: Worker) needs { std.sys.Fs } {
+    w.put_down()
+    w.unlock()
+    let Worker { board, source, file, lock, .. } = w
+    close_file(move source)
+    close_file(move file)
+    close_file(move lock)
+    std.sync.Shared.release_mutex(move board)
+}
+priv fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } { match f { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+
+/// The next small thing: up to `most` bytes. False when there is nothing to do for now. For a program without threads and for tests;
+/// it waits for the disk.
+pub fn Worker.step(mut w: Worker, most: u64 = PIECE) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    w.heed()
+    if w.looked_at is .None || (w.phase == .Idle && now - (w.looked_at ?? 0u64) >= LOOK_AGAIN) { w.look_around(); w.looked_at = .Some(now) }
+    if w.phase != .Idle && !w.wants(w.at) { let i = w.at; w.put_down(); w.look_at(i) }
+    if w.phase == .Idle {
+        let Some(i) = w.next(now) else { w.unlock(); return false }
+        if !w.take_lock(now) { return false }
+        w.begin(i, now)
+        return w.phase != .Idle || w.next(now) is .Some(_)
+    }
+    match w.phase { .Copying => w.copy_more(most, now), _ => w.compare(most, now) }
+    true
+}
+
+// --- what is wanted ---
+
+/// Takes over what the game wants.
+priv fn Worker.heed(mut w: Worker) needs { std.sys.Fs } {
+    for i in 0..w.jobs.len() {
+        let wish = w.board.with_mutex({ mut b => b.rows[i].wish })
+        let had = w.jobs[i].wish
+        if wish == had { continue }
+        w.jobs[i].wish = wish
+        if wish.order != had.order { w.jobs[i].tries = 0u32; w.jobs[i].fails = 0u32; w.jobs[i].rest_until = 0u64; w.jobs[i].over = .None }
+        if wish.lost != had.lost { w.jobs[i].whole = false; w.jobs[i].unseen = true; w.packs[i].forget_whole(w.to) }
+        if !wish.asked && had.asked { w.look_at(i) }
+    }
+}
+
+/// Whether pack `i` still has to come: somebody asked for it, or for one that is of no use without it, or a file has to be looked at.
+priv fn Worker.wants(w: Worker, i: u64) -> bool {
+    if w.jobs[i].whole || w.jobs[i].over is .Some(_) { return false }
+    w.jobs[i].unseen || w.asked_by(i) is .Some(_)
+}
+/// How soon, as the most urgent of those that ask for it: the priority, and which order it was.
+priv fn Worker.asked_by(w: Worker, i: u64) -> Option<(u8, u64)> {
+    if w.jobs[i].wish.resident { return .None }
+    let best: Option<(u8, u64)> = .None
+    for k in 0..w.jobs.len() {
+        let wish = w.jobs[k].wish
+        if !wish.asked || wish.resident || (k != i && !w.packs[k].with.contains(w.packs[i].id)) { continue }
+        let sooner = if best is .Some((p, o)) { wish.priority > p || wish.priority == p && wish.order < o } else { true }
+        if sooner { best = .Some((wish.priority, wish.order)) }
+    }
+    best
+}
+/// The one to work on: a file that is there already first, as that needs no source.
+priv fn Worker.next(w: Worker, now: u64) -> Option<u64> {
+    let best: Option<(u64, (u8, u64))> = .None
+    for i in 0..w.jobs.len() {
+        if !w.wants(i) || w.jobs[i].rest_until > now { continue }
+        let turn = w.asked_by(i) ?? (0u8, std.u64.MAX)
+        let sooner = if best is .Some((_, b)) { turn.0 > b.0 || turn.0 == b.0 && turn.1 < b.1 } else { true }
+        if sooner { best = .Some((i, turn)) }
+    }
+    if best is .Some((i, _)) { .Some(i) } else { .None }
+}
+
+// --- what is there ---
+
+/// Looks at all packs that nobody works on. It opens no file that it has seen before.
+priv fn Worker.look_around(mut w: Worker) needs { std.sys.Fs } { for i in 0..w.jobs.len() { if w.phase == .Idle || i != w.at { w.look_at(i) } } }
+
+priv fn Worker.look_at(mut w: Worker, i: u64) needs { std.sys.Fs } {
+    let p = w.packs[i].clone()
+    match p.look(w.to) {
+        .Whole => { w.arrive(i); return },
+        // One that the game reads is its own to judge.
+        .Unseen => { w.jobs[i].whole = false; w.jobs[i].unseen = !w.jobs[i].wish.resident },
+        .Missing => { w.jobs[i].whole = false; w.jobs[i].unseen = false },
+    }
+    w.look_at_source(i)
+    if w.jobs[i].over.clone() is .Some((state, d)) { w.tell(i, state, .Some(d)); return }
+    if w.wants(i) {
+        let resting = w.jobs[i].fails > 0u32
+        if !resting { w.tell(i, .Queued, .None) }
+        return
+    }
+    match w.jobs[i].source.clone() {
+        .Missing => w.tell(i, if w.has_other(i) { PackState.NeedsUpdate { bytes: p.bytes } } else { PackState.NotOwned }, .None),
+        .Wrong(d) => w.tell(i, .Corrupt, .Some(d)),
+        .Right => w.tell(i, if w.has_other(i) { PackState.NeedsUpdate { bytes: p.bytes } } else { PackState.Available { bytes: p.bytes } }, .None),
+    }
+}
+
+/// Reads the table of what lies in the source folder, once for each file that does.
+priv fn Worker.look_at_source(mut w: Worker, i: u64) needs { std.sys.Fs } {
+    let path = w.source_of(i)
+    let there: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let stamp = if there is .Some(s) { "${s.kind == .File} ${s.len} ${s.modified.ns} ${s.inode_hi} ${s.inode}" } else { "" }
+    if stamp == w.jobs[i].stamp { return }
+    w.jobs[i].stamp = stamp.clone()
+    // It is worth another try with another file.
+    w.jobs[i].over = .None
+    w.jobs[i].tries = 0u32
+    w.jobs[i].rest_until = 0u64
+    w.jobs[i].source = if stamp.is_empty() { .Missing } else {
+        try { std.sys.Fs.close_quiet(open_source(w.packs[i], path)?); .Right } catch { d => if d.code == "pack.io_error" { .Missing } else { .Wrong(wrong_source(path, d)) } }
+    }
+}
+priv fn Worker.source_of(w: Worker, i: u64) -> str { "${w.from}/${w.packs[i].id}${assets.PACK_ENDING}" }
+
+/// The file at `path`, if its table is that of the pack. What the rest of it is shows once it is copied.
+priv fn open_source(p: assets.LaterPack, path: str) -> std.os.Fd needs { std.sys.Fs } fails { core.Diagnostic } {
+    // To open a pipe would wait for ever.
+    if (std.sys.Fs.stat(path) ?? fail unread(path)).kind == .Dir { fail not_a_file(path) }
+    let f = std.sys.Fs.open(path, .ReadNonBlock) ?? fail unread(path)
+    try {
+        if (std.sys.Fs.stat_fd(f) ?? fail unread(path)).kind != .File { fail not_a_file(path) }
+        let _ = p.open(f, path)?
+    } catch { d => { std.sys.Fs.close_quiet(move f); fail d } }
+    f
+}
+priv fn unread(path: str) -> core.Diagnostic { core.Diagnostic { code: "pack.io_error", path: path.clone(), message: "the pack cannot be read", expected: "a file that you may read", actual: "none", fix: "put the pack there" } }
+priv fn not_a_file(path: str) -> core.Diagnostic { core.Diagnostic { code: "content.not_the_pack", path: path.clone(), message: "it is no plain file", expected: "a pack", actual: "something else", fix: "put the pack there" } }
+priv fn wrong_source(path: str, d: core.Diagnostic) -> core.Diagnostic {
+    core.Diagnostic { code: "content.wrong_source", severity: "warning", path: path.clone(), message: "what there is to get is not the pack that this game was built with (${d.message})", fix: "put the pack there that `sausage build` made together with this program", ..d.clone() }
+}
+
+/// Whether this pack is here for another version of the game: in the folder, or beside the program.
+priv fn Worker.has_other(w: Worker, i: u64) -> bool needs { std.sys.Fs } { w.jobs[i].wish.other || w.packs[i].other_build_in(w.to) is .Some(_) }
+priv fn is_build_of(name: str, id: str) -> bool { if assets.later_file_of(name) is .Some((x, _)) { x == id } else { false } }
+
+// --- one copy of the game at a time ---
+
+/// From here on no other copy of the game writes into the folder. It is held only while there is something to do.
+priv fn Worker.take_lock(mut w: Worker, now: u64) -> bool needs { std.sys.Fs } {
+    if w.lock is .Some(_) { return true }
+    try {
+        std.sys.Fs.make_dir_all(w.to)?
+        let f = std.sys.Fs.open("${w.to}/${LOCK_FILE}", .ReadWriteCreateNoFollow)?
+        try { std.sys.Fs.lock(f, .ExclusiveNonBlocking)? } catch { e => { std.sys.Fs.close_quiet(move f); fail e } }
+        close_file(std.mem.replace(mut w.lock, .Some(move f)))
+    } catch { std.sys.IoError { kind, path } => {
+        // The other one may be bringing the very same packs: `look_around` sees them.
+        for i in 0..w.jobs.len() { if w.wants(i) { w.stall(i, if kind == .WouldBlock { .OtherCopy } else { reason_of(kind) }, path, kind, now) } }
+        return false
+    } }
+    w.tidy()
+    true
+}
+priv fn Worker.unlock(mut w: Worker) needs { std.sys.Fs } {
+    let f = std.mem.replace(mut w.lock, .None)
+    if f is .Some(fd) { std.sys.Fs.lock(fd, .Unlock) ?? () }
+    close_file(move f)
+}
+
+/// Takes away what a copy of the game left that ended in the middle. Nobody else works here now. It touches only names that a worker
+/// gives.
+priv fn Worker.tidy(w: Worker) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(w.to) ?? []
+    for e in all {
+        let left = e.name.ends_with(PART) && assets.later_file_of(e.name[..e.name.len() - PART.len()]) is .Some(_)
+        let base = if e.name.ends_with(SEEN) { e.name[..e.name.len() - SEEN.len()].clone() } else { "" }
+        let alone = assets.later_file_of(base) is .Some(_) && !all.any({ x => x.name == base })
+        if left || alone { std.sys.Fs.remove("${w.to}/${e.name}") ?? () }
+    }
+}
+
+// --- one pack ---
+
+priv fn Worker.part_of(w: Worker, i: u64) -> str { "${w.to}/${w.packs[i].file}${PART}" }
+priv fn Worker.place_of(w: Worker, i: u64) -> str { "${w.to}/${w.packs[i].file}" }
+
+priv fn Worker.begin(mut w: Worker, i: u64, now: u64) needs { std.sys.Fs } {
+    let p = w.packs[i].clone()
+    w.at = i
+    w.done = 0u64
+    match p.look(w.to) {
+        .Whole => { w.arrive(i); return },
+        .Unseen => { w.begin_old(i, now); return },
+        .Missing => { w.jobs[i].unseen = false },
+    }
+    if !w.wants(i) { w.look_at(i); return }
+    let path = w.source_of(i)
+    let from = try { open_source(p, path)? } catch { d => {
+        if d.code != "pack.io_error" { w.end(i, .Corrupt, wrong_source(path, d)) }
+        else if w.jobs[i].fails > 0u32 { w.stall(i, .SourceGone, path, .NotFound, now) }
+        else { w.end(i, .NotOwned, core.Diagnostic { code: "content.no_source", severity: "warning", path, message: "the pack ${p.id} is not where it should come from", expected: "a file with the pack", actual: "none that can be read", fix: "put the pack there, and it comes" }) }
+        return
+    } }
+    close_file(std.mem.replace(mut w.source, .Some(move from)))
+    let part = w.part_of(i)
+    try {
+        // A link that somebody put there is not followed.
+        try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { kind, path: at } => { if kind != .NotFound { fail std.sys.IoError { kind, path: at } } } }
+        close_file(std.mem.replace(mut w.file, .Some(std.sys.Fs.open(part, .ReadWriteCreateNew)?)))
+    } catch { std.sys.IoError { kind, .. } => { w.stall(i, reason_of(kind), part, kind, now); return } }
+    w.phase = .Copying
+    w.tell(i, .Downloading { done: 0u64, total: p.bytes }, .None)
+}
+
+/// A file with the right name that nobody has looked at yet: it may be all there is to do.
+priv fn Worker.begin_old(mut w: Worker, i: u64, now: u64) needs { std.sys.Fs } {
+    let (p, path) = (w.packs[i].clone(), w.place_of(i))
+    try {
+        let f = open_source(p, path)?
+        let pack = try { p.open(f, path)? } catch { d => { std.sys.Fs.close_quiet(move f); fail d } }
+        w.check = .Some(assets.PackCheck.of(move pack))
+        close_file(std.mem.replace(mut w.file, .Some(move f)))
+        w.phase = .CheckingOld
+        w.tell(i, .Downloading { done: 0u64, total: p.bytes }, .None)
+    } catch { d => { if d.code == "pack.io_error" { w.stall(i, .Disk, path, .NotFound, now) } else { w.throw_away(i, d, now) } } }
+}
+/// It is not the pack. On Windows it stays for as long as somebody has it open.
+priv fn Worker.throw_away(mut w: Worker, i: u64, d: core.Diagnostic, now: u64) needs { std.sys.Fs } {
+    let path = w.place_of(i)
+    w.leave()
+    if !assets.remove_later(path) { w.stall(i, .NoPermission, path, .Denied, now); return }
+    w.jobs[i].unseen = false
+    // Somebody may want a good one.
+    if w.wants(i) { w.tell(i, .Queued, .Some(d.clone())) } else { w.look_at(i) }
+}
+
+priv fn Worker.copy_more(mut w: Worker, most: u64, now: u64) needs { std.sys.Fs } {
+    let (i, p) = (w.at, w.packs[w.at].clone())
+    let n = std.num.min(std.num.max(most, 1u64), p.bytes - w.done)
+    let bytes = try { w.read_source(w.done, n)? } catch { std.sys.IoError { kind, .. } => { w.stall(i, .SourceGone, w.source_of(i), kind, now); return } }
+    let part = w.part_of(i)
+    try {
+        w.write_part(w.done, bytes)?
+        w.done += n
+        if w.done == p.bytes { w.sync_part()? }
+    } catch { std.sys.IoError { kind, .. } => { w.stall(i, reason_of(kind), part, kind, now); return } }
+    w.tell(i, .Downloading { done: w.done, total: p.bytes }, .None)
+    if w.done < p.bytes { return }
+    close_file(std.mem.replace(mut w.source, .None))
+    // What counts is what the disk has now, and not what was read from the source.
+    try { w.check = .Some(assets.PackCheck.of(w.open_part(p, part)?)); w.phase = .Checking } catch { d => w.is_bad(i, d, part, now) }
+}
+priv fn Worker.read_source(w: Worker, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { if w.source is .Some(f) { std.sys.Fs.read_exact_at(f, at, n)? } else { [] } }
+priv fn Worker.write_part(w: Worker, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.file is .Some(f) {
+        let done = 0u64
+        while done < bytes.len() {
+            let n = std.sys.Fs.write_at(f, at + done, bytes[done..])?
+            if n == 0 { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+            done += n
+        }
+    }
+}
+priv fn Worker.sync_part(w: Worker) needs { std.sys.Fs } fails { std.sys.IoError } { if w.file is .Some(f) { std.sys.Fs.sync(f, .Stable)? } }
+priv fn Worker.open_part(w: Worker, p: assets.LaterPack, path: str) -> assets.Pack needs { std.sys.Fs } fails { core.Diagnostic } { if w.file is .Some(f) { p.open(f, path)? } else { fail unread(path) } }
+
+/// Compares the next bytes of what is there with the table, which the catalog of the game has signed.
+priv fn Worker.compare(mut w: Worker, most: u64, now: u64) needs { std.sys.Fs } {
+    let (i, p, old) = (w.at, w.packs[w.at].clone(), w.phase == .CheckingOld)
+    let path = if old { w.place_of(i) } else { w.part_of(i) }
+    let done = try { w.compare_more(most)? } catch {
+        std.sys.IoError { kind, .. } => { w.stall(i, .Disk, path, kind, now); return },
+        d => { if old && d.code != "pack.io_error" { w.throw_away(i, d, now) } else { w.is_bad(i, d, path, now) }; return },
+    }
+    if old && !done && w.check is .Some(c) { w.tell(i, .Downloading { done: c.done(), total: p.bytes }, .None) }
+    if !done { return }
+    try {
+        let seen = w.stat_file()?
+        // On Windows a file that is open cannot get another name.
+        w.check = .None
+        close_file(std.mem.replace(mut w.file, .None))
+        if !old {
+            std.sys.Fs.rename(path, w.place_of(i))?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.to)) ?? ()
+        }
+        p.mark_whole(w.to, seen)
+        // Without the note the game would not take it. There is no room for it, or somebody writes to the file.
+        if !(p.look(w.to) is .Whole) { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: w.place_of(i) } }
+    } catch { std.sys.IoError { kind, .. } => { w.stall(i, reason_of(kind), path, kind, now); return } }
+    w.phase = .Idle
+    w.arrive(i)
+    w.remove_older(p)
+}
+priv fn Worker.compare_more(mut w: Worker, most: u64) -> bool needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let Some(c) = std.mem.replace(mut w.check, .None) else { return true }
+    let done = if w.file is .Some(f) { c.step(f, most)? } else { true }
+    w.check = .Some(move c)
+    done
+}
+priv fn Worker.stat_file(w: Worker) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } { if w.file is .Some(f) { std.sys.Fs.stat_fd(f)? } else { fail std.sys.IoError { kind: .NotFound, path: "" } } }
+
+/// All of it is there.
+priv fn Worker.arrive(mut w: Worker, i: u64) {
+    let new = !w.jobs[i].whole
+    w.jobs[i].whole = true
+    w.jobs[i].unseen = false
+    w.jobs[i].tries = 0u32
+    w.jobs[i].fails = 0u32
+    w.jobs[i].over = .None
+    if new { w.board.with_mutex({ mut b => { b.arrivals += 1 } }) }
+    w.tell(i, .Arrived, .None)
+}
+/// The packs of other versions of the game are of no use any more. One that a game reads stays on Windows, until the next time.
+priv fn Worker.remove_older(w: Worker, p: assets.LaterPack) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(w.to) ?? [] { if e.name != p.file && is_build_of(e.name, p.id) { let _ = assets.remove_later("${w.to}/${e.name}") } }
+}
+
+// --- what goes wrong ---
+
+/// Closes what is open, and takes away the part that is there.
+priv fn Worker.put_down(mut w: Worker) needs { std.sys.Fs } {
+    let part = if w.phase is .Copying | .Checking { w.part_of(w.at) } else { "" }
+    w.leave()
+    // It takes room that the player may need.
+    if !part.is_empty() { std.sys.Fs.remove(part) ?? () }
+}
+priv fn Worker.leave(mut w: Worker) needs { std.sys.Fs } {
+    w.check = .None
+    close_file(std.mem.replace(mut w.source, .None))
+    close_file(std.mem.replace(mut w.file, .None))
+    w.phase = .Idle
+}
+
+/// What came is not the pack. It is fetched again, unless it was like that several times.
+priv fn Worker.is_bad(mut w: Worker, i: u64, d: core.Diagnostic, path: str, now: u64) needs { std.sys.Fs } {
+    if d.code == "pack.io_error" { w.stall(i, .Disk, path, .NotFound, now); return }
+    w.put_down()
+    w.jobs[i].tries += 1u32
+    if w.jobs[i].tries < MOST_TRIES { w.tell(i, .Queued, .Some(d.clone())); return }
+    w.end(i, .Corrupt, core.Diagnostic {
+        code: "content.damaged_on_the_way", severity: "warning", path: w.source_of(i), message: "the pack ${w.packs[i].id} was fetched ${MOST_TRIES} times, and was damaged each time (${d.message})", fix: "get the pack again from where it came from, and ask for it once more", ..d.clone()
+    })
+}
+/// Nothing more happens to it until somebody asks again, or there is another file to get.
+priv fn Worker.end(mut w: Worker, i: u64, state: PackState, d: core.Diagnostic) needs { std.sys.Fs } {
+    w.put_down()
+    w.jobs[i].over = .Some((state, d.clone()))
+    w.tell(i, state, .Some(d.clone()))
+}
+/// It is tried again after a while.
+priv fn Worker.stall(mut w: Worker, i: u64, why: StallReason, path: str, kind: std.sys.IoKind, now: u64) needs { std.sys.Fs } {
+    if w.phase != .Idle || i == w.at { w.put_down() }
+    let rest = if why == .OtherCopy { SECOND } else { std.num.min(FIRST_REST << std.num.min(w.jobs[i].fails, 5u32).to_u64(), MOST_REST) }
+    w.jobs[i].fails += 1u32
+    w.jobs[i].rest_until = now + rest
+    w.tell(i, .Stalled(why), .Some(core.Diagnostic {
+        code: "content.stalled", severity: "warning", path: path.clone(), message: "the pack ${w.packs[i].id} does not come for now: ${why.text()}", expected: if why == .NoSpace { "room for ${w.packs[i].bytes} bytes" } else { "a file and a folder that the game may use" }, actual: "${kind}",
+        fix: match why { .NoSpace => "make room on the disk; it goes on by itself", .OtherCopy => "nothing: it goes on once the other copy is done", .SourceGone => "bring back what it comes from; it goes on by itself", _ => "check who may write to the folder; it goes on by itself" },
+    }))
+}
+priv fn reason_of(kind: std.sys.IoKind) -> StallReason {
+    match kind {
+        .Denied => .NoPermission,
+        .Other { code } => if code == std.os.ENOSPC || code == QUOTA { .NoSpace } else if code == std.os.EROFS { .NoPermission } else { .Disk },
+        _ => .Disk,
+    }
+}
+/// The player's share of the disk is used up: `EDQUOT`, which has no name in `std.os`.
+priv const QUOTA: i32 = if std.os.target() is .Linux { 122i32 } else { 69i32 }
+
+priv fn Worker.tell(w: Worker, i: u64, state: PackState, problem: Option<core.Diagnostic>) {
+    w.board.with_mutex({ mut b => { if b.rows[i].state != state || b.rows[i].problem != problem { b.rows[i].state = state; b.rows[i].problem = problem.clone(); b.serial += 1 } } })
+}
