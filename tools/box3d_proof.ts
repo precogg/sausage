@@ -18,4 +18,4 @@ const host = new WebAssembly.Instance(module).exports as { __wasm_call_ctors?: (
 host.__wasm_call_ctors?.();
 const actual = BigInt.asUintN(64, host.box3d_digest()).toString();
 if (actual !== expected) fail(`box3d pose digest differs. Native ${expected}, wasm32 ${actual}`);
-console.log(`512 boxes, 60 frames, zero wasm imports. Native and wasm32 pose digest ${actual}`);
+console.log(`512 boxes, two distance joints, a convex hull and a triangle mesh, 60 frames, zero wasm imports. Native and wasm32 pose digest ${actual}`);

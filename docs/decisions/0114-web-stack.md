@@ -272,6 +272,12 @@ Slice 1 and Slice 2a can begin in parallel (2a merges cleanly once `licenses.blo
 
 ### Slice 1
 
+- [The shared contract](../../examples/box3d_proof/src/physics_contract_tests.blood) runs against both backends. Jolt and rig are test dependencies of the example, so the WebAssembly build still has no host imports.
+- Box3D hulls are sharp. A nonnegative `convex_radius` distinguishes collider registrations without changing their geometry. Heightfields use upward-facing triangles at the authored sample positions.
+- Light frames share the originating world’s append-only solver geometry table. Both frame types include the bridge registry, including unattached colliders. Whole frames carry their own solver geometry and can restore into another world.
+- Hinge drives in `.Both` mode divide the torque budget equally between spring and velocity motor. Spherical drives use a single capped velocity motor.
+- [The parity proof](../../tools/box3d_proof.ts) hashes 60 frames and repeats the last 30 after restore. It uses two distance joints, one rigid and one sprung, plus a hull falling on a mesh.
+
 ### Slice 2a
 
 ### Slice 2b

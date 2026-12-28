@@ -23,6 +23,6 @@ Report the controller model, wired or wireless connection, and any delayed, miss
 ## Automated checks
 
 - `blood run examples/box3d_proof/desktop -- --smoke` drives a virtual pad, checks impacts, pause and reset, and writes two frames under `build/`.
-- `bun tools/box3d_proof.ts` compares 60 frames of 512 boxes and a distance joint on native and WebAssembly, including a replay restored at frame 30. Set `BLOOD_WASM_LD` if a compatible wasm-ld is outside PATH.
+- `bun tools/box3d_proof.ts` compares 60 frames of 512 boxes, two joints, a hull and a mesh on native and WebAssembly, including a replay restored at frame 30. Set `BLOOD_WASM_LD` if a compatible wasm-ld is outside PATH.
 
-This tests the direct API in [ADR 0114](../../docs/decisions/0114-web-stack.md). The platform.Physics bridge and full preset are still in development.
+The [shared contract tests](src/physics_contract_tests.blood) run with `blood test examples/box3d_proof`. They exercise both Jolt and Box3D. The desktop example still uses SDL3. See [ADR 0114](../../docs/decisions/0114-web-stack.md) for the remaining preset work.
