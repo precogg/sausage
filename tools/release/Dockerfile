@@ -67,3 +67,4 @@ FROM maker-tools AS maker
 COPY --from=natives /src/vendor/install /opt/sausage-vendor/install
 # build_deps.ts starts from it where a checkout has no libraries yet.
 ENV SAUSAGE_VENDOR_SEED=/opt/sausage-vendor/install
+# A trial of CI, not to be merged.
