@@ -71,7 +71,7 @@ typedef struct SgDrawCall {
 } SgDrawCall;
 // `driver` is platform.GpuDriver's.
 enum { SG_DRIVER_NONE, SG_DRIVER_VULKAN, SG_DRIVER_D3D12, SG_DRIVER_METAL };
-typedef struct SgGpuCaps { uint32_t samples, sample_mask, driver; } SgGpuCaps;
+typedef struct SgGpuCaps { uint32_t samples, sample_mask, driver, shader_format; } SgGpuCaps;
 typedef struct SgScreenSize { uint32_t width, height, ready, failed; } SgScreenSize;
 
 typedef struct SgGpuStats {
