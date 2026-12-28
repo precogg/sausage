@@ -1,0 +1,104 @@
+namespace box3d
+
+/// Geometry lives independently of the solver so clear and snapshots also retain unused colliders.
+/// bbox3d has sharp hulls. The requested rounding remains part of the deduplication key.
+@derive(std.Json)
+priv struct Collider {
+    kind: platform.ShapeKind
+    points: Vec<core.V3>
+    indices: Vec<u32> = []
+    lines: Vec<core.V3> = []
+    radius: f32 = 0.0f32
+    users: u32 = 0u32
+    retired: bool = false
+}
+
+priv fn keep(mut r: Registry, move c: Collider) -> platform.ColliderId {
+    for i in 0..r.colliders.len() {
+        let x = r.colliders[i]
+        if !x.retired && x.kind == c.kind && x.radius == c.radius && x.points == c.points && x.indices == c.indices {
+            return platform.ColliderId { raw: (i + 1).to_u32() }
+        }
+    }
+    r.colliders.push(move c)
+    platform.ColliderId { raw: r.colliders.len().to_u32() }
+}
+
+priv fn invalid(mut s: State, what: str, count: u64) -> platform.ColliderId {
+    s.error = .Some(problem("collider", what, "${count} points"))
+    platform.ColliderId {}
+}
+
+priv fn bridge_add_convex_hull(mut s: State, points: [core.V3], convex_radius: f32) -> platform.ColliderId {
+    if points.len() > 128 {
+        s.error = .Some(core.Diagnostic { code: "physics.hull_too_large", path: "collider.points", message: "too many points for box3d", expected: "4 to 128", actual: "${points.len()}", fix: "simplify the hull or split it into convex parts" })
+        return platform.ColliderId {}
+    }
+    if !convex_radius.is_finite() || convex_radius < 0.0f32 || points.len() < 4 { return invalid(mut s, "four noncoplanar points and a nonnegative radius", points.len()) }
+    for p in points { if !p.is_finite() { return invalid(mut s, "finite vertices", points.len()) } }
+    let verts = [vector(p) for p in points]
+    let .Some(h) = bbox3d.Hull.from_points(verts.view_of(), 128) else {
+        if bbox3d.Hull.from_points(verts.view_of(), 4) is .Some(_) {
+            s.error = .Some(core.Diagnostic { code: "physics.hull_too_large", path: "collider.points", message: "box3d hull exceeds its topology budget", expected: "at most 128 faces and edges", actual: "too many faces or edges from ${points.len()} points", fix: "simplify the hull or split it into convex parts" })
+            return platform.ColliderId {}
+        }
+        return invalid(mut s, "a three-dimensional convex hull", points.len())
+    }
+    let c = Collider { kind: .ConvexHull, points: points.to_vec(), radius: convex_radius }
+    for e in h.edges { c.lines.push(point(h.points[e.origin.to_u64()])) }
+    keep(mut s.r, move c)
+}
+
+priv fn mesh(mut s: State, kind: platform.ShapeKind, points: [core.V3], indices: [u32]) -> platform.ColliderId {
+    if indices.is_empty() || indices.len() % 3 != 0 { return invalid(mut s, "complete triangles", points.len()) }
+    for i in indices { if i.to_u64() >= points.len() { return invalid(mut s, "indices into the vertex array", points.len()) } }
+    for p in points { if !p.is_finite() { return invalid(mut s, "finite vertices", points.len()) } }
+    let verts = [vector(p) for p in points]
+    if bbox3d.Mesh.from_triangles(verts.view_of(), indices, bbox3d.MeshOptions {}) is .None { return invalid(mut s, "a nondegenerate mesh", points.len()) }
+    let c = Collider { kind, points: points.to_vec(), indices: indices.to_vec() }
+    for i in 0..std.num.min(indices.len(), 3072u64) {
+        c.lines.push(points[indices[i].to_u64()])
+        c.lines.push(points[indices[i / 3 * 3 + (i + 1) % 3].to_u64()])
+    }
+    keep(mut s.r, move c)
+}
+
+priv fn bridge_add_triangle_mesh(mut s: State, vertices: [core.V3], indices: [u32]) -> platform.ColliderId {
+    mesh(mut s, .TriangleMesh, vertices, indices)
+}
+
+priv fn bridge_add_heightfield(mut s: State, samples: [f32], sample_count: u32, offset: core.V3, scale: core.V3) -> platform.ColliderId {
+    let n = sample_count.to_u64()
+    if n < 2 || n * n != samples.len() || n * n > 0xffffffffu64 || !(scale.x > 0.0f32 && scale.y > 0.0f32 && scale.z > 0.0f32) {
+        return invalid(mut s, "a square grid with positive scale", samples.len())
+    }
+    // Explicit triangles preserve the authored offset and full precision of every height.
+    let vertices: Vec<core.V3> = []
+    let indices: Vec<u32> = []
+    for i in 0..samples.len() {
+        vertices.push(offset.add(scale.mul(core.V3.new((i % n).to_f32(), samples[i], (i / n).to_f32()))))
+        if i % n == n - 1 || i / n == n - 1 { continue }
+        for k in [i, i + n, i + 1, i + 1, i + n, i + n + 1] { indices.push(k.to_u32()) }
+    }
+    mesh(mut s, .Heightfield, vertices.view_of(), indices.view_of())
+}
+
+priv fn bridge_remove_colliders(mut s: State, ids: [u32]) -> u32 {
+    let n = 0u32
+    for id in ids {
+        if id == 0u32 || id.to_u64() > s.r.colliders.len() { continue }
+        let i = id.to_u64() - 1
+        if s.r.colliders[i].retired { continue }
+        s.r.colliders[i].retired = true
+        n += 1u32
+    }
+    n
+}
+
+priv fn bridge_capture_collider(s: State, id: platform.ColliderId, mut out: [core.V3]) -> u32 {
+    if id.raw == 0u32 || id.raw.to_u64() > s.r.colliders.len() { return 0u32 }
+    let c = s.r.colliders[id.raw.to_u64() - 1]
+    if c.retired && c.users == 0u32 { return 0u32 }
+    for i in 0..std.num.min(out.len(), c.lines.len()) { out[i] = c.lines[i] }
+    c.lines.len().to_u32()
+}

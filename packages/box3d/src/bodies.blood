@@ -1,0 +1,146 @@
+namespace box3d
+
+priv fn motion(m: platform.Motion) -> bbox3d.BodyType {
+    match m { .Fixed => .Static, .Kinematic => .Kinematic, .Dynamic | .Upright => .Dynamic }
+}
+
+priv fn swept(d: platform.BodyDesc) -> bool {
+    d.swept != 0u32 && d.is_sensor == 0u32 && (d.motion is .Dynamic | .Upright)
+}
+
+priv fn filter(mut r: Registry, d: platform.BodyDesc) -> bbox3d.Filter {
+    // Intern unsigned group names so the high bit never aliases another negative group.
+    let group = 0i32
+    if d.group != 0u32 {
+        let i = r.groups.find_index({ g => g == d.group }) ?? r.groups.len()
+        if i == r.groups.len() { r.groups.push(d.group) }
+        group = -(i + 1).to_i32()
+    }
+    // Queries use the upper bits, so even mask-zero bodies remain visible to them.
+    bbox3d.Filter { category_bits: d.layer.to_u64(), mask_bits: d.mask.to_u64() | 0x100000000u64, group_index: group }
+}
+
+priv fn weigh(mut w: bbox3d.World, key: bbox3d.BodyId, kg: f32) fails { bbox3d.WorldError } {
+    if !size(kg) { fail .InvalidInput }
+    let data = w.body_mass_data(key)?
+    if !size(data.mass) { fail .InvalidInput }
+    data.inertia = data.inertia.scale(kg / data.mass)
+    data.mass = kg
+    w.set_mass_data(key, data)?
+}
+
+priv fn attach(mut w: bbox3d.World, r: Registry, key: bbox3d.BodyId, def: bbox3d.ShapeDef, p: platform.Shape) -> bbox3d.ShapeId fails { bbox3d.WorldError } {
+    let h = p.size
+    if !h.is_finite() || !frame(p.pos, p.rot).is_valid() { fail .InvalidInput }
+    if p.collider != 0u32 {
+        if p.collider.to_u64() > r.colliders.len() { fail .StaleId }
+        let c = r.colliders[p.collider.to_u64() - 1]
+        if c.retired || c.kind != p.kind { fail .StaleId }
+        let vertices = [vector(p.pos.add(p.rot.rotate(v))) for v in c.points]
+        if p.kind == .ConvexHull {
+            let .Some(hull) = bbox3d.Hull.from_points(vertices.view_of(), 128) else { fail .InvalidInput }
+            return w.create_hull(key, def, hull)?
+        }
+        if w.body_type(key)? != .Static || def.is_sensor { fail .NotStatic }
+        let .Some(mesh) = bbox3d.Mesh.from_triangles(vertices.view_of(), c.indices.view_of(), bbox3d.MeshOptions { identify_edges: true }) else { fail .InvalidInput }
+        return w.create_mesh(key, def, mesh, bbox3d.Vec3.ONE)?
+    }
+    if !size(h.x) { fail .InvalidInput }
+    if p.kind == .Box && size(h.y) && size(h.z) {
+        return w.create_hull(key, def, bbox3d.Hull.from_transformed_box(h.x, h.y, h.z, frame(p.pos, p.rot)))?
+    }
+    if p.kind == .Sphere || (p.kind == .Capsule && h.y == 0.0f32) {
+        return w.create_sphere(key, def, bbox3d.Sphere { center: vector(p.pos), radius: h.x })?
+    }
+    if p.kind != .Capsule || h.y < 0.0f32 { fail .InvalidInput }
+    let axis = p.rot.up().scale(h.y)
+    w.create_capsule(key, def, bbox3d.Capsule { center1: vector(p.pos.sub(axis)), center2: vector(p.pos.add(axis)), radius: h.x })?
+}
+
+priv fn create(mut s: State, d: platform.BodyDesc, parts: [platform.Shape]) -> u32 fails { bbox3d.WorldError } {
+    let start = d.first_part.to_u64()
+    let end = start + d.part_count.to_u64()
+    if d.part_count != 0u32 && end > parts.len() { fail .InvalidInput }
+    let i = s.r.bodies.find_index({ b => b.key == 0 && b.id != 0u32 }) ?? s.r.bodies.len()
+    if i >= SLOT.to_u64() { fail .TooManyShapes }
+    let id = if i == s.r.bodies.len() { (i + 1).to_u32() } else { s.r.bodies[i].id }
+    let key = s.solver.create_body(bbox3d.BodyDef {
+        body_type: motion(d.motion), position: pos(d.pos), rotation: rotation(d.rot), user_data: id.to_u64(),
+        fixed_rotation: d.motion == .Upright, is_bullet: swept(d), linear_damping: d.linear_damping,
+        angular_damping: d.angular_damping, gravity_scale: d.gravity,
+    })?
+    errdefer { s.solver.destroy_body(key) ?? () }
+    let b = Body { id, key: key.to_u64(), desc: d, parts: if d.part_count == 0u32 { [d.shape] } else { parts[start..end].to_vec() } }
+    let def = bbox3d.ShapeDef {
+        user_data: id.to_u64(), filter: filter(mut s.r, d), material: bbox3d.SurfaceMaterial { friction: d.friction, restitution: d.restitution },
+        is_sensor: d.is_sensor != 0u32, enable_sensor_events: true, enable_contact_events: true, density: 1.0f32,
+    }
+    for p in b.parts {
+        let shape = attach(mut s.solver, s.r, key, def, p)?
+        b.shapes.push(shape.to_u64())
+    }
+    if d.motion is .Dynamic | .Upright { weigh(mut s.solver, key, d.mass)? }
+    for p in b.parts { if p.collider != 0u32 { s.r.colliders[p.collider.to_u64() - 1].users += 1u32 } }
+    if i == s.r.bodies.len() { s.r.bodies.push(move b) } else { s.r.bodies[i] = move b }
+    id
+}
+
+priv fn bridge_add_bodies(mut s: State, descs: [platform.BodyDesc], parts: [platform.Shape], mut out_ids: [u32]) -> u32 {
+    let count = 0u32
+    for i in 0..std.num.min(descs.len(), out_ids.len()) {
+        let id = try { create(mut s, descs[i], parts)? } catch { e => { reject(mut s, "bodies", i, e); 0u32 } }
+        out_ids[i] = id
+        if id != 0u32 { count += 1u32 }
+    }
+    count
+}
+
+priv fn one(mut s: State, d: platform.BodyDesc) -> platform.BodyId {
+    let ids = [0u32]
+    let _ = bridge_add_bodies(mut s, [d], [], mut ids)
+    platform.BodyId { raw: ids[0] }
+}
+
+priv fn bridge_add_static_box(mut s: State, pos: core.V3, half: core.V3, friction: f32) -> platform.BodyId {
+    one(mut s, platform.BodyDesc { pos, shape: platform.Shape.box(half), motion: .Fixed, mass: 0.0f32, friction })
+}
+priv fn bridge_add_dynamic_box(mut s: State, pos: core.V3, half: core.V3, mass: f32, friction: f32, restitution: f32) -> platform.BodyId {
+    one(mut s, platform.BodyDesc { pos, shape: platform.Shape.box(half), mass, friction, restitution })
+}
+priv fn bridge_add_upright_box(mut s: State, pos: core.V3, half: core.V3, mass: f32, friction: f32) -> platform.BodyId {
+    one(mut s, platform.BodyDesc { pos, shape: platform.Shape.box(half), motion: .Upright, mass, friction })
+}
+
+priv fn forget(mut r: Registry, id: u32) {
+    let i = r.contacts.len()
+    while i > 0 {
+        i -= 1
+        if r.contacts[i].body_a == id || r.contacts[i].body_b == id { let _ = r.contacts.remove(i) ?? continue }
+    }
+    i = r.overlaps.len()
+    while i > 0 {
+        i -= 1
+        if r.overlaps[i].sensor == id || r.overlaps[i].other == id { let _ = r.overlaps.remove(i) ?? continue }
+    }
+}
+
+priv fn bridge_remove_bodies(mut s: State, ids: [u32]) -> u32 {
+    let n = 0u32
+    for id in ids {
+        let key = body(s.r, id) ?? continue
+        s.solver.destroy_body(key) ?? continue
+        forget(mut s.r, id)
+        for j in mut s.r.joints {
+            if j.key != 0 && (j.desc.a == id || j.desc.b == id) { j = Link { id: next_id(j.id) } }
+        }
+        let k = s.r.pairs.len()
+        while k > 0 {
+            k -= 1
+            if s.r.pairs[k].a == id || s.r.pairs[k].b == id { let _ = s.r.pairs.swap_remove(k) ?? continue }
+        }
+        for p in s.r.bodies[slot(id)].parts { if p.collider != 0u32 { s.r.colliders[p.collider.to_u64() - 1].users -= 1u32 } }
+        s.r.bodies[slot(id)] = Body { id: next_id(id) }
+        n += 1u32
+    }
+    n
+}
