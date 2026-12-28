@@ -15,11 +15,11 @@ import { ROOT, fail } from "./lib/run";
  * Seconds of processor time to compile and run a package's tests from nothing, on the machine of 2026-12-27. They only balance
  * the parts: a wrong number makes one part slower and skips nothing. What is not here counts as OTHER.
  */
-const COST: Record<string, number> = {
+export const COST: Record<string, number> = {
   render_proof: 400, nav_shapes: 176, nav: 153, cli: 124, cook: 117, sandbox_human: 114, runner: 108, netcode: 105, dev_proof: 81,
   sandbox_ragdoll: 77, voice: 71, nav_bake: 59, sdl3: 50, assets: 44, scene: 43, sandbox_netcode: 42, edit: 41, human: 39, content: 38, steam: 33,
 };
-const OTHER = 16;
+export const OTHER = 16;
 
 const packageOf = (test: string) => test.slice(0, test.indexOf("."));
 

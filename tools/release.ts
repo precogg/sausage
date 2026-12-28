@@ -34,7 +34,7 @@ const LOCK = "package.lock";
 const LICENSE = "packages/core/licenses/blood.txt";
 
 /** Files with a version of Blood and its SHA-256. */
-const FETCHED = [["tools/release/Dockerfile", /^ARG BLOOD=(.*)$/m], ["tools/ci/Dockerfile", /^ARG BLOOD=(.*)$/m], [".github/workflows/release.yml", /^ {2}BLOOD: (.*)$/m], ["tools/mac.ts", /^const BLOOD = "(.*)";$/m]] as const;
+const FETCHED = [["tools/release/Dockerfile", /^ARG BLOOD=(.*)$/m], ["tools/ci/Dockerfile", /^ARG BLOOD=(.*)$/m], [".github/actions/windows-setup/action.yml", /^ {8}BLOOD: (.*)$/m], ["tools/mac.ts", /^const BLOOD = "(.*)";$/m]] as const;
 
 const ENGINE_LINE = /^(pub const ENGINE_VERSION: str = ")([^"]*)(")/m;
 const BLOOD_LINE = /^(pub const BLOOD_TOOLCHAIN: str = ")([^"]*)(")/m;
