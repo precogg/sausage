@@ -1,10 +1,11 @@
 # ADR 0113: Bounded Smooth Voxel Volumes, Surface Nets Extraction, and Volumetric Spatial Queries (`packages/voxel`)
 
 - **Date:** 2026-12-28
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-28, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0001](0001-three-ring-workspace-and-dependencies.md), [ADR 0032](0032-core-math-geometry-and-rng.md), [ADR 0038](0038-procedural-geometry-and-parametric-layout.md), [ADR 0040](0040-physics-shapes-kinematic-motion-and-colliders.md), [ADR 0043](0043-show-and-data-assets.md), [ADR 0047](0047-kept-meshes-and-poses-on-the-gpu.md), [ADR 0054](0054-compatibility-matrix.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0092](0092-how-we-write-adrs.md), [ADR 0096](0096-navmesh-from-3d-scenes.md), [ADR 0100](0100-jobs-and-effort-budgeting.md)
 
-## Open questions
+## Open questions (answered on 2026-12-28, all as recommended)
 
 1. **Brick-sparse (`8³` bricks with uniform collapse) vs. flat dense `Vec<f32>` for `Volume` storage?** A flat dense array is simpler to index, but a `256 × 128 × 256` volume (`64 m × 32 m × 64 m` at `0.25 m`) uses 32 MiB of `f32` samples and forces extraction and raycasting to scan every interior rock and open-air cell. Brick-sparse (`8³`) adds a brick table and neighbor-halo reads, targeting roughly 4–8× lower memory and extraction work on surface-dominated caves and arches (hypothesis to be measured in Slice 2) while mapping directly to `SGVOXL01` serialization. *(Recommended: brick-sparse `8³` with uniform collapse over clamped narrow-band values and optional certified coarse-bound skipping during evaluation.)*
 2. **Should `packages/voxel` depend on `packages/geo` (Ring 0, Optional) or only `packages/core`?** Depending on `packages/geo` reuses `geo.MeshBuilder`, `to_gsm2()`, `project_box()`, `MeshStats`, and `geo.LineSegment` while staying strictly Ring 0 (`caps: []`, zero FFI). Depending only on `packages/core` avoids pulling `geo` into physics-only tools at the cost of duplicating `GSM2`/`GSM3` encoding or adding a glue package. *(Recommended: depend on `packages/core` and `packages/geo`.)*
@@ -443,3 +444,11 @@ Persisted volumes (loaded via existing `assets.Kind.Data` as `*.data.vox`, zero 
 - **Cross-platform FMA determinism:** Polynomial/hash math avoids `sin`/`cos`/`exp`, but CPU fused multiply-add contraction differences between x86-64 AVX2 and ARM64 are unverified in Blood 0.0.25 until checked by the Slice 1 checksum in `compat/checks.toml`.
 
 ## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4
