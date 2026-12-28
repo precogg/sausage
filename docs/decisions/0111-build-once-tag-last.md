@@ -252,7 +252,18 @@ Split `publish.yml` into two least-privilege jobs sharing that workflow-level co
 
 ### Slice 1
 
+- **The key of the native caches has `tools/lib/dep_stamps.ts` too:** when how a stamp is made changes, every restored library is built again, and only a new key saves the result.
+
 ### Slice 2a
+
+- **`tools/images.ts` does the work of `images.yml`,** and names each image. `tools/images.test.ts` compares `.dockerignore` with what the names are made of.
+- **No concurrency group for `images.yml`:** GitHub cancels a run that waits when a third one comes, and that could end a release. Two runs may build the same image, and the first one's push is what both use.
+- **The jobs' own permission `packages: write` is there on every branch,** as GitHub takes no condition for it. The script pushes only on `main`.
+- **`images_smoke.yml` is a workflow of its own,** as its jobs would be skipped in a release, which `publish.yml` refuses. It has the `push` trigger that slice 3 retires.
+- **A new package on ghcr.io is private,** and only an owner of the organization can change that, on the website. A job needs `packages: read` for it, and then GitHub logs in by itself.
+- **Blood keeps the packages that it fetches to its user,** so the image opens them for reading.
+- **Local use:** the native libraries are built in the image, and no longer kept in `build/release-cache/native`.
+- **Measured on GitHub (run 52234128352):** 24 to 31 s to pull and start `sausage-ci`, not the 20 s that were asked for, and at most 1 s for `ci-setup`. The same day `apt-get` took 12 minutes in the job `checks` of run 52231300151.
 
 ### Slice 2b
 
