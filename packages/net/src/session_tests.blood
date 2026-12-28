@@ -1,0 +1,107 @@
+namespace net
+
+// A session of `netcode` over real sockets. What it does on a bad link is tested in `packages/netcode`, over `netlab`.
+
+priv fn one_place() -> netcode.Schema {
+    netcode.Schema {
+        kinds: [netcode.Kind { name: "thing", slots: 4u32, fields: [.Place { reach: 100.0f32, step: 0.0078125f32 }] }],
+        command: [.Uint { bits: 8u32 }],
+    }
+}
+
+priv struct Table { host: netcode.Host, net: netcode.TickInput, seats: netcode.Seats, row: netcode.Row, command: netcode.Row, tick: u32 = 0u32, came: u32 = 0u32, heard: u64 = 0u64, message: netcode.Message = netcode.Message {} }
+
+priv fn table(move options: netcode.HostOptions) -> Table fails { core.Diagnostic } {
+    let host = netcode.Host.open(one_place(), options)?
+    let (net, row, command) = (host.tick_input(), host.row(0u32), host.command_row())
+    Table { host, net, seats: netcode.Seats.new(2u32), row, command }
+}
+
+/// One tick of the host at one end and of the guest at the other, and a little time for the packets.
+priv fn both_tick(mut t: Table, mut g: netcode.Guest, host: u64, guest: u64) needs { Raw, std.sys.Clock, std.sys.Random } {
+    host_tick(mut t, host)
+    provide { Live(guest), platform.TelemetryNoop, platform.NoKeeper } {
+        g.hear()
+        t.command.clear()
+        t.command.put_uint(t.tick & 255u32)
+        g.command(0u32, t.command)
+        g.send()
+        g.advance(1.0f32 / 60.0f32)
+    }
+}
+priv fn host_tick(mut t: Table, host: u64) needs { Raw, std.sys.Clock, std.sys.Random } {
+    provide { Live(host), platform.TelemetryNoop, platform.NoKeeper } {
+        t.host.hear(t.tick, t.seats, mut t.net)
+        while t.host.heard(mut t.message) { t.heard += t.message.data.len() }
+        t.seats.follow(t.net.news, t.net.tick)
+        let out: [u32; 1] = [0u32]
+        for n in t.net.news { if n.change == .Asked { let _ = t.seats.sit(n.member, [n.local], t.net.tick, mut out) } }
+        if t.net.command(0u32, mut t.command) is .Some(info) { if info.repeated == 0u32 { t.came = t.command.uint() } }
+        t.row.clear()
+        t.row.put_v3(core.V3.new(t.tick.to_f32() * 0.0625f32, 1.0f32, 0.0f32))
+        t.host.put(0u32, 0u32, t.row)
+        t.host.send(t.seats)
+    }
+    t.tick += 1u32
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+}
+
+test "a host and a guest of netcode join, play, come back with a ticket and end over ENet on the loopback" {
+    provide { std.sys.Host, Raw } {
+        let end = Endpoint.host(0u16)?
+        defer end.close()
+        let port = end.stats().port.to_u16()
+        let t = table(netcode.HostOptions { code: "ABCD", max_members: 2u32, seats: 2u32 })?
+        let ticket: Vec<u8> = []
+        for round in 0u32..2u32 {
+            let line = Endpoint.connect("127.0.0.1", port)?
+            defer line.close()
+            let g = netcode.Guest.open(one_place(), netcode.GuestOptions { code: "ABCD", ticket: ticket.clone() })?
+            if round == 0u32 { g.ask(0u32, 1u32) }
+            for _ in 0..5000 { if g.state() == .Playing { break }; both_tick(mut t, mut g, end.handle, line.handle) }
+            assert g.state() == .Playing && g.member() == .Some(1u32) && g.seat(0u32) == .Some(0u32)
+            ticket = g.ticket()
+            t.came = 0u32
+            t.heard = 0u64
+            provide { Live(line.handle) } { assert g.say(Vec.filled<u8>(netcode.MAX_SAY_GUEST, 3u8)) }
+            provide { Live(end.handle) } { assert t.host.say(1u32, Vec.filled<u8>(netcode.MAX_SAY_HOST, 4u8)) }
+            let (whole, message) = (0u64, netcode.Message {})
+            for _ in 0..200 {
+                both_tick(mut t, mut g, end.handle, line.handle)
+                while g.heard(mut message) { whole += message.data.len() }
+            }
+            // Its commands arrive, both messages came whole, and it draws where the thing was at the drawn tick.
+            let row = g.row(0u32)
+            assert t.came > 0u32 && t.heard == netcode.MAX_SAY_GUEST && whole == netcode.MAX_SAY_HOST
+            assert g.sample(0u32, 0u32, 0.0f32, mut row) == .Between && std.f64.abs(row.v3().x.to_f64() - g.drawn() * 0.0625f64) < 0.05f64
+            if round == 1u32 {
+                provide { Live(end.handle), platform.TelemetryNoop, platform.NoKeeper } { t.host.close("good night") }
+                for _ in 0..2000 { if g.state() == .Over { break }; both_tick(mut t, mut g, end.handle, line.handle) }
+                let why = g.problem() ?? core.Diagnostic {}
+                assert why.code == "netcode.host_left" && why.message == "good night"
+            }
+        }
+        assert t.host.view().closed && end.stats().failed_sends == 0u32
+    }
+}
+
+test "strangers who say nothing do not keep a friend out, however many call" {
+    provide { std.sys.Host, Raw } {
+        let end = Endpoint.host(0u16, netcode.places(8u32))?
+        defer end.close()
+        let port = end.stats().port.to_u16()
+        let t = table(netcode.HostOptions { code: "ABCDE", seats: 2u32 })?
+        // They do not know the code, and need not: each finishes its call, and is quiet.
+        let silent = [Raw.connect(std.bytes.of_str("127.0.0.1"), port, 2u32) for _ in 0..45]
+        for _ in 0..150 { host_tick(mut t, end.handle); for c in silent { provide { Live(c) } { let _ = platform.Net.poll() } } }
+        let there = t.host.view().members.strangers
+        let g = netcode.Guest.open(one_place(), netcode.GuestOptions { code: "ABCDE" })?
+        let line = Endpoint.connect("127.0.0.1", port)?
+        defer line.close()
+        // Long before the 10 s are over in which each of them may be silent.
+        for _ in 0..100 { if g.member().is_some() { break }; both_tick(mut t, mut g, end.handle, line.handle) }
+        for c in silent { Raw.destroy(c) }
+        assert g.member() == .Some(1u32)
+        assert there == netcode.STRANGERS && t.host.view().members.crowded >= 1u32
+    }
+}

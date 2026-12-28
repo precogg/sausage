@@ -1,0 +1,575 @@
+/// State that survives a code reload: its layout, and its exact bits as bytes. See ADR 0101.
+namespace core
+
+/// The longest saved state that `unpack_state` reads, which is what `packages/host` takes.
+pub const MAX_HOT_BYTES: u64 = 0x0FFF_FFFFu64
+/// The most memory that one saved state may ask for: the length of each list times the size of its items, and the bytes of each text.
+pub const MAX_HOT_ALLOC: u64 = 0x4000_0000u64
+/// The most work for items that take no bytes, such as an empty struct in a list: one for each, and one for each record in it.
+pub const MAX_HOT_EMPTY: u64 = 16_777_216u64
+/// How deep structs, enums, lists and options may lie in each other.
+pub const MAX_HOT_DEPTH: u32 = 200u32
+/// What a list may reserve before its items have shown that they are there.
+priv const MAX_PREALLOC_BYTES: u64 = 1_048_576u64
+/// The last line of the layout of a type that contains itself by way of others.
+priv const HOT_CYCLE: str = "!hot.cycle"
+
+/// Where a state is saved to. It counts what a `HotReader` will count, so that nobody keeps a state that could not be read
+/// again: ask `checked_limit` after the last `save`.
+pub struct HotWriter {
+    pub bytes: Vec<u8> = []
+    priv alloc_used: u64 = 0u64
+    priv empty_used: u64 = 0u64
+    /// All structs, enums, lists and options so far.
+    priv opened: u64 = 0u64
+    priv depth: u32 = 0u32
+    priv deepest: u32 = 0u32
+}
+
+/// Writes after what is in `bytes`. Who saves often hands in the same list again, and takes no memory once it is long enough.
+pub fn HotWriter.new(move bytes: Vec<u8>) -> HotWriter { HotWriter { bytes: move bytes } }
+
+/// A place in the bytes of a saved state, and what reading may still cost. After a failure it is of no more use.
+@derive(Copy, Eq)
+pub struct HotReader {
+    pub at: u64 = 0u64
+    priv alloc_budget: u64 = MAX_HOT_ALLOC
+    priv empty_budget: u64 = MAX_HOT_EMPTY
+    priv opened: u64 = 0u64
+    priv depth: u32 = 0u32
+    priv max_depth: u32 = MAX_HOT_DEPTH
+}
+
+/// At the beginning of `bytes`. More than `MAX_HOT_BYTES` of them are refused.
+pub fn HotReader.new(bytes: [u8]) -> HotReader fails { std.Malformed } {
+    HotReader.with_limits(bytes, MAX_HOT_BYTES, MAX_HOT_ALLOC, MAX_HOT_EMPTY, MAX_HOT_DEPTH)?
+}
+/// With limits of one's own, so that a test meets them with little.
+pub fn HotReader.with_limits(bytes: [u8], max_bytes: u64, alloc_budget: u64, empty_budget: u64, max_depth: u32) -> HotReader fails { std.Malformed } {
+    if bytes.len() > max_bytes { fail std.Malformed { at: max_bytes } }
+    HotReader { alloc_budget, empty_budget, max_depth }
+}
+
+/// Whether what was saved can be read again.
+pub fn HotWriter.checked_limit(w: HotWriter) -> bool { is_within(w, MAX_HOT_BYTES, MAX_HOT_ALLOC, MAX_HOT_EMPTY, MAX_HOT_DEPTH) }
+/// The same for a reader `with_limits`. A state deeper than `MAX_HOT_DEPTH` is never within any: `save` stops there.
+priv fn is_within(w: HotWriter, max_bytes: u64, alloc_budget: u64, empty_budget: u64, max_depth: u32) -> bool {
+    w.bytes.len() <= max_bytes && w.alloc_used <= alloc_budget && w.empty_used <= empty_budget && w.deepest <= std.num.min(max_depth, MAX_HOT_DEPTH)
+}
+
+/// State that survives a code reload. `describe` lists every field, nested ones included, as one
+/// `path: type` line in declaration order; two images may exchange packed state only when their
+/// lines are identical. `save` writes the exact bits, NaN and infinities included, and `load` reads them. Damaged bytes fail,
+/// but nobody can tell a changed number from another one: whoever keeps a state where it may be damaged adds a checksum.
+///
+/// The bytes are those of `bind.Pack`: fields in declaration order with nothing between them, whole numbers above `u8` as
+/// varints, floats as they are, a length before a text or list, and the number of the variant before an enum's fields. Another
+/// format needs a line in `layout_of` that says so, as the host compares nothing else.
+///
+/// Every field needs a default: it is what the field holds after a reload that adds it. Fixed-size
+/// arrays are refused, because `std.Json` cannot carry them: use a `Vec`.
+///
+/// Who writes it by hand calls `hot_save_enter` and `hot_enter` for each struct, and gives `describe` another line whenever the
+/// meaning of the bytes changes in a way that the fields do not show.
+@deriver(core.derive_hot_state, uses: [
+    core.hot_line, core.hot_field, core.hot_variant, core.hot_depth_exceeded, core.hot_save_enter, core.hot_save_leave, core.hot_enter, core.hot_leave,
+    core.hot_write_tag, core.hot_read_tag, core.hot_bad, core.hot_save_u8_vec, core.hot_load_u8_vec, std.Malformed,
+])
+pub trait HotState {
+    fn describe(path: str, mut out: Vec<str>)
+    fn save(x: Self, mut out: HotWriter)
+    fn load(bytes: [u8], mut r: HotReader) -> Self from {} fails { std.Malformed }
+}
+
+// -------- called by derived code --------
+
+pub fn hot_line(path: str, kind: str, mut out: Vec<str>) { if !is_cyclic(out) { out.push("${path}: ${kind}") } }
+pub fn hot_field(path: str, name: str) -> str { "${path}.${name}" }
+pub fn hot_variant(path: str, name: str) -> str { "${path}|${name}" }
+
+/// Whether `path` lies deeper than any value that `load` would read. Then the type contains itself by way of others, and the
+/// last line says so. After it no line comes, and nothing is looked at any more: two such fields in a type would make a tree of 2^200.
+pub fn hot_depth_exceeded(path: str, mut out: Vec<str>) -> bool {
+    if is_cyclic(out) { return true }
+    let deep = 0u32
+    let letters: [u8] = path
+    for c in letters { if c == '.' || c == '[' || c == '?' { deep += 1u32 } }
+    if deep < MAX_HOT_DEPTH { return false }
+    out.push(HOT_CYCLE.clone())
+    true
+}
+priv fn is_cyclic(lines: Vec<str>) -> bool { !lines.is_empty() && lines[lines.len() - 1] == HOT_CYCLE }
+
+/// Before the fields of a struct or enum, the items of a list and the value of an option. False when it lies too deep: then
+/// nothing more is saved of it, and `checked_limit` says so.
+@inline
+pub fn hot_save_enter(mut out: HotWriter) -> bool {
+    if out.depth >= MAX_HOT_DEPTH { out.deepest = MAX_HOT_DEPTH + 1u32; return false }
+    out.depth += 1u32
+    if out.depth > out.deepest { out.deepest = out.depth }
+    out.opened += 1u64
+    true
+}
+@inline
+pub fn hot_save_leave(mut out: HotWriter) { out.depth -= 1u32 }
+
+/// The same for reading.
+@inline
+pub fn hot_enter(mut r: HotReader) fails { std.Malformed } {
+    if r.depth >= r.max_depth { fail std.Malformed { at: r.at } }
+    r.depth += 1u32
+    r.opened += 1u64
+}
+@inline
+pub fn hot_leave(mut r: HotReader) { r.depth -= 1u32 }
+
+@cold
+pub fn hot_bad(at: u64) -> std.Malformed { std.Malformed { at } }
+
+/// Which variant an enum is, counted from 0 as they are declared.
+@inline
+pub fn hot_write_tag(tag: u64, mut out: HotWriter) { put_varint(tag, mut out.bytes.items) }
+@inline
+pub fn hot_read_tag(bytes: [u8], mut r: HotReader) -> u64 fails { std.Malformed } { take_varint(bytes, mut r, std.u64.MAX)? }
+
+/// A field of type `Vec<u8>`, in one piece. The bytes and the depth are those of any list.
+pub fn hot_save_u8_vec(x: Vec<u8>, mut out: HotWriter) {
+    if !hot_save_enter(mut out) { return }
+    put_varint(x.len(), mut out.bytes.items)
+    out.alloc_used += x.len()
+    put_bytes(x.view_of(), mut out.bytes.items)
+    hot_save_leave(mut out)
+}
+pub fn hot_load_u8_vec(bytes: [u8], mut r: HotReader) -> Vec<u8> fails { std.Malformed } {
+    hot_enter(mut r)?
+    let count = take_varint(bytes, mut r, std.u64.MAX)?
+    let from = take_bytes(bytes, mut r, count)?
+    hot_leave(mut r)
+    bytes[from..from + count].to_vec()
+}
+
+// -------- bytes --------
+
+priv fn put_bytes(x: [u8], mut out: buf<u8>) {
+    let (n, used) = (x.len(), out.len())
+    if n == 0 { return }
+    out.reserve(n)
+    out.copy_from_slice(used, x, 0, n)
+}
+/// Goes past `count` bytes, which a text or a list of bytes will take in memory too, and says where they begin.
+@inline
+priv fn take_bytes(bytes: [u8], mut r: HotReader, count: u64) -> u64 fails { std.Malformed } {
+    let from = r.at
+    if from > bytes.len() || count > bytes.len() - from { fail std.Malformed { at: bytes.len() } }
+    if count > r.alloc_budget { fail std.Malformed { at: from } }
+    r.alloc_budget -= count
+    r.at = from + count
+    from
+}
+
+/// Seven bits in each byte, the lowest first, and the highest bit where another byte follows.
+@inline
+@overflow(wrap)
+priv fn put_varint(x: u64, mut out: buf<u8>) {
+    if x < 128u64 { out.push(x.to_u8()) }
+    else if x < 16384u64 { out.push_le((x & 127u64) | 128u64 | ((x >> 7u64) << 8u64), 2u64) }
+    else { put_long_varint(x, mut out) }
+}
+@overflow(wrap)
+priv fn put_long_varint(x: u64, mut out: buf<u8>) {
+    // Up to eight bytes go out at once.
+    let (word, n, rest) = (0u64, 0u64, x)
+    while rest >= 128u64 && n < 7u64 {
+        word = word | (((rest & 127u64) | 128u64) << (n * 8u64))
+        rest = rest >> 7u64
+        n += 1u64
+    }
+    if rest < 128u64 { out.push_le(word | (rest << (n * 8u64)), n + 1u64); return }
+    out.push_le(word | (((rest & 127u64) | 128u64) << 56u64), 8u64)
+    rest = rest >> 7u64
+    if rest < 128u64 { out.push(rest.to_u8()) } else { out.push_le((rest & 127u64) | 128u64 | ((rest >> 7u64) << 8u64), 2u64) }
+}
+
+/// A number up to `most`, which is at least 127, in as few bytes as it can have: any other way to write it is refused.
+@inline
+@overflow(wrap)
+priv fn take_varint(bytes: [u8], mut r: HotReader, most: u64) -> u64 fails { std.Malformed } {
+    let at = r.at
+    if at >= bytes.len() { fail std.Malformed { at } }
+    let first = bytes[at]
+    if first < 128u8 { r.at = at + 1u64; return first.to_u64() }
+    take_long_varint(bytes, mut r, most)?
+}
+@overflow(wrap)
+priv fn take_long_varint(bytes: [u8], mut r: HotReader, most: u64) -> u64 fails { std.Malformed } {
+    let from = r.at
+    let left = bytes.len() - from
+    let (value, n) = (0u64, 0u64)
+    while true {
+        if n >= left { fail std.Malformed { at: bytes.len() } }
+        let b = bytes[from + n]
+        // The tenth byte has room for one bit.
+        if n == 9u64 && b > 1u8 { fail std.Malformed { at: from } }
+        value = value | ((b & 127u8).to_u64() << (n * 7u64))
+        n += 1u64
+        if b < 128u8 {
+            if b == 0u8 || value > most { fail std.Malformed { at: from } }
+            break
+        }
+    }
+    r.at = from + n
+    value
+}
+
+/// 0, -1, 1, -2 and so on as 0, 1, 2, 3, so that small numbers are short. By bits alone: `-x` of the lowest one would trap.
+@inline
+@overflow(wrap)
+priv fn zigzag(x: i64) -> u64 { let u = x.to_u64(); (u << 1u64) ^ (0u64 - (u >> 63u64)) }
+@inline
+@overflow(wrap)
+priv fn unzigzag(u: u64) -> i64 { ((u >> 1u64) ^ (0u64 - (u & 1u64))).to_i64() }
+
+@inline
+priv fn take_byte(bytes: [u8], mut r: HotReader) -> u8 fails { std.Malformed } {
+    if r.at >= bytes.len() { fail std.Malformed { at: r.at } }
+    let b = bytes[r.at]
+    r.at += 1u64
+    b
+}
+/// 0 or 1.
+@inline
+priv fn take_flag(bytes: [u8], mut r: HotReader) -> bool fails { std.Malformed } {
+    let b = take_byte(bytes, mut r)?
+    if b > 1u8 { fail std.Malformed { at: r.at - 1u64 } }
+    b == 1u8
+}
+
+// -------- numbers and text --------
+
+impl HotState for bool {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "bool", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { out.bytes.items.push(if x { 1u8 } else { 0u8 }) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> bool fails { std.Malformed } { take_flag(bytes, mut r)? }
+}
+impl HotState for u8 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "u8", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { out.bytes.items.push(x) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> u8 fails { std.Malformed } { take_byte(bytes, mut r)? }
+}
+impl HotState for u16 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "u16", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { put_varint(x.to_u64(), mut out.bytes.items) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> u16 fails { std.Malformed } { take_varint(bytes, mut r, std.u16.MAX.to_u64())?.to_u16() }
+}
+impl HotState for u32 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "u32", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { put_varint(x.to_u64(), mut out.bytes.items) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> u32 fails { std.Malformed } { take_varint(bytes, mut r, std.u32.MAX.to_u64())?.to_u32() }
+}
+impl HotState for u64 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "u64", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { put_varint(x, mut out.bytes.items) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> u64 fails { std.Malformed } { take_varint(bytes, mut r, std.u64.MAX)? }
+}
+impl HotState for i8 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "i8", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { put_varint(zigzag(x.to_i64()), mut out.bytes.items) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> i8 fails { std.Malformed } { unzigzag(take_varint(bytes, mut r, std.u8.MAX.to_u64())?).to_i8() }
+}
+impl HotState for i16 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "i16", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { put_varint(zigzag(x.to_i64()), mut out.bytes.items) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> i16 fails { std.Malformed } { unzigzag(take_varint(bytes, mut r, std.u16.MAX.to_u64())?).to_i16() }
+}
+impl HotState for i32 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "i32", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { put_varint(zigzag(x.to_i64()), mut out.bytes.items) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> i32 fails { std.Malformed } { unzigzag(take_varint(bytes, mut r, std.u32.MAX.to_u64())?).to_i32() }
+}
+impl HotState for i64 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "i64", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { put_varint(zigzag(x), mut out.bytes.items) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> i64 fails { std.Malformed } { unzigzag(take_varint(bytes, mut r, std.u64.MAX)?) }
+}
+impl HotState for f32 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "f32", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { out.bytes.items.push_le(std.f32.to_bits(x).to_u64(), 4u64) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> f32 fails { std.Malformed } {
+        let at = r.at
+        if at > bytes.len() || bytes.len() - at < 4u64 { fail std.Malformed { at: bytes.len() } }
+        r.at = at + 4u64
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+    }
+}
+impl HotState for f64 {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "f64", mut out) }
+    @inline fn save(x: Self, mut out: HotWriter) { out.bytes.items.push_le(std.f64.to_bits(x), 8u64) }
+    @inline fn load(bytes: [u8], mut r: HotReader) -> f64 fails { std.Malformed } {
+        let at = r.at
+        if at > bytes.len() || bytes.len() - at < 8u64 { fail std.Malformed { at: bytes.len() } }
+        r.at = at + 8u64
+        std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+    }
+}
+impl HotState for str {
+    fn describe(path: str, mut out: Vec<str>) { hot_line(path, "str", mut out) }
+    fn save(x: Self, mut out: HotWriter) {
+        put_varint(x.len(), mut out.bytes.items)
+        out.alloc_used += x.len()
+        out.bytes.items.push_str(x)
+    }
+    fn load(bytes: [u8], mut r: HotReader) -> str fails { std.Malformed } {
+        let count = take_varint(bytes, mut r, std.u64.MAX)?
+        let from = take_bytes(bytes, mut r, count)?
+        try { std.text.from_utf8_slice(bytes[from..from + count])? } catch { std.Malformed { at } => fail std.Malformed { at: from + at } }
+    }
+}
+
+// -------- lists and options --------
+
+impl<T: HotState> HotState for Vec<T> {
+    fn describe(path: str, mut out: Vec<str>) {
+        if hot_depth_exceeded(path, mut out) { return }
+        hot_line(path, "list", mut out)
+        HotState.describe<T>("${path}[]", mut out)
+    }
+    fn save(x: Self, mut out: HotWriter) {
+        if !hot_save_enter(mut out) { return }
+        let items = x.view_of()
+        put_varint(items.len(), mut out.bytes.items)
+        out.alloc_used += items.len() * std.num.max(std.mem.size_of<T>(), 1u64)
+        for i in 0..items.len() {
+            let (at, opened) = (out.bytes.len(), out.opened)
+            HotState.save(items[i], mut out)
+            if out.bytes.len() == at { out.empty_used += 1u64 + out.opened - opened }
+        }
+        hot_save_leave(mut out)
+    }
+    fn load(bytes: [u8], mut r: HotReader) -> Vec<T> fails { std.Malformed } {
+        hot_enter(mut r)?
+        let from = r.at
+        let count = take_varint(bytes, mut r, std.u64.MAX)?
+        let size = std.num.max(std.mem.size_of<T>(), 1u64)
+        if count > r.alloc_budget / size { fail std.Malformed { at: from } }
+        r.alloc_budget -= count * size
+        // Nobody has seen the items yet, so the list grows as they come. All but those without bytes take one at least.
+        let out = Vec.with_capacity<T>(std.num.min(count, std.num.min(bytes.len() - r.at, MAX_PREALLOC_BYTES / size)))
+        for _ in 0..count {
+            let (at, opened) = (r.at, r.opened)
+            let item: T = HotState.load(bytes, mut r)?
+            if r.at == at {
+                let work = 1u64 + r.opened - opened
+                if work > r.empty_budget { fail std.Malformed { at } }
+                r.empty_budget -= work
+            }
+            out.push(move item)
+        }
+        hot_leave(mut r)
+        out
+    }
+}
+
+impl<T: HotState> HotState for Option<T> {
+    fn describe(path: str, mut out: Vec<str>) {
+        if hot_depth_exceeded(path, mut out) { return }
+        hot_line(path, "option", mut out)
+        HotState.describe<T>("${path}?", mut out)
+    }
+    fn save(x: Self, mut out: HotWriter) {
+        if !hot_save_enter(mut out) { return }
+        match x {
+            .None => out.bytes.items.push(0u8),
+            .Some(value) => { out.bytes.items.push(1u8); HotState.save(value, mut out) },
+        }
+        hot_save_leave(mut out)
+    }
+    fn load(bytes: [u8], mut r: HotReader) -> Option<T> fails { std.Malformed } {
+        hot_enter(mut r)?
+        let there = take_flag(bytes, mut r)?
+        let out: Option<T> = if there { .Some(HotState.load(bytes, mut r)?) } else { .None }
+        hot_leave(mut r)
+        out
+    }
+}
+
+// -------- the deriver --------
+
+/// One call for each field. It never looks into the type of a field, so a type costs the same wherever it lies.
+@budget(max_steps: 8000000)
+pub fn derive_hot_state(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { hot_state_plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn hot_state_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if std.meta.recursive(s) { fail std.meta.Refused { field: "", reason: CONTAINS_ITSELF } }
+    let b = std.meta.builder(s)
+    let uses = hot_uses(s)?
+    let line = uses.line
+    let path = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let (lines, save, load) = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { linear: false, fields } => {
+            let lines: Vec<std.meta.Expr> = [quote { $line($path, "struct", mut $out) }]
+            for f in fields {
+                if f.default is std.meta.Default.Required {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "hot state needs a default for every field: it is the value after a reload that adds the field" }
+                }
+                check_hot_field(s, f)?
+                lines.push(describe_expr(mut b, s, uses, path, f))
+            }
+            let ops = std.meta.struct_ops(0, fields)
+            (lines, save_fields(mut b, s, uses, ops, fields, .None), load_fields(mut b, s, uses, fields, .None))
+        },
+        std.meta.DefShape.Enum { linear: false, variants } => {
+            if variants.is_empty() { fail std.meta.Refused { field: "", reason: "hot state cannot be an enum without variants: there is no value of it" } }
+            let lines: Vec<std.meta.Expr> = [quote { $line($path, "enum", mut $out) }]
+            for v in variants {
+                let at = variant_path(mut b, uses, v.name)
+                lines.push(quote { $line($at, "variant", mut $out) })
+                for f in v.fields {
+                    check_hot_field(s, f)?
+                    let base = variant_path(mut b, uses, v.name)
+                    lines.push(describe_expr(mut b, s, uses, base, f))
+                }
+            }
+            let (save, load) = enum_codec(mut b, s, uses, variants)
+            (lines, save, load)
+        },
+        _ => fail std.meta.Refused { field: "", reason: "hot state must be a non-linear struct or enum" },
+    }
+    let (deep, enter, leave) = (uses.depth_exceeded, uses.save_enter, uses.save_leave)
+    let describe = quote { if !$deep($path, mut $out) { ..$lines; } }
+    let saved = quote { if $enter(mut $out) { $save; $leave(mut $out); } }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: describe },
+        std.meta.ImplFn { name: "save", overflow: .Default, body: saved },
+        std.meta.ImplFn { name: "load", overflow: .Default, body: load },
+    ])
+}
+
+/// What derived code calls, looked up once.
+@derive(Copy)
+priv struct HotUses {
+    line: std.meta.Def, field: std.meta.Def, variant: std.meta.Def, depth_exceeded: std.meta.Def, save_enter: std.meta.Def, save_leave: std.meta.Def, enter: std.meta.Def, leave: std.meta.Def
+    write_tag: std.meta.Def, read_tag: std.meta.Def, bad: std.meta.Def, save_u8_vec: std.meta.Def, load_u8_vec: std.meta.Def
+}
+priv fn hot_uses(s: std.meta.Schema) -> HotUses fails { std.meta.Refused } {
+    HotUses {
+        line: std.meta.declared_use(s, "core.hot_line")?, field: std.meta.declared_use(s, "core.hot_field")?, variant: std.meta.declared_use(s, "core.hot_variant")?,
+        depth_exceeded: std.meta.declared_use(s, "core.hot_depth_exceeded")?, save_enter: std.meta.declared_use(s, "core.hot_save_enter")?, save_leave: std.meta.declared_use(s, "core.hot_save_leave")?,
+        enter: std.meta.declared_use(s, "core.hot_enter")?, leave: std.meta.declared_use(s, "core.hot_leave")?, write_tag: std.meta.declared_use(s, "core.hot_write_tag")?, read_tag: std.meta.declared_use(s, "core.hot_read_tag")?,
+        bad: std.meta.declared_use(s, "core.hot_bad")?, save_u8_vec: std.meta.declared_use(s, "core.hot_save_u8_vec")?, load_u8_vec: std.meta.declared_use(s, "core.hot_load_u8_vec")?,
+    }
+}
+
+priv const CONTAINS_ITSELF: str = "hot state cannot contain itself: refer to other entries by Handle"
+
+/// Looks at the field's own type and through lists and options, and no further: a type that contains itself by way of another
+/// one is found by `hot_depth_exceeded` when it is described.
+priv fn check_hot_field(s: std.meta.Schema, f: std.meta.Field) fails { std.meta.Refused } {
+    let refined = f.refined is .Some(_)
+    let ty = f.ty
+    loop {
+        if std.meta.is_target_ty(s, ty) || std.meta.is_self(s, ty) { fail std.meta.Refused { field: f.name.clone(), reason: CONTAINS_ITSELF } }
+        if std.meta.ty_node(s, ty) is std.meta.TyNode.Named { def, .. } && std.meta.def_info(s, def).shape is std.meta.DefShape.Refined { .. } { refined = true }
+        if refined { fail std.meta.Refused { field: f.name.clone(), reason: "hot state cannot hold a refined type, as its layout would not tell the rule: use the type that it refines" } }
+        if std.meta.instance_item(s, ty, "std.Vec") is .Some(item) { ty = item; continue }
+        if std.meta.instance_item(s, ty, "std.Option") is .Some(item) { ty = item; continue }
+        return
+    }
+}
+
+priv fn variant_path(mut b: std.meta.Builder, uses: HotUses, name: str) -> std.meta.Expr {
+    let variant = uses.variant
+    let path = std.meta.param(mut b, 0)
+    let text = std.meta.str_lit(mut b, name)
+    quote { $variant($path, $text) }
+}
+
+/// `<field type as HotState>.describe(hot_field(base, name), mut out)`.
+priv fn describe_expr(mut b: std.meta.Builder, s: std.meta.Schema, uses: HotUses, base: std.meta.Expr, f: std.meta.Field) -> std.meta.Expr {
+    let field = uses.field
+    let name = std.meta.str_lit(mut b, f.name)
+    let path = quote { $field($base, $name) }
+    let out = std.meta.param(mut b, 1)
+    std.meta.trait_call_typed(mut b, s.trait_def, "describe", [f.ty], [std.meta.read_arg(path), std.meta.inout_arg(out)])
+}
+
+priv fn is_bytes(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let .Some(item) = std.meta.instance_item(s, ty, "std.Vec") else { return false }
+    std.meta.ty_node(s, item) is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 }
+}
+
+/// All fields in declaration order, after the number of the variant when there is one.
+priv fn save_fields(mut b: std.meta.Builder, s: std.meta.Schema, uses: HotUses, ops: Vec<std.meta.Operand>, fields: Vec<std.meta.Field>, tag: Option<u64>) -> std.meta.Expr {
+    let bulk = uses.save_u8_vec
+    let out = std.meta.param(mut b, 1)
+    let stmts: Vec<std.meta.Expr> = []
+    if tag is .Some(number) {
+        let write = uses.write_tag
+        let n = std.meta.u64_lit(mut b, number)
+        stmts.push(quote { $write($n, mut $out) })
+    }
+    for i in 0..fields.len() {
+        let value = std.meta.read_op(mut b, ops[i])
+        stmts.push(if is_bytes(s, fields[i].ty) { quote { $bulk($value, mut $out) } } else {
+            std.meta.trait_call_typed(mut b, s.trait_def, "save", [fields[i].ty], [std.meta.read_arg(value), std.meta.inout_arg(out)])
+        })
+    }
+    std.meta.block_stmts(mut b, stmts)
+}
+
+/// Reads each field into a local in declaration order, and makes the value of them. The frame of a struct is in here; that of an
+/// enum is around its tag, and closed in here.
+priv fn load_fields(mut b: std.meta.Builder, s: std.meta.Schema, uses: HotUses, fields: Vec<std.meta.Field>, variant: Option<str>) -> std.meta.Expr {
+    let (enter, leave, bulk) = (uses.enter, uses.leave, uses.load_u8_vec)
+    let bytes = std.meta.param(mut b, 0)
+    let r = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Step> = []
+    if variant is .None { steps.push(.Do { expr: quote { $enter(mut $r)? } }) }
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let name = std.meta.numbered("value_", i)
+        let ty = fields[i].ty
+        let codec = s.trait_def
+        let value = if is_bytes(s, ty) { quote { $bulk($bytes, mut $r)? } } else { quote { $codec.load::<$(ty)>($bytes, mut $r)? } }
+        let kept = std.meta.local(mut b, name)
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: kept })
+        steps.push(.Let { name, ty, value })
+    }
+    steps.push(.Do { expr: quote { $leave(mut $r) } })
+    let target = s.target
+    let made = match variant {
+        .None => quote { $target { ..$inits } },
+        .Some(name) => if std.meta.is_positional(fields.view_of()) { std.meta.positional_variant(mut b, target, name, inits) } else { quote { $target.$name { ..$inits } } },
+    }
+    std.meta.seq(mut b, steps, made)
+}
+
+/// `match x` for saving, and for loading one `if tag == n` after the other, with a failure at the end.
+priv fn enum_codec(mut b: std.meta.Builder, s: std.meta.Schema, uses: HotUses, variants: Vec<std.meta.Variant>) -> (std.meta.Expr, std.meta.Expr) {
+    let (enter, read, bad) = (uses.enter, uses.read_tag, uses.bad)
+    let x = std.meta.param(mut b, 0)
+    let bytes = std.meta.param(mut b, 0)
+    let r = std.meta.param(mut b, 1)
+    let (from, tag) = (std.meta.local(mut b, "from"), std.meta.local(mut b, "tag"))
+    let arms: Vec<std.meta.MatchArm> = []
+    let load = quote { fail $bad($from) }
+    for k in 0..variants.len() {
+        let i = variants.len() - 1 - k
+        let v = variants[i]
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "f_", v.fields)
+        let body = save_fields(mut b, s, uses, std.meta.local_ops("f_", v.fields), v.fields, .Some(i))
+        arms.push(std.meta.arm(mut b, pat, body))
+        let made = load_fields(mut b, s, uses, v.fields, .Some(v.name.clone()))
+        let number = std.meta.u64_lit(mut b, i)
+        load = quote { if $tag == $number { $made } else { $load } }
+    }
+    let u = std.meta.u64_ty(mut b)
+    let steps: Vec<std.meta.Step> = [
+        .Do { expr: quote { $enter(mut $r)? } }, .Let { name: "from", ty: u, value: quote { $r.at } }, .Let { name: "tag", ty: u, value: quote { $read($bytes, mut $r)? } },
+    ]
+    (quote { match $x { ..$arms } }, std.meta.seq(mut b, steps, load))
+}

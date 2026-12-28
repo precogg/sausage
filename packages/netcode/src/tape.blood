@@ -1,0 +1,287 @@
+/// What a tick was given, as bytes for `platform.Keeper` (ADR 0086, section 5). `Host.hear` and `Guest.hear` keep them in every
+/// tick that is not `Kept`, before the game's rules run, and take them back in one that is. So a tick that runs again is given
+/// the same, and nobody touches the network for it.
+///
+/// A host's tick has its `TickInput`, the messages of `heard`, and who is a member. A guest's has what its rules can ask for:
+/// its state, member, seats and problem, the messages, and how much it may still say. Not the rows that it draws.
+///
+/// **No secret is in it:** neither tickets nor codes nor peers. A message has what the game put there, and it lands on takes.
+///
+///     version u8 · side 1 bit                                                            the same in every version
+///     host:  closed · members (number, connected) · news · commands (fields, then seat, age, row) · messages
+///     guest: state · member · seats · connected · what it may say · problem · messages
+///
+/// The commands are the steps that the host had, so they come back to the bit. A take may be older than the game: with the
+/// commands goes a byte for each field of theirs, or three for one with a range, so that other fields are found and named.
+namespace netcode
+
+/// One more whenever anything after the first byte changes.
+pub const TAPE_VERSION: u32 = 1u32
+/// Of one tick and one session. All sessions of a tick share 64 KiB with it, which `sausage dev` watches over.
+pub const MAX_TAPE_BYTES: u64 = 65528u64
+priv const TAPE_OF_HOST: u32 = 0u32
+priv const TAPE_OF_GUEST: u32 = 1u32
+/// Of a text in a guest's problem.
+priv const MAX_TOLD_BYTES: u32 = 2048u32
+
+/// For a `Host` or a `Guest`. Without a keeper it stays empty.
+priv struct Tape {
+    /// Made when somebody keeps something.
+    w: BitWriter
+    /// As long as the longest tick that ran again.
+    into: Vec<u8> = []
+    steps: Vec<u32>
+    row: Row
+    /// A number for each field of the commands.
+    fields: Vec<u32>
+    on: bool = false
+    problem: Option<core.Diagnostic> = .None
+}
+priv fn tape_for(plan: Plan) -> Tape { Tape { w: BitWriter.sized(0u64), steps: plan.command.steps(), row: plan.command.row(), fields: [field_number(f) for f in plan.command.fields] } }
+
+/// Its sort in 3 bits, its bits in 5, and for one with a range 16 more of a hash of it.
+priv fn field_number(f: Field) -> u32 {
+    let hash = hash_command(Schema { command: [f] })
+    let range = (hash ^ hash >> 16u32) & 0xFFFFu32
+    match f {
+        .Flag => 0u32,
+        .Uint { bits } => 1u32 | bits - 1u32 << 3u32,
+        .Int { bits } => 2u32 | bits - 1u32 << 3u32,
+        .Angle { bits } => 3u32 | bits - 1u32 << 3u32,
+        .Turn { bits } => 4u32 | bits - 1u32 << 3u32,
+        .Scalar => 5u32 | range << 8u32,
+        .Place => 6u32 | range << 8u32,
+        .Near => 7u32 | range << 8u32,
+    }
+}
+priv fn has_range(number: u32) -> bool { number & 7u32 >= 5u32 }
+priv fn field_words(number: u32) -> str {
+    let bits = (number >> 3u32 & 31u32) + 1u32
+    match number & 7u32 {
+        0u32 => "Flag",
+        1u32 => "Uint { bits: ${bits} }",
+        2u32 => "Int { bits: ${bits} }",
+        3u32 => "Angle { bits: ${bits} }",
+        4u32 => "Turn { bits: ${bits} }",
+        5u32 => "a Scalar of another range",
+        6u32 => "a Place of another reach or step",
+        _ => "a Near of another reach or step",
+    }
+}
+
+/// A member that the host had in that tick.
+@derive(Copy, Eq)
+priv struct TapedMember { number: u32, here: bool }
+/// What a host's rules can ask it for beside the `TickInput`. In a tick that is not live it answers from here.
+priv struct HostThen { known: bool = false, closed: bool = false, members: Vec<TapedMember> = [] }
+priv struct GuestThen {
+    known: bool = false
+    state: GuestState = .Joining
+    member: Option<u32> = .None
+    seats: [Option<u32>; 4] = [.None; 4]
+    connected: bool = false
+    /// `Guest.say_room`.
+    room: u64 = 0u64
+    problem: Option<core.Diagnostic> = .None
+}
+
+// -------- writing: no heap --------
+
+priv fn begin_tape(mut w: BitWriter, side: u32) {
+    w.clear()
+    w.put(TAPE_VERSION, 8u32)
+    w.put(side, 1u32)
+}
+priv fn put_number(mut w: BitWriter, n: Option<u32>) {
+    w.put_flag(n.is_some())
+    if n is .Some(x) { w.put_varint(x) }
+}
+priv fn put_then(mut w: BitWriter, then: HostThen) {
+    w.put_flag(then.closed)
+    w.put(then.members.len().to_u32(), 7u32)
+    for m in then.members { w.put_varint(m.number); w.put_flag(m.here) }
+}
+priv fn put_news(mut w: BitWriter, news: [MemberNews]) {
+    w.put_varint(news.len().to_u32())
+    for n in news {
+        w.put(match n.change { .Asked => 0u32, .Absent => 1u32, .Back => 2u32, .Left => 3u32 }, 2u32)
+        w.put(n.local, 2u32)
+        w.put_flag(n.all)
+        w.put_varint(n.member)
+        put_number(mut w, if n.wish == 0u32 { .None } else { .Some(n.wish) })
+    }
+}
+/// How many follow, and for any the fields that they have.
+priv fn put_command_head(mut w: BitWriter, count: u64, fields: [u32]) {
+    w.put(count.to_u32(), 9u32)
+    if count == 0u64 { return }
+    w.put_varint(fields.len().to_u32())
+    for f in fields { w.put(f, 8u32); if has_range(f) { w.put(f >> 8u32, 16u32) } }
+}
+/// `steps` are those that the row of `info` is made of.
+priv fn put_command(mut w: BitWriter, plan: RowPlan, tick: u32, info: CommandInfo, steps: [u32]) {
+    w.put(info.seat, 8u32)
+    // Most are for the tick itself.
+    let old = info.repeated != 0u32 || info.tick != tick
+    w.put_flag(old)
+    if old { w.put_varint(tick - std.num.min(tick, info.tick)); w.put_varint(info.repeated) }
+    plan.write(steps, mut w)
+}
+priv fn put_messages(mut w: BitWriter, messages: [Message]) {
+    w.put_varint(messages.len().to_u32())
+    for m in messages {
+        w.put_varint(m.member)
+        w.put_varint(m.data.len().to_u32())
+        w.put_bytes(m.data)
+    }
+}
+
+priv fn put_problem(mut w: BitWriter, d: core.Diagnostic) {
+    w.put_text(d.code)
+    w.put_text(d.path)
+    w.put_text(d.field)
+    w.put_text(d.message)
+    w.put_text(d.expected)
+    w.put_text(d.actual)
+    w.put_text(d.did_you_mean)
+    w.put_text(d.fix)
+}
+priv fn write_guest_tape(then: GuestThen, messages: [Message], mut w: BitWriter) {
+    begin_tape(mut w, TAPE_OF_GUEST)
+    w.put(match then.state { .Joining => 0u32, .Watching => 1u32, .Playing => 2u32, .Stalled => 3u32, .Over => 4u32 }, 3u32)
+    put_number(mut w, then.member)
+    for seat in then.seats { put_number(mut w, seat) }
+    w.put_flag(then.connected)
+    w.put_varint(low(then.room))
+    w.put_flag(then.problem.is_some())
+    if then.problem is .Some(d) { put_problem(mut w, d) }
+    put_messages(mut w, messages)
+}
+
+/// Gives what `w` has to the keeper. When it did not fit, the keeper hears of more bytes than it takes: so it knows that this
+/// tick cannot run again, and does not think that it was given nothing.
+priv fn tape_keep(mut t: Tape, key: u32) needs { platform.Keeper, platform.Telemetry } {
+    if t.w.fine() { platform.Keeper.keep_tick(key, t.w.bytes()); return }
+    // `w` has 8 bytes more than a tick can.
+    platform.Keeper.keep_tick(key, t.w.store.view_of())
+    tape_tell(mut t, core.Diagnostic {
+        code: "netcode.tape_too_long", path: "tape", field: "messages", message: "what this tick was given is too long to be kept, so it cannot run again, and a recording ends before it",
+        expected: "at most ${MAX_TAPE_BYTES} bytes, with all messages of the tick", actual: "more", did_you_mean: "the number of what is large, and not its bytes",
+        fix: "say less at once, or send what is large in several ticks",
+    })
+}
+/// Somebody keeps what ticks are given.
+priv fn tape_start(mut t: Tape) { if !t.on { t.on = true; t.w = BitWriter.sized(MAX_TAPE_BYTES) } }
+
+/// Told once, until ticks run otherwise: the same is wrong with the next one, sixty times a second.
+priv fn tape_tell(mut t: Tape, move d: core.Diagnostic) needs { platform.Telemetry } {
+    if t.problem.is_some() { return }
+    log_net(.Warn, LOG_TAPE, brief(d))
+    t.problem = .Some(d)
+}
+
+// -------- reading --------
+
+/// How this tick runs. Its bytes are then in `t.into`, `length` of them.
+priv fn tape_ask(mut t: Tape, key: u32, was: platform.TickSource) -> platform.TickRead needs { platform.Keeper, platform.Telemetry } {
+    let read = platform.Keeper.tick(key, mut t.into)
+    if read.source != was { t.problem = .None }
+    let length = read.length.to_u64()
+    if length <= t.into.len() { return read }
+    if length > MAX_TAPE_BYTES {
+        tape_tell(mut t, tape_differs("length", "the bytes of this tick are more than a tick has", "at most ${MAX_TAPE_BYTES} bytes", "${length} bytes"))
+        return platform.TickRead { source: read.source }
+    }
+    t.into = Vec.filled<u8>(length, 0u8)
+    platform.Keeper.tick(key, mut t.into)
+}
+
+priv fn tape_differs(field: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "netcode.tape_differs", path: "tape", field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(),
+        did_you_mean: "a take that this build of the game recorded", fix: "record the take again, or play it with the build that recorded it",
+    }
+}
+priv fn not_whole(length: u64) -> core.Diagnostic { tape_differs("bytes", "what this tick was given cannot be read, so it is given nothing", "a whole tick of a session", "${length} bytes that are none") }
+
+/// A reader after the head.
+priv fn open_tape(data: [u8], side: u32) -> BitReader fails { core.Diagnostic } {
+    let r = BitReader.new()
+    let version = r.get(data, 8u32)
+    let whose = r.get(data, 1u32)
+    if !r.fine() { fail not_whole(data.len()) }
+    if version != TAPE_VERSION { fail tape_differs("version", "what this tick was given was kept in another format", "version ${TAPE_VERSION}", "version ${version}") }
+    if whose != side { fail tape_differs("side", "what this tick was given is of the other side of a session", if side == TAPE_OF_HOST { "a host's" } else { "a guest's" }, if whose == TAPE_OF_HOST { "a host's" } else { "a guest's" }) }
+    r
+}
+priv fn get_number(mut r: BitReader, data: [u8]) -> Option<u32> { if r.get_flag(data) { .Some(r.get_varint(data)) } else { .None } }
+
+/// Refuses commands with other fields than the game's: values in the wrong places would look like a fault in the rules.
+priv fn same_fields(mut r: BitReader, data: [u8], fields: [u32], plan: RowPlan) fails { core.Diagnostic } {
+    let count = r.get_varint(data).to_u64()
+    if !r.fine() { fail not_whole(data.len()) }
+    for i in 0u64..std.num.max(count, fields.len()) {
+        let there = if i < count { let a = r.get(data, 8u32); if has_range(a) { a | r.get(data, 16u32) << 8u32 } else { a } } else { 0u32 }
+        if !r.fine() { fail not_whole(data.len()) }
+        if i < count && i < fields.len() && there == fields[i] { continue }
+        fail tape_differs("command[${i}]", "the commands of this tick have other fields than the game's, so it is given nothing", if i < fields.len() { plan.fields[i].text() } else { "no more fields" }, if i < count { field_words(there) } else { "no more fields" })
+    }
+}
+
+/// Into `out`, which is empty and of its tick. Nothing of it counts when this fails.
+priv fn read_host_tape(plan: RowPlan, data: [u8], fields: [u32], mut steps: [u32], mut row: Row, mut out: TickInput, mut messages: Vec<Message>, mut then: HostThen) fails { core.Diagnostic } {
+    let r = open_tape(data, TAPE_OF_HOST)?
+    then.closed = r.get_flag(data)
+    then.members.clear()
+    for _ in 0u32..r.get_upto(data, 7u32, MAX_MEMBERS) { then.members.push(TapedMember { number: r.get_varint(data), here: r.get_flag(data) }) }
+    // A count is never above the bits that are left, so no loop is longer than the packet.
+    for _ in 0u32..r.get_varint_upto(data, low(r.left(data))) {
+        let change: MemberChange = match r.get(data, 2u32) { 0u32 => .Asked, 1u32 => .Absent, 2u32 => .Back, _ => .Left }
+        let n = MemberNews { change, local: r.get(data, 2u32), all: r.get_flag(data), member: r.get_varint(data), wish: get_number(mut r, data) ?? 0u32 }
+        if !r.fine() { fail not_whole(data.len()) }
+        out.news.push(n)
+    }
+    let count = r.get_upto(data, 9u32, MAX_SEATS)
+    if count > 0u32 { same_fields(mut r, data, fields, plan)? }
+    for _ in 0u32..count {
+        let info = CommandInfo { seat: r.get(data, 8u32), tick: out.tick }
+        if r.get_flag(data) {
+            info.tick = out.tick - std.num.min(out.tick, r.get_varint(data))
+            info.repeated = r.get_varint(data)
+        }
+        plan.read(mut r, data, mut steps)
+        plan.unpack(steps, mut row)
+        if !r.fine() || !out.put(info, row) { fail not_whole(data.len()) }
+    }
+    read_messages(mut r, data, mut messages)?
+}
+
+priv fn read_messages(mut r: BitReader, data: [u8], mut messages: Vec<Message>) fails { core.Diagnostic } {
+    for _ in 0u32..r.get_varint_upto(data, low(r.left(data))) {
+        let member = r.get_varint(data)
+        let length = r.get_varint_upto(data, low(r.left(data) / 8u64)).to_u64()
+        // Checked before anything is made of that size.
+        if !r.fine() || length > r.left(data) / 8u64 { fail not_whole(data.len()) }
+        let m = Message { member, data: Vec.filled<u8>(length, 0u8) }
+        r.get_bytes(data, mut m.data)
+        messages.push(move m)
+    }
+    if !r.done(data) { fail not_whole(data.len()) }
+}
+
+priv fn read_guest_tape(data: [u8], mut then: GuestThen, mut messages: Vec<Message>) fails { core.Diagnostic } {
+    let r = open_tape(data, TAPE_OF_GUEST)?
+    then.state = match r.get_upto(data, 3u32, 4u32) { 0u32 => .Joining, 1u32 => .Watching, 2u32 => .Playing, 3u32 => .Stalled, _ => .Over }
+    then.member = get_number(mut r, data)
+    for i in 0u64..4u64 { then.seats[i] = get_number(mut r, data) }
+    then.connected = r.get_flag(data)
+    then.room = r.get_varint(data).to_u64()
+    then.problem = .None
+    if r.get_flag(data) {
+        then.problem = .Some(core.Diagnostic {
+            code: r.get_text(data, MAX_TOLD_BYTES), path: r.get_text(data, MAX_TOLD_BYTES), field: r.get_text(data, MAX_TOLD_BYTES), message: r.get_text(data, MAX_TOLD_BYTES),
+            expected: r.get_text(data, MAX_TOLD_BYTES), actual: r.get_text(data, MAX_TOLD_BYTES), did_you_mean: r.get_text(data, MAX_TOLD_BYTES), fix: r.get_text(data, MAX_TOLD_BYTES),
+        })
+    }
+    read_messages(mut r, data, mut messages)?
+}

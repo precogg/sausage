@@ -1,0 +1,111 @@
+/// From the microphone to the first packet (ADR 0075, sections 1 and 4): frames of 20 ms while the player talks, and nothing else.
+namespace voice
+
+/// The loudness of samples: their root mean square.
+priv fn rms(pcm: [f32]) -> f32 {
+    if pcm.is_empty() { return 0.0f32 }
+    let sum = 0.0f32
+    for x in pcm { sum += x * x }
+    std.f32.sqrt(sum / pcm.len().to_f32())
+}
+/// 0 is as loud as it gets, and -90 stands for silence too.
+pub fn decibels(level: f32) -> f32 { if level > 0.0000317f32 { (20.0f64 * std.f64.log10(level.to_f64())).to_f32() } else { -90.0f32 } }
+/// What the mixer takes: finite, and at most 1.
+@inline priv fn tame(x: f32) -> f32 { if std.f32.is_finite(x) { std.num.clamp(x, -1.0f32, 1.0f32) } else { 0.0f32 } }
+
+/// At most 240 ms in one tick: more than a microphone keeps.
+priv const MOST_FRAMES: u32 = 12u32
+
+pub fn Session.speak(mut s: Session) needs { platform.Net, Mic, Codec } {
+    if s.speaking.id.valid() && Mic.status(s.speaking.id).state != .Open {
+        s.close_mic()
+        s.tell(.MicLost)
+    }
+    let ending = s.speaking.ends
+    if s.speaking.muted || !s.speaking.id.valid() { s.stop_talking() } else {
+        for _ in 0u32..MOST_FRAMES {
+            let n = Mic.drain(s.speaking.id, mut s.speaking.samples[s.speaking.have..FRAME]).to_u64()
+            s.speaking.have += std.num.min(n, FRAME - s.speaking.have)
+            if s.speaking.have < FRAME { break }
+            s.speaking.have = 0u64
+            s.say_frame()
+        }
+    }
+    // The word that it ended, again in the ticks after it.
+    if ending > 0u32 && s.speaking.ends == ending {
+        s.speaking.ends -= 1u32
+        let end = s.speaking.end
+        s.put_speech(end, 0u64)
+    }
+}
+
+pub fn Session.say_frame(mut s: Session) needs { platform.Net, Codec } {
+    for i in 0u64..FRAME { s.speaking.frame[i] = tame(s.speaking.samples[i] * s.speaking.gain) }
+    s.speaking.level = rms(s.speaking.frame)
+    if s.o.gate_db is .Some(gate) { if decibels(s.speaking.level) >= gate { s.speaking.gate_open_until = s.now + s.o.gate_hold_ms.to_u64() * 1000u64 + 1u64 } }
+    let to = s.speaking.wish
+    if s.speaking.let_go is .Some(since) { to = if s.now < since + s.o.tail_ms.to_u64() * 1000u64 { s.speaking.now } else { .Nobody } }
+    // Whoever was refused hears no more of this press, tail or not.
+    if s.speaking.refused && s.speaking.wish == .Nobody { to = .Nobody }
+    if s.o.gate_db.is_some() && s.speaking.gate_open_until <= s.now { to = .Nobody }
+    if to != s.speaking.now {
+        s.stop_talking()
+        if to == .Nobody { return }
+        s.speaking.now = to
+        s.speaking.number = (s.speaking.number + 1u32) & 255u32
+        s.speaking.pause = 0u32
+        s.speaking.ends = 0u32
+        Codec.reset_encoder(s.speaking.encoder)
+    }
+    if to == .Nobody || s.speaking.refused { return }
+    s.speaking.sequence = (s.speaking.sequence + 1u32) & 0xFFFFu32
+    let most = if s.side == .Host { s.o.frame_bytes } else { s.host_takes }
+    if most == 0u32 { return }
+    let n = Codec.encode(s.speaking.encoder, s.speaking.frame, mut s.payload[0u64..most.to_u64()]).to_u64()
+    let head = Speech { press: s.speaking.number, sequence: s.speaking.sequence, channel: channel_of(to) }
+    if n == 0u64 || n > most.to_u64() {
+        // A pause is told at once and then five times a second, which also keeps the channel.
+        s.speaking.pause += 1u32
+        if s.speaking.pause % 10u32 == 1u32 { s.put_speech(Speech { quiet: true, ..head }, 0u64) }
+        return
+    }
+    s.speaking.pause = 0u32
+    s.speaking.frames += 1u64
+    s.put_speech(head, n)
+}
+priv fn channel_of(t: Target) -> u32 { match t { .Radio { channel } => channel, _ => 0u32 } }
+
+pub fn Session.stop_talking(mut s: Session) needs { platform.Net, Codec } {
+    let was = s.speaking.now
+    s.speaking.now = .Nobody
+    let refused = s.speaking.refused
+    s.speaking.refused = false
+    if was == .Nobody || refused { return }
+    s.speaking.sequence = (s.speaking.sequence + 1u32) & 0xFFFFu32
+    s.speaking.end = Speech { press: s.speaking.number, sequence: s.speaking.sequence, channel: channel_of(was), end: true }
+    s.speaking.ends = ENDS - 1u32
+    let end = s.speaking.end
+    s.put_speech(end, 0u64)
+}
+
+/// The first `n` bytes of `payload` with that head: from a guest to its host, and from the host to all that are to hear it.
+pub fn Session.put_speech(mut s: Session, head: Speech, n: u64) needs { platform.Net, Codec } {
+    if s.side == .Host {
+        // `relay` reads it while it writes to the rest of the session.
+        let payload = std.mem.take(mut s.payload)
+        s.relay(0u64, head, payload[0u64..n])
+        s.payload = move payload
+        return
+    }
+    if s.host_takes == 0u32 || s.host_peer == 0u32 { return }
+    write_speech(head, false, s.payload[0u64..n], mut s.packet)
+    s.traffic.sent(s.packet.len())
+    platform.Net.send_unordered(s.host_peer, CHANNEL_SPEECH, s.packet)
+}
+
+/// The host does not pass on that press of ours.
+pub fn Session.was_refused(mut s: Session, press: u32, channel: u32, why: Refusal, holder: u32) {
+    if s.speaking.refused || s.speaking.now != (Target.Radio { channel }) || s.speaking.number != press { return }
+    s.speaking.refused = true
+    s.tell(.Refused { channel, why, holder })
+}

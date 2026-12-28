@@ -1,0 +1,323 @@
+/// From the packets of others to the mixer (ADR 0075, sections 3 and 4).
+///
+/// **Two streams at most,** whoever talks: one for those who are near, one for the radio. The mixer has eight for the whole game,
+/// and music needs some. Voices are placed and mixed here. A stream opens with the first frame and closes when nobody has talked
+/// for `IDLE_US`.
+///
+/// **Who is left out** when more talk than there are voices: the one that is the least loud here. The radio is as loud as it gets.
+/// A newcomer takes a voice only from somebody clearly less loud, so two of the same loudness do not take turns. Nobody has more
+/// than two voices, the one that it talks with and the one that it just talked with: channel after channel takes no more.
+namespace voice
+
+/// How long a stream and a voice are kept after the last sound.
+priv const IDLE_US: u64 = 1_500_000u64
+priv const RETRY_US: u64 = 1_000_000u64
+/// Frames that a stream can get in one tick.
+priv const MOST_MIXED: u32 = 12u32
+/// Below this a frame may be left out, or one put in, without anybody noticing. After `PATIENT` frames it happens anyway.
+priv const SOFT: f32 = 0.02f32
+priv const PATIENT: u32 = 50u32
+
+/// Somebody who is heard, or was a moment ago. The same talker on another channel is another voice.
+pub struct Voice {
+    pub used: bool = false
+    pub talker: u32 = 0u32
+    pub channel: u32 = 0u32
+    pub decoder: DecoderId
+    pub jitter: Jitter
+    /// When a packet last came.
+    pub last: u64 = 0u64
+    /// `Began` was told, and no `Ended` since.
+    pub told: bool = false
+    pub collision: bool = false
+    pub level: f32 = 0.0f32
+    /// What the last frame ended with: how much of a guess is left, and the loudness on each side.
+    pub fade: f32 = 0.0f32
+    pub sides: Sides = Sides {}
+    pub fresh: bool = true
+    pub patience: u32 = 0u32
+    pub unreadable: u64 = 0u64
+}
+
+/// The stream for those who are near is the first, the one for the radio the second.
+@derive(Copy)
+pub struct Route {
+    pub stream: platform.StreamId = platform.StreamId {}
+    /// What `stream_room` says of an empty one.
+    pub size: u32 = 0u32
+    pub active: u64 = 0u64
+    pub retry: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub opened: u64 = 0u64
+    pub frames: u64 = 0u64
+    pub dry: u64 = 0u64
+}
+
+/// Who talked and had no voice.
+@derive(Copy)
+pub struct Unheard { pub talker: u32 = 0u32, pub at: u64 = 0u64, pub packets: u64 = 0u64 }
+
+/// Buffers for one frame at a time.
+pub struct Sound {
+    pub frame: Vec<f32> = Vec.filled<f32>(FRAME, 0.0f32)
+    pub other: Vec<f32> = Vec.filled<f32>(FRAME, 0.0f32)
+    /// Left and right by turns, as the mixer wants them.
+    pub mixed: Vec<f32> = Vec.filled<f32>(1920u64, 0.0f32)
+    /// For each route, the end of voices that were cut off.
+    pub tails: Vec<f32> = Vec.filled<f32>(3840u64, 0.0f32)
+    pub tail: [bool; 2] = [false; 2]
+}
+
+@inline priv fn route_of(channel: u32) -> u64 { if channel == 0u32 { 0u64 } else { 1u64 } }
+
+/// How loud a talker is here now.
+pub fn Session.sides_of(s: Session, talker: u32, channel: u32) -> Sides {
+    let (gain, mouth): (f32, Option<core.V3>) = if s.slot_of(talker) is .Some(i) { (if s.talkers[i].muted { 0.0f32 } else { s.talkers[i].gain }, s.talkers[i].mouth) } else { (1.0f32, .None) }
+    if channel != 0u32 { return Sides { left: gain, right: gain } }
+    // The host says that it is in earshot, and this machine does not know where.
+    let Option.Some(at) = mouth else { return Sides { left: gain * 0.5f32, right: gain * 0.5f32 } }
+    let h = heard_from(at, s.listeners[0u64..s.listener_count], s.o.near_m, s.o.far_m)
+    Sides { left: h.left * gain, right: h.right * gain }
+}
+/// For the choice of who is left out. All of the radio comes before all that is near.
+pub fn Session.weight(s: Session, talker: u32, channel: u32) -> f32 {
+    let x = s.sides_of(talker, channel)
+    std.num.max(x.left, x.right) + if channel != 0u32 { 2.0f32 } else { 0.0f32 }
+}
+
+/// A frame for this machine.
+pub fn Session.hear(mut s: Session, head: Speech, payload: [u8]) needs { Codec } {
+    if s.slot_of(head.talker) is .Some(i) { if s.talkers[i].muted { return } }
+    let found: Option<u64> = .None
+    for k in 0u64..s.voices.len() { let v = s.voices[k]; if v.used && v.talker == head.talker && v.channel == head.channel { found = .Some(k) } }
+    if found.is_none() {
+        // The end of something that was never heard.
+        if head.end { return }
+        found = s.voice_for(head.talker, head.channel)
+    }
+    let Option.Some(k) = found else { s.leave_out(head.talker); return }
+    s.voices[k].last = s.now
+    if head.collision && !s.voices[k].collision { s.tell(.Collision { talker: head.talker, channel: head.channel }) }
+    s.voices[k].collision = head.collision
+    let _ = s.voices[k].jitter.take(head.sequence, if head.end { .End } else if head.quiet { .Quiet } else { .Speech }, payload, s.now)
+}
+
+pub fn Session.voice_for(mut s: Session, talker: u32, channel: u32) -> Option<u64> needs { Codec } {
+    let (best, least, own) = (0u64, 1000.0f32, 0u32)
+    for k in 0u64..s.voices.len() { if s.voices[k].used && s.voices[k].talker == talker { if own == 0u32 || s.voices[k].last < s.voices[best].last { best = k }; own += 1u32 } }
+    if own >= 2u32 { s.end_voice(best) }
+    for k in 0u64..s.voices.len() {
+        if !s.voices[k].used { best = k; least = -1.0f32; break }
+        let w = s.weight(s.voices[k].talker, s.voices[k].channel)
+        if w < least { best = k; least = w }
+    }
+    if least >= 0.0f32 && s.weight(talker, channel) <= least + 0.1f32 { return .None }
+    if least >= 0.0f32 { let loser = s.voices[best].talker; s.end_voice(best); s.leave_out(loser) }
+    Codec.reset_decoder(s.voices[best].decoder)
+    s.voices[best].jitter.clear()
+    s.voices[best].used = true
+    s.voices[best].talker = talker
+    s.voices[best].channel = channel
+    s.voices[best].told = false
+    s.voices[best].collision = false
+    s.voices[best].level = 0.0f32
+    s.voices[best].fade = 0.0f32
+    s.voices[best].fresh = true
+    s.voices[best].patience = 0u32
+    s.voices[best].unreadable = 0u64
+    .Some(best)
+}
+
+pub fn Session.leave_out(mut s: Session, talker: u32) {
+    let at = 0u64
+    for i in 0u64..8u64 {
+        if s.turned_away[i].packets > 0u64 && s.turned_away[i].talker == talker { at = i; break }
+        if s.turned_away[i].at < s.turned_away[at].at { at = i }
+    }
+    let same = s.turned_away[at].talker == talker
+    s.turned_away[at] = Unheard { talker, at: s.now, packets: if same { s.turned_away[at].packets + 1u64 } else { 1u64 } }
+}
+
+/// It fades out over one frame, and the voice is free.
+pub fn Session.end_voice(mut s: Session, k: u64) needs { Codec } {
+    if !s.voices[k].used { return }
+    let fade = s.voices[k].fade
+    if s.voices[k].jitter.playing && fade > 0.0f32 {
+        let n = Codec.decode(s.voices[k].decoder, [], mut s.sound.frame).to_u64()
+        let (r, sides) = (route_of(s.voices[k].channel), s.voices[k].sides)
+        if n == FRAME {
+            for i in 0u64..FRAME {
+                let x = tame(s.sound.frame[i]) * fade * (1.0f32 - i.to_f32() / FRAME.to_f32())
+                s.sound.tails[r * FRAME * 2u64 + i * 2u64] += x * sides.left
+                s.sound.tails[r * FRAME * 2u64 + i * 2u64 + 1u64] += x * sides.right
+            }
+            s.sound.tail[r] = true
+        }
+    }
+    s.fell_silent(k)
+    s.voices[k].used = false
+}
+pub fn Session.fell_silent(mut s: Session, k: u64) {
+    s.voices[k].level = 0.0f32
+    s.voices[k].fade = 0.0f32
+    if !s.voices[k].told { return }
+    s.voices[k].told = false
+    s.tell(.Ended { talker: s.voices[k].talker, channel: s.voices[k].channel })
+}
+
+/// Ends all that is heard, with a short fade, and forgets what waits: when the game goes to another time (`on_rewind`), or stops for
+/// long. The microphone, the channels and who is muted stay as they are, and new words are heard as before.
+pub fn Session.reset_playout(mut s: Session) needs { platform.Audio } {
+    for k in 0u64..s.voices.len() { if s.voices[k].used { s.fell_silent(k); s.voices[k].used = false } }
+    for r in 0u64..2u64 {
+        if s.routes[r].stream.valid() { platform.Audio.close_stream(s.routes[r].stream, 0.02f32) }
+        s.routes[r].stream = platform.StreamId {}
+        s.routes[r].retry = 0u64
+        s.sound.tail[r] = false
+    }
+    for x in mut s.sound.tails { x = 0.0f32 }
+}
+
+pub fn Session.play(mut s: Session) needs { platform.Audio, Codec } {
+    for k in 0u64..s.voices.len() { if s.voices[k].used && !s.voices[k].jitter.playing && s.now > s.voices[k].last + IDLE_US { s.end_voice(k) } }
+    let want = s.o.queue_ms * (RATE / 1000u32)
+    for r in 0u64..2u64 {
+        if s.voices.any({ v => v.used && route_of(v.channel) == r && (v.jitter.playing || v.jitter.waiting_since.is_some()) }) || s.sound.tail[r] { s.routes[r].active = s.now }
+        let route = s.routes[r]
+        if !route.stream.valid() {
+            if route.active != s.now || s.now < route.retry { continue }
+            let bus = if r == 0u64 { s.o.near_bus } else { s.o.radio_bus }
+            let id = platform.Audio.open_pcm_stream(2u32, RATE, platform.StreamDesc { bus, target_frames: want })
+            if !id.valid() {
+                // All eight are taken, or the bus is not there. What waits meanwhile gets old and is left out.
+                s.routes[r].failed += 1u64
+                s.routes[r].retry = s.now + RETRY_US
+                continue
+            }
+            s.routes[r].stream = id
+            s.routes[r].size = platform.Audio.stream_room(id)
+            s.routes[r].opened += 1u64
+        } else if s.now > route.active + IDLE_US {
+            platform.Audio.close_stream(route.stream, 0.02f32)
+            s.routes[r].stream = platform.StreamId {}
+            continue
+        }
+        let id = s.routes[r].stream
+        let room = platform.Audio.stream_room(id)
+        // It was closed by somebody else, such as `stop_all`: open another with the next frame.
+        if room == 0u32 { s.routes[r].stream = platform.StreamId {}; continue }
+        let queued = s.routes[r].size - std.num.min(room, s.routes[r].size)
+        if queued == 0u32 && s.routes[r].frames > 0u64 { s.routes[r].dry += 1u64 }
+        for _ in 0u32..MOST_MIXED {
+            if queued >= want { break }
+            s.mix(r)
+            let _ = platform.Audio.push_pcm(id, s.sound.mixed)
+            s.routes[r].frames += 1u64
+            queued += FRAME.to_u32()
+        }
+    }
+}
+
+/// Loud sums bend instead of breaking off: up to 0.8 nothing changes, and 1 is never passed.
+@inline priv fn bend(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    if a <= 0.8f32 { return x }
+    let over = a - 0.8f32
+    let y = 0.8f32 + 0.2f32 * over / (over + 0.2f32)
+    if x < 0.0f32 { -y } else { y }
+}
+
+/// The next 20 ms of a route, into `sound.mixed`.
+pub fn Session.mix(mut s: Session, r: u64) needs { Codec } {
+    let base = r * FRAME * 2u64
+    if s.sound.tail[r] {
+        for i in 0u64..FRAME * 2u64 { s.sound.mixed[i] = s.sound.tails[base + i]; s.sound.tails[base + i] = 0.0f32 }
+        s.sound.tail[r] = false
+    } else { for x in mut s.sound.mixed { x = 0.0f32 } }
+    for k in 0u64..s.voices.len() {
+        if !s.voices[k].used || route_of(s.voices[k].channel) != r { continue }
+        let before = s.voices[k].fade
+        let Option.Some(after) = s.next_frame(k) else { continue }
+        let to = s.sides_of(s.voices[k].talker, s.voices[k].channel)
+        let from = if s.voices[k].fresh { to } else { s.voices[k].sides }
+        s.voices[k].fresh = false
+        s.voices[k].sides = to
+        s.voices[k].fade = after
+        for i in 0u64..FRAME {
+            let t = i.to_f32() / FRAME.to_f32()
+            // Back to full within 5 ms, and down over the whole frame.
+            let u = if after > before { std.num.min(t * 4.0f32, 1.0f32) } else { t }
+            let x = tame(s.sound.frame[i]) * (before + (after - before) * u)
+            s.sound.mixed[i * 2u64] += x * (from.left + (to.left - from.left) * t)
+            s.sound.mixed[i * 2u64 + 1u64] += x * (from.right + (to.right - from.right) * t)
+        }
+    }
+    for x in mut s.sound.mixed { x = bend(x) }
+}
+
+/// One frame of a voice into `sound.frame`, and how much of it is left at its end. `.None` when it has nothing to say.
+pub fn Session.next_frame(mut s: Session, k: u64) -> Option<f32> needs { Codec } {
+    let decoder = s.voices[k].decoder
+    let adjust = s.voices[k].jitter.adjust
+    let calm = s.voices[k].level < SOFT || s.voices[k].jitter.quiet || s.voices[k].patience >= PATIENT
+    if adjust != 0i32 && s.voices[k].jitter.playing { if !calm { s.voices[k].patience += 1u32 } } else { s.voices[k].patience = 0u32 }
+    if adjust > 0i32 && calm && s.voices[k].jitter.playing {
+        // A guess in between, and all that follows waits a frame longer.
+        s.voices[k].jitter.adjust -= 1i32
+        s.voices[k].jitter.counts.added += 1u64
+        if s.voices[k].jitter.adjust == 0i32 { s.voices[k].patience = 0u32; s.voices[k].jitter.measure_anew() }
+        if s.voices[k].jitter.quiet { return .None }
+        return if s.guess(k) { .Some(s.voices[k].fade) } else { .None }
+    }
+    let turn = s.voices[k].jitter.pull(s.now)
+    if adjust < 0i32 && calm {
+        let n = s.voices[k].jitter.next
+        if turn is .Frame { slot } {
+            // This frame goes over into the one after it, and both take the time of one.
+            if s.voices[k].jitter.has(n) && s.voices[k].jitter.slots[at(n)].what == .Speech && s.decode_slot(k, slot) {
+                for i in 0u64..FRAME { s.sound.other[i] = s.sound.frame[i] }
+                if s.voices[k].jitter.pull(s.now) is .Frame { slot: second } {
+                    if s.decode_slot(k, second) {
+                        for i in 0u64..FRAME { let t = i.to_f32() / FRAME.to_f32(); s.sound.frame[i] = s.sound.other[i] * (1.0f32 - t) + s.sound.frame[i] * t }
+                    }
+                }
+                s.voices[k].jitter.took_out()
+                s.voices[k].patience = 0u32
+                return .Some(1.0f32)
+            }
+        } else if turn == .Quiet && !s.voices[k].jitter.has(n) {
+            s.voices[k].jitter.next += 1i64
+            s.voices[k].jitter.took_out()
+        }
+    }
+    match turn {
+        .Idle => { s.fell_silent(k); .None },
+        .Frame { slot } => {
+            if !s.decode_slot(k, slot) {
+                s.voices[k].unreadable += 1u64
+                return if s.guess(k) { .Some(0.0f32) } else { .None }
+            }
+            if !s.voices[k].told { s.voices[k].told = true; s.tell(.Began { talker: s.voices[k].talker, channel: s.voices[k].channel }) }
+            s.voices[k].level = rms(s.sound.frame)
+            .Some(1.0f32)
+        },
+        .Lost { next, run } => {
+            let left = std.num.max(0.0f32, 1.0f32 - run.to_f32() / MOST_GUESSED.to_f32())
+            if s.voices[k].fade <= 0.0f32 { return .None }
+            let had = if next is .Some(slot) {
+                Codec.recover(decoder, s.voices[k].jitter.payload(slot), mut s.sound.frame).to_u64() == FRAME
+            } else { s.guess(k) }
+            // One lost frame in the middle of speech is as loud as the others.
+            if had { .Some(if next.is_some() && run == 1u32 { 1.0f32 } else { left }) } else { .None }
+        },
+        .Quiet => { s.voices[k].level = 0.0f32; if s.voices[k].fade > 0.0f32 && s.guess(k) { .Some(0.0f32) } else { .None } },
+        .Last => {
+            let had = s.voices[k].fade > 0.0f32 && s.guess(k)
+            if s.voices[k].told { s.voices[k].told = false; s.tell(.Ended { talker: s.voices[k].talker, channel: s.voices[k].channel }) }
+            s.voices[k].level = 0.0f32
+            if had { .Some(0.0f32) } else { .None }
+        },
+    }
+}
+pub fn Session.decode_slot(mut s: Session, k: u64, slot: u64) -> bool needs { Codec } { Codec.decode(s.voices[k].decoder, s.voices[k].jitter.payload(slot), mut s.sound.frame).to_u64() == FRAME }
+pub fn Session.guess(mut s: Session, k: u64) -> bool needs { Codec } { Codec.decode(s.voices[k].decoder, [], mut s.sound.frame).to_u64() == FRAME }

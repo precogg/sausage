@@ -1,0 +1,76 @@
+/// `platform.AssetLoader` without threads. It reads when it is polled, so a test, a tape or a build server gets the same assets
+/// in the same tick every time.
+namespace assets
+
+priv struct Queue {
+    pub next: u64 = 1u64
+    pub waiting: std.VecDeque<(platform.LoadToken, platform.LoadReq)> = std.VecDeque.new()
+    pub per_poll: u32 = 0u32
+}
+
+/// The requests of a `SyncLoader`. Close it exactly once.
+pub linear struct SyncSession { pub handle: u64 }
+
+/// Finishes at most `per_poll` requests in each poll, so that a test sees a load under way. 0 finishes all.
+pub fn SyncSession.open(per_poll: u32 = 0u32) -> SyncSession { SyncSession { handle: std.hot.box_new<Queue>(Queue { per_poll }) } }
+pub fn SyncSession.close(move s: SyncSession) {
+    let SyncSession { handle } = s
+    std.hot.box_drop<Queue>(handle)
+}
+pub fn SyncSession.throttle(s: SyncSession, per_poll: u32) { std.hot.with_box_mut<Queue, ()>(s.handle) { mut q => q.per_poll = per_poll } }
+/// How many requests have not been answered.
+pub fn SyncSession.waiting(s: SyncSession) -> u64 { std.hot.with_box<Queue, u64>(s.handle) { q => q.waiting.len() } }
+
+/// The bytes that a read of it gives. 0 for one that cannot be read, which then says why.
+priv fn size_of(name: str) -> u64 needs { platform.Assets } { let s = platform.Assets.stat(name); if s.resident() { s.size } else { 0u64 } }
+
+priv fn answer(token: platform.LoadToken, req: platform.LoadReq) -> platform.LoadReady needs { platform.Assets } {
+    // It is read now, so it is never late.
+    let generation = files_now()
+    match platform.Assets.try_read(req.name) {
+        .Ok(bytes) => platform.LoadReady { token, ok: true, bytes: move bytes, generation },
+        .Err(e) => platform.LoadReady { token, error: e.message(), generation, pack_id: if e == .Unavailable { platform.Assets.stat(req.name).pack_id } else { "" } },
+    }
+}
+
+/// Which set of files `platform.Assets` reads now.
+priv fn files_now() -> u64 needs { platform.Assets } { platform.Assets.stat("").generation }
+
+/// `platform.AssetLoader` over an open `SyncSession` and any `platform.Assets`. It decodes nothing: `width` and `samples` stay
+/// empty, `bytes` is the whole file, and the store hands that to `load_png` or `load_sound`.
+pub layer SyncLoader(handle: u64): platform.AssetLoader needs { platform.Assets } {
+    fn enqueue(req: platform.LoadReq) -> platform.LoadToken {
+        std.hot.with_box_mut<Queue, platform.LoadToken>(handle) { mut q =>
+            let token = platform.LoadToken { raw: q.next }
+            q.next += 1u64
+            q.waiting.push_back((token, req.clone()))
+            token
+        }
+    }
+    fn poll(max_items: u32, max_bytes: u64, allow_oversized_first: bool) -> Vec<platform.LoadReady> {
+        let own = std.hot.with_box<Queue, u32>(handle) { q => q.per_poll }
+        let limit = if own == 0u32 { max_items } else { std.num.min(max_items, own) }
+        let out: Vec<platform.LoadReady> = []
+        let copied = 0u64
+        while out.len() < limit.to_u64() && copied < max_bytes {
+            // It is looked at before it is read, so that what does not fit is not read in vain.
+            let alone = out.is_empty() && allow_oversized_first
+            if !alone && max_bytes != std.u64.MAX {
+                let .Some(name) = std.hot.with_box<Queue, Option<str>>(handle) { q => if q.waiting.front() is .Some(x) { .Some(x.1.name.clone()) } else { .None } } else { break }
+                if size_of(name) > max_bytes - copied { break }
+            }
+            let .Some((token, req)) = std.hot.with_box_mut<Queue, Option<(platform.LoadToken, platform.LoadReq)>>(handle) { mut q => q.waiting.pop_front() } else { break }
+            out.push(answer(token, req))
+            copied += out[out.len() - 1].cost()
+        }
+        out
+    }
+    fn cancel(token: platform.LoadToken) {
+        std.hot.with_box_mut<Queue, ()>(handle) { mut q =>
+            let kept: std.VecDeque<(platform.LoadToken, platform.LoadReq)> = std.VecDeque.new()
+            while q.waiting.pop_front() is .Some((t, req)) { if t != token { kept.push_back((t, req)) } }
+            q.waiting = move kept
+        }
+    }
+    fn generation() -> u64 { files_now() }
+}

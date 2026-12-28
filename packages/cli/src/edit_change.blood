@@ -1,0 +1,360 @@
+/// `sausage edit place|move|set|clear|dup|delete|reparent|batch|undo|redo`: the changes of a scene (ADR 0093). `edit.Draft` works
+/// out what becomes of the text, `cook.preflight` what that would break, and `edit_store.blood` writes it and keeps its history.
+///
+/// `edit_receipt.blood` then asks the running game what it made of it.
+///
+/// As for questions, the arguments become the JSON that `edit.decode_envelope` reads, so a flag takes what a field takes.
+namespace cli
+
+priv const CHANGE_VERBS: [str; 10] = ["place", "move", "set", "clear", "dup", "delete", "reparent", "batch", "undo", "redo"]
+priv const CHANGE_FORMS: [str; 10] = [
+    "sausage edit place SCENE BLUEPRINT --base-rev REV [--at X,Y,Z] [--turn DEGREES|X,Y,Z] [--scale S|X,Y,Z] [--key KEY] [--variant V] [--parent PATH [--attach SOCKET] [--snap socket|relative]] [--stand-on PATH] [--param NAME=VALUE] [--data NAME=VALUE] [--field NAME=VALUE]",
+    "sausage edit move SCENE PATH... --base-rev REV [--at X,Y,Z] [--turn DEGREES|X,Y,Z] [--scale S|X,Y,Z] [--stand-on PATH] [--relative] [--space world|local]",
+    "sausage edit set SCENE PATH FIELD VALUE --base-rev REV", "sausage edit clear SCENE PATH [FIELD] --base-rev REV",
+    "sausage edit dup SCENE PATH... --base-rev REV [--offset X,Y,Z] [--include-children false]", "sausage edit delete SCENE PATH... --base-rev REV [--children refuse|cascade|unparent]",
+    "sausage edit reparent SCENE PATH [--parent PATH [--attach SOCKET] [--snap socket|relative]] --base-rev REV [--keep-world false]",
+    "sausage edit batch SCENE --base-rev REV --file FILE|- [--label TEXT]", "sausage edit undo [SCENE] --tx ID | --author NAME", "sausage edit redo [SCENE] [--author NAME]",
+]
+/// What a flag is on the command line, and which field of the request. Those of `YES_FLAGS` need no value.
+priv const ALL_CHANGE_FLAGS: [(str, str); 5] = [("--base-rev", "base_rev"), ("--author", "author"), ("--id", "id"), ("--dry-run", "dry_run"), ("--target", "target")]
+priv const YES_FLAGS: [str; 2] = ["--dry-run", "--relative"]
+/// A request is not longer than this. It has at most `edit.MOST_OPS` changes.
+priv const MOST_REQUEST: u64 = 16_000_000u64
+/// More things than this are not told one by one.
+priv const MOST_TOLD: u64 = 200u64
+
+@derive(Eq)
+priv struct ChangeArgs { scene: str, ask: edit.Envelope, game: GameAsk = GameAsk {} }
+/// What came of a change: its answer, the scene, and the things that it made, moved or altered, all of them, to be shown.
+priv struct Made { reply: edit.Reply, scene: str, shows: Vec<str> = [] }
+
+priv fn change_flags(verb: str) -> Vec<(str, str)> {
+    let out = ALL_CHANGE_FLAGS.to_vec()
+    let more: Vec<(str, str)> = match verb {
+        "place" => [("--key", "key"), ("--bp", "bp"), ("--variant", "variant"), ("--at", "at"), ("--turn", "turn"), ("--scale", "scale"), ("--parent", "parent"), ("--attach", "attach"), ("--snap", "snap"), ("--stand-on", "stand_on"), ("--param", "params"), ("--data", "data"), ("--field", "fields")].to_vec(),
+        "move" => [("--at", "at"), ("--turn", "turn"), ("--scale", "scale"), ("--stand-on", "stand_on"), ("--space", "space"), ("--relative", "relative")].to_vec(),
+        "dup" => [("--offset", "offset"), ("--include-children", "include_children")].to_vec(), "delete" => [("--children", "children")].to_vec(),
+        "reparent" => [("--parent", "parent"), ("--attach", "attach"), ("--snap", "snap"), ("--keep-world", "keep_world")].to_vec(),
+        "batch" => [("--file", "file"), ("--label", "label")].to_vec(), "undo" => [("--tx", "tx_id")].to_vec(), _ => [],
+    }
+    for f in more { out.push(f.clone()) }
+    // Those two are about what is in the file already.
+    if verb is "undo" | "redo" { out.retain({ f => f.0 != "--target" }) }
+    out
+}
+priv fn bad_change_arg(verb: str, code: str, message: str, actual: str, near: str) -> core.Diagnostic {
+    let form = CHANGE_FORMS[CHANGE_VERBS.find_index({ v => v == verb }) ?? 0].clone()
+    core.Diagnostic {
+        code: "cli.${code}", field: "sausage edit ${verb}", message: message.clone(), expected: form.clone(), actual: actual.clone(), did_you_mean: near.clone(),
+        fix: if near.is_empty() { "run e.g. `${form}`" } else { "write ${near}" },
+    }
+}
+
+/// `-3`, `-.5` and `-1,0,2` are numbers and no flags.
+priv fn is_flag(a: str) -> bool { let b = std.bytes.of_str(a); b.len() > 1 && b[0] == '-' && !(b[1] >= '0' && b[1] <= '9') && b[1] != '.' }
+/// Of text that this program has just made.
+priv fn json_value(made: str) -> std.json.Value { try { std.json.decode<std.json.Value>(made)? } catch { std.json.Bad { .. } => .Null } }
+priv fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// What comes after `--file`, or nothing.
+priv fn request_file(args: [str]) -> str {
+    for i in 1..args.len() { if args[i] == "--file" && i + 1 < args.len() { return args[i + 1].clone() } else if args[i].starts_with("--file=") { return args[i][7..].clone() } }
+    ""
+}
+/// `request` is the text of `request_file`.
+priv fn parse_change_args(args: [str], request: str) -> ChangeArgs fails { core.Diagnostic } {
+    let verb = args[0].clone()
+    let flags = change_flags(verb)
+    let (words, names, values): (Vec<str>, Vec<str>, Vec<std.json.Value>) = ([], [], [])
+    // Those that may come more than once, for one field.
+    let (listed, lists): (Vec<str>, Vec<str>) = ([], [])
+    let (file, game) = ("", GameAsk {})
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !is_flag(a) { words.push(a); continue }
+        let cut: Option<u64> = try { .Some(a.find("=")?) } catch { std.NotFound { .. } => .None }
+        let name = if cut is .Some(at) { a[..at].clone() } else { a.clone() }
+        if GAME_FLAGS.any({ f => f == name }) {
+            // A flag is no value, so that `--look --frame a` does not take the wrong word.
+            if name != "--wait" && cut is .None && (i == args.len() || is_flag(args[i])) { fail bad_game_arg("missing_arg", name, "${name} needs a value after it", "", "", "write ${match name { "--look" => "--look after.png", "--frame" => "--frame affected", _ => "--timeout 100" }}") }
+            game.take(name, if cut is .Some(at) { a[at + 1..].clone() } else if name == "--wait" { "true" } else { args[i].clone() })?
+            if name != "--wait" && cut is .None { i += 1 }
+            continue
+        }
+        let .Some(k) = flags.find_index({ f => f.0 == name }) else {
+            let known = [f.0.clone() for f in flags]
+            // Not for a flag that is right for another verb.
+            if !ALL_CHANGE_FLAGS.any({ f => f.0 == name }) { for f in GAME_FLAGS { known.push(f.clone()) } }
+            fail bad_change_arg(verb, "unknown_arg", "`sausage edit ${verb}` has no option '${name}'", name, core.suggest_closest(name, known) ?? "")
+        }
+        let field = flags[k].1.clone()
+        let value = ""
+        if cut is .Some(at) { value = a[at + 1..].clone() } else if YES_FLAGS.any({ f => f == name }) { value = "true" } else {
+            if i == args.len() { fail bad_change_arg(verb, "missing_arg", "${name} needs a value after it", "", "") }
+            value = args[i].clone()
+            i += 1
+        }
+        if field == "file" { file = value; continue }
+        if !(field is "params" | "data" | "fields") { names.push(field); values.push(text_value(value)); continue }
+        let at = value.find("=") ?? fail bad_change_arg(verb, "missing_arg", "${name} needs a name and a value", value, "${name} ${value}=VALUE")
+        let one = std.json.encode(edit.FieldVal { key: value[..at].trim().clone(), value_toml: edit.toml_value(value[at + 1..].clone()) })
+        if listed.find_index({ f => f == field }) is .Some(n) { lists[n].push(", ${one}") } else { listed.push(field); lists.push(one) }
+    }
+    for n in 0..listed.len() { names.push(listed[n].clone()); values.push(json_value("[${lists[n]}]")) }
+
+    if words.is_empty() && !(verb is "undo" | "redo") { fail bad_change_arg(verb, "missing_arg", "nothing says which scene", "", "") }
+    let scene = if words.is_empty() { "" } else { words[0].clone() }
+    let rest: Vec<str> = if words.is_empty() { [] } else { words[1..].to_vec() }
+    let most = match verb { "place" => 1u64, "set" => 3u64, "clear" => 2u64, "reparent" => 2u64, "batch" | "undo" | "redo" => 0u64, _ => edit.MOST_OPS }
+    if rest.len() > most { fail bad_change_arg(verb, "unknown_arg", "this is one argument too many", rest[most], "") }
+    let least = match verb { "set" => 3u64, "move" | "clear" | "dup" | "delete" | "reparent" => 1u64, _ => 0u64 }
+    // One word is a thing as well as a scene.
+    if rest.len() < least { fail bad_change_arg(verb, "missing_arg", "the scene comes first, and then ${if verb == "set" { "the thing, its field and the value" } else { "the thing" }}", std.text.join(words, " "), "") }
+    match verb {
+        "place" => if !rest.is_empty() { names.push("bp"); values.push(text_value(rest[0])) },
+        "set" => { names.push("path"); values.push(text_value(rest[0])); names.push("field"); values.push(text_value(rest[1])); names.push("value_toml"); values.push(text_value(edit.toml_value(rest[2]))) },
+        "clear" => { names.push("path"); values.push(text_value(rest[0])); if rest.len() == 2 { names.push("field"); values.push(text_value(rest[1])) } },
+        "reparent" => { names.push("path"); values.push(text_value(rest[0])); if rest.len() == 2 { names.push("parent"); values.push(text_value(rest[1])) } },
+        "move" | "dup" | "delete" => { names.push("paths"); values.push(json_value(std.json.encode(rest))) },
+        _ => {},
+    }
+    if verb == "batch" {
+        if file.is_empty() { fail bad_change_arg(verb, "missing_arg", "nothing says where the changes are", "", "--file") }
+        let shown = if file == "-" { "the standard input" } else { file.clone() }
+        try { add_request(request, mut names, mut values)? } catch { d => fail core.Diagnostic { path: if d.path.is_empty() { shown } else { d.path.clone() }, ..d } }
+    } else { names.push("op"); values.push(text_value(if verb == "dup" { "duplicate" } else { verb })) }
+
+    let ask = try { edit.decode_fields(names, values)? } catch { d => fail as_flag(d, flags) }
+    // An undo says itself what it is about.
+    if ask.base_rev.is_empty() && !(ask.op is .Undo || ask.op is .Redo) { fail core.Diagnostic {
+        code: "edit.missing_field", field: "--base-rev", message: "nothing says which state of the scene this change goes by", expected: "the doc_rev of the last answer about this scene", actual: "nothing",
+        fix: "run `sausage edit query ${scene} --json`, and give its doc_rev with --base-rev",
+    } }
+    game.check(ask.dry_run)?
+    ChangeArgs { scene, ask, game }
+}
+
+/// Puts the request of a file beside what the flags say. It is a list of changes, an object with `ops` and more, or one change.
+priv fn add_request(text: str, mut names: Vec<str>, mut values: Vec<std.json.Value>) fails { core.Diagnostic } {
+    let plain = core.unmarked(text)
+    let v = try { std.json.decode<std.json.Value>(plain)? } catch { std.json.Bad { at, expected, .. } => {
+        let before = std.bytes.of_str(plain)[0..std.num.min(at, plain.len())].to_vec()
+        let line = 1u64
+        for b in before { if b == '\n' { line += 1 } }
+        fail core.Diagnostic { code: "edit.bad_json", field: "line ${line}", message: "this is no JSON", expected: "${expected}", actual: "something else, ${at} bytes from the start", fix: "correct that line; `sausage guide scenes` shows a batch" }
+    } }
+    let one = json_value("[${v.encode()}]")
+    match v {
+        .List => { names.push("op"); values.push(text_value("batch")); names.push("ops"); values.push(v) },
+        .Object { keys, values: all } => {
+            let whole = false
+            for i in 0..keys.len() {
+                if keys[i] == "ops" { whole = true }
+                if keys[i] == "op" { match all[i] { .Str { value } => { if std.text.ascii_lower_str(value) == "batch" { whole = true } }, .Object => whole = true, _ => {} } }
+            }
+            if !whole { names.push("op"); values.push(text_value("batch")); names.push("ops"); values.push(one); return }
+            let has_op = false
+            for i in 0..keys.len() {
+                // `std.json.encode` writes those that nobody gave.
+                if all[i] is .Str { value } && value.is_empty() { continue }
+                if keys[i] == "op" { has_op = true }
+                names.push(keys[i].clone())
+                values.push(all[i].clone())
+            }
+            if !has_op { names.push("op"); values.push(text_value("batch")) }
+        },
+        _ => fail core.Diagnostic { code: "edit.bad_json", message: "this is no request", expected: "a list of changes, or an object with ops", actual: core.visible(v.encode()), fix: "write [{\"op\": \"place\", \"bp\": \"props/crate\", \"at\": [1, 0, 2]}, ...]" },
+    }
+}
+/// All of a file, or of the standard input for `-`.
+priv fn read_request(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic } {
+    try {
+        let raw = std.bytes.Bytes.new()
+        if file == "-" { while raw.len() <= MOST_REQUEST && std.sys.Stdio.read_in(mut raw)? > 0 {} } else {
+            if std.sys.Fs.stat(file)?.len > MOST_REQUEST { fail large_request(file) }
+            std.sys.Fs.read_into(file, mut raw)?
+        }
+        if raw.len() > MOST_REQUEST { fail large_request(file) }
+        std.text.from_utf8(std.bytes.Bytes.into_vec(move raw))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail core.Diagnostic { code: "edit.no_file", path: file.clone(), message: "the changes cannot be read: ${kind}", expected: "a file with JSON, or - for the standard input", actual: "${kind}", fix: "check the name after --file" },
+        std.Malformed { .. } => fail core.Diagnostic { code: "edit.bad_json", path: file.clone(), message: "this is no text in UTF-8", expected: "JSON in UTF-8", actual: "other bytes", fix: "save it as UTF-8; an old PowerShell writes UTF-16 with >" },
+        d => fail d,
+    }
+}
+priv fn large_request(file: str) -> core.Diagnostic {
+    core.Diagnostic { code: "edit.too_large", path: file.clone(), message: "this is too large for one request", expected: "at most ${MOST_REQUEST / 1_000_000} MB", actual: "more", fix: "send it in several requests" }
+}
+
+// -------- what a change does --------
+
+/// The state of a scene, and what a change needs to know of it.
+priv fn document_of(s: cook.Setup, r: cook.Report, o: cook.Opened, move sizes: edit.MeshSizes, mut warnings: Vec<core.Diagnostic>) -> edit.Document needs { std.sys.Fs } fails { core.Diagnostic } {
+    let told: Vec<core.Diagnostic> = []
+    measure(s, r, edit.meshes_of(o.scene.entries), mut sizes, mut told)?
+    for w in o.warnings { told.push(w.clone()) }
+    for w in told { if !warnings.any({ x => scene.same_problem(x, w) && x.message == w.message }) { warnings.push(w.clone()) } }
+    edit.Document { problems: o.problems.clone(), schema: o.schema.clone(), sizes: move sizes, ..edit.Document.new(o.name, o.scene.clone(), o.rev) }
+}
+priv fn stale(name: str, base: str, now: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "edit.stale_revision", path: name.clone(), field: "base_rev", message: "the scene is another one than this change goes by: a file of it was changed since", expected: "the scene's doc_rev, ${now}", actual: base.clone(),
+        fix: "ask for the scene again, look at what is there now, and send the change with the new doc_rev",
+    }
+}
+
+/// Does what `a` asks of the project in `dir`, but for the running game.
+priv fn change_made(dir: str, engine: str, a: ChangeArgs) -> Made needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let warnings: Vec<core.Diagnostic> = []
+    let s = edit_setup(dir, engine, mut warnings)?
+    // Before the lock, as a large model may take its time.
+    let report = cook_now(s)?
+    let made = {
+        let held = cook.DocLock.take(edit_folder(dir), cook.LOCK_PATIENCE)?
+        defer cook.DocLock.free(move held)
+        try { make_change(held, dir, s, report, a, mut warnings)? } catch {
+            std.sys.IoError { path, kind } => fail core.Diagnostic { code: "cook.io_error", path, message: "a file could not be used: ${kind}", fix: "check that it exists, and that you may read it" },
+            d => fail d,
+        }
+    }
+    let r = made.reply
+    r.warnings = warnings.clone()
+    if r.receipt is .Some(done) && done.committed && !r.touched_files.is_empty() {
+        // What a running game takes up. The change is made whatever comes of it.
+        let cooked = try { let c = cook_now(s)?; c.assets.any({ x => x.name == done.scene && x.outcome != .Failed }) } catch { d => { r.warnings.push(core.Diagnostic { severity: "warning", ..d }); false } }
+        r.receipt = .Some(edit.ApplyReceipt { cooked, ..done.clone() })
+    }
+    Made { reply: r, ..made }
+}
+
+priv fn make_change(held: cook.DocLock, dir: str, s: cook.Setup, report: cook.Report, a: ChangeArgs, mut warnings: Vec<core.Diagnostic>) -> Made needs { std.sys.Fs, std.sys.Clock } fails { core.Diagnostic, std.sys.IoError } {
+    let h = open_history(held, dir, s)?
+    let ask = a.ask.clone()
+    // The same request is the same one with and without --dry-run.
+    let asked = if ask.id.is_empty() { "" } else { edit.print_of("${a.scene}\n${std.json.encode(edit.Envelope { dry_run: false, ..ask.clone() })}") }
+    if !ask.id.is_empty() && h.made_before(ask.id, ask.author, asked)? is .Some(t) { return Made { reply: told_again(s, t, mut warnings)?, scene: t.scene.clone(), shows: t.placed_keys.clone() } }
+
+    let t = edit.Tx { request: ask.id.clone(), asked, author: ask.author.clone() }
+    let from: Option<edit.Tx> = match ask.op { .Undo { tx_id } => .Some(h.to_undo(tx_id, ask.author)?), .Redo => .Some(h.to_redo(ask.author)?), _ => .None }
+    let name = a.scene.clone()
+    if name.is_empty() && from is .Some(x) { name = scene_with(s, x)? }
+    let o = cook.open_scene(s, name, from is .None)?
+    if (from is .None || !ask.base_rev.is_empty()) && o.rev != ask.base_rev { fail stale(o.name, ask.base_rev, o.rev) }
+
+    // Which file, what it will have, and the scene as it is then.
+    let (file, now, then) = ("", "", edit.Document.new("", scene.ResolvedScene {}, ""))
+    if from is .Some(x) {
+        let was = o.texts.get(x.file) ?? fail core.Diagnostic {
+            code: "edit.not_in_scene", path: x.file.clone(), message: if a.scene.is_empty() { "the file that this change was in is not there any more" } else { "${o.name} does not have the file that this change was in" }, expected: x.file.clone(), actual: o.name.clone(),
+            fix: if a.scene.is_empty() { "take the file back with Git first, if you want this" } else { "leave the scene out, or name ${x.scene}" },
+        }
+        let undoing = ask.op is .Undo
+        file = x.file.clone()
+        now = (if undoing { x.change.reversed() } else { x.change.clone() }).replay(was)?
+        let c = cook.open_scene_as(s, o.name, false, file, now)?
+        then = edit.Document { problems: c.problems.clone(), ..edit.Document.new(c.name, c.scene.clone(), c.rev) }
+        t.kind = if undoing { .Undo } else { .Redo }
+        t.of = x.id.clone()
+        t.label = x.label.clone()
+        if !undoing { t.placed_keys = x.placed_keys.clone() }
+    } else {
+        let d = edit.Draft.new(document_of(s, report, o, edit.MeshSizes.new(), mut warnings)?, o.texts.clone(), ask)?
+        while d.next()? is .Look {
+            let c = cook.open_scene_as(s, o.name, true, d.file, d.text)?
+            let sizes = std.mem.replace(mut d.doc.sizes, edit.MeshSizes.new())
+            d.see(document_of(s, report, c, move sizes, mut warnings)?)
+        }
+        for w in d.warnings { warnings.push(w.clone()) }
+        file = d.file.clone()
+        now = d.text.clone()
+        then = edit.Document { problems: d.doc.problems.clone(), ..edit.Document.new(d.doc.name, d.doc.scene.clone(), d.doc.rev) }
+        if ask.op is .Batch { label, .. } { t.label = label.clone() }
+        t.placed_keys = d.placed_keys.clone()
+    }
+    let was = if file.is_empty() { "" } else { o.texts.get(file) ?? "" }
+    if now == was {
+        warnings.push(core.Diagnostic { code: "edit.nothing_changed", severity: "warning", path: o.name.clone(), message: "the file says all of this already, so nothing was written", expected: "a change", actual: "none", fix: "look at the scene, if there should be one" })
+        return Made { reply: edit.Reply { scene_ok: o.problems.is_empty(), doc_rev: o.rev.clone(), remaining: o.problems.clone() }, scene: o.name.clone() }
+    }
+    if from is .None && o.old_names.contains(file) { fail core.Diagnostic {
+        code: "edit.old_names", path: join_path(s.source, file), message: "this file has names that redirects.toml changes, and a change by the new ones would not find them", expected: "a file with the new names", actual: "one with old names", fix: "run `sausage cook --fix`, ask for the scene again, and send the change with its doc_rev",
+    } }
+    let path = scene_file(s, file) ?? fail stale(o.name, o.rev, "")
+    // One that is a link to somewhere else is not the project's.
+    if !cook.is_below(std.sys.Fs.resolve(s.source)?, std.sys.Fs.resolve(path)?, cook.ON_WINDOWS) { fail core.Diagnostic { code: "edit.outside", path, message: "this file is not in assets/", expected: "a file in assets/", actual: std.sys.Fs.resolve(path)?, fix: "move it there" } }
+    cook.check_writable(path)?
+
+    let p = cook.preflight(s, file, now, cook.PreflightLimit {})?
+    if !p.is_ok() { return Made { reply: edit.Reply { ok: false, scene_ok: o.problems.is_empty(), doc_rev: o.rev.clone(), remaining: p.new_problems.clone() }, scene: o.name.clone() } }
+
+    let (affected, removed) = edit.moved_between(o.scene, then.scene)
+    let paths: Vec<str> = [m.path.clone() for m in affected]
+    let shows = top_paths(paths)
+    let more = std.num.max(affected.len(), MOST_TOLD) - MOST_TOLD + std.num.max(removed.len(), MOST_TOLD) - MOST_TOLD
+    if more > 0 { warnings.push(core.Diagnostic { code: "edit.more_changed", severity: "warning", path: o.name.clone(), message: "${more} more things are another one, somewhere else or gone, and are not told here", expected: "at most ${MOST_TOLD}", fix: "ask for them with `sausage edit query`" }) }
+    affected.truncate(MOST_TOLD)
+    removed.truncate(MOST_TOLD)
+    let out = edit.Reply { scene_ok: then.problems.is_empty(), doc_rev: then.rev.clone(), placed_keys: t.placed_keys.clone(), affected, removed, remaining: then.problems.clone() }
+    if ask.dry_run { out.touched_files = [path]; return Made { reply: out, scene: o.name.clone(), shows } }
+
+    t.scene = o.name.clone()
+    t.file = file.clone()
+    t.before = edit.print_of(was)
+    t.after = edit.print_of(now)
+    t.change = edit.FileChange.between(was, now)?
+    t.doc_rev = then.rev.clone()
+    t.id = h.next_id(t)
+    // It took a while, and a text editor does not know the lock. Of the file itself this is seen once more right before the write.
+    let again = cook.open_scene(s, o.name, false)?.rev
+    if again != o.rev { fail stale(o.name, o.rev, again) }
+    for w in commit_change(held, dir, path, h, t, was, now)? { warnings.push(w.clone()) }
+    out.tx_id = t.id.clone()
+    out.touched_files = [path]
+    out.receipt = .Some(edit.ApplyReceipt { doc_rev: then.rev.clone(), committed: true, scene: o.name.clone() })
+    Made { reply: out, scene: o.name.clone(), shows }
+}
+/// The scene that a change was made in, or the file itself when that scene is gone or does not have it any more.
+priv fn scene_with(s: cook.Setup, t: edit.Tx) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try { if cook.open_scene(s, t.scene, false)?.texts.contains(t.file) { t.scene.clone() } else { t.file.clone() } } catch { core.Diagnostic { .. } => t.file.clone(), std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind } }
+}
+/// The answer to a request that was carried out before: the first one, as far as it is kept.
+priv fn told_again(s: cook.Setup, t: edit.Tx, mut warnings: Vec<core.Diagnostic>) -> edit.Reply needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    warnings.push(core.Diagnostic { code: "edit.done_before", severity: "warning", path: t.scene.clone(), field: "id", message: "a request with this id made this change already, so nothing was done again", expected: "a new request", actual: t.request.clone(), fix: "give another request an id of its own" })
+    let problems = try { cook.open_scene(s, t.scene, false)?.problems.clone() } catch { core.Diagnostic { .. } => [], std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind } }
+    edit.Reply {
+        scene_ok: problems.is_empty(), doc_rev: t.doc_rev.clone(), tx_id: t.id.clone(), placed_keys: t.placed_keys.clone(), remaining: problems,
+        receipt: .Some(edit.ApplyReceipt { doc_rev: t.doc_rev.clone(), committed: true, scene: t.scene.clone() }),
+    }
+}
+
+/// `sausage edit` with one of `CHANGE_VERBS`. The exit code is 0 when it was done or would be, 1 when nothing was changed, 2 for
+/// arguments that mean nothing and where there is no project, and 4 when it was done but the game did not show it as asked.
+priv fn run_change(args: [str], json_out: bool, engine_override: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let a = try { parse_change_args(args, if args[0] == "batch" && !request_file(args).is_empty() { read_request(request_file(args))? } else { "" })? } catch { d => { refuse_edit(d, json_out); return 2u8 } }
+    let (p, engine) = try { (load_project(".")?, resolve_engine_root(".", engine_override)?) } catch { d => { refuse_edit(d, json_out); return 2u8 } }
+    let r = try {
+        a.game.ready(p)?
+        let made = change_made(".", engine, a)?
+        if a.game.asks() && made.reply.ok { a.game.show(p, made.reply, made.scene, made.shows) } else { made.reply }
+    } catch { d => { refuse_edit(d, json_out); return 1u8 } }
+    if json_out { out_line(std.json.encode(r)) } else {
+        out_line(core.visible(tell_change(r)))
+        for d in r.remaining { emit_diag(d, false) }
+        for d in r.warnings { emit_diag(d, false) }
+    }
+    if !r.ok { 1u8 } else if a.game.was_shown(r) { 0u8 } else { 4u8 }
+}
+priv fn tell_change(r: edit.Reply) -> str { "${tell_made(r)}${tell_shown(r)}" }
+priv fn tell_made(r: edit.Reply) -> str {
+    if !r.ok { return "nothing was changed: this would break ${plural(r.remaining.len(), "thing")}" }
+    if r.touched_files.is_empty() { return if r.tx_id.is_empty() { "nothing to change" } else { "done before, as ${r.tx_id}" } }
+    let out = "${if r.tx_id.is_empty() { "would change" } else { "changed" }} ${std.text.join(r.touched_files, ", ")}"
+    let wide = 0u64
+    for m in r.affected { wide = std.num.max(wide, m.path.len()) }
+    for m in r.affected { out.push("\n  ${observe.padded(m.path, wide)}  at ${told_place(m.world.pos)}") }
+    for p in r.removed { out.push("\n  ${p}  is gone") }
+    if !r.tx_id.is_empty() { out.push("\n`sausage edit undo --tx ${r.tx_id}` takes it back") }
+    out
+}

@@ -1,0 +1,155 @@
+/// The two ends of `platform.Sockets` under `sausage dev`. Every module that keeps something native across a reload has a
+/// package like this one, with the same names for `sausage dev` to generate its code from: `Host` with `table`, `Table`,
+/// `bind_guest`, and the layers for the game (ADR 0074).
+namespace net_dev
+
+/// The runner's side.
+pub extern service Host {
+    fn table() -> u64 = "sausage_net_dev_table"
+}
+
+/// The game library's side: the runner's functions, once `bind` was given its table. Bind before any other call.
+pub extern service Table {
+    fn abi() -> u32 = "sausage_net_dev_abi"
+    fn bind(table: u64) -> u32 = "sausage_net_dev_bind"
+    fn host(port: u16, max_peers: u32, channels: u32) -> u32 = "sausage_net_dev_host"
+    fn connect(addr: [u8], port: u16, channels: u32) -> u32 = "sausage_net_dev_connect"
+    fn full() -> u32 = "sausage_net_dev_full"
+    fn close(link: u32) = "sausage_net_dev_close"
+    fn info(link: u32, mut out: [platform.LinkInfo]) = "sausage_net_dev_info"
+    fn links(mut out: [u32]) -> u32 = "sausage_net_dev_links"
+    fn poll(link: u32, mut out: [net.RawPoll]) = "sausage_net_dev_poll"
+    fn take(link: u32, mut out: [u8]) -> u64 = "sausage_net_dev_take"
+    fn send(link: u32, peer_id: u32, channel: u32, data: [u8], how: u32) = "sausage_net_dev_send"
+    fn drop_peer(link: u32, peer_id: u32) = "sausage_net_dev_drop"
+    fn how() -> u32 = "sausage_net_dev_how"
+    fn turn() -> u32 = "sausage_net_dev_turn"
+    fn first(link: u32) -> u32 = "sausage_net_dev_first"
+    fn told_closed(link: u32) -> u32 = "sausage_net_dev_told_closed"
+    fn seen(mut out: [u32]) -> u32 = "sausage_net_dev_seen"
+}
+
+/// Asks the runner for its side. False when it has none that fits; the runner says why.
+pub fn bind_guest() -> bool needs { guest.Table, Table } { Table.bind(guest.module("net", Table.abi())) != 0u32 }
+
+/// The key under which a tick keeps the links that it opened, and those that it found closed.
+pub const SEEN: u32 = 0xFFFF_0001u32
+priv const KEPT: u32 = 1u32
+priv const MOST_SEEN: u64 = 64u64
+priv const CLOSED: u32 = 2u32
+
+/// `platform.Sockets` with the sockets in the runner. It refuses what `net.Sockets` refuses, in the same words.
+///
+/// **Only a live tick touches the network** (ADR 0086). In one that runs again, for a loop or the timeline, `poll` has nothing,
+/// what is sent goes nowhere, `host` and `connect` open nothing and give the link that the tick had, and `close` leaves it open.
+/// The first tick of a build on trial does not send or hear either; its links do open, and close again if it does not go on.
+///
+/// What a live tick hears has to be kept by the game, as `netcode` does: `Keeper.keep_tick` with the number of the link. Where it
+/// did not, an empty piece stays on the tape, which says that this tick cannot be repeated as it was.
+pub layer Sockets: platform.Sockets needs { Table, platform.Keeper } {
+    fn host(port: u16, max_peers: u32, channels: u32) -> platform.LinkId fails { core.Diagnostic } {
+        net.check_limits(max_peers, channels)?
+        if Table.how() == KEPT { return again(net.bind_failed(port))? }
+        let id = Table.host(port, max_peers, channels)
+        remember()
+        opened(id, Table.full() != 0u32, net.bind_failed(port))?
+    }
+    fn connect(address: str, port: u16, channels: u32) -> platform.LinkId fails { core.Diagnostic } {
+        net.check_limits(1u32, channels)?
+        if Table.how() == KEPT { return again(net.bad_address(address))? }
+        let id = Table.connect(std.bytes.of_str(address), port, channels)
+        remember()
+        opened(id, Table.full() != 0u32, net.bad_address(address))?
+    }
+    fn close(link: platform.LinkId) { Table.close(link.raw) }
+    fn info(link: platform.LinkId) -> platform.LinkInfo {
+        let out = [platform.LinkInfo {}]
+        Table.info(link.raw, mut out)
+        if !link.valid() { return out[0] }
+        // Whether a link is open decides whether a game opens another, so that is on the tape. The rest is of now.
+        if Table.how() == KEPT {
+            if seen_closed(link.raw) { return platform.LinkInfo {} }
+            out[0].open = 1u32
+        } else if out[0].open == 0u32 && Table.told_closed(link.raw) != 0u32 { remember() }
+        out[0]
+    }
+    fn links() -> Vec<platform.LinkId> {
+        let out = [0u32; 64]
+        let n = Table.links(mut out).to_u64()
+        [platform.LinkId { raw: id } for id in out[0..n]]
+    }
+    fn poll(link: platform.LinkId) -> platform.NetEvent {
+        let polled = [net.RawPoll {}]
+        Table.poll(link.raw, mut polled)
+        heard(link.raw, polled[0])
+        let e = polled[0].event()
+        let n = e.data.len()
+        if n > 0u64 { let _ = Table.take(link.raw, mut e.data.slice_mut(0, n)) }
+        e
+    }
+    fn receive(link: platform.LinkId, mut into: [u8]) -> platform.NetArrival {
+        let polled = [net.RawPoll {}]
+        Table.poll(link.raw, mut polled)
+        heard(link.raw, polled[0])
+        let a = polled[0].arrival()
+        if a.length > 0u32 && a.length.to_u64() <= into.len() { let _ = Table.take(link.raw, mut into) }
+        a
+    }
+    fn send(link: platform.LinkId, peer_id: u32, channel: u8, data: [u8], reliable: bool) {
+        Table.send(link.raw, peer_id, channel.to_u32(), data, if reliable { net.RELIABLE } else { net.UNRELIABLE })
+    }
+    fn send_unordered(link: platform.LinkId, peer_id: u32, channel: u8, data: [u8]) {
+        Table.send(link.raw, peer_id, channel.to_u32(), data, net.UNORDERED)
+    }
+    fn drop_peer(link: platform.LinkId, peer_id: u32) { Table.drop_peer(link.raw, peer_id) }
+}
+
+priv fn opened(id: u32, full: bool, move why: core.Diagnostic) -> platform.LinkId fails { core.Diagnostic } {
+    if id != 0u32 { return platform.LinkId { raw: id } }
+    if full { net.linked(0u32)? } else { fail why }
+}
+
+/// Says once in a tick that a link was heard. What the game keeps of it takes the place of that.
+priv fn heard(link: u32, m: net.RawPoll) needs { Table, platform.Keeper } {
+    if m.kind != 0u32 && Table.first(link) != 0u32 { platform.Keeper.keep_tick(link, []) }
+}
+
+/// Puts what the tick found of its links on the tape.
+priv fn remember() needs { Table, platform.Keeper } {
+    let words = [0u32; 128]
+    let n = Table.seen(mut words).to_u64()
+    let bytes = [0u8; 512]
+    for i in 0u64..2u64 * n { for b in 0u64..4u64 { bytes[4u64 * i + b] = (words[i] >> (8u32 * b.to_u32()) & 255u32).to_u8() } }
+    platform.Keeper.keep_tick(SEEN, bytes[0..8u64 * n])
+}
+
+/// What the tick had found: pairs of a link and what became of it. How many there are.
+priv fn seen_then(mut words: [u32]) -> u64 needs { platform.Keeper } {
+    let bytes = [0u8; 512]
+    let n = std.num.min(platform.Keeper.tick(SEEN, mut bytes).length.to_u64() / 8u64, MOST_SEEN)
+    for i in 0u64..2u64 * n { words[i] = 0u32; for b in 0u64..4u64 { words[i] = words[i] | bytes[4u64 * i + b].to_u32() << (8u32 * b.to_u32()) } }
+    n
+}
+priv fn seen_closed(link: u32) -> bool needs { platform.Keeper } {
+    let words = [0u32; 128]
+    let n = seen_then(mut words)
+    for i in 0u64..n { if words[2u64 * i] == link && words[2u64 * i + 1u64] == CLOSED { return true } }
+    false
+}
+
+/// The link that this call opened when the tick was played, or why it did not.
+priv fn again(move why: core.Diagnostic) -> platform.LinkId needs { Table, platform.Keeper } fails { core.Diagnostic } {
+    let words = [0u32; 128]
+    let n = seen_then(mut words)
+    let turn = Table.turn()
+    for i in 0u64..n {
+        let what = words[2u64 * i + 1u64]
+        if what == CLOSED { continue }
+        if turn == 0u32 { return opened(words[2u64 * i], what != 0u32, why)? }
+        turn -= 1u32
+    }
+    fail core.Diagnostic {
+        code: "net.not_live", path: "platform.Sockets", field: "link", message: "this tick is played again, and it opened no link when it was played", expected: "a tick that is played now", actual: "one of a loop, the timeline or a take",
+        did_you_mean: "the link in the state", fix: "keep the link in the state, and open one only where `Sockets.info(link).open` is 0",
+    }
+}

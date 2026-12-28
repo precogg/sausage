@@ -1,0 +1,286 @@
+/// Cooked assets, read and decoded by threads while the game goes on (ADR 0027). Nothing here needs a window.
+namespace sdl3
+
+priv struct Shelf {
+    pub loader: u64
+    pub now: assets.VfsGeneration
+    /// The `assets.Session` that the files are from. 0 when nobody said: then they are those of a folder, without packs. It may be closed
+    /// before the loader is.
+    files: u64 = 0u64
+    /// What is in each pack of `now`, by its number, as that session had checked it. Nobody reads that from the disk again (ADR 0099).
+    tables: Map<u64, assets.PackTable> = Map.new<u64, assets.PackTable>()
+    /// The packs that gave something else than was in them when they were looked at: mods, and optional ones that came later. Nothing
+    /// is asked of one again.
+    lost: Vec<u64> = []
+    /// What was asked of such packs, or is in one that is not there, by its token.
+    asked: Map<u64, Asked> = Map.new<u64, Asked>()
+}
+/// `mount` is 0, or `away` is empty.
+priv struct Asked { pub name: str = "", pub mount: u64 = 0u64, pub away: str = "" }
+
+/// The cooked files of a game, and the threads that read them. Close it exactly once.
+pub linear struct Loader { pub handle: u64 }
+
+/// The files that `sausage cook` left in `dir`, for `sausage dev` and tests. Open it again after cooking.
+pub fn Loader.open_folder(dir: str) -> Loader needs { Raw, std.sys.Fs } fails { core.Diagnostic } { Loader.open(assets.Library.open_folder(dir)?.now)? }
+
+/// The same files as `files`, which `assets.Session.open_own` gives a program that ships, and with `publish` the same from then
+/// on. The packs were looked at already, so this only opens them once more, for the threads.
+///
+/// When a mod cannot be read any more, the loader asks `files` for what lies below, and the mod is one of its `mod_problems`. An optional
+/// pack that came later is one of its `pack_problems` then. So close `files` after the loader. When it is closed first, the loader reads
+/// on, and only what lies below such a pack does not come.
+///
+/// A mod that cannot be opened is left out, and so is an optional pack that came later. When there is no memory for one, this fails.
+pub fn Loader.open_for(files: assets.Session) -> Loader needs { Raw, std.sys.Fs } fails { core.Diagnostic } {
+    let (l, lost) = open_from(files.now(), files.handle)?
+    give_up(files.handle, lost)
+    l
+}
+
+/// The files of `g`, which has no packs: a loader reads those only for the session that has them open (`Loader.open_for`).
+pub fn Loader.open(g: assets.VfsGeneration) -> Loader needs { Raw } fails { core.Diagnostic } {
+    if !g.mounts.is_empty() {
+        fail core.Diagnostic {
+            code: "assets.no_session", path: g.mounts[0].path.clone(), message: "a loader without an assets.Session cannot read packs", expected: "the files of a folder", actual: "${g.mounts.len()} packs",
+            fix: "open it with sdl3.Loader.open_for(files), where files is the session",
+        }
+    }
+    let (l, _) = open_from(g, 0u64)?
+    l
+}
+
+/// The packs that are left out come with it.
+priv fn open_from(g: assets.VfsGeneration, files: u64) -> (Loader, Vec<u64>) needs { Raw } fails { core.Diagnostic } {
+    let loader = Raw.loader_open(2u32)
+    if loader == 0u64 { fail last_error() ?? unknown_error() }
+    let s = Shelf { loader, now: g.clone(), files }
+    for m in g.mounts {
+        if mount(loader, m) is .Some(d) { if left_out(m, d) { s.lost.push(m.id) } else { let _ = Raw.loader_close(loader); fail d } }
+        else { s.keep_table(m.id) }
+    }
+    Raw.loader_publish(loader, g.id, ids_of(g))
+    let lost = s.lost.clone()
+    (Loader { handle: std.hot.box_new<Shelf>(move s) }, move lost)
+}
+
+priv fn Shelf.keep_table(mut s: Shelf, mount: u64) {
+    match std.hot.with_box<assets.Library, Option<assets.PackTable>>(s.files, { l => l.table_of(mount) }) { .Some(t) => s.tables.insert(mount, move t), .None => () }
+}
+
+/// What to read of entry `entry` of the pack `mount`. None for a pack that nobody here knows, an entry that is not there and a tombstone.
+priv fn Shelf.pieces_of(s: Shelf, mount: u64, entry: u64) -> Option<assets.AssetPieces> { if s.tables.get_view(mount) is .Some(t) { t.pieces_of(entry) } else { .None } }
+
+/// Tells the session that these packs are gone.
+priv fn give_up(files: u64, lost: Vec<u64>) needs { std.sys.Fs } { for id in lost { let _ = std.hot.with_box_mut<assets.Library, Result<Vec<u8>, platform.AssetError>>(files) { mut l => l.read_without(id, "") } } }
+
+/// Makes what `files.stage()` found the current files, of `files` and of this loader in one step. Call it between two frames:
+///
+///     if files.stage()? { let _ = loader.publish(files)? }
+///
+/// What was asked for before still comes, from the packs of before, and those stay open for as long as that takes. An
+/// `assets.AssetStore` sees by the number of the generation that it is late, and asks again. When a new pack cannot be opened, all
+/// stays as it was. False when nothing was staged.
+///
+/// `files` has to be the session that the loader was opened for. With another one it fails, and neither changes.
+pub fn Loader.publish(l: Loader, files: assets.Session) -> bool needs { Raw, std.sys.Fs } fails { core.Diagnostic } {
+    l.belongs_to(files)?
+    let .Some(next) = files.waiting() else { return false }
+    let s = std.hot.box_take<Shelf>(l.handle)
+    defer std.hot.box_put<Shelf>(l.handle, move s)
+    let lost: Vec<u64> = []
+    let came: Vec<u64> = []
+    for m in next.mounts {
+        if s.now.mounts.any({ x => x.id == m.id }) { if s.lost.contains(m.id) { lost.push(m.id) }; continue }
+        let .Some(d) = mount(s.loader, m) else { came.push(m.id); continue }
+        if left_out(m, d) { lost.push(m.id); continue }
+        // Takes back what was opened for it.
+        Raw.loader_publish(s.loader, s.now.id, ids_of(s.now))
+        files.unstage()
+        fail d
+    }
+    Raw.loader_publish(s.loader, next.id, ids_of(next))
+    // What was asked for before has its pieces with it.
+    for m in s.now.mounts { if !next.mounts.any({ x => x.id == m.id }) { let _ = s.tables.remove(m.id) } }
+    for id in came { s.keep_table(id) }
+    s.now = move next
+    s.lost = lost.clone()
+    let done = files.publish()
+    give_up(files.handle, lost)
+    done
+}
+
+/// `files.stage` and `publish` for a game that ships: call it between two frames when a pack has come or went, as `LocalDelivery.tend` of
+/// packages/content says. True when the game has other files now, which is when it runs its `on_reload`. What goes wrong ends no
+/// game: all stays as it was, and the reason is one of `files.pack_problems`.
+///
+/// The game waits meanwhile, the longer the more files it has: about 3 ms for 2,000 and 30 ms for 11,000 (ADR 0089, slice 4). It may
+/// be called later than `tend` said, when a long frame does not show.
+pub fn Loader.follow(l: Loader, files: assets.Session) -> bool needs { Raw, std.sys.Fs } {
+    try { l.belongs_to(files)?; if files.stage()? { l.publish(files)? } else { false } } catch { d => { files.note_pack_problem("", d); false } }
+}
+
+priv fn ids_of(g: assets.VfsGeneration) -> Vec<u64> { [m.id for m in g.mounts] }
+
+/// Two sessions count their packs from the same number, so those of another would be taken for ours.
+priv fn Loader.belongs_to(l: Loader, files: assets.Session) fails { core.Diagnostic } {
+    let own = std.hot.with_box<Shelf, u64>(l.handle) { s => s.files }
+    if own != files.handle {
+        fail core.Diagnostic {
+            code: "assets.wrong_session", message: "the loader was opened for another assets.Session", expected: "the session that sdl3.Loader.open_for was given", actual: "another one, or none",
+            fix: "pass the same session to open_for, publish and follow",
+        }
+    }
+}
+
+/// Whether the game goes on without this pack, which gave `d`: only when the pack is at fault, and did not come with the program.
+priv fn left_out(m: assets.Mount, d: core.Diagnostic) -> bool { m.can_go() && d.code == "content.damaged_pack" }
+
+/// Why it cannot be opened. Its first bytes have to be those that were looked at.
+priv fn mount(loader: u64, m: assets.Mount) -> Option<core.Diagnostic> needs { Raw } {
+    let code = [0u8; 32]
+    if Raw.loader_mount(loader, m.id, std.bytes.of_str(m.path), m.start, m.head, if m.origin == .Game { 0u32 } else { 1u32 }, mut code) != 0u32 { return .None }
+    let n = 0u64
+    while n < code.len() && code[n] != 0u8 { n += 1 }
+    let why = std.text.from_utf8_lossy(code[0..n])
+    // As csrc/loader.h says, with any other the pack may be whole.
+    if !(why is "pack.io_error" | "pack.changed") {
+        return .Some(core.Diagnostic { code: "assets.no_memory", path: m.path.clone(), message: "the pack cannot be opened now (${why})", expected: "memory for one more open pack", actual: "none", fix: "close other programs, and start the game again" })
+    }
+    .Some(core.Diagnostic {
+        code: "content.damaged_pack", path: m.path.clone(), message: "a file of the game changed while it started (${why})", fix: "start the game again; when that does not help, install it again",
+    })
+}
+
+/// Sounds asked for from now on are decoded on the loader's threads too: `loader.decode_sounds_with(audio.sound_decoder())`.
+/// Without it they are only read there, and `load_sound` decodes them while the game waits. Streams are checked there with it,
+/// and without it when they are opened.
+pub fn Loader.decode_sounds_with(l: Loader, decoder: platform.SoundDecoder) needs { Raw } { Raw.loader_sounds(loader_of(l.handle), decoder.table) }
+
+/// Waits for the files that are being read at this moment, and drops the rest. False when a disk did not answer for 2 seconds, as a
+/// network drive that is gone. Nothing is lost then, and `last_error()` is `assets.slow_disk`. The threads that wait for that disk are left
+/// alone until the program ends, with their memory and their open packs. One that decodes a sound is always waited for.
+pub fn Loader.close(move l: Loader) -> bool needs { Raw } {
+    let Loader { handle } = l
+    let loader = loader_of(handle)
+    std.hot.box_drop<Shelf>(handle)
+    Raw.loader_close(loader) != 0u32
+}
+
+pub fn Loader.stats(l: Loader) -> LoaderStats needs { Raw } {
+    let out = [LoaderStats {}]
+    Raw.loader_stats(loader_of(l.handle), mut out)
+    out[0]
+}
+
+/// For tests: a disk that takes its time. Nothing more is read until this is off.
+pub fn Loader.hold(l: Loader, on: bool) needs { Raw } { Raw.loader_hold(loader_of(l.handle), if on { 1u32 } else { 0u32 }) }
+
+priv fn loader_of(handle: u64) -> u64 { std.hot.with_box<Shelf, u64>(handle) { s => s.loader } }
+
+/// `platform.AssetLoader` over an open `Loader`. Every file is checked against the hash it was cooked with.
+///
+/// `.Rgba8FromPng` gives pixels, with `width` and `height`; mipmaps are made of them on the GPU. A picture that is not sRGB stays a
+/// file, as `load_rgba` takes none, and so does a damaged PNG; both are for `load_png`.
+///
+/// `.PcmFromAudio` gives the file, for `load_sound`, and leaves `samples` empty. After `Loader.decode_sounds_with` the samples
+/// wait next to the mixer, and `load_sound` with these bytes takes them without a copy. They wait until the next `poll`; after
+/// that `load_sound` decodes the file itself.
+///
+/// `.OggStream` gives the file, for `open_ogg_stream`.
+///
+/// A name that is not there, or a damaged file, comes back with `ok` false. What is done first comes out first, whatever was
+/// asked for first.
+///
+/// An asset that nobody could have in such a form, or for which there is no memory, gets a token that is not `valid`, and nothing comes.
+///
+/// When a file of a mod is no longer what it was, the one below it comes under the same token, as a file: `width` is 0, as for any
+/// picture that nobody decoded. It is read while the game waits, which happens once for a mod. A file in an optional pack that is not
+/// there, or that is lost so, comes back with `ok` false and `pack_id`. When only memory was short, the pack stays.
+///
+/// `poll` copies what it hands out, about 4 megabytes in a millisecond. The samples of a sound count too: they are not copied, but nothing
+/// bounds them once they are handed out. What comes from below a mod counts, but its size is only known once it is read, so it may be
+/// more than there was room for. Then nothing else comes in that poll.
+pub layer AssetLoader(handle: u64): platform.AssetLoader needs { Raw, std.sys.Fs } {
+    fn enqueue(req: platform.LoadReq) -> platform.LoadToken {
+        let (loader, source, found) = std.hot.with_box<Shelf, (u64, Source, Option<assets.AssetPieces>)>(handle) { s => {
+            let source = source_of(s, req.name)
+            let found = s.pieces_of(source.mount, source.entry)
+            (s.loader, move source, move found)
+        } }
+        // The entry has to be the one of this name, however well another fits with itself.
+        let astray = source.mount != 0u64 && !(found is .Some(p) && p.content == source.content)
+        let pieces = if astray { assets.AssetPieces {} } else { found ?? assets.AssetPieces {} }
+        // As in csrc/loader.h.
+        let decode = match req.kind { .Rgba8FromPng => if req.srgb { 1u32 } else { 0u32 }, .PcmFromAudio => 2u32, .OggStream => 3u32, .Raw => 0u32 }
+        let token = Raw.loader_enqueue(
+            loader, std.bytes.of_str(source.path), std.bytes.of_str(if astray { "'${req.name}' is not where the list of files has it" } else { "'${req.name}' is not among the cooked assets" }),
+            if astray { 0u64 } else { source.mount }, source.content.bytes, source.content.hash, pieces.sha256[0..if source.mount == 0u64 || astray { 0u64 } else { 32u64 }], pieces.pieces, decode,
+        )
+        if token != 0u64 && (source.can_go || !source.away.is_empty()) { std.hot.with_box_mut<Shelf, ()>(handle) { mut s => s.asked.insert(token, Asked { name: req.name.clone(), mount: if source.can_go { source.mount } else { 0u64 }, away: source.away.clone() }) } }
+        platform.LoadToken { raw: token }
+    }
+    fn poll(max_items: u32, max_bytes: u64, allow_oversized_first: bool) -> Vec<platform.LoadReady> {
+        let out: Vec<platform.LoadReady> = []
+        if max_items == 0u32 || max_bytes == 0u64 { return out }
+        let loader = loader_of(handle)
+        let next = [RawLoaded {}]
+        Raw.loader_settle(loader)
+        let copied = 0u64
+        while out.len() < max_items.to_u64() && copied < max_bytes && Raw.loader_try_next(loader, max_bytes - copied, if allow_oversized_first && out.is_empty() { 1u32 } else { 0u32 }, mut next) != 0u32 {
+            let l = next[0]
+            copied += l.held
+            let bytes = Vec.filled<u8>(l.bytes, 0u8)
+            Raw.loader_take(loader, mut bytes.slice_mut(0, l.bytes))
+            let token = platform.LoadToken { raw: l.token }
+            out.push(if l.ok != 0u32 { platform.LoadReady { token, ok: true, bytes: move bytes, width: l.width, height: l.height, generation: l.generation, held: l.held } }
+                else { platform.LoadReady { token, error: std.text.from_utf8_lossy(bytes.view_of()), generation: l.generation } })
+            let asked = std.hot.with_box_mut<Shelf, Option<Asked>>(handle) { mut s => s.asked.remove(l.token) }
+            if asked is .Some(a) && l.ok == 0u32 {
+                let last = out.len() - 1
+                if a.mount == 0u64 { out[last].pack_id = a.away.clone() } else if l.pack_fault != 0u32 {
+                    match without(handle, a.mount, a.name) {
+                        .Whole(b) => { copied += b.len(); out[last] = platform.LoadReady { token, ok: true, bytes: move b, generation: l.generation } },
+                        .Away(id) => { out[last].pack_id = id },
+                        .Nothing => (),
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn cancel(token: platform.LoadToken) { Raw.loader_cancel(std.hot.with_box_mut<Shelf, u64>(handle) { mut s => { let _ = s.asked.remove(token.raw); s.loader } }, token.raw) }
+    fn generation() -> u64 { std.hot.with_box<Shelf, u64>(handle) { s => s.now.id } }
+}
+
+/// What is left of a file when its pack is lost: the one below it, or the pack that has to come again.
+priv enum Left { Nothing, Whole(Vec<u8>), Away(str) }
+
+/// `name` without the pack `mount`, which gives nothing any more.
+priv fn without(handle: u64, mount: u64, name: str) -> Left needs { std.sys.Fs } {
+    let files = std.hot.with_box_mut<Shelf, u64>(handle) { mut s => { if !s.lost.contains(mount) { s.lost.push(mount) }; s.files } }
+    let left = std.hot.try_with_box_mut<assets.Library, Left>(files) { mut l => match l.read_without(mount, name) {
+        .Ok(b) => Left.Whole(b),
+        .Err(e) => if e == .Unavailable { Left.Away(l.stat(name).pack_id) } else { Left.Nothing },
+    } }
+    // When somebody closed the session, nobody can read what lies below.
+    left ?? { let id = std.hot.with_box<Shelf, str>(handle) { s => s.now.away_without(name, s.lost) }; if id.is_empty() { Left.Nothing } else { Left.Away(id) } }
+}
+
+/// Where the bytes of one asset are: a file, or entry `entry` of the pack `mount`. Neither for a name that is not there.
+priv struct Source {
+    pub path: str = ""
+    pub mount: u64 = 0u64
+    pub entry: u64 = 0u64
+    pub content: assets.Content = assets.Content {}
+    /// Whether the game goes on without that pack.
+    pub can_go: bool = false
+    /// The pack that has the file, when that is not there.
+    pub away: str = ""
+}
+priv fn source_of(s: Shelf, name: str) -> Source {
+    let g = s.now
+    let .Some(i) = g.find(name) else { return Source { away: g.stat(name).pack_id } }
+    let (place, content) = g.place_without(i, s.lost) ?? return Source { away: g.away_without(name, s.lost) }
+    match place { .Nowhere => Source {}, .File { path } => Source { path, content }, .Pack { mount, entry } => Source { mount, entry, content, can_go: g.can_go(mount) } }
+}

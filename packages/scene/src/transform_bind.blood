@@ -1,0 +1,127 @@
+/// Resolved things in a `world.TransformGraph`, one entry for each, parents first:
+///
+///     scene.instantiate_transforms(yard, mut graph, mut links, mut handles)?      // handles[i] is of yard.entries[i]
+///     // each tick, after the poses are made:
+///     let _ = scene.apply_socket_links(links, { thing, joint => pose_of(thing, joint) }, mut graph)
+///     graph.propagate()
+///
+/// A socket that stays with its model is in the thing's own `local`, so it costs nothing later. One that moves with a joint
+/// gives a `SocketLink`. Until the first pose, that joint is taken to be at its model's origin, as in `ResolvedEntry.world`.
+namespace scene
+
+/// A thing on a joint of another one.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct SocketLink {
+    pub child: world.Handle<world.TransformEntry> = world.Handle { index: 0u32, gen: 0u32 }
+    pub parent: world.Handle<world.TransformEntry> = world.Handle { index: 0u32, gen: 0u32 }
+    /// Of the parent's skeleton.
+    pub joint: u32 = NO_JOINT
+    /// The socket, from the joint.
+    pub socket_local: core.Transform = core.Transform {}
+    /// The thing, from the socket. A game may change it.
+    pub child_local: core.Transform = core.Transform {}
+}
+
+/// As deep as a `TransformGraph` can sort.
+priv const GRAPH_LEVELS: u64 = 64
+
+priv fn place_of_socket(s: assets.Socket) -> core.Transform { core.Transform { pos: s.local_pos, rot: s.local_rot } }
+/// From the parent's origin. The socket's place and the thing's are joined first and then go on the parent, here and in the
+/// graph: with a scale that is not the same along each axis, the other order gives another place.
+priv fn from_parent(socket: Option<core.Transform>, local: core.Transform) -> core.Transform { if socket is .Some(s) { s.compose(local) } else { local } }
+
+priv fn not_whole(at: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: "scene.not_whole", ..bad(at, message, expected, actual, "give the scene as the resolver made it, or take out what is on a thing too") }
+}
+
+/// One entry in `graph` for each of the scene's, and its handle at the end of `handles`, in the same order. What is on a joint
+/// also gives a link. What is in the three already stays. When it fails, none of them has changed.
+pub fn instantiate_transforms(s: ResolvedScene, mut graph: world.TransformGraph, mut links: Vec<SocketLink>, mut handles: Vec<world.Handle<world.TransformEntry>>) fails { core.Diagnostic } {
+    try { check_entries(s.entries)? } catch { d => fail not_whole(d.field, d.message, d.expected, d.actual) }
+    let n = s.entries.len()
+    let index: Map<u64, u64> = Map.new<u64, u64>()
+    let on: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let level: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sockets: Vec<Option<core.Transform>> = Vec.with_capacity<Option<core.Transform>>(n)
+    for i in 0..n {
+        let e = s.entries[i]
+        let field = "entries[${i}]"
+        let parent: Option<u64> = if e.parent is .Some(p) { index.lookup(p.raw) } else { .None }
+        index.insert(e.key.raw, i)
+        let deep = if parent is .Some(p) { level[p] + 1 } else { 0 }
+        if deep > GRAPH_LEVELS { fail core.Diagnostic { code: "scene.too_many", ..bad("${field}.parent", "'${e.path}' is on too many things that are on each other", "at most ${GRAPH_LEVELS} below it", "more", "put it on something nearer to the ground") } }
+        let socket: Option<core.Transform> = .None
+        if !e.attach_socket.is_empty() {
+            let .Some(p) = parent else { fail not_whole("${field}.parent", "'${e.path}' is at a socket of nothing", "what has the socket '${e.attach_socket}'", "none") }
+            let theirs = s.entries[p].sockets
+            let .Some(k) = theirs.find_index({ x => x.name == e.attach_socket }) else {
+                let names = [x.name.clone() for x in theirs]
+                fail no_such("scene.unknown_socket", "${field}.attach_socket", "${s.entries[p].path} has no socket '${e.attach_socket}'", e.attach_socket, names)
+            }
+            socket = .Some(place_of_socket(theirs[k]))
+        }
+        if !finite(from_parent(socket, e.local)) { fail not_whole("${field}.local", "'${e.path}' is nowhere", "finite numbers", "others") }
+        on.push(parent)
+        level.push(deep)
+        sockets.push(socket)
+    }
+    let base = handles.len()
+    for i in 0..n {
+        let e = s.entries[i]
+        let local = from_parent(sockets[i], e.local)
+        if on[i] is .Some(p) {
+            let parent = handles[base + p]
+            let child = graph.spawn_child(parent, local)
+            handles.push(child)
+            if e.attach_joint != NO_JOINT { links.push(SocketLink { child, parent, joint: e.attach_joint, socket_local: sockets[i] ?? core.Transform {}, child_local: e.local }) }
+        } else { handles.push(graph.spawn(local)) }
+    }
+}
+
+/// Puts a cooked blueprint into a scene that is running, as if the scene's file had it at `path`: for what the game places
+/// itself, such as whoever plays at a marker. Its parts are `path.lid`. After that it is a thing like any other, for `diff`
+/// and all else. `at` is in the scene. When it fails, the scene has not changed.
+pub fn ResolvedScene.place(mut s: ResolvedScene, path: str, b: ResolvedBlueprint, at: core.Transform) fails { core.Diagnostic } {
+    if b.scene.entries.is_empty() { fail not_whole("blueprint", "this blueprint is empty", "at least one entry", "none") }
+    for word in path.split(".") { check_key(word, "path")? }
+    if !finite(at) { fail not_whole("at", "'${path}' is nowhere", "finite numbers", "others") }
+    let root = b.scene.entries[0].path
+    let more: Vec<ResolvedEntry> = []
+    let (old, new): (Map<u64, u64>, Set<u64>) = (Map.new<u64, u64>(), Set.new<u64>())
+    for i in 0..b.scene.entries.len() {
+        let e = b.scene.entries[i].clone()
+        if i > 0 && !e.path.starts_with("${root}.") { fail not_whole("entries[${i}].path", "'${e.path}' is no part of '${root}'", "${root}.NAME", e.path) }
+        e.path = "${path}${e.path[root.len()..]}"
+        e.key = InstanceKey.of(e.path)
+        let _ = new.insert(e.key.raw)
+        if i == 0 { e.local = at.compose(e.local); e.world = e.local } else {
+            let on = e.parent ?? InstanceKey {}
+            let .Some(k) = old.lookup(on.raw) else { fail not_whole("entries[${i}].parent", "'${e.path}' is on nothing that comes before it", "an earlier entry", "none") }
+            e.parent = .Some(more[k].key)
+            let socket: Option<core.Transform> = if e.attach_socket.is_empty() { .None } else if more[k].sockets.find_index({ x => x.name == e.attach_socket }) is .Some(n) { .Some(place_of_socket(more[k].sockets[n])) } else { .None }
+            e.world = more[k].world.compose(from_parent(socket, e.local))
+        }
+        old.insert(b.scene.entries[i].key.raw, i)
+        more.push(move e)
+    }
+    for x in s.entries { if new.contains(x.key.raw) { fail core.Diagnostic { code: "scene.same_key", ..bad("path", "the scene has '${x.path}' already", "a path of its own", x.path, "place it under another path") } } }
+    for e in more { s.entries.push(e.clone()) }
+}
+
+/// Puts what is on joints where its joint is now, for `graph.propagate()` after it. `parent_poses` says where a joint is from
+/// the origin of the model of `parent`, not in the world: `joint_place` of `anim.Rig.model_space`. The matrices of `anim.Rig.skin`
+/// are something else, as the bind pose is taken out of them.
+///
+/// Gives how many links it left as they were: those whose thing is gone from the graph, and those whose pose is not finite.
+/// It takes no heap.
+pub fn apply_socket_links(links: [SocketLink], parent_poses: (world.Handle<world.TransformEntry>, u32) -> core.Transform, mut graph: world.TransformGraph) -> u64 {
+    let left = 0u64
+    for l in links {
+        let local = parent_poses(l.parent, l.joint).compose(l.socket_local.compose(l.child_local))
+        if !finite(local) || !graph.set_local(l.child, local) { left += 1 }
+    }
+    left
+}
+
+/// A joint of `anim.Rig.model_space` for `apply_socket_links`.
+pub fn joint_place(m: anim.Affine) -> core.Transform { core.Transform { pos: m.o, rot: core.Quat.look_rotation(m.z, m.y) } }
