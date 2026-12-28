@@ -280,6 +280,12 @@ Slice 1 and Slice 2a can begin in parallel (2a merges cleanly once `licenses.blo
 
 ### Slice 2a
 
+- [The native adapter](../../packages/gpu_bgpu/src/session.blood) owns the device. A caller supplies a window handle or asks for an offscreen RGBA8 screen. The driver and the shader language are independent. A Vulkan device can report WGSL.
+- [The proof](../../examples/render_proof/src/bgpu_tests.blood) compares every channel of a 160×120 lit scene within 2/255. On Linux, 30 warmed frames including one final readback averaged 0.232 ms on SDL and 0.166 ms on bgpu. These are local measurements of that scene. The separate Vulkan window test budgets zero Blood heap allocations for a warmed triangle draw, submission and presentation. The cutout test checks the actual depth and scene passes with WGSL alone.
+- Run `blood run examples/render_proof -- --bgpu` to watch the camera orbit the red box. Resize the window and press Escape to close it. With `--smoke` it prints the counters after 30 frames and exits. The proof owns its window directly through bgpu-window. The game-facing window and input adapter belongs to Slice 2b.
+- Adding WGSL to the generated shaders grew their combined payload from 1,231,952 to 1,658,988 bytes. An optional pack containing one custom surface grew from 110,917 to 151,933 bytes. In a fresh project using a packaged engine, alternating named SDL and bgpu builds produced byte-identical optional packs. The latter shipped WGSL alone in its built-in shaders and both bgpu notices.
+- [The vendor manifest](../../third_party/manifest.toml) lists the paths replaced in the selected upstream tree. For each, `third_party/patches/bgpu/<path>.before` holds the original. Both digests cover sorted lines of the form `sha256  relative/path` terminated by a newline. The runtime sources keep their upstream line endings.
+
 ### Slice 2b
 
 ### Slice 3

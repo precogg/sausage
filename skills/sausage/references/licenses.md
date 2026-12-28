@@ -14,6 +14,7 @@ This says what the files are and what they ask for, in short. It is not legal ad
   SDL3.txt          Window, input, GPU and sound. zlib: asks for nothing in a program. Parts of it are under MIT, BSD and the like: their notices come along
   Jolt.txt          Physics. MIT: the notice comes along
   bbox3d-LICENSE, bbox3d-THIRD-PARTY-NOTICES.md   Physics with packages/box3d. Ship both files.
+  bgpu-LICENSE, bgpu-THIRD-PARTY-NOTICES.md       Graphics with packages/gpu_bgpu, including bnaga. Ship both files.
   stdc++.txt, gcc_eh.txt   Linux only: the C++ runtime of GCC. An exception to the GPL lets any program have it; notices of parts come along
   stb_vorbis.txt    Reads .ogg. Public domain or MIT, as you choose
   enet.txt          Only with packages/net. MIT: the notice comes along

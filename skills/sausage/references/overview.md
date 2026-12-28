@@ -28,6 +28,7 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage audio BUS ACTION [STAGE]         Audition a bus in the running game
   sausage perf enable|disable CHANNELS     Choose what the running game measures; so do the switches of `This frame`
   sausage build [--release] [-o PATH]      Build the program that ships, build/<name>, and its assets beside it, build/<name>.packs/
+  sausage build --target NAME [-o PATH]    Build the package in [targets.NAME] for this machine
   sausage build --single-file              The same, with the assets in the program
   sausage cook                             Cook what changed in assets/ and list it; run, dev, test and build do it themselves
   sausage cook --fix | --show NAME         Write new names (assets/redirects.toml) into scenes; tell what is in one
