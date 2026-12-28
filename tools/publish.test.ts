@@ -5,10 +5,10 @@
  * post-step-4 public resume, post-14-day public-asset fallback, and older-version retry after an intervening newer
  * release or revocation leaving index.html, install.sh, install.ps1, and stable.json untouched).
  */
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, test, setDefaultTimeout } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { RELEASE_TARGETS, archiveName, sha256 } from "./lib/package";
 import {
   type ArtifactInfo,
@@ -20,6 +20,9 @@ import {
   type RunInfo,
   publishRelease,
 } from "./lib/publish";
+
+// Each test starts `git` dozens of times, which takes seconds on Windows.
+setDefaultTimeout(60_000);
 
 const roots: string[] = [];
 afterAll(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
@@ -210,7 +213,7 @@ function makeWorld(version = "0.0.2"): FakeWorld {
       if (world.failAt === "upload") throw new Error("simulated failure at step 1 (upload)");
       const r = world.releases.get(tag)!;
       for (const path of files) {
-        const name = path.split("/").at(-1)!;
+        const name = basename(path);
         const bytes = readFileSync(path);
         r.assetBytes.set(name, bytes);
         r.assets = r.assets.filter((a) => a.name !== name);

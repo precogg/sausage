@@ -56,7 +56,7 @@ beforeAll(() => {
   symlinkSync(join("toolchains", `v${own}`), join(root, "default"));
   symlinkSync("../default/sausage", bin);
   mkdirSync(join(game, "sim"), { recursive: true });
-}, 120_000);
+}, 600_000); // Building the CLI from nothing takes over two minutes on a Mac of GitHub.
 
 test.skipIf(WINDOWS)("the release gets the command line, the folder and the exit code as they are, whatever is new in the game's file", () => {
   pin('[engine]\nversion = "9.8.7"\nlater = 1\n[teleport]\nx = 1\n[dev.commands]\ndoctor = "dev"\n');
