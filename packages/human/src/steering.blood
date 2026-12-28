@@ -1,0 +1,190 @@
+namespace human
+
+/// World-space direction on the horizontal plane. Zero keeps the current heading.
+@derive(Copy, std.Json)
+pub struct Steering {
+    /// Analog gait strength, independent of the world bearing.
+    pub effort: f32 = 1.0f32
+    /// Scale acceleration and braking without speeding up the gait cycle.
+    pub response: f32 = 1.0f32
+    pub direction: core.V3 = core.V3 {}
+    /// Where to face meanwhile. When that is not where `direction` leads, the figure steps sideways or backwards, at two thirds of a walk or
+    /// less, and falls back on turning into its way after `turn_after` metres. Zero faces where it goes, as ever.
+    pub facing: core.V3 = core.V3 {}
+    pub turn_after: f32 = 1.5f32
+    /// Nonzero selects terrain layers, disjoint from the actor. Floor is the fallback.
+    pub terrain_mask: u32 = 0u32
+    /// Solid obstacles only. Exclude the floor and actor layers.
+    pub obstacle_mask: u32 = 0u32
+    /// Fixed or kinematic climbable solids. Requires a separate floor layer.
+    pub traversal_mask: u32 = 0u32
+    pub guard_edges: bool = false
+    /// Whoever gives the direction knows the way around walls and things already, as packages/human_nav does from a map. Then there are no
+    /// detours of its own here, and no braking at solid things. What is left of `guard_edges` is a reflex: it stops at an edge only as far
+    /// from it as it needs to come to a stand, and may walk beside one.
+    pub routed: bool = false
+    pub floor: f32 = 0.0f32
+}
+
+priv fn bearing(from: core.V3, to: core.V3) -> f32 {
+    std.f32.atan2(from.cross(to).y, from.dot(to))
+}
+
+/// Alternate short steps in place. Each foot leads the pelvis as it lifts.
+priv fn pivot_step(mut a: Active, f: Figure, mut p: anim.Pose, rate: f32, dt: f32) {
+    if rate == 0.0f32 && a.pivot == 0.0f32 { return }
+    // Leave the supporting shoe down when starting from single support.
+    if a.pivot == 0.0f32 && a.bodies[8].contact_count > 0u32 && a.bodies[14].contact_count == 0u32 {
+        a.pivot = 0.5f32
+    }
+    let prev = a.pivot
+    a.pivot = std.f32.rem_euclid(prev + dt / 0.56f32, 1.0f32)
+    if rate == 0.0f32 && (a.pivot < prev || (prev < 0.5f32 && a.pivot >= 0.5f32)) {
+        a.pivot = 0.0f32
+        return
+    }
+    let i = if a.pivot < 0.5f32 { 10u64 } else { 18u64 }
+    let swing = std.f32.sin(TAU * a.pivot)
+    let lift = swing * swing
+    let leg = leg_geometry(f.landmarks)
+    solve(mut p, leg, i, 0.0f32, leg.ankle_y + 0.064f32 * lift, 0.0f32, 0.0f32)
+    p.turns[i] = yaw(0.08f32 * rate * lift).mul(p.turns[i])
+}
+
+/// Advance a physical gait, curving toward a requested bearing at a bounded rate.
+/// The caller steps the world and captures the pose after all actors have submitted.
+pub fn Active.steer(mut a: Active, f: Figure, mut motion: Motion, pace: Pace, goal: Steering, dt: f32) -> Balance needs { platform.Physics } fails { core.Diagnostic } {
+    check_inputs(a, f, motion.pose, goal.floor, dt)?
+    if (goal.terrain_mask & a.layer) != 0u32 {
+        fail core.Diagnostic { code: "human.self_probe", path: "steering.terrain_mask", expected: "terrain layers excluding the actor",
+            actual: "${goal.terrain_mask}", message: "foot probes would hit the doll", fix: "put the floor and actor on separate layers" }
+    }
+    if (goal.obstacle_mask & a.layer) != 0u32 {
+        fail core.Diagnostic { code: "human.self_probe", path: "steering.obstacle_mask", expected: "obstacle layers excluding the actor",
+            actual: "${goal.obstacle_mask}", message: "obstacle sweeps would hit the doll", fix: "select only blocking layers" }
+    }
+    if (goal.traversal_mask & (a.layer | goal.obstacle_mask | goal.terrain_mask)) != 0u32 {
+        fail core.Diagnostic { code: "human.traversal_layers", path: "steering.traversal_mask", expected: "distinct fixed or kinematic traversal layers",
+            actual: "${goal.traversal_mask}", message: "ambiguous traversal geometry", fix: "separate traversal, actor, terrain and obstacle layers" }
+    }
+    if (goal.guard_edges || goal.traversal_mask != 0u32) && goal.terrain_mask == 0u32 {
+        fail core.Diagnostic { code: "human.missing_terrain", path: "steering.terrain_mask", expected: "walkable layers",
+            actual: "0", message: "route probes require terrain", fix: "select the floor layer" }
+    }
+    if !(goal.effort >= 0.0f32 && goal.effort <= 1.0f32) {
+        fail core.Diagnostic { code: "human.bad_effort", path: "steering.effort", expected: "0..1",
+            actual: "${goal.effort}", message: "invalid gait strength", fix: "normalize the movement stick length" }
+    }
+    if !(goal.response >= 0.5f32 && goal.response <= 2.0f32) {
+        fail core.Diagnostic { code: "human.bad_response", path: "steering.response", expected: "0.5..2",
+            actual: "${goal.response}", message: "invalid response multiplier", fix: "use 1 for the authored response" }
+    }
+    let direction = flat(goal.direction).normalized()
+    if !goal.direction.is_finite() || (goal.direction != core.V3 {} && direction == core.V3 {}) {
+        fail core.Diagnostic { code: "human.bad_direction", path: "steering.direction", expected: "finite horizontal direction or zero",
+            actual: "(${goal.direction.x}, ${goal.direction.y}, ${goal.direction.z})", message: "undefined walking direction", fix: "give a world XZ direction or zero to hold heading" }
+    }
+    let look = flat(goal.facing).normalized()
+    if !goal.facing.is_finite() || (goal.facing != core.V3 {} && look == core.V3 {}) {
+        fail core.Diagnostic { code: "human.bad_direction", path: "steering.facing", expected: "finite horizontal direction or zero",
+            actual: "(${goal.facing.x}, ${goal.facing.y}, ${goal.facing.z})", message: "undefined direction to face", fix: "give a world XZ direction, or zero to face the way" }
+    }
+    if !(goal.turn_after >= 0.0f32 && goal.turn_after <= 1000.0f32) {
+        fail core.Diagnostic { code: "human.bad_distance", path: "steering.turn_after", expected: "0..1000 m",
+            actual: "${goal.turn_after}", message: "invalid way to go sideways", fix: "leave it out for 1.5 m, or give 1000 to go on facing there" }
+    }
+    if a.traversal.action == .Reach || on_ledge(a.traversal.action) { follow_ledge(mut a) }
+    if on_ledge(a.traversal.action) {
+        if !supported(a, goal) { a.release_ledge() }
+        else {
+            a.traversal.can_mantle = mantle_clear(a, goal)
+            if a.traversal.action != .Hang && !a.traversal.can_mantle {
+                if gripping(a.traversal.action) { a.traversal.action = .Hang }
+                else { a.release_ledge() }
+            }
+            if on_ledge(a.traversal.action) {
+                let _ = motion.advance(f, .Idle, dt)?
+                return ledge_control(mut a, f, mut motion.pose, goal, dt)
+            }
+        }
+    }
+    let ready = a.recovery.phase == .Standing || a.recovery.phase == .Stumbling
+    let flying = a.leap.phase == .Flight
+    let feet_free = ready && (a.leap.phase == .Ready || a.leap.phase == .Landing) && a.bodies[0].id != 0u32
+    let gliding = a.strider.velocity
+    step_aside(mut a, f, if feet_free { direction } else { core.V3 {} }, look, pace_speed(f, pace, goal.effort), goal, dt)
+    let path = PathProbe {}
+    let route = Steering { terrain_mask: goal.terrain_mask | goal.traversal_mask, ..goal }
+    if a.leap.phase == .Ready || a.leap.phase == .Landing { a.traversal = Traversal {} }
+    let traversal = a.traversal
+    if ready && goal.effort > 0.0f32 && pace != .Idle && (a.leap.phase == .Ready || a.leap.phase == .Landing) && a.bodies[0].id != 0u32 && (goal.obstacle_mask != 0u32 || goal.guard_edges || goal.traversal_mask != 0u32) {
+        if goal.traversal_mask != 0u32 {
+            if !a.strider.aside { traversal = inspect_face(a, goal, if direction == core.V3.zero() { a.heading } else { direction }, if goal.effort < 0.9f32 { .Walk } else { pace }) }
+            if traversal.action == .Blocked { route.obstacle_mask |= goal.traversal_mask }
+        }
+        if traversal.action == .Vault || traversal.action == .Reach { route.terrain_mask = goal.terrain_mask }
+        path = navigate(mut a, direction, pace, route, traversal)
+        if ((traversal.action == .Vault && traversal.distance <= 0.88f32) || (traversal.action == .Reach && traversal.distance <= 1.23f32)) && path.action == .Clear && a.jump() {
+            a.traversal = traversal
+            if traversal.action == .Reach { track_lip(mut a) }
+        }
+        direction = path.direction
+    } else { a.bypass = 0.0f32; a.course = core.V3 {} }
+    // Sideways and backwards it goes one way and faces another. On the spot it may be told only where to face.
+    let aside = a.strider.aside
+    let toward = if aside || direction == core.V3.zero() { look } else { direction }
+    let steering = ready && toward != core.V3 {}
+    let angle = if steering { bearing(a.heading, toward) } else { 0.0f32 }
+    // A reversal needs a stop and a new push-off. Keep braking until the
+    // heading has come around, even after leaving the entry threshold.
+    a.reversing = !flying && !aside && pace != .Idle && std.f32.abs(angle) > (if a.reversing { 0.62f32 } else { 2.10f32 })
+    let request = if !ready || aside || pace == .Idle || a.reversing || path.action == .Blocked || path.action == .Edge { Pace.Idle }
+        else if (traversal.action == .Step && traversal.distance < 1.15f32) || !(pace == .Run && a.strider.easy) && (a.strider.on || a.strider.riser_m > 0.0f32) || path.action == .Detour || path.action == .Approach { Pace.Walk }
+        else if a.recovery.phase == .Stumbling && pace == .Run { Pace.Walk } else { pace }
+    let effort = if request == .Walk && pace == .Run { std.num.min(1.0f32, goal.effort * 2.0f32) } else { goal.effort }
+    if aside && (path.action == .Edge || path.action == .Blocked) { a.strider.velocity = gliding.sub(gliding.clamp_len(4.5f32 * dt)) }
+    else if aside && path.action == .Detour { a.strider.velocity = path.direction.scale(a.strider.velocity.len()) }
+    motion.lead = step_clock(mut a, f, motion, request, aside, dt)
+    let travel = advance_gait(mut motion, f, request, effort, goal.response, dt)?
+    let speed = if ready && !aside { travel / dt } else { 0.0f32 }
+    let rate = 0.0f32
+    if steering {
+        let limit = if flying { 1.15f32 } else if a.reversing { lerp(4.6f32, 0.65f32, ease(speed / f.gaits[0].speed)) }
+            else { lerp(2.8f32, 1.75f32, ease(speed / f.gaits[1].speed)) }
+        if std.f32.abs(angle) > 0.002f32 { rate = std.f32.clamp(angle * 10.0f32, -limit, limit) }
+        a.heading = flat(yaw(rate * dt).rotate(a.heading)).normalized()
+        motion.pose.turns[5] = yaw(std.f32.clamp(angle * 0.36f32, -0.56f32, 0.56f32)).mul(motion.pose.turns[5])
+        motion.pose.turns[2] = roll(-0.045f32 * speed * rate).mul(motion.pose.turns[2])
+    }
+    if ready && !flying && speed < 0.01f32 && !a.strider.on { pivot_step(mut a, f, mut motion.pose, rate, dt) }
+    else { a.pivot = 0.0f32 }
+    if a.traversal.action == .Vault || a.traversal.action == .Reach { route.terrain_mask = goal.terrain_mask }
+    a.strider.eager = a.heading.scale(speed).add(a.strider.velocity)
+    let velocity = a.heading.scale(speed * a.strider.hold).add(a.strider.velocity)
+    let ground = if goal.terrain_mask != 0u32 && a.bodies[0].id != 0u32 {
+        terrain(a, f, mut motion.pose, route, ready && a.strider.weight < 1.0f32)
+    } else { Ground { height: goal.floor } }
+    step_feet(mut a, f, mut motion, mut ground, velocity, feet_free, pace == .Run, route.terrain_mask, dt)
+    if !flying && goal.direction == core.V3.zero() && ground.yaw_rate != 0.0f32 && (a.bodies[8].contact_count > 0u32 || a.bodies[14].contact_count > 0u32) {
+        let spin = yaw(ground.yaw_rate * dt)
+        a.heading = spin.rotate(a.heading).normalized()
+        a.course = spin.rotate(a.course)
+        if steering { rate += ground.yaw_rate }
+    }
+    if a.bodies[0].id != 0u32 && (a.leap.phase != .Ready || a.bodies[0].vel_y < -1.2f32) {
+        animate_jump(mut a, f, mut motion, ground, dt, direction.scale(speed))
+    }
+    carry_tick(mut a, f, mut motion.pose, dt)
+    if traversal.action == .Reach && a.leap.phase != .Flight { reach(mut motion.pose, ease((1.75f32 - traversal.distance) / 0.50f32)) }
+    if a.traversal.action == .Reach && a.leap.phase == .Flight {
+        reach(mut motion.pose, 1.0f32)
+        if a.leap.elapsed > 0.16f32 && catch_lip(mut a, goal)? {
+            a.traversal.can_mantle = mantle_clear(a, goal)
+            return ledge_control(mut a, f, mut motion.pose, goal, dt)
+        }
+    }
+    let b = control(mut a, f, motion.pose, ground, dt, velocity, rate, steering, motion.load, true)
+    b.traversal = traversal
+    b.path = path
+    b
+}

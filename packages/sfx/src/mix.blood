@@ -1,0 +1,160 @@
+/// Mixes fade independently of the player's volume and the current rack.
+namespace sfx
+
+@derive(Copy, Eq, std.Json)
+pub struct BusMix {
+    pub gain: f32 = 1.0f32
+    pub lowpass_hz: f32 = 20000.0f32
+}
+
+/// A named override. Sends multiply routes already present on this bus.
+@derive(Eq, std.Json)
+pub struct NamedMix {
+    pub name: str = ""
+    pub gain: f32 = 1.0f32
+    pub lowpass_hz: f32 = 20000.0f32
+    pub sends: Vec<Send> = []
+    pub reverb_wet_scale: f32 = 1.0f32
+}
+
+@derive(Eq, std.Json)
+pub struct Snapshot {
+    pub master: BusMix = BusMix {}
+    pub sfx: BusMix = BusMix {}
+    pub ambience: BusMix = BusMix {}
+    pub music: BusMix = BusMix {}
+    pub voice: BusMix = BusMix {}
+    pub buses: Vec<NamedMix> = []
+    pub fade_in: time.SimTime = time.SimTime {}
+    pub fade_out: time.SimTime = time.SimTime {}
+    pub ease: time.Ease = .Linear
+    pub clock: time.Clock = .REAL
+}
+
+/// Shorthand fields for the five built-ins. Aux slots have no meaning until the snapshot is bound.
+pub fn Snapshot.bus(s: Snapshot, bus: platform.AudioBus) -> BusMix {
+    match bus { .Master => s.master, .Sfx => s.sfx, .Ambience => s.ambience, .Music => s.music, .Voice => s.voice, _ => BusMix {} }
+}
+pub fn Snapshot.with_bus(s: Snapshot, bus: platform.AudioBus, mix: BusMix) -> Snapshot fails { core.Diagnostic } {
+    let out = s.clone()
+    match bus {
+        .Master => out.master = mix, .Sfx => out.sfx = mix, .Ambience => out.ambience = mix,
+        .Music => out.music = mix, .Voice => out.voice = mix,
+        _ => fail at_path(route_error("buses", "a built-in bus", "Aux", "use a NamedMix with the declared name"), "snapshot"),
+    }
+    out
+}
+
+priv fn duplicate_mix(name: str) -> core.Diagnostic {
+    route_error("buses.${name}", "one target per bus", name, "combine both overrides under [buses.${name}]")
+}
+
+pub fn Snapshot.check(s: Snapshot) fails { core.Diagnostic } {
+    try {
+        let seen: Vec<str> = []
+        for i in 0..5 {
+            let m = s.bus(BUSES[i])
+            check_number("${BUS_NAMES[i]}.gain", m.gain, 0.0f32, MAX_GAIN)?
+            check_number("${BUS_NAMES[i]}.lowpass_hz", m.lowpass_hz, 20.0f32, 20000.0f32)?
+            if (m != BusMix {}) { seen.push(BUS_NAMES[i].clone()) }
+        }
+        for m in s.buses {
+            let name = bus_name(m.name)
+            need_text("buses", name, "a bus name")?
+            if seen.contains(name) { fail duplicate_mix(name) }
+            seen.push(name.clone())
+            let at = "buses.${name}"
+            check_number("${at}.gain", m.gain, 0.0f32, MAX_GAIN)?
+            check_number("${at}.lowpass_hz", m.lowpass_hz, 20.0f32, 20000.0f32)?
+            check_number("${at}.reverb_wet_scale", m.reverb_wet_scale, 0.0f32, MAX_GAIN)?
+            check_sends(m.sends, "${at}.sends")?
+        }
+        check_time("fade_in", s.fade_in)?
+        check_time("fade_out", s.fade_out)?
+    } catch { d => fail at_path(move d, "snapshot") }
+}
+
+pub fn Snapshot.bind(s: Snapshot, rack: BoundRack) -> platform.BusMixDesc fails { core.Diagnostic } {
+    let target = platform.BusMixDesc {}
+    for i in 0..5 {
+        let m = s.bus(BUSES[i])
+        target.buses[i] = platform.BusMixTarget { gain: m.gain, lowpass_hz: m.lowpass_hz }
+    }
+    for m in s.buses {
+        let at = "buses.${m.name}"
+        let i = slot(rack.names, m.name, at)?
+        let route = rack.desc.buses[i]
+        let t = platform.BusMixTarget { gain: m.gain, lowpass_hz: m.lowpass_hz, reverb_wet_scale: m.reverb_wet_scale }
+        for j in 0..m.sends.len() {
+            let field = "${at}.sends[${j}].to"
+            let to = slot(rack.names, m.sends[j].to, field)?
+            let k = 0u64
+            while k < route.send_count.to_u64() && route.sends[k].to.to_u64() != to { k += 1 }
+            if k == route.send_count.to_u64() { fail route_error(field, "an existing send from ${m.name}", m.sends[j].to, "add the send to the rack or remove this override") }
+            t.sends[k] = m.sends[j].gain
+        }
+        target.buses[i] = t
+    }
+    target
+}
+
+pub fn read_snapshot(path: str, text: str, tick_hz: u32) -> Snapshot fails { core.Diagnostic } {
+    try {
+        let s = snapshot_from(parse_toml(path, text)?, tick_hz)?
+        s.check()?
+        s
+    } catch { d => fail at_path(move d, path) }
+}
+
+priv fn snapshot_from(entries: Vec<toml.Entry>, tick_hz: u32) -> Snapshot fails { core.Diagnostic } {
+    known_keys(entries, "", ["master", "sfx", "ambience", "music", "voice", "fade_in", "fade_out", "ease", "clock", "buses"])?
+    let s = Snapshot {}
+    for e in entries {
+        match e.key {
+            "fade_in" => s.fade_in = length(e.value, e.key, tick_hz)?,
+            "fade_out" => s.fade_out = length(e.value, e.key, tick_hz)?,
+            "ease" => s.ease = time.Ease.parse(words(e.value, e.key)?)?,
+            "clock" => s.clock = clock_from(e.value)?,
+            "buses" => for x in entries_of(e.value, "buses")? {
+                let name = bus_name(x.key)
+                if BUS_NAMES.to_vec().contains(name) && entries.any({ t => t.key == name }) { fail duplicate_mix(name) }
+                let at = "buses.${name}"
+                let m = NamedMix { name }
+                if x.value is .Table {
+                    table(x.value, at, ["gain", "gain_db", "lowpass_hz", "sends", "reverb_wet_scale"])?
+                    m.gain = gain_from(x.value, at)?
+                    m.lowpass_hz = number_or(x.value, at, "lowpass_hz", m.lowpass_hz)?
+                    m.reverb_wet_scale = number_or(x.value, at, "reverb_wet_scale", m.reverb_wet_scale)?
+                    if x.value.get("sends") is .Some(sends) { m.sends = sends_from(sends, "${at}.sends")? }
+                } else { m.gain = number(x.value, at)? }
+                s.buses.push(m)
+            },
+            _ => {
+                let mix = BusMix {}
+                if e.value is .Table {
+                    table(e.value, e.key, ["gain", "gain_db", "lowpass_hz"])?
+                    mix.gain = gain_from(e.value, e.key)?
+                    mix.lowpass_hz = number_or(e.value, e.key, "lowpass_hz", mix.lowpass_hz)?
+                } else { mix.gain = number(e.value, e.key)? }
+                s = s.with_bus(BUSES[one_of(.Str { v: e.key.clone() }, e.key, BUS_NAMES)?], mix)?
+            },
+        }
+    }
+    s
+}
+
+pub fn write_snapshot(s: Snapshot) -> str {
+    let lines: Vec<str> = ["fade_in = ${span(s.fade_in)}", "fade_out = ${span(s.fade_out)}", "clock = ${quoted(s.clock.label())}", "ease = ${std.json.encode(s.ease)}"]
+    for i in 0..5 {
+        let m = s.bus(BUSES[i])
+        if (m != BusMix {}) { lines.push("${BUS_NAMES[i]} = { gain = ${num(m.gain)}, lowpass_hz = ${num(m.lowpass_hz)} }") }
+    }
+    for m in s.buses {
+        lines.push("[buses.${quoted(m.name)}]")
+        lines.push("gain = ${num(m.gain)}")
+        lines.push("lowpass_hz = ${num(m.lowpass_hz)}")
+        if !m.sends.is_empty() { lines.push("sends = [${sends_text(m.sends)}]") }
+        lines.push("reverb_wet_scale = ${num(m.reverb_wet_scale)}")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}

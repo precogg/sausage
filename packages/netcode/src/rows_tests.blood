@@ -1,0 +1,462 @@
+namespace netcode
+
+/// One field of each sort, with the place after a Near.
+priv fn mixed() -> Schema {
+    Schema {
+        kinds: [Kind { name: "thing", slots: 3u32, fields: [
+            .Flag, .Uint { bits: 3u32 }, .Uint { bits: 12u32 }, .Uint { bits: 32u32 }, .Int { bits: 8u32 }, .Int { bits: 32u32 }, .Angle { bits: 12u32 },
+            .Scalar { min: -1.0f32, max: 2.5f32, step: 0.01f32 }, .Near { reach: 1.5f32, step: 0.003f32 }, .Place { reach: 100.0f32, step: 0.01f32 }, .Turn { bits: 10u32 },
+        ] }, Kind { name: "score", fields: [.Uint { bits: 7u32 }, .Scalar { min: 0.0f32, max: 1.0f32, step: 0.3f32 }, .Angle { bits: 9u32 }, .Turn { bits: 5u32 }] }],
+        command: [.Int { bits: 8u32 }, .Uint { bits: 8u32 }],
+    }
+}
+
+priv fn some_v3(mut dice: core.Rng, reach: f32) -> core.V3 { core.V3.new(dice.range_f32(-reach, reach), dice.range_f32(-reach, reach), dice.range_f32(-reach, reach)) }
+
+/// A row of any plan with values in range, its Nears within 1 of `middle`.
+priv fn put_any(p: RowPlan, mut dice: core.Rng, middle: core.V3, mut row: Row) {
+    row.clear()
+    for f in p.fields {
+        match f {
+            .Flag => row.put_flag(dice.chance(0.5f32)),
+            .Uint { bits } => row.put_uint(dice.next_u32() >> (32u32 - bits)),
+            .Int { bits } => row.put_int(((dice.next_u32() >> (32u32 - bits)).to_i64() - (1i64 << (bits.to_i64() - 1i64))).to_i32()),
+            .Angle => row.put_f32(dice.range_f32(-3.0f32, 3.0f32)),
+            .Scalar { min, max, .. } => row.put_f32(dice.range_f32(min, max)),
+            .Place => row.put_v3(middle),
+            .Near => row.put_v3(middle.add(some_v3(mut dice, 1.0f32))),
+            .Turn => row.put_quat(any_turn(mut dice)),
+        }
+    }
+}
+
+/// Whether every number is one that `pack` could give, and every value finite.
+priv fn in_range(p: RowPlan, steps: [u32], mut row: Row) -> bool {
+    for f in p.plans {
+        if f.turns && steps[f.at.to_u64()] > 3u32 { return false }
+        for i in first_part(f)..first_part(f) + f.parts.to_u64() { if steps[i] > f.last { return false } }
+    }
+    p.unpack(steps, mut row)
+    for v in row.values { if !(match v { .Real(x) => std.f32.is_finite(x), .Vector(x) => x.is_finite(), .Turn(q) => is_unit(q), _ => true }) { return false } }
+    true
+}
+
+priv fn largest(a: core.V3, b: core.V3) -> f64 {
+    std.f64.max(std.f64.max(std.f64.abs(a.x.to_f64() - b.x.to_f64()), std.f64.abs(a.y.to_f64() - b.y.to_f64())), std.f64.abs(a.z.to_f64() - b.z.to_f64()))
+}
+
+test "a row goes out and comes back" {
+    let plan = Plan.open(mixed())?
+    let p = plan.kinds[0]
+    let (row, sent, got) = (p.row(), p.steps(), p.steps())
+    let (at, hand, turn) = (core.V3.new(12.345f32, -3.0f32, 99.0f32), core.V3.new(12.9f32, -2.0f32, 98.0f32), core.Quat.from_axis_angle(core.V3.new(1.0f32, 2.0f32, 0.0f32), 1.0f32))
+    row.put_flag(true)
+    row.put_uint(5u32)
+    row.put_uint(4095u32)
+    row.put_uint(4294967295u32)
+    row.put_int(-128i32)
+    row.put_int(-2147483648i32)
+    row.put_f32(1.0f32)
+    row.put_f32(2.5f32)
+    row.put_v3(hand)
+    row.put_v3(at)
+    row.put_quat(turn)
+    assert p.pack(row, mut sent) == .Fine { clamped: 0u32 }
+    let w = BitWriter.sized(PACKET_BYTES.to_u64())
+    p.write(sent, mut w)
+    assert w.bits() == p.bits.to_u64()
+    let r = BitReader.new()
+    p.read(mut r, w.bytes(), mut got)
+    assert r.done(w.bytes()) && got == sent
+    p.unpack(got, mut row)
+    assert row.flag() && row.uint() == 5u32 && row.uint() == 4095u32 && row.uint() == 4294967295u32 && row.int() == -128i32 && row.int() == -2147483648i32
+    assert std.f32.abs(row.f32() - 1.0f32) < 0.0008f32 && row.f32() == 2.5f32
+    assert largest(row.v3(), hand) <= 0.001501f64 + 0.00001f64 && largest(row.v3(), at) <= 0.00501f64 && turn_between(row.quat(), turn) < 0.0048f64
+    assert row.fine() && row.problem().is_none()
+    // What a blend needs: the way from the place, wherever that is among the fields.
+    let place = p.place(got)
+    assert p.local(got, 9u32) == .Vector(place) && p.local(got, 8u32) is .Vector(off) && largest(off, hand.sub(place)) < 0.00152f64
+    assert row.value(8u32) is .Some(.Vector(world)) && p.local(got, 8u32) is .Vector(off) && world == place.add(off) && row.value(11u32).is_none()
+}
+
+test "a million places near another: 1.5 mm on an axis, and the error of the place does not add to it" {
+    let p = Plan.open(Schema { kinds: [Kind { name: "a", fields: [PLACE, NEAR] }] })?.kinds[0].clone()
+    let (row, steps, dice) = (p.row(), p.steps(), core.Rng.from_seed(7u64))
+    let (worst, all, root) = (0.0f64, 0.0f64, 0.0f64)
+    for _ in 0u64..MILLION {
+        let at = some_v3(mut dice, 127.9f32)
+        let near = at.add(some_v3(mut dice, 1.49f32))
+        row.clear()
+        row.put_v3(at)
+        row.put_v3(near)
+        if !(p.pack(row, mut steps) == .Fine { clamped: 0u32 }) { assert false }
+        p.unpack(steps, mut row)
+        let place = row.v3()
+        let back = row.v3()
+        root = std.f64.max(root, place.distance(at).to_f64())
+        worst = std.f64.max(worst, largest(back, near))
+        all = std.f64.max(all, back.distance(near).to_f64())
+    }
+    // The f32s of the world are up to 0.008 mm off at 129 m.
+    assert worst <= NEAR.error().to_f64() + 0.000008f64 && all < 0.0026126f64 && root < 0.0034f64
+}
+
+test "what does not fit is clamped and counted, and what is only rounding is not" {
+    let p = Plan.open(mixed())?.kinds[0].clone()
+    let (row, steps, dice) = (p.row(), p.steps(), core.Rng.from_seed(1u64))
+    put_any(p, mut dice, core.V3 {}, mut row)
+    let good = row.clone()
+    let cases: [(u64, Value, Value); 8] = [
+        (1u64, Value.Uint(8u32), Value.Uint(7u32)), (1u64, Value.Int(-1i32), Value.Uint(0u32)), (4u64, Value.Int(200i32), Value.Int(127i32)), (4u64, Value.Uint(4294967295u32), Value.Int(127i32)),
+        (5u64, Value.Uint(4294967295u32), Value.Int(2147483647i32)), (7u64, Value.Real(9.0f32), Value.Real(2.5f32)), (7u64, Value.Real(-3.0e38f32), Value.Real(-1.0f32)),
+        (8u64, Value.Vector(core.V3.new(0.0f32, 50.0f32, 0.0f32)), Value.Vector(core.V3.new(0.0f32, 1.5f32, 0.0f32))),
+    ]
+    for (i, given, comes) in cases {
+        row = good.clone()
+        row.values[i] = given
+        assert p.pack(row, mut steps) == .Fine { clamped: 1u32 }
+        p.unpack(steps, mut row)
+        assert row.values[i] == comes
+    }
+    row = good.clone()
+    row.values[7] = .Real(2.504f32)
+    assert p.pack(row, mut steps) == .Fine { clamped: 0u32 }
+    // An int that is not negative is as good as a uint, and the other way round.
+    row.values[1] = .Int(5i32)
+    row.values[4] = .Uint(5u32)
+    assert p.pack(row, mut steps) == .Fine { clamped: 0u32 }
+    p.unpack(steps, mut row)
+    assert row.values[1] == .Uint(5u32) && row.values[4] == .Int(5i32)
+    // A place out of reach takes its Near with it, and both are told.
+    row = good.clone()
+    row.values[9] = .Vector(core.V3.new(200.0f32, 0.0f32, 0.0f32))
+    row.values[8] = .Vector(core.V3.new(200.5f32, 0.0f32, 0.0f32))
+    assert p.pack(row, mut steps) == .Fine { clamped: 2u32 }
+}
+
+test "a row with a value that is no number, or of another shape, changes nothing and is told" {
+    let p = Plan.open(mixed())?.kinds[0].clone()
+    let (row, steps, dice) = (p.row(), p.steps(), core.Rng.from_seed(2u64))
+    put_any(p, mut dice, core.V3 {}, mut row)
+    assert p.pack(row, mut steps) is .Fine
+    let (good, before) = (row.clone(), steps.clone())
+    let nan = std.f32.NAN
+    for (i, bad) in [(6u64, Value.Real(nan)), (7u64, Value.Real(std.f32.INFINITY)), (8u64, Value.Vector(core.V3.new(0.0f32, nan, 0.0f32))), (9u64, Value.Vector(core.V3.new(nan, 0.0f32, 0.0f32))), (10u64, Value.Turn(core.Quat.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))), (10u64, Value.Turn(core.Quat.new(0.0f32, nan, 0.0f32, 1.0f32)))] {
+        row = good.clone()
+        // Others before it differ, and stay out too.
+        row.values[0] = .Flag(!(good.values[0] == .Flag(true)))
+        row.values[i] = bad
+        let said = p.pack(row, mut steps)
+        assert said == .NotFinite { field: i.to_u32() } && steps == before
+        assert p.problem(2u32, row, said) is .Some(d) && d.code == "netcode.not_finite" && d.path == "thing[2]" && d.field == "fields[${i}]" && !d.fix.is_empty()
+    }
+    row = good.clone()
+    row.values[2] = .Real(1.0f32)
+    let said = p.pack(row, mut steps)
+    assert said == .WrongShape { field: 2u32 } && p.problem(0u32, row, said) is .Some(d) && d.code == "netcode.wrong_value" && d.expected == "Uint { bits: 12 }" && d.actual == "an f32"
+    row = good.clone()
+    row.put_flag(true)
+    let said = p.pack(row, mut steps)
+    assert said == .WrongShape { field: 11u32 } && p.problem(0u32, row, said) is .Some(d) && d.expected.contains("end of the row")
+    row.clear()
+    let said = p.pack(row, mut steps)
+    assert said == .WrongShape { field: 0u32 } && p.problem(0u32, row, said) is .Some(d) && d.actual == "the end of the row" && steps == before
+    assert p.problem(0u32, row, .Fine { clamped: 3u32 }).is_none()
+}
+
+test "a value got as something else is its nothing, and the row says so" {
+    let row = Row.new()
+    row.put_uint(3u32)
+    row.put_v3(core.V3.one())
+    assert row.uint() == 3u32 && row.quat() == core.Quat {} && !row.fine()
+    assert row.problem() is .Some(d) && d.code == "netcode.wrong_read" && d.path == "row[1]" && d.expected == "a v3" && d.actual == "a quat"
+    row.clear()
+    assert row.fine() && row.f32() == 0.0f32 && row.problem() is .Some(d) && d.expected.contains("0 values")
+    row.clear()
+    row.put_flag(true)
+    assert row.flag()
+    row.rewind()
+    assert row.flag() && row.fine() && row.len() == 1u32
+}
+
+/// Mostly small changes, as from tick to tick.
+priv fn change_some(p: RowPlan, mut dice: core.Rng, mut steps: [u32]) {
+    for f in p.plans {
+        if dice.chance(0.4f32) { continue }
+        if f.turns && dice.chance(0.1f32) { steps[f.at.to_u64()] = dice.next_u32() & 3u32 }
+        let far = 1u32 << std.num.min(dice.next_u32() % (f.bits + 1u32), 31u32)
+        for i in first_part(f)..first_part(f) + f.parts.to_u64() {
+            let n = steps[i].to_i64() + (dice.next_u32() % far).to_i64() - (far / 2u32).to_i64()
+            steps[i] = if f.wraps { (n & f.last.to_i64()).to_u32() } else { std.num.clamp(n, 0i64, f.last.to_i64()).to_u32() }
+        }
+    }
+}
+
+test "a delta gives the row to the bit, and is as long as it says" {
+    let schema = mixed()
+    schema.kinds.push(Kind { name: "figure", fields: figure_fields(14u32) })
+    let plan = Plan.open(move schema)?
+    let (w, dice) = (BitWriter.sized(PACKET_BYTES.to_u64()), core.Rng.from_seed(11u64))
+    for p in plan.kinds {
+        let (row, old, new, got) = (p.row(), p.steps(), p.steps(), p.steps())
+        put_any(p, mut dice, core.V3 {}, mut row)
+        let _ = p.pack(row, mut new)
+        for _ in 0..20_000 {
+            old.clear()
+            for n in new { old.push(n) }
+            change_some(p, mut dice, mut new)
+            w.clear()
+            p.write_delta(old, new, mut w)
+            let r = BitReader.new()
+            p.read_delta(mut r, w.bytes(), old, mut got)
+            if !(r.done(w.bytes()) && got == new && w.bits() == p.delta_bits(old, new).to_u64() && w.bits() <= p.most_delta_bits.to_u64()) { assert false }
+        }
+    }
+}
+
+test "rows can lie one after another in one buffer" {
+    let p = Plan.open(mixed())?.kinds[0].clone()
+    let (row, dice, size) = (p.row(), core.Rng.from_seed(8u64), p.size.to_u64())
+    let (sent, got): (Vec<u32>, Vec<u32>) = ([], [])
+    for _ in 0u64..3u64 * size { sent.push(0u32); got.push(0u32) }
+    let w = BitWriter.sized(PACKET_BYTES.to_u64())
+    for i in 0u64..3u64 {
+        put_any(p, mut dice, core.V3 {}, mut row)
+        assert p.pack(row, mut sent.items.slice_mut(i * size, (i + 1u64) * size)) is .Fine
+        let now = sent.view_of()[i * size..(i + 1u64) * size]
+        if i == 0u64 { p.write(now, mut w) } else { p.write_delta(sent.view_of()[(i - 1u64) * size..i * size], now, mut w) }
+    }
+    let r = BitReader.new()
+    p.read(mut r, w.bytes(), mut got.items.slice_mut(0u64, size))
+    let base = p.steps()
+    for i in 1u64..3u64 {
+        for j in 0u64..size { base[j] = got[(i - 1u64) * size + j] }
+        p.read_delta(mut r, w.bytes(), base, mut got.items.slice_mut(i * size, (i + 1u64) * size))
+    }
+    assert r.done(w.bytes()) && got == sent
+}
+
+test "a delta costs what the ADR says" {
+    let p = Plan.open(Schema { kinds: [Kind { name: "a", fields: [PLACE, .Turn { bits: 9u32 }, .Uint { bits: 8u32 }, .Flag] }] })?.kinds[0].clone()
+    let base: Vec<u32> = [1000u32, 1000u32, 1000u32, 3u32, 100u32, 100u32, 100u32, 255u32, 0u32]
+    let cost = [
+        // Two bits for each field that stands still, and the flag as it is.
+        (0u64, 1000u32, 7u32), (1u64, 1063u32, 7u32 + 21u32), (1u64, 936u32, 7u32 + 21u32), (1u64, 1064u32, 7u32 + 30u32), (1u64, 488u32, 7u32 + 30u32), (1u64, 487u32, 7u32 + 48u32),
+        (4u64, 107u32, 7u32 + 12u32), (4u64, 108u32, 7u32 + 18u32), (4u64, 132u32, 7u32 + 29u32), (3u64, 0u32, 7u32 + 29u32),
+        // A counter that comes round went one on.
+        (7u64, 0u32, 7u32 + 4u32), (8u64, 1u32, 7u32),
+    ]
+    for (i, n, bits) in cost {
+        let new = base.clone()
+        new[i] = n
+        assert p.delta_bits(base, new) == bits
+    }
+}
+
+test "a delta that leaves the range makes the packet bad" {
+    let p = Plan.open(Schema { kinds: [Kind { name: "a", fields: [NEAR, PLACE] }] })?.kinds[0].clone()
+    let (base, got) = (p.steps(), p.steps())
+    let w = BitWriter.sized(64u64)
+    // One less than 0, and then a place that stands still.
+    w.put(1u32, 2u32)
+    for _ in 0..3 { w.put(15u32, 4u32) }
+    w.put(0u32, 2u32)
+    let r = BitReader.new()
+    p.read_delta(mut r, w.bytes(), base, mut got)
+    assert !r.fine() && got == base
+    // 1000 steps are the last of a Near, in ten bits.
+    w.clear()
+    for _ in 0..3 { w.put(1001u32, 10u32) }
+    for _ in 0..3 { w.put(0u32, 16u32) }
+    let r = BitReader.new()
+    p.read(mut r, w.bytes(), mut got)
+    assert !r.fine() && got == base
+}
+
+/// Reads a packet of rows as a guest would: whole, or against `base`, until a 0 bit. How many rows it had.
+priv fn read_rows(plan: Plan, data: [u8], base: [Vec<u32>], mut out: Vec<Vec<u32>>, mut row: Row, mut sane: bool) -> (u32, bool) {
+    let (r, rows) = (BitReader.new(), 0u32)
+    while r.get_flag(data) {
+        let kind = r.get_upto(data, 4u32, plan.kinds.len().to_u32() - 1u32).to_u64()
+        let _ = r.get_upto(data, 8u32, plan.schema.kinds[kind].slots - 1u32)
+        let p = plan.kinds[kind]
+        if r.get(data, 5u32) == 0u32 { p.read(mut r, data, mut out[kind]) } else { p.read_delta(mut r, data, base[kind], mut out[kind]) }
+        let _ = r.get(data, 3u32)
+        // Checked on every row, and not only in a packet that is good: nothing out of range ever gets as far as the scratch space.
+        if !in_range(p, out[kind], mut row) { sane = false }
+        rows += 1u32
+    }
+    (rows, r.done(data))
+}
+
+test "a million random and cut packets: no trap, and nothing out of range" {
+    let schema = mixed()
+    // Small ones, so that many random packets are a few rows.
+    schema.kinds[0].fields.truncate(5u64)
+    schema.kinds.push(Kind { name: "spot", slots: 9u32, fields: [PLACE, NEAR] })
+    let plan = Plan.open(move schema)?
+    let (base, out): (Vec<Vec<u32>>, Vec<Vec<u32>>) = ([], [])
+    let (row, dice) = (Row.new(), core.Rng.from_seed(5u64))
+    for p in plan.kinds {
+        let steps = p.steps()
+        put_any(p, mut dice, core.V3.new(127.0f32, 0.0f32, -128.0f32), mut row)
+        let _ = p.pack(row, mut steps)
+        out.push(steps.clone())
+        base.push(steps)
+    }
+    let w = BitWriter.sized(PACKET_BYTES.to_u64())
+    let data = std.bytes.Bytes.new()
+    let (sane, good, cut_good, rows) = (true, 0u64, 0u64, 0u64)
+    for i in 0u64..MILLION {
+        data.clear()
+        // One in four is a good packet, half of those cut short and half with a bit changed.
+        let real = i % 4u64 == 0u64
+        if real {
+            w.clear()
+            let kind = (dice.next_u32() % 3u32).to_u64()
+            for age in 0u32..1u32 + (dice.next_u32() & 1u32) {
+                w.put_flag(true)
+                w.put(kind.to_u32(), 4u32)
+                w.put(0u32, 8u32)
+                w.put(age, 5u32)
+                if age == 0u32 { plan.kinds[kind].write(base[kind], mut w) } else { plan.kinds[kind].write_delta(base[kind], base[kind], mut w) }
+                w.put(0u32, 3u32)
+            }
+            w.put_flag(false)
+            let length = w.bytes().len()
+            if i % 8u64 == 0u64 { data.push_bytes(w.bytes()[0u64..dice.next_u32().to_u64() % length]) } else {
+                let at = dice.next_u32().to_u64() % length
+                data.push_bytes(w.bytes()[0u64..at])
+                data.push_byte(w.bytes()[at] ^ (1u32 << (dice.next_u32() & 7u32)).to_u8())
+                data.push_bytes(w.bytes()[at + 1u64..length])
+            }
+        } else {
+            // The first bit says that there is a row, and the next ones are a kind that there is, or most would end there.
+            for i in 0u32..dice.next_u32() % 12u32 {
+                let word = dice.next_u32()
+                data.push_u32_le(if i == 0u32 { word & 0xFFFFFFE0u32 | (word >> 30u32) % 3u32 << 1u32 | 1u32 } else { word })
+            }
+        }
+        let (n, done) = read_rows(plan, data, base, mut out, mut row, mut sane)
+        rows += n.to_u64()
+        if done { good += 1u64 }
+        if done && i % 8u64 == 0u64 { cut_good += 1u64 }
+    }
+    // Enough of them got through for this to mean something, and a cut packet never does: its last row or its end is gone.
+    assert sane && rows > MILLION && good > 10_000u64 && cut_good == 0u64
+}
+
+test "a row and its values are plain data" {
+    let row = Row.new()
+    row.put_uint(7u32)
+    row.put_f32(0.1f32)
+    row.put_quat(core.Quat {})
+    let _ = row.quat()
+    assert std.json.decode<Row>(std.json.encode(row))? == row && core.unpack_state<Row>(core.pack_state(row))? == row
+    assert core.layout_of<Row>().contains("values[]|Vector.0.x: f32")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn there_and_back_again(p: RowPlan, mut dice: core.Rng, mut row: Row, mut old: Vec<u32>, mut new: Vec<u32>, mut got: Vec<u32>, mut w: BitWriter) -> bool {
+    put_any(p, mut dice, core.V3 {}, mut row)
+    if !(p.pack(row, mut old) is .Fine) { return false }
+    put_any(p, mut dice, core.V3.one(), mut row)
+    if !(p.pack(row, mut new) is .Fine) { return false }
+    w.clear()
+    p.write(old, mut w)
+    p.write_delta(old, new, mut w)
+    let r = BitReader.new()
+    p.read(mut r, w.bytes(), mut got)
+    if got != old { return false }
+    p.read_delta(mut r, w.bytes(), old, mut got)
+    p.unpack(got, mut row)
+    r.done(w.bytes()) && got == new && row.value(0u32).is_some()
+}
+
+test "packing and unpacking use no heap once the plan is open" {
+    let schema = mixed()
+    schema.kinds.push(Kind { name: "figure", fields: figure_fields(14u32) })
+    let plan = Plan.open(move schema)?
+    let (dice, w) = (core.Rng.from_seed(3u64), BitWriter.sized(PACKET_BYTES.to_u64()))
+    for p in plan.kinds {
+        let (row, old, new, got) = (p.row(), p.steps(), p.steps(), p.steps())
+        for _ in 0..3 { assert there_and_back_again(p, mut dice, mut row, mut old, mut new, mut got, mut w) }
+    }
+}
+
+// `blood bench -k netcode packages/netcode`: 22 rows of 15 bones, the measure of ADR 0079. One step is all 22.
+
+/// A figure standing somewhere, its limbs around it, and what `pack` made of it and of the same a little later.
+priv struct Figures { p: RowPlan, rows: Vec<Row>, old: Vec<Vec<u32>>, new: Vec<Vec<u32>> }
+priv fn figures() -> Figures {
+    let f = Figures { p: plan_row("figure", figure_fields(14u32), 0u32), rows: [], old: [], new: [] }
+    let dice = core.Rng.from_seed(22u64)
+    for i in 0..22 {
+        let p = f.p.clone()
+        let (row, old, new) = (p.row(), p.steps(), p.steps())
+        put_any(p, mut dice, core.V3.new(i.to_f32() * 3.0f32 - 30.0f32, 1.0f32, 5.0f32), mut row)
+        let _ = p.pack(row, mut old)
+        for v in mut row.values { if v is .Vector(x) { v = .Vector(x.add(some_v3(mut dice, 0.02f32))) } }
+        let _ = p.pack(row, mut new)
+        f.rows.push(row)
+        f.old.push(old)
+        f.new.push(new)
+    }
+    f
+}
+
+pub fn bench_netcode_pack(mut b: std.perf.Bencher) -> u64 {
+    let (f, sum) = (figures(), 0u64)
+    let steps = f.p.steps()
+    while b.step() { for row in f.rows { let _ = f.p.pack(row, mut steps); sum = sum.wrapping_add(steps[7].to_u64()) } }
+    sum
+}
+pub fn bench_netcode_write(mut b: std.perf.Bencher) -> u64 {
+    let (f, w, sum) = (figures(), BitWriter.sized(4096u64), 0u64)
+    while b.step() {
+        w.clear()
+        for s in f.new { f.p.write(s, mut w) }
+        sum = sum.wrapping_add(w.bytes()[9].to_u64())
+    }
+    sum
+}
+pub fn bench_netcode_write_delta(mut b: std.perf.Bencher) -> u64 {
+    let (f, w, sum) = (figures(), BitWriter.sized(4096u64), 0u64)
+    while b.step() {
+        w.clear()
+        for i in 0u64..22u64 { f.p.write_delta(f.old[i], f.new[i], mut w) }
+        sum = sum.wrapping_add(w.bytes()[9].to_u64())
+    }
+    sum
+}
+pub fn bench_netcode_delta_bits(mut b: std.perf.Bencher) -> u64 {
+    let (f, sum) = (figures(), 0u64)
+    while b.step() { for i in 0u64..22u64 { sum = sum.wrapping_add(f.p.delta_bits(f.old[i], f.new[i]).to_u64()) } }
+    sum
+}
+pub fn bench_netcode_read(mut b: std.perf.Bencher) -> u64 {
+    let (f, w, sum) = (figures(), BitWriter.sized(4096u64), 0u64)
+    let steps = f.p.steps()
+    for s in f.new { f.p.write(s, mut w) }
+    while b.step() {
+        let r = BitReader.new()
+        for _ in 0..22 { f.p.read(mut r, w.bytes(), mut steps); sum = sum.wrapping_add(steps[7].to_u64()) }
+    }
+    sum
+}
+pub fn bench_netcode_read_delta(mut b: std.perf.Bencher) -> u64 {
+    let (f, w, sum) = (figures(), BitWriter.sized(4096u64), 0u64)
+    let steps = f.p.steps()
+    for i in 0u64..22u64 { f.p.write_delta(f.old[i], f.new[i], mut w) }
+    while b.step() {
+        let r = BitReader.new()
+        for i in 0u64..22u64 { f.p.read_delta(mut r, w.bytes(), f.old[i], mut steps); sum = sum.wrapping_add(steps[7].to_u64()) }
+    }
+    sum
+}
+pub fn bench_netcode_unpack(mut b: std.perf.Bencher) -> u64 {
+    let (f, sum) = (figures(), 0u64)
+    let row = f.p.row()
+    while b.step() { for s in f.new { f.p.unpack(s, mut row); sum = sum.wrapping_add(row.values.len()) } }
+    sum
+}

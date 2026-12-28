@@ -1,0 +1,128 @@
+/// A small game kept in step over the network. It knows only `platform.Net` and `observe.event`: under a test it runs over
+/// `netlab.Chaos`, in a game over `net.Live`, and nothing here changes.
+///
+/// The host moves four things and sends where they are, unreliably, every tick; a guest shows the newest it has, and leaves
+/// out older ones that come late. Each guest steers one of them with what it sends back. Every 1.5 s the host counts one
+/// more and sends that reliably: that is what every guest must end up agreeing on.
+namespace sandbox_net_chaos
+
+pub const MOVERS: u64 = 4u64
+/// Where events go, and where the places go.
+pub const EVENTS: u8 = 0u8
+pub const STATE: u8 = 1u8
+priv const COUNT_EVERY: u32 = 90u32
+priv const DT: f32 = 1.0f32 / 60.0f32
+
+pub struct Node {
+    pub host: bool
+    pub tick: u32 = 0u32
+    pub at: [core.V3; 4] = [core.V3 {}; 4]
+    pub count: u32 = 0u32
+    priv speed: [core.V3; 4] = [core.V3 {}; 4]
+    /// The tick of the newest places a guest has shown.
+    priv newest: u32 = 0u32
+    /// What a guest calls the host; whom a host has, in the order they came, and how each steers.
+    priv host_peer: u32 = 0u32
+    priv guests: Vec<u32> = []
+    priv steer: [f32; 4] = [0.0f32; 4]
+    priv rng: core.Rng = core.Rng {}
+}
+
+pub fn Node.host(seed: u64) -> Node {
+    let n = Node { host: true, rng: core.Rng.from_seed(seed) }
+    for m in 0..MOVERS { n.at[m] = core.V3 { x: m.to_f32() * 3.0f32 } }
+    n
+}
+
+pub fn Node.guest() -> Node { Node { host: false } }
+
+/// One fixed tick: hear what came, move on, and send.
+pub fn Node.step(mut n: Node) needs { platform.Net, platform.Telemetry } {
+    loop {
+        let e = platform.Net.poll()
+        if e.kind == .None { break }
+        if n.host { n.host_hears(e) } else { n.guest_hears(e) }
+    }
+    n.tick += 1u32
+    if n.host { n.host_moves() } else { n.guest_sends() }
+}
+
+priv fn Node.host_hears(mut n: Node, e: platform.NetEvent) needs { platform.Net } {
+    match e.kind {
+        .Connected => {
+            n.guests.push(e.peer_id)
+            // One who comes back late hears the count as it is now.
+            if n.count > 0u32 { platform.Net.send_reliable(e.peer_id, EVENTS, count_message(n.count).view_of()) }
+        },
+        .Disconnected => n.guests.retain { p => p != e.peer_id },
+        .Packet => {
+            let .Some(who) = n.guests.find_index({ p => p == e.peer_id }) else { return }
+            if e.channel == STATE && e.data.len() == 5 && who < MOVERS { n.steer[who] = (e.data[4].to_f32() - 128.0f32) / 32.0f32 }
+        },
+        .None => {},
+    }
+}
+
+priv fn Node.host_moves(mut n: Node) needs { platform.Net, platform.Telemetry } {
+    for m in 0..MOVERS {
+        // A push now and then, the guest's steering, and a wall at 10 m.
+        let kick = n.rng.in_unit_circle()
+        let v = n.speed[m]
+        v = core.V3 { x: v.x * 0.98f32 + kick.x * 0.4f32 + n.steer[m] * 0.05f32, y: 0.0f32, z: v.z * 0.98f32 + kick.y * 0.4f32 }
+        let p = core.V3 { x: n.at[m].x + v.x * DT, y: 0.0f32, z: n.at[m].z + v.z * DT }
+        if std.f32.abs(p.x) > 10.0f32 { v.x = -v.x; p.x = std.num.clamp(p.x, -10.0f32, 10.0f32) }
+        if std.f32.abs(p.z) > 10.0f32 { v.z = -v.z; p.z = std.num.clamp(p.z, -10.0f32, 10.0f32) }
+        n.speed[m] = v
+        n.at[m] = p
+    }
+    if n.tick % COUNT_EVERY == 0u32 {
+        n.count += 1u32
+        observe.event("count", 0u32, "${n.count}")
+        platform.Net.send_reliable(0u32, EVENTS, count_message(n.count).view_of())
+    }
+    let snap = std.bytes.Bytes.with_capacity(4u64 + MOVERS * 8u64)
+    snap.push_u32_le(n.tick)
+    for m in 0..MOVERS {
+        snap.push_u32_le(std.f32.to_bits(n.at[m].x))
+        snap.push_u32_le(std.f32.to_bits(n.at[m].z))
+    }
+    platform.Net.send_unreliable(0u32, STATE, snap.view_of())
+}
+
+priv fn count_message(count: u32) -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.new()
+    msg.push_u32_le(count)
+    msg
+}
+
+priv fn Node.guest_hears(mut n: Node, e: platform.NetEvent) needs { platform.Telemetry } {
+    match e.kind {
+        .Connected => n.host_peer = e.peer_id,
+        .Disconnected => n.host_peer = 0u32,
+        .Packet => {
+            if e.channel == EVENTS && e.data.len() == 4 {
+                n.count = std.bytes.load_u32_le(e.data.view_of(), 0u64)
+                observe.event("count", 0u32, "${n.count}")
+            } else if e.channel == STATE && e.data.len() == (4u64 + MOVERS * 8u64) {
+                let tick = std.bytes.load_u32_le(e.data.view_of(), 0u64)
+                if tick <= n.newest { return }
+                n.newest = tick
+                for m in 0..MOVERS {
+                    let x = std.f32.from_bits(std.bytes.load_u32_le(e.data.view_of(), 4u64 + m * 8u64))
+                    let z = std.f32.from_bits(std.bytes.load_u32_le(e.data.view_of(), 8u64 + m * 8u64))
+                    n.at[m] = core.V3 { x, z }
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Steers one way for a second, then the other.
+priv fn Node.guest_sends(mut n: Node) needs { platform.Net } {
+    if n.host_peer == 0u32 { return }
+    let msg = std.bytes.Bytes.new()
+    msg.push_u32_le(n.tick)
+    msg.push_byte(if (n.tick / 60u32) % 2u32 == 0u32 { 160u8 } else { 96u8 })
+    platform.Net.send_unreliable(n.host_peer, STATE, msg.view_of())
+}

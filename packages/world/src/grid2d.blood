@@ -1,0 +1,278 @@
+/// Who is near a point, without asking everybody. See ADR 0078.
+namespace world
+
+/// Cells are counted this far each way. What is further off is in the outermost ones, which is slower and no less right.
+priv const FARTHEST: f64 = 1.0e9f64
+
+@derive(Copy, std.Json, core.HotState)
+priv struct GridEntry {
+    /// The row and then the column of its cell.
+    pub key: u64 = 0u64
+    pub id: u64 = 0u64
+    pub at: core.V2 = core.V2 {}
+}
+
+/// Somebody that a query found.
+@derive(Copy, std.Json, core.HotState)
+pub struct Near {
+    /// The caller's number for them.
+    pub id: u64 = 0u64
+    pub at: core.V2 = core.V2 {}
+    /// Squared, and as exact as the order is.
+    pub dist_sq: f64 = 0.0f64
+}
+pub fn Near.dist(n: Near) -> f32 { std.f64.sqrt(n.dist_sq).to_f32() }
+
+/// Points of this tick, sorted by the cell they are in. In each tick `clear` it, `add` everybody and `build` it, or do it all
+/// with `rebuild`; then ask. What it answers depends only on who is in it, not on the order they came in.
+///
+/// It is made from the positions, so it need not be in the game's state. It can be, for a simulation that has no other place
+/// to keep the memory: `clear` it at the end of the tick and it costs a checkpoint nothing.
+@derive(std.Json, core.HotState)
+pub struct SpatialGrid2D {
+    priv cell: f32 = 1.0f32
+    priv entries: Vec<GridEntry> = []
+    priv built: bool = true
+}
+
+/// `cell` is best about as large as the usual radius. Room for `capacity` points; with more it grows.
+pub fn SpatialGrid2D.new(cell: f32, capacity: u64) -> SpatialGrid2D fails { core.Diagnostic } {
+    if !(std.f32.is_finite(cell) && cell > 0.0f32) {
+        fail core.Diagnostic {
+            code: "world.bad_cell", field: "cell", message: "a grid cannot have cells of ${cell}", expected: "a size above 0",
+            actual: "${cell}", fix: "use about the radius that is asked for most",
+        }
+    }
+    SpatialGrid2D { cell, entries: Vec.with_capacity<GridEntry>(capacity) }
+}
+pub fn SpatialGrid2D.reserve(mut g: SpatialGrid2D, capacity: u64) {
+    if capacity > g.entries.len() { g.entries.reserve(capacity - g.entries.len()) }
+}
+pub fn SpatialGrid2D.len(g: SpatialGrid2D) -> u64 { g.entries.len() }
+
+pub fn SpatialGrid2D.clear(mut g: SpatialGrid2D) {
+    g.entries.clear()
+    g.built = true
+}
+
+/// `id` is any number, such as an index or `Handle.pack_u64`. A point that is no place is refused and not added.
+pub fn SpatialGrid2D.add(mut g: SpatialGrid2D, id: u64, at: core.V2) fails { core.Diagnostic } {
+    if !is_place(at) { fail no_place("points[${id}]", at) }
+    g.entries.push(GridEntry { key: key_of(cell_of(at.x.to_f64(), g.cell), cell_of(at.y.to_f64(), g.cell)), id, at })
+    g.built = false
+}
+
+/// After the last `add` and before the first question.
+pub fn SpatialGrid2D.build(mut g: SpatialGrid2D) {
+    if g.built { return }
+    let n = g.entries.len()
+    let root = n / 2
+    while root > 0 {
+        root -= 1
+        sift_entries(mut g.entries, root, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let (first, last) = (g.entries[0], g.entries[end])
+        g.entries[0] = last
+        g.entries[end] = first
+        sift_entries(mut g.entries, 0, end)
+    }
+    g.built = true
+}
+
+/// Puts these in and nobody else, each by its index. When one is no place, the others are in and can be asked for, and the
+/// failure names the first such.
+pub fn SpatialGrid2D.rebuild(mut g: SpatialGrid2D, points: [core.V2]) fails { core.Diagnostic } {
+    g.clear()
+    let bad: Option<u64> = .None
+    for i in 0..points.len() {
+        if is_place(points[i]) { g.add(i, points[i])? } else if bad.is_none() { bad = .Some(i) }
+    }
+    g.build()
+    if bad is .Some(i) { fail no_place("points[${i}]", points[i]) }
+}
+
+/// Everybody at most `radius` away, the nearest first, and of two equally far the lower id. Replaces what is in `out`, which
+/// takes memory only when it is too small. An infinite radius is everybody.
+pub fn SpatialGrid2D.within(g: SpatialGrid2D, center: core.V2, radius: f32, mut out: Vec<Near>) fails { core.Diagnostic } {
+    out.clear()
+    g.check(center)?
+    if !(radius >= 0.0f32) {
+        fail core.Diagnostic {
+            code: "world.bad_radius", field: "radius", message: "nobody is within ${radius}", expected: "0 or more", actual: "${radius}",
+            fix: "check what the radius is worked out from",
+        }
+    }
+    let _ = g.scan(center, radius.to_f64(), g.entries.len(), mut out)
+    nearest_first(mut out)
+}
+
+/// The `count` nearest, or all when there are fewer, in the same order as `within`. Somebody who stands at `center` is among
+/// them: who looks for others than themselves asks for one more.
+pub fn SpatialGrid2D.nearest(g: SpatialGrid2D, center: core.V2, count: u64, mut out: Vec<Near>) fails { core.Diagnostic } {
+    out.clear()
+    g.check(center)?
+    if count == 0 || g.entries.is_empty() { return }
+    // Whoever is within a radius is nearer than all others. So the first radius with enough of them has the answer.
+    let radius = g.cell.to_f64()
+    if count < g.entries.len() {
+        loop {
+            let seen = g.scan(center, radius, count, mut out)
+            if out.len() == count || seen == g.entries.len() { break }
+            radius *= 2.0f64
+        }
+    }
+    if out.len() < count { let _ = g.scan(center, std.f64.INFINITY, count, mut out) }
+    nearest_first(mut out)
+}
+
+priv fn SpatialGrid2D.check(g: SpatialGrid2D, center: core.V2) fails { core.Diagnostic } {
+    if !g.built {
+        fail core.Diagnostic {
+            code: "world.grid_not_built", message: "points were added since the grid was built", expected: "build after the last add",
+            actual: "${g.entries.len()} points, not sorted", fix: "call SpatialGrid2D.build before asking",
+        }
+    }
+    if !is_place(center) { fail no_place("center", center) }
+}
+
+/// Puts the `most` nearest within `radius` in `out`, as a heap with the furthest on top. Returns how many it looked at.
+priv fn SpatialGrid2D.scan(g: SpatialGrid2D, center: core.V2, radius: f64, most: u64, mut out: Vec<Near>) -> u64 {
+    out.clear()
+    let (cx, cy) = (center.x.to_f64(), center.y.to_f64())
+    // A little more than the radius, as the sums below are rounded.
+    let (rx, ry) = (radius + (std.f64.abs(cx) + radius) * 1.0e-14f64, radius + (std.f64.abs(cy) + radius) * 1.0e-14f64)
+    let (x0, x1) = (cell_of(cx - rx, g.cell), cell_of(cx + rx, g.cell))
+    let (y0, y1) = (cell_of(cy - ry, g.cell), cell_of(cy + ry, g.cell))
+    let limit = radius * radius
+    let (n, seen) = (g.entries.len(), 0u64)
+    let i = g.first_from(0, key_of(x0, y0))
+    while i < n {
+        let e = g.entries[i]
+        let (x, y) = (e.key & 0xFFFF_FFFFu64, e.key >> 32u64)
+        if y > y1 { break }
+        // Only rows and columns that have somebody are ever visited, however large the radius.
+        if x < x0 { i = g.first_from(i, key_of(x0, y)); continue }
+        if x > x1 { i = g.first_from(i, key_of(x0, y + 1u64)); continue }
+        i += 1
+        seen += 1
+        let (dx, dy) = (e.at.x.to_f64() - cx, e.at.y.to_f64() - cy)
+        let near = Near { id: e.id, at: e.at, dist_sq: dx * dx + dy * dy }
+        if near.dist_sq > limit { continue }
+        if out.len() < most {
+            out.push(near)
+            let at = out.len() - 1
+            while at > 0 && nearer(out[(at - 1) / 2], out[at]) {
+                let up = (at - 1) / 2
+                let (a, b) = (out[up], out[at])
+                out[up] = b
+                out[at] = a
+                at = up
+            }
+        } else if nearer(near, out[0]) {
+            out[0] = near
+            sift_near(mut out, 0, most)
+        }
+    }
+    seen
+}
+
+/// The first entry from `from` on whose key is not below `key`.
+priv fn SpatialGrid2D.first_from(g: SpatialGrid2D, from: u64, key: u64) -> u64 {
+    let (low, high) = (from, g.entries.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        if g.entries[mid].key < key { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn is_place(p: core.V2) -> bool { std.f32.is_finite(p.x) && std.f32.is_finite(p.y) }
+priv fn no_place(path: str, p: core.V2) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "world.bad_position", path: path.clone(), message: "a position is no place", expected: "two finite numbers",
+        actual: "${p.x}, ${p.y}", fix: "find what made it: a division by 0, or the direction between two equal points",
+    }
+}
+/// 0 to 2 * `FARTHEST`. It never falls as `x` rises, which is all that a query needs.
+priv fn cell_of(x: f64, cell: f32) -> u64 { (std.num.clamp(std.f64.floor(x / cell.to_f64()), -FARTHEST, FARTHEST) + FARTHEST).to_u64() }
+priv fn key_of(x: u64, y: u64) -> u64 { y << 32u64 | x }
+
+// Heap sorts, as in time's overlap.blood: the library's own takes memory above 256.
+
+priv fn nearer(a: Near, b: Near) -> bool {
+    if a.dist_sq != b.dist_sq { return a.dist_sq < b.dist_sq }
+    if a.id != b.id { return a.id < b.id }
+    // The same id twice, at two places equally far.
+    if a.at.x != b.at.x { a.at.x < b.at.x } else { a.at.y < b.at.y }
+}
+/// Of a heap with the furthest on top.
+priv fn nearest_first(mut v: Vec<Near>) {
+    let end = v.len()
+    while end > 1 {
+        end -= 1
+        let (first, last) = (v[0], v[end])
+        v[0] = last
+        v[end] = first
+        sift_near(mut v, 0, end)
+    }
+}
+priv fn sift_near(mut v: Vec<Near>, from: u64, end: u64) {
+    let at = from
+    loop {
+        let child = at * 2 + 1
+        if child >= end { return }
+        if child + 1 < end && nearer(v[child], v[child + 1]) { child += 1 }
+        let (a, b) = (v[at], v[child])
+        if !nearer(a, b) { return }
+        v[at] = b
+        v[child] = a
+        at = child
+    }
+}
+priv fn sift_entries(mut v: Vec<GridEntry>, from: u64, end: u64) {
+    let at = from
+    loop {
+        let child = at * 2 + 1
+        if child >= end { return }
+        if child + 1 < end && v[child].key < v[child + 1].key { child += 1 }
+        let (a, b) = (v[at], v[child])
+        if a.key >= b.key { return }
+        v[at] = b
+        v[child] = a
+        at = child
+    }
+}
+
+// -------- to look at --------
+
+@derive(std.Json)
+pub struct GridView {
+    pub cell: f32 = 0.0f32
+    pub points: u64 = 0u64
+    /// Cells with somebody in them, and how many are in the fullest. When that is most of all points, the cells are too large.
+    pub cells: u64 = 0u64
+    pub fullest: u64 = 0u64
+    pub built: bool = false
+}
+pub fn SpatialGrid2D.view(g: SpatialGrid2D) -> GridView {
+    let v = GridView { cell: g.cell, points: g.entries.len(), built: g.built }
+    // Before it is built, points of one cell are not next to each other.
+    if !g.built { return v }
+    let run = 0u64
+    for i in 0..g.entries.len() {
+        if i == 0 || g.entries[i].key != g.entries[i - 1].key { v.cells += 1; run = 0u64 }
+        run += 1
+        v.fullest = std.num.max(v.fullest, run)
+    }
+    v
+}
+/// As JSON.
+pub fn SpatialGrid2D.inspect(g: SpatialGrid2D) -> str { std.json.encode(g.view()) }
+/// One line.
+pub fn SpatialGrid2D.inspect_text(g: SpatialGrid2D) -> str {
+    let v = g.view()
+    if v.built { "${v.points} points in ${v.cells} cells of ${v.cell}, at most ${v.fullest} in one" } else { "${v.points} points, not built" }
+}
