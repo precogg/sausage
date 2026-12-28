@@ -118,3 +118,4 @@ How to write one is in [ADR 0092](0092-how-we-write-adrs.md); begin with [TEMPLA
 | [0109](0109-built-in-materials.md) | Standard, Stylised and Unlit mesh materials | Accepted | yes |
 | [0110](0110-metal-shaders-by-default.md) | Metal Shaders by Default | Accepted | yes |
 | [0111](0111-build-once-tag-last.md) | Fast CI, Prebuilt Containers, and Build-Once Releases | Accepted | 0/5 |
+| [0113](0113-bounded-smooth-voxels.md) | Bounded Smooth Voxel Volumes, Surface Nets Extraction, and Volumetric Spatial Queries (`packages/voxel`) | Accepted | 0/5, 1 deferred |
