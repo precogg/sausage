@@ -25,7 +25,7 @@ const BUILD_DEPS = "Run `bun tools/build_deps.ts --with voice`";
 /** Whether a file of the repository goes into a release: not what only tests the engine, but all that a new game starts with. */
 export function ships(path: string): boolean {
   if (path.startsWith(TEMPLATE)) return true;
-  return /^(packages|shaders)\//.test(path) && !path.endsWith("_tests.blood") && !/^packages\/[^/]+\/tests\//.test(path);
+  return /^(packages|shaders|third_party)\//.test(path) && !path.endsWith("_tests.blood") && !/^packages\/[^/]+\/tests\//.test(path);
 }
 
 /** The files below `folder`, as paths from there. */
@@ -65,7 +65,7 @@ const text = (name: string, content: string): Entry => ({ name, bytes: Buffer.fr
 
 /** workspace.blood of a release: the engine's packages, without the examples that stay behind. */
 export function releaseWorkspace(own: string): string {
-  return own.replace(/^\s*"(?!packages\/)[^"]*",\n/gm, "");
+  return own.replace(/^\s*"(?!packages\/|third_party\/)[^"]*",\n/gm, "");
 }
 
 /** What an agent reads: how to work with the engine, and every topic of `sausage guide`. */
@@ -89,13 +89,14 @@ export type Packed = { path: string; file: string; version: string; sha256: stri
 
 /** Builds the command and writes the archive into `out`, with SHA256SUMS.txt and the description of the release beside it. */
 export function packageRelease(root: string, out: string, dirty: boolean): Packed {
+  verifyThirdParty(root);
   const changed = capture(["git", "status", "--porcelain"], root);
   if (changed !== "" && !dirty) throw new Error("the checkout has changes that are in no commit. Commit them, or pass --dirty for an archive to try out");
   const version = readFileSync(join(root, "VERSION"), "utf8").trim();
   const upgrade = readFileSync(join(root, "docs/UPGRADE.md"), "utf8");
   if (!upgrade.split(/\r?\n/).includes(`## ${version}`)) throw new Error(`docs/UPGRADE.md has no section "## ${version}". Say there what a game has to change`);
   const natives = vendor(root);
-  const tracked = capture(["git", "ls-files", "-z", "packages", "shaders"], root)?.split("\0").filter((p) => p && ships(p) && existsSync(join(root, p)));
+  const tracked = capture(["git", "ls-files", "-z", "packages", "shaders", "third_party"], root)?.split("\0").filter((p) => p && ships(p) && existsSync(join(root, p)));
   if (!tracked?.length) throw new Error("git lists no files of the engine");
 
   const built = mkdtempSync(join(tmpdir(), "sausage-package-"));
@@ -163,4 +164,27 @@ export function describe(
   writeFileSync(join(out, "SHA256SUMS.txt"), Object.values(targets).map((t) => `${t.sha256}  ${t.file}\n`).join(""));
   writeFileSync(join(out, `v${version}.json`), `${JSON.stringify(release, null, 2)}\n`);
   return release;
+}
+
+/** Same runtime tree and replacement patches as cli.third_party. */
+export function verifyThirdParty(root: string): void {
+  const dir = join(root, "third_party");
+  const manifest = Bun.TOML.parse(readFileSync(join(dir, "manifest.toml"), "utf8")) as {
+    packages: { name: string; members: string[]; notices: string[]; patches: string[]; upstream_hash: string; patched_hash: string }[];
+  };
+  for (const p of manifest.packages) {
+    const folder = join(dir, p.name);
+    const paths = below(folder).sort();
+    for (const file of [...p.notices, ...p.patches, ...p.members.map(m => m + "/package.blood")]) {
+      if (!paths.includes(file)) throw new Error(`missing third_party/${p.name}/${file}`);
+    }
+    for (const key of ["upstream_hash", "patched_hash"] as const) {
+      const lines = paths.map(file => {
+        const original = key === "upstream_hash" && p.patches.includes(file);
+        const path = original ? join(dir, "patches", p.name, file + ".before") : join(folder, file);
+        return `${sha256(readFileSync(path))}  ${file}\n`;
+      });
+      if (sha256(Buffer.from(lines.join(""))) !== p[key]) throw new Error(`third_party/${p.name} differs from ${key}`);
+    }
+  }
 }
