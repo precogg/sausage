@@ -267,6 +267,18 @@ Split `publish.yml` into two least-privilege jobs sharing that workflow-level co
 
 ### Slice 2b
 
+- **Measured on GitHub (run 52234688473):** the whole candidate took 9m24s, and the job `checks` 263 s. In run 52231300151, before the images, `checks` took 1,273 s.
+
 ### Slice 3
+
+- **The rules are in `tools/lib/ci_plan.ts`,** and `bun tools/ci_plan.ts --base origin/main` shows what a branch would run.
+- **`test` is split by folder,** and not by `test_shard.ts --packages`: `blood test` takes folders, and the same 3,168 tests run.
+- **Less of `tools/` reaches the packages:** only `build_deps.ts` and the parts of `tools/lib` that it uses. All of `tools/` still has its own tests.
+- **The setup of Windows and macOS is in `.github/actions/`,** shared with `release.yml`. The pin of Blood that `FETCHED` checks is there, and not in `ci.yml`.
+- **`images_smoke.yml` is called by `ci.yml`,** and can still be started by hand.
+- **Tests that need a GPU have `@tag("gpu")`,** 11 of them, and Windows skips them.
+- **`sandbox_voice --shared` tells the times of the real-time microphone check and does not count them.** It failed on a Mac of GitHub, which others use too. No result from a Mac of our own is recorded, so a fault there is not ruled out.
+- **`ci-ok` does not wait for `macos`** (question 3). A Mac that fails on `main` still fails the run, and `plan` then tests the same changes again with the next push.
+- **Measured on GitHub (run 52247810602):** the first run on `main`, of everything, took 7m36s. All passed but one test on the Mac, which counted on packets of the loopback to be there at once.
 
 ### Slice 4
