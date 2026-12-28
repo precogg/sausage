@@ -9,6 +9,8 @@
  *                                           with --untried it only builds, and `verify ARCHIVE --container` does the rest
  *     bun tools/release.ts verify ARCHIVE   install it into an empty folder, and make, test, build and play games with it
  *     bun tools/release.ts site FOLDER      add the archives in build/release, or --out DIR, to the files of sausage-engine.org in FOLDER
+ *     bun tools/release.ts publish --run ID --version X.Y.Z
+ *                                           verify a green candidate run of release.yml and publish it (tag last, idempotent)
  *
  * VERSION is the source. Right after the tag vX.Y.Z, main gets the next version, so that no checkout passes for a release.
  * See docs/decisions/0104-releases-versioning-and-installation.md.
@@ -18,6 +20,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { inContainer } from "./lib/container";
 import { TARGET, archiveName, packageRelease } from "./lib/package";
+import { publishRelease, realPublishDeps } from "./lib/publish";
 import { ROOT, capture, fail } from "./lib/run";
 import { addToSite } from "./lib/site";
 import { verifyRelease } from "./lib/verify";
@@ -107,7 +110,8 @@ export function bump(root: string, version: string): string[] {
 const USAGE = `usage: bun tools/release.ts check | bump X.Y.Z
        bun tools/release.ts package [--out DIR] [--dirty] [--container [--untried] | --verify [--any-glibc] [--no-gpu]]
        bun tools/release.ts verify ARCHIVE [--container | [--any-glibc] [--no-gpu] [--keep]]
-       bun tools/release.ts site SITE_FOLDER [--out DIR]`;
+       bun tools/release.ts site SITE_FOLDER [--out DIR]
+       bun tools/release.ts publish --run RUN_ID --version X.Y.Z [--repo OWNER/REPO]`;
 
 function versions(): void {
   const errors = check(ROOT);
@@ -169,6 +173,28 @@ async function main(verb: string | undefined, args: string[]): Promise<void> {
       versions();
       const now = addToSite(ROOT, resolve(String(values.out ?? join(ROOT, "build/release"))), resolve(given[0]));
       return console.log(`the latest release is ${now.version}, and the list has number ${now.sequence}`);
+    }
+    case "publish": {
+      const { values } = wordsOf(args, { run: { type: "string" }, version: { type: "string" }, repo: { type: "string" } }, 0);
+      const runId = String(values.run ?? "").trim();
+      const version = String(values.version ?? "").trim();
+      const repo = String(values.repo ?? process.env.GITHUB_REPOSITORY ?? "").trim();
+      const ref = String(process.env.GITHUB_REF ?? "").trim();
+      if (!runId || !version || !repo) fail(USAGE, 2);
+      const res = publishRelease(
+        {
+          runId,
+          version,
+          repo,
+          ref,
+          root: ROOT,
+          githubOutput: process.env.GITHUB_OUTPUT,
+          stepSummary: process.env.GITHUB_STEP_SUMMARY,
+          checkVersions: check,
+        },
+        realPublishDeps(repo),
+      );
+      return console.log(`published ${res.tag} from ${res.headSha.slice(0, 12)} (state=${res.resumedState}, site_sha=${res.siteSha.slice(0, 12)})`);
     }
     default:
       fail(USAGE, 2);

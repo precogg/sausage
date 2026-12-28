@@ -13,6 +13,9 @@ const OS = { linux: "linux", darwin: "macos", win32: "windows" }[process.platfor
 /** As `target_name` in packages/cli/src/version.blood. */
 export const TARGET = `${OS}-${process.arch === "arm64" ? "arm64" : "x86_64"}`;
 
+/** The official release targets required when publishing a release. */
+export const RELEASE_TARGETS = ["linux-x86_64", "windows-x86_64", "macos-arm64"] as const;
+
 export const archiveName = (version: string, target: string): string => `sausage-${version}-${target}.${target.startsWith("windows") ? "zip" : "tar.gz"}`;
 export const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
@@ -128,7 +131,11 @@ export function packageRelease(root: string, out: string, dirty: boolean): Packe
  * Writes SHA256SUMS.txt and v<version>.json for all archives in `out`: the release as `sausage toolchain install` reads it.
  * Who publishes it gives it its place in the row of releases, and the versions that were taken back.
  */
-export function describe(root: string, out: string, { sequence = 1, revoked = [] as string[] } = {}): any {
+export function describe(
+  root: string,
+  out: string,
+  { sequence = 1, revoked = [] as string[], required }: { sequence?: number; revoked?: string[]; required?: readonly string[] } = {},
+): any {
   const version = readFileSync(join(root, "VERSION"), "utf8").trim();
   const targets: Record<string, { file: string; sha256: string; size: number }> = {};
   for (const file of readdirSync(out).sort()) {
@@ -139,6 +146,12 @@ export function describe(root: string, out: string, { sequence = 1, revoked = []
     targets[target] = { file, sha256: sha256(bytes), size: bytes.length };
   }
   if (!Object.keys(targets).length) throw new Error(`no archive of ${version} is in ${out}`);
+  if (required) {
+    const missing = required.filter((t) => !(t in targets));
+    if (missing.length) throw new Error(`missing required archive${missing.length > 1 ? "s" : ""} of ${version} in ${out}: ${missing.join(", ")}`);
+    const extra = Object.keys(targets).filter((t) => !required.includes(t));
+    if (extra.length) throw new Error(`unexpected target archive${extra.length > 1 ? "s" : ""} of ${version} in ${out}: ${extra.join(", ")}`);
+  }
   const release = {
     schema_version: 1, sequence, version,
     blood_toolchain: readFileSync(join(root, "workspace.blood"), "utf8").match(/^\s*toolchain: "([^"]*)"/m)![1],

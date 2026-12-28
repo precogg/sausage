@@ -4,9 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LIMITS, checked, isPortable, tarGz, zip } from "./lib/archive";
-import { TARGET, archiveName, describe, releaseWorkspace, sha256, ships, vendor } from "./lib/package";
+import { RELEASE_TARGETS, TARGET, archiveName, describe, releaseWorkspace, sha256, ships, vendor } from "./lib/package";
 import { ROOT, WINDOWS } from "./lib/run";
-import { addToSite } from "./lib/site";
+import { addToSite, checkSitePreflight } from "./lib/site";
 import { isLater, tooNew } from "./lib/verify";
 import { isBefore } from "./lib/versions";
 
@@ -104,28 +104,65 @@ test("the description of a release names every archive, and none of another vers
   expect(() => describe(root, out)).toThrow("no archive of 1.2.3");
 });
 
-test("the list of releases only grows, and an older release does not become the latest", () => {
+test("describe enforces required targets when asked (ADR 0111)", () => {
+  const out = join(root, "out");
+  put("VERSION", "1.2.3\n");
+  put("workspace.blood", `Workspace {\n    toolchain: "0.0.25"\n}\n`);
+  for (const c of [["git", "init", "-q"], ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]]) Bun.spawnSync(c, { cwd: root });
+  put(`out/${archiveName("1.2.3", "linux-x86_64")}`, "lin");
+  expect(() => describe(root, out, { required: RELEASE_TARGETS })).toThrow("missing required archives");
+  put(`out/${archiveName("1.2.3", "windows-x86_64")}`, "win");
+  put(`out/${archiveName("1.2.3", "macos-arm64")}`, "mac");
+  const ok = describe(root, out, { required: RELEASE_TARGETS });
+  expect(Object.keys(ok.targets).sort()).toEqual([...RELEASE_TARGETS].sort());
+  put(`out/${archiveName("1.2.3", "linux-arm64")}`, "extra");
+  expect(() => describe(root, out, { required: RELEASE_TARGETS })).toThrow("unexpected target archive");
+});
+
+test("the list of releases only grows, protects installers on older/retry releases, and accepts identical retries", () => {
   const site = join(root, "site");
-  const add = (version: string) => {
+  const add = (version: string, bytes = version) => {
     rmSync(join(root, "out"), { recursive: true, force: true });
     put("VERSION", `${version}\n`);
-    put(`out/${archiveName(version, TARGET)}`, version);
+    put(`out/${archiveName(version, TARGET)}`, bytes);
     return addToSite(root, join(root, "out"), site);
   };
   put("workspace.blood", `Workspace {\n    toolchain: "0.0.24"\n}\n`);
-  put("tools/install/install.sh", "sh");
-  put("tools/install/install.ps1", "ps");
+  put("tools/install/install.sh", "sh-009");
+  put("tools/install/install.ps1", "ps-009");
   for (const c of [["git", "init", "-q"], ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]]) Bun.spawnSync(c, { cwd: root });
   const stable = () => JSON.parse(readFileSync(join(site, "release/stable.json"), "utf8"));
-  expect(add("0.0.9")).toMatchObject({ version: "0.0.9", sequence: 1 });
-  expect(add("0.0.10")).toMatchObject({ version: "0.0.10", sequence: 2 });
+  expect(add("0.0.9")).toMatchObject({ version: "0.0.9", sequence: 1, changed: true, isLatest: true });
+  put("tools/install/install.sh", "sh-010");
+  put("tools/install/install.ps1", "ps-010");
+  expect(add("0.0.10")).toMatchObject({ version: "0.0.10", sequence: 2, changed: true, isLatest: true });
+  expect(readFileSync(join(site, "install.sh"), "utf8")).toBe("sh-010");
+
+  // Revoke 0.0.8 and backfill older 0.0.7: stable.json stays on 0.0.10 and installers stay on 0.0.10.
   put("site/release/stable.json", JSON.stringify({ ...stable(), sequence: 3, revoked_versions: ["0.0.8"] }));
-  add("0.0.7");
+  put("tools/install/install.sh", "sh-007-old");
+  put("tools/install/install.ps1", "ps-007-old");
+  expect(add("0.0.7")).toMatchObject({ version: "0.0.10", sequence: 4, changed: true, isLatest: false });
   expect(stable()).toMatchObject({ version: "0.0.10", tag: "v0.0.10", sequence: 4, revoked_versions: ["0.0.8"] });
   expect(JSON.parse(readFileSync(join(site, "release/versions/v0.0.7.json"), "utf8"))).toMatchObject({ version: "0.0.7", sequence: 4 });
+  expect(readFileSync(join(site, "install.sh"), "utf8")).toBe("sh-010");
+  expect(readFileSync(join(site, "install.ps1"), "utf8")).toBe("ps-010");
+
+  // Revoked version is rejected.
   expect(() => add("0.0.8")).toThrow("taken back");
-  expect(() => add("0.0.9")).toThrow("out already");
-  expect([stable().sequence, readFileSync(join(site, "install.sh"), "utf8"), existsSync(join(site, "release/versions/v0.0.8.json"))]).toEqual([4, "sh", false]);
+
+  // Identical retry of 0.0.9 after intervening 0.0.10 & revocation succeeds as no-op without changing sequence or installers.
+  const v9Before = readFileSync(join(site, "release/versions/v0.0.9.json"), "utf8");
+  const stableBefore = readFileSync(join(site, "release/stable.json"), "utf8");
+  expect(add("0.0.9", "0.0.9")).toMatchObject({ version: "0.0.10", sequence: 4, changed: false, isLatest: false });
+  expect(readFileSync(join(site, "release/versions/v0.0.9.json"), "utf8")).toBe(v9Before);
+  expect(readFileSync(join(site, "release/stable.json"), "utf8")).toBe(stableBefore);
+  expect(readFileSync(join(site, "install.sh"), "utf8")).toBe("sh-010");
+
+  // Differing bytes for an existing version are refused (both in checkSitePreflight and addToSite).
+  expect(() => add("0.0.9", "0.0.9-tampered")).toThrow("out already with different bytes");
+  expect(() => checkSitePreflight(root, join(root, "out"), site)).toThrow("out already with different bytes");
+  expect([stable().sequence, existsSync(join(site, "release/versions/v0.0.8.json"))]).toEqual([4, false]);
   expect([isBefore("0.0.9", "0.0.10"), isBefore("0.1.0", "0.0.9"), isBefore("1.0.0", "1.0.0")]).toEqual([true, false, false]);
 });
 

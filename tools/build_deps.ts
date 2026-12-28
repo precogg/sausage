@@ -19,6 +19,7 @@ import { constants, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, r
 import { basename, dirname, isAbsolute, join, parse } from "node:path";
 import { parseArgs } from "node:util";
 import { ROOT, WINDOWS, capture, fail, run } from "./lib/run";
+import { computeDepStamp, computeEnvironmentHash, computeJoltShimStamp } from "./lib/dep_stamps";
 import { GCC_LICENSE, LICENSES } from "./lib/licenses";
 import { type Dependency, PINS, fetchSource, verifiedSource } from "./lib/sources";
 
@@ -187,9 +188,26 @@ function license(name: Dependency): string {
   return text;
 }
 
-/** Runs one dependency's build, unless `output` exists and was built from the same pin and flags. */
+let cachedEnvHash: string | undefined;
+function envHash(): string {
+  if (!cachedEnvHash) {
+    cachedEnvHash = computeEnvironmentHash(ROOT, {
+      platform: process.platform,
+      arch: process.arch,
+      deploymentTarget: process.platform === "darwin" ? (process.env.MACOSX_DEPLOYMENT_TARGET ?? "") : "",
+      cc: CC,
+      ccVersion: capture([CC, "--version"])?.split("\n")[0] ?? "",
+      cxx: CXX,
+      cxxVersion: capture([CXX, "--version"])?.split("\n")[0] ?? "",
+      ar: AR,
+    });
+  }
+  return cachedEnvHash;
+}
+
+/** Runs one dependency's build, unless `output` exists and was built from the same pin, flags, toolchain, and recipe. */
 function step(name: Dependency, output: string, flags: string[], make: () => void): void {
-  const key = createHash("sha256").update([PINS[name][1], ...flags].join("\n")).digest("hex");
+  const key = computeDepStamp(PINS[name][1], flags, envHash());
   const stamp = join(INSTALL, "stamps", name);
   if (existsSync(output) && existsSync(stamp) && readFileSync(stamp, "utf8") === key) {
     console.log(`[ok] ${name} is up to date`);
@@ -288,7 +306,25 @@ function cmakeJoltShim(name: string, flags: string[] = []): string {
 }
 
 function buildJoltShim(): void {
-  copyFile(cmakeJoltShim("jolt_shim"), installed(libName("jolt_shim")));
+  const output = installed(libName("jolt_shim"));
+  const stamp = join(INSTALL, "stamps", "jolt_shim");
+  const joltStampPath = join(INSTALL, "stamps", "JoltPhysics");
+  const joltStamp = existsSync(joltStampPath) ? readFileSync(joltStampPath, "utf8") : "";
+  const key = computeJoltShimStamp({
+    envHash: envHash(),
+    flags: [...CMAKE_COMMON, ...STL_FLAGS],
+    joltStamp,
+    joltCmakeDir: join(INSTALL, "lib/cmake/Jolt"),
+    csrcDir: join(PACKAGES, "jolt/csrc"),
+  });
+  if (existsSync(output) && existsSync(stamp) && readFileSync(stamp, "utf8") === key) {
+    console.log("[ok] jolt_shim is up to date");
+    return;
+  }
+  rmSync(stamp, { force: true });
+  copyFile(cmakeJoltShim("jolt_shim"), output);
+  mkdirSync(dirname(stamp), { recursive: true });
+  writeFileSync(stamp, key);
 }
 
 /**
