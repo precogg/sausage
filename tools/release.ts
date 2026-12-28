@@ -6,7 +6,8 @@
  *     bun tools/release.ts bump 0.0.2       write a new version into all of them
  *     bun tools/release.ts package          the archive of this version for this system, in build/release or --out DIR
  *                                           --container builds it in Debian 11, as for a real release on Linux, and tries it there without playing;
- *                                           with --untried it only builds, and `verify ARCHIVE --container` does the rest
+ *                                           with --untried it only builds, and `verify ARCHIVE --container` does the rest.
+ *                                           --pull takes the images from ghcr.io (ADR 0111) and builds none
  *     bun tools/release.ts verify ARCHIVE   install it into an empty folder, and make, test, build and play games with it
  *     bun tools/release.ts site FOLDER      add the archives in build/release, or --out DIR, to the files of sausage-engine.org in FOLDER
  *     bun tools/release.ts publish --run ID --version X.Y.Z
@@ -33,7 +34,7 @@ const LOCK = "package.lock";
 const LICENSE = "packages/core/licenses/blood.txt";
 
 /** Files with a version of Blood and its SHA-256. */
-const FETCHED = [["tools/release/Dockerfile", /^ARG BLOOD=(.*)$/m], [".github/workflows/release.yml", /^ {2}BLOOD: (.*)$/m], ["tools/mac.ts", /^const BLOOD = "(.*)";$/m]] as const;
+const FETCHED = [["tools/release/Dockerfile", /^ARG BLOOD=(.*)$/m], ["tools/ci/Dockerfile", /^ARG BLOOD=(.*)$/m], [".github/workflows/release.yml", /^ {2}BLOOD: (.*)$/m], ["tools/mac.ts", /^const BLOOD = "(.*)";$/m]] as const;
 
 const ENGINE_LINE = /^(pub const ENGINE_VERSION: str = ")([^"]*)(")/m;
 const BLOOD_LINE = /^(pub const BLOOD_TOOLCHAIN: str = ")([^"]*)(")/m;
@@ -108,8 +109,8 @@ export function bump(root: string, version: string): string[] {
 }
 
 const USAGE = `usage: bun tools/release.ts check | bump X.Y.Z
-       bun tools/release.ts package [--out DIR] [--dirty] [--container [--untried] | --verify [--any-glibc] [--no-gpu]]
-       bun tools/release.ts verify ARCHIVE [--container | [--any-glibc] [--no-gpu] [--keep]]
+       bun tools/release.ts package [--out DIR] [--dirty] [--container [--untried] [--pull] | --verify [--any-glibc] [--no-gpu]]
+       bun tools/release.ts verify ARCHIVE [--container [--pull] | [--any-glibc] [--no-gpu] [--keep]]
        bun tools/release.ts site SITE_FOLDER [--out DIR]
        bun tools/release.ts publish --run RUN_ID --version X.Y.Z [--repo OWNER/REPO]`;
 
@@ -150,23 +151,24 @@ async function main(verb: string | undefined, args: string[]): Promise<void> {
       return main("check", []);
     }
     case "package": {
-      const { values } = wordsOf(args, { out: { type: "string" }, dirty: { type: "boolean" }, container: { type: "boolean" }, untried: { type: "boolean" }, verify: { type: "boolean" }, ...TRY }, 0);
+      const { values } = wordsOf(args, { out: { type: "string" }, dirty: { type: "boolean" }, container: { type: "boolean" }, untried: { type: "boolean" }, pull: { type: "boolean" }, verify: { type: "boolean" }, ...TRY }, 0);
       versions();
       const out = resolve(String(values.out ?? join(ROOT, "build/release")));
-      if (values.untried && !values.container) fail(USAGE, 2);
-      if (values.container) return inContainer(ROOT, out, values.untried ? "make" : undefined);
+      if ((values.untried || values.pull) && !values.container) fail(USAGE, 2);
+      if (values.container) return inContainer(ROOT, out, { only: values.untried ? "make" : undefined, pull: values.pull === true });
       const made = packageRelease(ROOT, out, values.dirty === true);
       console.log(`${made.path}\n${made.files} files, ${(made.size / 1e6).toFixed(1)} MB, sha256 ${made.sha256}`);
       return values.verify ? tryOut(made.path, values) : undefined;
     }
     case "verify": {
-      const { values, given } = wordsOf(args, { ...TRY, container: { type: "boolean" } }, 1);
+      const { values, given } = wordsOf(args, { ...TRY, container: { type: "boolean" }, pull: { type: "boolean" } }, 1);
       const archive = resolve(given[0]);
+      if (values.pull && !values.container) fail(USAGE, 2);
       if (!values.container) return tryOut(archive, values);
       // The container looks for the archive of the commit in the folder.
       const name = archiveName(readFileSync(join(ROOT, VERSION), "utf8").trim(), TARGET);
       if (!existsSync(archive) || basename(archive) !== name) fail(`error: ${archive} is not the ${name} of this commit`, 2);
-      return inContainer(ROOT, dirname(archive), "try");
+      return inContainer(ROOT, dirname(archive), { only: "try", pull: values.pull === true });
     }
     case "site": {
       const { values, given } = wordsOf(args, { out: { type: "string" } }, 1);

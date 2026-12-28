@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # Where the archive for Linux is built and tried: `bun tools/release.ts package --container` (ADR 0104). Debian 11 has glibc 2.31, so what is
 # built here runs, and links into games, on that and everything later. All of it is pinned: the image, the day of Debian's archive, and
-# the SHA-256 of each download. LLVM 19 for Debian 11 gets no more changes.
+# the SHA-256 of each download. LLVM 19 for Debian 11 gets no more changes. It is built from the repository's folder, of which .dockerignore
+# lets it see the recipe of the native libraries, and images.yml pushes both stages (ADR 0111).
 FROM debian:11@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9 AS player
 
 # `player` is the machine of somebody who makes games: Blood, Clang and the C library, and none of the engine's own build tools.
@@ -36,11 +37,13 @@ ARG BUN_SHA256=a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e
 RUN curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v$BUN/bun-linux-x64.zip" -o /tmp/bun.zip \
  && echo "$BUN_SHA256  /tmp/bun.zip" | sha256sum -c \
  && unzip -j /tmp/bun.zip '*/bun' -d /usr/local/bin && rm /tmp/bun.zip
+# The user that owns a checkout on GitHub's runners.
+RUN groupadd --gid 1001 runner && useradd --uid 1001 --gid 1001 --create-home --shell /bin/bash runner
 WORKDIR /work
 
 # `maker` builds the native libraries too. SDL opens the libraries of each window and sound system at run time, and has only those
 # whose headers are here.
-FROM player AS maker
+FROM player AS maker-tools
 RUN apt-get update && apt-get install -y gcc g++ ninja-build pkg-config \
       libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
       libegl-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
@@ -53,3 +56,14 @@ RUN curl -fsSL "https://github.com/Kitware/CMake/releases/download/v$CMAKE/cmake
  && tar -xzf /tmp/cmake.tar.gz -C /usr/local --strip-components 1 --no-same-owner && rm /tmp/cmake.tar.gz
 # Its g++ is too old for Jolt as well. The C++ library is still that of g++.
 ENV CXX=clang++
+
+FROM maker-tools AS natives
+WORKDIR /src
+COPY tools tools
+COPY packages/jolt/csrc packages/jolt/csrc
+RUN bun tools/build_deps.ts --with voice
+
+FROM maker-tools AS maker
+COPY --from=natives /src/vendor/install /opt/sausage-vendor/install
+# build_deps.ts starts from it where a checkout has no libraries yet.
+ENV SAUSAGE_VENDOR_SEED=/opt/sausage-vendor/install

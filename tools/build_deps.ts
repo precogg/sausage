@@ -12,7 +12,7 @@
  * staged unless somebody asks for it by name.
  *
  * Sources, builds and installs live in vendor/. Every step is skipped while its pin and flags are unchanged. A new git
- * worktree starts from a copy of what the main checkout has built.
+ * worktree starts from a copy of what the main checkout has built, and our images from what SAUSAGE_VENDOR_SEED names.
  */
 import { createHash } from "node:crypto";
 import { constants, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -147,14 +147,22 @@ function stampsOf(install: string): string {
 }
 
 /**
- * In a worktree that has built nothing yet, copies the main checkout's install. It is only a start: each step still compares
- * its stamp, and builds what has another pin or other flags here.
+ * Where nothing is built yet, copies what is: the install that SAUSAGE_VENDOR_SEED names, as in our images (ADR 0111), or in a
+ * worktree that of the main checkout. It is only a start: each step still compares its stamp, and builds what has another pin or
+ * other flags here.
  */
-function startFromMainCheckout(): void {
+function startFromElsewhere(): void {
   if (existsSync(INSTALL)) return;
+  const seed = process.env.SAUSAGE_VENDOR_SEED;
+  if (seed) {
+    if (!stampsOf(seed)) fail(`SAUSAGE_VENDOR_SEED is ${seed}, which has no libraries of build_deps.ts; unset it to build them here`);
+    return startFrom(seed);
+  }
   const git = capture(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], ROOT);
-  if (!git || basename(git) !== ".git") return;
-  const theirs = join(dirname(git), "vendor/install");
+  if (git && basename(git) === ".git") startFrom(join(dirname(git), "vendor/install"));
+}
+
+function startFrom(theirs: string): void {
   if (theirs === INSTALL) return;
   const stamps = stampsOf(theirs);
   if (!stamps) return;
@@ -407,7 +415,7 @@ if (values["shim-only"] && wanted.length) fail("--shim-only builds nothing but t
 if (values["shim-asan"] && (values["shim-only"] || wanted.length)) fail("--shim-asan builds nothing but the sanitized Jolt shim: leave out the other options", 2);
 if (values["shim-asan"] && process.platform !== "linux") fail("--shim-asan is for Linux only", 2);
 
-startFromMainCheckout();
+startFromElsewhere();
 if (values["shim-asan"]) {
   buildSanitizedJoltShim();
 } else if (values["shim-only"]) {

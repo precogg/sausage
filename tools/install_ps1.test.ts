@@ -1,7 +1,7 @@
 /**
  * tools/install/install.ps1 (ADR 0104). On Windows with its own PowerShell 5.1, and elsewhere with `pwsh`, where a folder with `curl` and
  * bsdtar stands for System32, and the releases are scripts that only tell their version. What needs those, or a site of our own, is
- * left out on Windows, whose curl takes no certificate of ours. Run with `bun test ./tools/install_ps1.test.ts`. With SAUSAGE_ARCHIVE set
+ * left out on Windows, whose curl takes no certificate of ours. Without them the tests are left out, but fail on GitHub's Linux. Run with `bun test ./tools/install_ps1.test.ts`. With SAUSAGE_ARCHIVE set
  * to a real archive for Windows, that one is installed too, there.
  */
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
@@ -18,6 +18,8 @@ const base = realpathSync(mkdtempSync(join(tmpdir(), "sausage é ")));
 const script = join(ROOT, "tools/install/install.ps1");
 const shell = WINDOWS ? join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe") : (Bun.which("pwsh") ?? "");
 const [here, played] = [test.skipIf(!shell), test.skipIf(!shell || WINDOWS || !Bun.which("bsdtar"))];
+// On our own runners nothing may be left out unseen (ADR 0111).
+if (process.env.CI === "true" && process.platform === "linux" && (!shell || !Bun.which("bsdtar"))) throw new Error("these tests need `pwsh` and `bsdtar`, which the image sausage-ci has");
 const site = new Map<string, Uint8Array | string>();
 let server: Mirror | undefined;
 let count = 0;
