@@ -47,9 +47,11 @@ RUN bun tools/build_deps.ts --with voice
 FROM base AS packages
 WORKDIR /src
 COPY package.lock .
-# A workspace of nothing but the pin, so that another member makes no other image.
+# A workspace of nothing but the pin, so that another member makes no other image. Blood keeps what it fetches
+# to its user, and here others copy it.
 RUN printf 'Workspace {\n    members: []\n    toolchain: "%s"\n}\n' "$BLOOD" > workspace.blood \
- && umask 022 && XDG_CACHE_HOME=/tmp/cache blood pkg fetch && ls /tmp/cache/blood/v1/pkgs/* > /dev/null
+ && XDG_CACHE_HOME=/tmp/cache blood pkg fetch \
+ && chmod -R a+rX /tmp/cache/blood/v1/pkgs
 
 FROM base AS ci
 COPY --from=packages /tmp/cache/blood/v1/pkgs /opt/sausage-pkgs
