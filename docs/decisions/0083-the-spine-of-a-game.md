@@ -2,6 +2,7 @@
 
 - **Date:** 2026-12-25
 - **Status:** Accepted
+- **Amended by:** [ADR 0114](0114-web-stack.md) (allows preset-specific host entry templates sharing one gameplay spine)
 - **Builds on:** [ADR 0008](0008-build-run-dev.md), [ADR 0043](0043-show-and-data-assets.md), [ADR 0077](0077-events-that-every-reader-hears-once.md), [ADR 0078](0078-a-state-machine-and-a-grid-for-neighbours.md)
 
 ## Context

@@ -2,6 +2,7 @@
 
 - **Date:** 2026-12-23
 - **Status:** Accepted
+- **Amended by:** [ADR 0114](0114-web-stack.md) (adds pure-Blood and browser Ring 1/Ring 2 packages, audited `third_party/` FFI/unsafe, and multiple production entry packages)
 
 ## Context
 Traditional game engines conflate authoring templates, spatial attachment, runtime memory layout, and execution order into one runtime `Node` / `Actor` tree, while allowing gameplay code unrestricted access to native engine state. Meanwhile, code-first engines that omit a standard handle/pool vocabulary suffer ecosystem fragmentation as every game invents incompatible IDs.

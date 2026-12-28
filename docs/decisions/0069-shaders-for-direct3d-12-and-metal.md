@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-24
 - **Status:** Accepted. Direct3D 12 and Metal stay **unproven**: nothing here ran on either.
-- **Amended by:** [ADR 0110](0110-metal-shaders-by-default.md): Metal has run, its code is there by default, and a release has only the code that its system can use
+- **Amended by:** [ADR 0110](0110-metal-shaders-by-default.md): Metal has run, its code is there by default, and a release has only the code that its system can use; [ADR 0114](0114-web-stack.md): adds `wgsl`, cooked `discards` metadata (`SGS3`), and per-target shader stripping
 - **Refines:** [ADR 0034](0034-windows-as-built.md), [ADR 0035](0035-wgsl-shaders.md), [ADR 0051](0051-pipeline-preparation.md)
 
 ## Context

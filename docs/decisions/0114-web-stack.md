@@ -1,9 +1,10 @@
 # ADR 0114: Composable Backend Ingredients, Pure-Blood Default Preset, and Browser Targets
 
 - **Date:** 2026-12-28
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-28, by the user
 - **Builds on:** [ADR 0001](0001-three-ring-workspace-and-dependencies.md), [ADR 0035](0035-wgsl-shaders.md), [ADR 0051](0051-pipeline-preparation.md), [ADR 0062](0062-netlab-chaos-and-multi-peer-harness.md), [ADR 0068](0068-steamworks-shim.md), [ADR 0069](0069-shaders-for-direct3d-12-and-metal.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0079](0079-netcode.md), [ADR 0083](0083-the-spine-of-a-game.md), [ADR 0089](0089-content-packs-vfs-and-streaming.md), [ADR 0104](0104-releases-versioning-and-installation.md), [ADR 0110](0110-metal-shaders-by-default.md)
-- **Amends:** (on acceptance)
+- **Amends:**
   - [ADR 0001](0001-three-ring-workspace-and-dependencies.md) and `AGENTS.md`: adds Ring 1 (`desktop_io`, `box3d_api`, `box3d`, `audio_baudio`), Ring 2 (`window_bgpu`, `gpu_bgpu`, `audio_baudio_native`, `audio_baudio_web`, `web_host`, `net_web`), and Ring 2 dev-only (`runner_core`, `box3d_dev`) packages; documents audited FFI/unsafe in `third_party/`; allows multiple production entry packages
   - [ADR 0051](0051-pipeline-preparation.md): defines non-blocking browser pipeline validation (`Pending` until async completion; `wait: true` cannot block on `wasm32`)
   - [ADR 0069](0069-shaders-for-direct3d-12-and-metal.md) and [ADR 0110](0110-metal-shaders-by-default.md): adds `wgsl` to `cook.Formats` and default cooked formats, adds cooked `discards` metadata (`SGS3`), and strips shaders per target's GPU ingredient
@@ -11,13 +12,13 @@
   - [ADR 0083](0083-the-spine-of-a-game.md): allows preset-specific host entry templates sharing one gameplay spine
   - [ADR 0104](0104-releases-versioning-and-installation.md): includes `third_party/` vendored Blood sources and pre-bundled browser runtime/rendezvous assets in engine releases
 
-## Open questions
+## Open questions (all answered on 2026-12-28)
 
-1. **Name for the C/C++ native preset (`sdl3` `SDL_GPU` + `jolt` + `audio`)?** Once proven (Slice 9), the pure-Blood preset (`desktop_io` + `window_bgpu` + `gpu_bgpu` + `box3d` + `audio_baudio` + `audio_baudio_native` on desktop—zero C/C++ archives in shipped single-player games—and `web_host` + `gpu_bgpu` + `box3d` + `audio_baudio` + `audio_baudio_web` + `net_web` in the browser) becomes the default for `sausage new`. Games needing full desktop gamepads/haptics/IME today swap in optional `sdl3` (window-only); games targeting consoles or tuned for Jolt active ragdolls (such as `games/ragball` and `packages/human`) use the C/C++ preset or custom wiring. *(Recommended: `console` or `sdl-jolt`—pick one name before Slice 8.)*
-2. **Step-driven frame loop instead of JSPI?** `bgpu`'s own web demo pauses WebAssembly to wait on the browser via JSPI, which [caniuse](https://caniuse.com/wf-wasm-jspi) lists for Chrome and Edge only. Driving frames from the host (`sausage_start`, `sausage_frame`, `sausage_tick`, `sausage_stop`) avoids JSPI on `wasm32-unknown-unknown`, avoids Asyncify if `sdl3`/`jolt` ever run under Emscripten, and wraps trivially in a native `while` loop. *(Recommended: yes.)*
-3. **Browser play over WebRTC first, WebTransport later?** WebRTC lets one player's tab host, matching ADR 0079. WebTransport needs a dedicated server, which no Sausage game has yet. *(Recommended: WebRTC first; WebTransport stays `undecided` until a game wants dedicated servers.)*
-4. **Who runs the rendezvous and relay servers?** Two browsers need a signaling server to meet, and strict NATs need a TURN relay. *(Recommended: Sausage ships `tools/rendezvous.ts` for each game to self-host and issue short-lived TURN credentials from an operator-supplied secret. Sausage hosts neither.)*
-5. **Gate browser-only work after Slice 5, and the default-preset flip after Slice 8?** `bgpu`, `bbox3d`, and `baudio` are days old. Native slices 1–4 pay off on desktop regardless of browser results; browser-only slices 6–7 proceed only if Slice 5 passes real-GPU browser proofs (Chrome + at least one of Firefox or Safari), and flipping `sausage new`'s default (Slice 9) requires explicit user sign-off on full proofs and benchmarks—noting that `packages/human` and `packages/human_nav` remain `jolt`-backed until a `box3d` rig variant is built. *(Recommended: yes.)*
+1. **Name for the C/C++ native preset (`sdl3` `SDL_GPU` + `jolt` + `audio`)?** *Answered on 2026-12-28:* **`sdl-jolt`**. Once proven (Slice 9), the pure-Blood preset (`blood`: `desktop_io` + `window_bgpu` + `gpu_bgpu` + `box3d` + `audio_baudio` + `audio_baudio_native` on desktop—zero C/C++ archives in shipped single-player games—and `web_host` + `gpu_bgpu` + `box3d` + `audio_baudio` + `audio_baudio_web` + `net_web` in the browser) becomes the default for `sausage new`. Games needing full desktop gamepads/haptics/IME today swap in optional `sdl3` (window-only); games targeting consoles or tuned for Jolt active ragdolls (such as `games/ragball` and `packages/human`) use `sdl-jolt` or custom wiring.
+2. **Step-driven frame loop instead of JSPI?** *Answered on 2026-12-28:* **yes** (`sausage_start`, `sausage_frame`, `sausage_tick`, `sausage_stop` instead of JSPI).
+3. **Browser play over WebRTC first, WebTransport later?** *Answered on 2026-12-28:* **yes** (WebRTC first; WebTransport stays `undecided` until a game wants dedicated servers).
+4. **Who runs the rendezvous and relay servers?** *Answered on 2026-12-28:* **yes**—Sausage ships `tools/rendezvous.ts` for each game to self-host and issue short-lived TURN credentials from an operator-supplied secret (Sausage hosts neither), **plus a Cloudflare-oriented scaling guide** (Cloudflare Realtime/Calls TURN for global anycast relay and Cloudflare Workers / Durable Objects for scaled signaling, delivered in Slice 8's guide text).
+5. **Gate browser-only work after Slice 5, and the default-preset flip after Slice 8?** *Answered on 2026-12-28:* **yes** (browser-only Slices 6–7 proceed only after Slice 5 passes real-GPU proofs in Chrome plus at least one of Firefox or Safari; flipping `sausage new`'s default preset in Slice 9 requires explicit user sign-off after Slice 8; `packages/human` and `packages/human_nav` remain `jolt`-backed until a `box3d` rig variant is built).
 
 ## Context
 
@@ -100,7 +101,7 @@ Switching stacks does not need to be automatic behind a leaky lowest-common-deno
 - **Pure-Blood preset (`blood`, target default once Slice 9 passes):**
   - Desktop (`app/`): `desktop_io` + `window_bgpu` + `gpu_bgpu` + `box3d` + `audio_baudio` + `audio_baudio_native` — **zero C/C++ archives and zero C code in shipped single-player desktop games** (no `build_deps.ts` required; opting into desktop multiplayer via `net` adds ENet's C archive until a pure-Blood desktop transport exists). Games needing desktop gamepads, haptics, IME, or 3D cursor lock today swap `window_bgpu` → optional `sdl3` (window-only) until a standalone pure-Blood desktop window+gamepad library exists.
   - Browser (`web_app/`): `web_host` (including the Web Gamepad API and Pointer Lock) + `gpu_bgpu` + `box3d` + `audio_baudio` + `audio_baudio_web` + `net_web`.
-- **C/C++ native preset (`sdl-jolt` / `console`; stays default until Slice 9, opt-in thereafter):**
+- **C/C++ native preset (`sdl-jolt`; stays default until Slice 9, opt-in thereafter):**
   - Desktop (`app/`): `sdl3` (`SDL_GPU` + window/gamepads/haptics) + `jolt` + `audio` + `net` (+ optional `steam` / `voice_native`), for consoles and Jolt-tuned active-ragdoll games (`games/ragball`, `packages/human`).
 - **Custom combinations:** any target-compatible mix wired in `package.blood` works directly (e.g. `sdl3` window-only + `gpu_bgpu` + `box3d` + `audio_baudio_native`).
 
@@ -239,8 +240,8 @@ Verified as acceptance proofs (for Slice 5's browser example, re-checked after S
 | 5 | `packages/web_host` (non-JSPI visible canvas/resize/teardown, async resumable pipeline validation, labeled late-error queue, device loss, Gamepad/Pointer Lock, Web Crypto `Random`), `packages/assets` memory-backed VFS, `wasm-ld` check in `sausage doctor`, `sausage build/run --target web` (`--web`), `examples/sandbox_web` | 1, 2a, 4 | Trapping stubs for every suspending JS import pass across visible canvas draw, resize with in-flight GPU work, and shutdown; delayed pipeline rejection during material/quality replacement preserves the previous working configuration; real-GPU proofs pass in **Chrome and at least one of Firefox or Safari**; size/memory/FPS budgets met. **Browser Go / Stop gate** | planned |
 | 6 | `packages/audio_baudio_web` (main-WASM mixer + Worklet PCM sink); IndexedDB `SaveStore` + async `OptionStore` + multi-tab Web Locks + on-demand optional packs in `web_host` | 3, 5 | Browser mix matches native mix (dynamic load, pre-gesture play, stream exhaustion, suspend recovery); save/options survive tab close after `Ok`; quota refusal, concurrent tabs, backup recovery, and corrupt pack tests pass; browser size re-verified ≤ 3 MB gzipped | planned |
 | 7 | `packages/net_web` (WebRTC), resumable `netlab.check_transport`, `tools/rendezvous.ts` with full abuse/origin/rate limits, server-minted short-lived TURN credentials, `relay_only`, `sausage_tick` hidden-tab worker | 5, 6 | Resumable `netlab.check_transport` passes between two tabs; `sandbox_netcode` runs 1 browser host + 7 guests; hidden host tab ≥ 99% ticks on time over 10 min; separate freeze-reconnect (ticket) and discard (match-ended) proofs pass; blocked P2P connects via relay; malformed/flood/brute-force joins refused; **full browser bundle (with audio + netcode)** re-verified ≤ 3 MB gzipped | planned |
-| 8 | Multi-preset scaffolding (`sausage new --preset blood\|sdl-jolt` + `--web` wiring), per-preset spine tests (`examples/fireflies` + pure-Blood reference), `tools/lib/verify.ts`, guide text (including `wasm-ld` setup for web) | 4, 5, 6, 7 *(native presets need only 4; full `--web` scaffold needs 5–7)* | Generated games play, save, restart, quit, and pass `--smoke` under each native preset (and `--web` on browsers) in both a clean checkout and a freshly installed release without `build_deps.ts` | planned |
-| 9 | Flip `sausage new` default preset to pure-Blood (`blood`: `desktop_io + window_bgpu + gpu_bgpu + box3d + audio_baudio + audio_baudio_native`); keep `sdl-jolt` / `console`, optional `sdl3` window-only, and `games/ragball` green | 8, user sign-off | Clean-machine Linux/macOS/Windows `sausage new` + `dev` + `build` + `run` with zero `build_deps.ts`; native frame-time (≤ 1.25x `sdl-jolt`) & all browser budgets met; `games/ragball` + `compat/checks.toml` all green | planned |
+| 8 | Multi-preset scaffolding (`sausage new --preset blood\|sdl-jolt` + `--web` wiring), per-preset spine tests (`examples/fireflies` + pure-Blood reference), `tools/lib/verify.ts`, guide text (including `wasm-ld` setup and a Cloudflare-oriented scaling guide for Workers/Durable Objects rendezvous + Cloudflare Realtime/Calls TURN) | 4, 5, 6, 7 *(native presets need only 4; full `--web` scaffold needs 5–7)* | Generated games play, save, restart, quit, and pass `--smoke` under each native preset (and `--web` on browsers) in both a clean checkout and a freshly installed release without `build_deps.ts` | planned |
+| 9 | Flip `sausage new` default preset to pure-Blood (`blood`: `desktop_io + window_bgpu + gpu_bgpu + box3d + audio_baudio + audio_baudio_native`); keep `sdl-jolt`, optional `sdl3` window-only, and `games/ragball` green | 8, user sign-off | Clean-machine Linux/macOS/Windows `sausage new` + `dev` + `build` + `run` with zero `build_deps.ts`; native frame-time (≤ 1.25x `sdl-jolt`) & all browser budgets met; `games/ragball` + `compat/checks.toml` all green | planned |
 | 10 | WebTransport cross-play (browser ↔ dedicated native host), `wasm32-emscripten` (`sdl3` + `jolt` via `emsdk`), and/or a standalone full pure-Blood desktop window/gamepad/haptics/IME library | 5, 7 | To be specified when a game or standalone project asks for it | undecided |
 
 Slice 1 and Slice 2a can begin in parallel (2a merges cleanly once `licenses.blood` lands); Slices 2b and 3 run in parallel after 2a; Slice 4 brings all native pure-Blood ingredients into `sausage dev` before browser work begins in Slice 5. The merger adds a browser platform to `compat/checks.toml` with Slice 5.
@@ -267,4 +268,24 @@ Slice 1 and Slice 2a can begin in parallel (2a merges cleanly once `licenses.blo
 - **Not in this ADR:** phones, WebGL2, WASM threads (`SharedArrayBuffer`), browser voice comms, browser mods, Steam on web, `packages/human` on `box3d`, desktop gamepads/IME under `window_bgpu` (opt into `sdl3` window-only today), pure-Blood desktop networking (desktop `net` still uses ENet), and browser ↔ native cross-play (Slice 10, `undecided`).
 - **Security:** Browser targets require a secure context (`https://` or `localhost`) and `wasm-unsafe-eval` under CSP. `tools/rendezvous.ts` is the only new internet-facing listener.
 
-## As built *(departures, measurements and surprises only; seed `### Slice N` on acceptance)*
+## As built
+
+### Slice 1
+
+### Slice 2a
+
+### Slice 2b
+
+### Slice 3
+
+### Slice 4
+
+### Slice 5
+
+### Slice 6
+
+### Slice 7
+
+### Slice 8
+
+### Slice 9

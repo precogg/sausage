@@ -2,6 +2,7 @@
 
 - **Date:** 2026-12-24
 - **Status:** Accepted in part. Built: phase 1 (Rule B) without `--only`, phase 2 (Rule C), and phase 3 for `net` and `voice_native` (Rule D), see [As Built](#as-built-phases-2-and-3-2026-12-25). Proposed: phase 4.
+- **Amended by:** [ADR 0114](0114-web-stack.md) (updates package taxonomy with pure-Blood and browser ingredients, generalizes Rule D's `.sausage/dev/host` via `runner_core` for pluggable core backends, and reaffirms Rule E)
 - **Builds on:** [ADR 0001](0001-three-ring-workspace-and-dependencies.md), [ADR 0004](0004-consumer-dependencies-and-sync.md), [ADR 0005](0005-hot-reload-seam-as-built.md), [ADR 0008](0008-build-run-dev.md), [ADR 0050](0050-audio-bus-graph-dsp-and-streaming.md)
 
 ## Context

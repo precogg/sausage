@@ -2,6 +2,7 @@
 
 - **Date:** 2026-12-24
 - **Status:** Accepted
+- **Amended by:** [ADR 0114](0114-web-stack.md) (resumable non-blocking pipeline validation on `wasm32` where `wait: true` cannot block)
 - **Builds on:** [ADR 0027](0027-scoped-assets-and-transitions.md), [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md), [ADR 0035](0035-wgsl-shaders.md), [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0041](0041-material-samplers-uniforms-and-transparent-surfaces.md), [ADR 0049](0049-custom-vertex-shaders.md)
 
 ## Context

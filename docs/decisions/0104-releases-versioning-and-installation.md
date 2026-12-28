@@ -6,7 +6,7 @@
 - **Builds on:** [ADR 0004](0004-consumer-dependencies-and-sync.md), [ADR 0008](0008-build-run-dev.md), [ADR 0034](0034-windows-as-built.md), [ADR 0053](0053-scripts-in-bun.md), [ADR 0054](0054-compatibility-matrix.md), [ADR 0074](0074-core-and-optional-modules.md)
 - **Amends:** [ADR 0004](0004-consumer-dependencies-and-sync.md), [ADR 0053](0053-scripts-in-bun.md)
 - **Extends:** [ADR 0008](0008-build-run-dev.md)
-- **Amended by:** [ADR 0111](0111-build-once-tag-last.md) (section 7: build-once candidate workflow, GHCR release containers, tag-last publishing)
+- **Amended by:** [ADR 0111](0111-build-once-tag-last.md) (section 7: build-once candidate workflow, GHCR release containers, tag-last publishing), [ADR 0114](0114-web-stack.md) (packs `third_party/` vendored Blood sources and pre-bundled browser runtime/rendezvous assets into releases)
 
 ## Open questions (all answered on 2026-12-26 as recommended)
 
