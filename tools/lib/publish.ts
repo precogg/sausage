@@ -145,7 +145,7 @@ function normalizeDigest(digest?: string | null): string | undefined {
   return m ? m[1].toLowerCase() : undefined;
 }
 
-function assertValidRun(info: RunInfo, runId: string): void {
+export function assertValidRun(info: RunInfo, runId: string): void {
   if (info.path !== ".github/workflows/release.yml") {
     throw new Error(`run ${runId} is for ${info.path}, not .github/workflows/release.yml`);
   }

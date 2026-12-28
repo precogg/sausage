@@ -10,8 +10,10 @@
  *                                           --pull takes the images from ghcr.io (ADR 0111) and builds none
  *     bun tools/release.ts verify ARCHIVE   install it into an empty folder, and make, test, build and play games with it
  *     bun tools/release.ts site FOLDER      add the archives in build/release, or --out DIR, to the files of sausage-engine.org in FOLDER
+ *     bun tools/release.ts candidate        have GitHub build and test a candidate of what is on main, and publish nothing
+ *     bun tools/release.ts ship RUN 0.0.2   publish that candidate when its run is green, and wait until it is out
  *     bun tools/release.ts publish --run ID --version X.Y.Z
- *                                           verify a green candidate run of release.yml and publish it (tag last, idempotent)
+ *                                           what publish.yml runs for `ship`: verify the candidate and publish it (tag last, idempotent)
  *
  * VERSION is the source. Right after the tag vX.Y.Z, main gets the next version, so that no checkout passes for a release.
  * See docs/decisions/0104-releases-versioning-and-installation.md.
@@ -23,6 +25,7 @@ import { inContainer } from "./lib/container";
 import { TARGET, archiveName, packageRelease } from "./lib/package";
 import { publishRelease, realPublishDeps } from "./lib/publish";
 import { ROOT, capture, fail } from "./lib/run";
+import { candidate, realShipDeps, ship } from "./lib/ship";
 import { addToSite } from "./lib/site";
 import { verifyRelease } from "./lib/verify";
 import { PLAIN } from "./lib/versions";
@@ -112,6 +115,7 @@ const USAGE = `usage: bun tools/release.ts check | bump X.Y.Z
        bun tools/release.ts package [--out DIR] [--dirty] [--container [--untried] [--pull] | --verify [--any-glibc] [--no-gpu]]
        bun tools/release.ts verify ARCHIVE [--container [--pull] | [--any-glibc] [--no-gpu] [--keep]]
        bun tools/release.ts site SITE_FOLDER [--out DIR]
+       bun tools/release.ts candidate | ship RUN_ID X.Y.Z
        bun tools/release.ts publish --run RUN_ID --version X.Y.Z [--repo OWNER/REPO]`;
 
 function versions(): void {
@@ -175,6 +179,13 @@ async function main(verb: string | undefined, args: string[]): Promise<void> {
       versions();
       const now = addToSite(ROOT, resolve(String(values.out ?? join(ROOT, "build/release"))), resolve(given[0]));
       return console.log(`the latest release is ${now.version}, and the list has number ${now.sequence}`);
+    }
+    case "candidate":
+      wordsOf(args, {}, 0);
+      return void candidate(ROOT, check(ROOT), realShipDeps(ROOT));
+    case "ship": {
+      const { given } = wordsOf(args, {}, 2);
+      return void ship(given[0], given[1], realShipDeps(ROOT));
     }
     case "publish": {
       const { values } = wordsOf(args, { run: { type: "string" }, version: { type: "string" }, repo: { type: "string" } }, 0);

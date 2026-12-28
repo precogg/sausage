@@ -8,7 +8,7 @@ Every release needs a section here. `bun tools/release.ts package` puts this fil
 
 ## 0.0.2
 
-Nothing that a game has to change so far.
+Nothing that a game has to change.
 
 ## 0.0.1
 
