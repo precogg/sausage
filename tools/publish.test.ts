@@ -5,7 +5,7 @@
  * post-step-4 public resume, post-14-day public-asset fallback, and older-version retry after an intervening newer
  * release or revocation leaving index.html, install.sh, install.ps1, and stable.json untouched).
  */
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, test, setDefaultTimeout } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -20,6 +20,9 @@ import {
   type RunInfo,
   publishRelease,
 } from "./lib/publish";
+
+// Each test starts `git` dozens of times, which takes seconds on Windows.
+setDefaultTimeout(60_000);
 
 const roots: string[] = [];
 afterAll(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
