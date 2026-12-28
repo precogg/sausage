@@ -6,6 +6,7 @@
 - **Builds on:** [ADR 0004](0004-consumer-dependencies-and-sync.md), [ADR 0008](0008-build-run-dev.md), [ADR 0034](0034-windows-as-built.md), [ADR 0053](0053-scripts-in-bun.md), [ADR 0054](0054-compatibility-matrix.md), [ADR 0074](0074-core-and-optional-modules.md)
 - **Amends:** [ADR 0004](0004-consumer-dependencies-and-sync.md), [ADR 0053](0053-scripts-in-bun.md)
 - **Extends:** [ADR 0008](0008-build-run-dev.md)
+- **Amended by:** [ADR 0111](0111-build-once-tag-last.md) (section 7: build-once candidate workflow, GHCR release containers, tag-last publishing)
 
 ## Open questions (all answered on 2026-12-26 as recommended)
 
@@ -299,7 +300,7 @@ Before full verb parsing or `load_project`, `sausage` uses a small, stable pre-d
     4. On Linux, checks shipped `.a` undefined symbols against the target `glibc` floor (rejecting `__isoc23_*` / `_dl_find_object` when targeting `glibc 2.31`) and links + launches the built smoke binary inside a clean container at the documented `glibc` floor.
 - **Linux build environment:** Pinned Debian 11 (`glibc 2.31`, Open Question 4) container with Clang 16+ and explicit SDL3 build headers (`libx11-dev`, `libxext-dev`, `libxrandr-dev`, `libxcursor-dev`, `libxi-dev`, `libxfixes-dev`, `libxkbcommon-dev`, `libwayland-dev`, `wayland-protocols`, `libegl-dev`, `libdrm-dev`, `libgbm-dev`, `libasound2-dev`, `libpulse-dev`, `libdbus-1-dev`, `libudev-dev`, `pkg-config`).
 - **GitHub Actions (`.github/workflows/release.yml`) & Pre-Release Gates:**
-  - Triggers on `v*` tags (asserting `tag == "v" + VERSION`) and `workflow_dispatch` dry-runs.
+  - ~~Triggers on `v*` tags (asserting `tag == "v" + VERSION`) and `workflow_dispatch` dry-runs.~~ *(Amended by [ADR 0111](0111-build-once-tag-last.md): `release.yml` builds candidates via `workflow_dispatch`; `publish.yml` verifies candidate artifacts and creates tag `vX.Y.Z` last after draft verification.)*
   - Serializes `stable.json` publication with `concurrency: { group: release-stable, cancel-in-progress: false }`; under the publish step, re-reads current `stable.json`, allocates `sequence = current.sequence + 1`, and advances `stable.json`'s `version` only when the new SemVer is strictly greater than `current.version` (always publishing immutable `versions/v<ver>.json`).
   - **Pre-release verification:** Runs the `AGENTS.md` full verification suite before publishing (non-GPU checks + Mesa `lavapipe` software Vulkan on Linux runners, or verifying recorded `bun tools/compat.ts` receipts for the tagged commit on hardware platforms before flipping the GitHub Release from draft to published).
   - Uploads immutable release assets and `SHA256SUMS.txt` first, performs an anonymous unauthenticated download check verifying their SHA-256 matches, and publishes `versions/v<ver>.json` then `stable.json` last.

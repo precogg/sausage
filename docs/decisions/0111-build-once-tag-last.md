@@ -1,11 +1,12 @@
 # ADR 0111: Fast CI, Prebuilt Containers, and Build-Once Releases
 
 - **Date:** 2026-12-27
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-27, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0053](0053-scripts-in-bun.md), [ADR 0054](0054-compatibility-matrix.md), [ADR 0056](0056-testing-what-changed.md), [ADR 0104](0104-releases-versioning-and-installation.md)
-- **Amends:** [ADR 0104](0104-releases-versioning-and-installation.md), section 7 (what starts `release.yml`, how Linux release containers are fetched, and what has to hold before publishing); reciprocal `- **Amended by:**` recorded on ADR 0104 in the acceptance commit
+- **Amends:** [ADR 0104](0104-releases-versioning-and-installation.md), section 7 (what starts `release.yml`, how Linux release containers are fetched, and what has to hold before publishing)
 
-## Open questions
+## Open questions (all answered on 2026-12-27 as recommended)
 
 1. **Publish with a command of its own, or at the end of the run that builds?** A command of its own (`publish.yml`) lets a maintainer inspect a green candidate run first and avoids rebuilding when a trial passes. An input `publish: true` on `release.yml` is one step less, but must be chosen before anybody knows whether the build is green. *(Recommended: a command of its own.)*
 2. **Keep the GitHub `release` environment manual approval gate?** [ADR 0104](0104-releases-versioning-and-installation.md) puts an environment `release` on `publish` so an approver checks `bun tools/compat.ts` and the latest `dev_proof` of the commit before publishing ([release.yml](../../.github/workflows/release.yml)). Removing the `release` environment removes GitHub's enforced mid-workflow approval pause; instead, publication itself requires manual `publish.yml` dispatch naming both a green run ID and explicit version, and both `bun tools/release.ts ship` and `publish.yml`'s job summary print the candidate commit's `compat.ts` status and `dev_proof` reminder (and the `release` environment had no protection rules configured when `0.0.1` shipped). *(Recommended: remove it.)*
@@ -248,3 +249,13 @@ Split `publish.yml` into two least-privilege jobs sharing that workflow-level co
 - **Thin evidence:** `llvmpipe` Vulkan execution and UID `1001` command-file/env persistence inside GitHub Actions `container:` jobs, GHCR org package visibility/write permissions for `precogg`, and `GITHUB_TOKEN` tag creation across workflow commits have not yet been executed on this repository; all are explicit acceptance proofs in Slices 1 and 2a.
 
 ## As built
+
+### Slice 1
+
+### Slice 2a
+
+### Slice 2b
+
+### Slice 3
+
+### Slice 4
