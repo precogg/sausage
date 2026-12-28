@@ -5,6 +5,7 @@
 - **Accepted:** 2026-12-27, by the user
 - **Built:** yes
 - **Builds on:** [ADR 0039](0039-gltf-cooking-and-anim-rig-bridge.md), [ADR 0041](0041-material-samplers-uniforms-and-transparent-surfaces.md), [ADR 0045](0045-render-look-post-processing-and-quality.md)
+- **Amended by:** [ADR 0112](0112-procedural-textures.md) (pins tangent-space normal map Y-orientation in `shaders/pbr.part.saus.wgsl` to OpenGL / glTF 2.0 `+Y`, exposes world-normal `standard_shade`, uses geometric normals for lamp shadows, and adds normal-length + curvature specular anti-aliasing)
 
 ## Answered on 2026-12-27
 
