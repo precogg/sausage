@@ -1,0 +1,147 @@
+/// The host owns one solver. Game code sees only box3d_api (ADR 0114).
+namespace box3d
+
+pub linear struct World { pub handle: u64 }
+
+priv fn vector(v: core.V3) -> bbox3d.Vec3 { bbox3d.Vec3 { x: v.x, y: v.y, z: v.z } }
+priv fn point(v: bbox3d.Vec3) -> core.V3 { core.V3.new(v.x, v.y, v.z) }
+
+priv fn problem(path: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "physics.invalid_input", path: path.clone(), message: "box3d refused ${path}",
+        expected: expected.clone(), actual: actual.clone(), fix: "supply ${expected} for ${path}",
+    }
+}
+
+priv fn stale(kind: str, raw: u64) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "physics.unknown_${kind}", path: "${kind}.id", message: "no such ${kind} in this world",
+        expected: "a live ${kind} id", actual: "${raw}", fix: "use the id returned by this world and discard it on removal",
+    }
+}
+
+pub fn World.open(gravity: core.V3 = core.V3 { y: -9.81f32 }) -> World fails { core.Diagnostic } {
+    let w = try { bbox3d.World.new(bbox3d.WorldDef { gravity: vector(gravity) })? } catch {
+        _ => fail problem("world.gravity", "a finite acceleration", std.json.encode(gravity)),
+    }
+    World { handle: std.hot.box_new(move w) }
+}
+
+pub fn World.close(move w: World) {
+    let World { handle } = w
+    std.hot.box_drop<bbox3d.World>(handle)
+}
+
+priv fn body_id(w: bbox3d.World, id: box3d_api.BodyId) -> bbox3d.BodyId fails { core.Diagnostic } {
+    let native = bbox3d.BodyId.from_u64(id.raw)
+    if native.index1 <= 0 || !w.is_body_valid(native) { fail stale("body", id.raw) }
+    native
+}
+
+priv fn size(x: f32) -> bool { x.is_finite() && x > 0.0f32 }
+
+priv fn add(mut w: bbox3d.World, b: box3d_api.Body) -> box3d_api.BodyId fails { core.Diagnostic } {
+    let valid = match b.shape { .Box(h) => size(h.x) && size(h.y) && size(h.z), .Sphere(r) => size(r) }
+    if !valid { fail problem("body.shape", "positive finite half extents or radius", std.json.encode(b.shape)) }
+    if !size(b.density) { fail problem("body.density", "a positive density", "${b.density}") }
+    let def = bbox3d.BodyDef {
+        body_type: match b.motion { .Fixed => .Static, .Dynamic => .Dynamic, .Kinematic => .Kinematic },
+        position: bbox3d.Pos.from_vec3(vector(b.pos)), linear_velocity: vector(b.velocity),
+        rotation: bbox3d.Quat { v: bbox3d.Vec3 { x: b.rot.x, y: b.rot.y, z: b.rot.z }, s: b.rot.w },
+    }
+    let id = try { w.create_body(def)? } catch { _ => fail problem("body", "a finite pose, unit rotation and finite velocity", std.json.encode(b)) }
+    let shape = bbox3d.ShapeDef { density: b.density }
+    try {
+        let _ = match b.shape {
+            .Box(h) => w.create_hull(id, shape, bbox3d.Hull.from_box(h.x, h.y, h.z))?,
+            .Sphere(r) => w.create_sphere(id, shape, bbox3d.Sphere { radius: r })?,
+        }
+    } catch {
+        e => {
+            w.destroy_body(id) ?? ()
+            fail problem("body.shape", "a shape the world can hold", reason(e))
+        },
+    }
+    box3d_api.BodyId { raw: id.to_u64() }
+}
+
+pub layer Direct(handle: u64): box3d_api.Direct {
+    fn add_body(body: box3d_api.Body) -> box3d_api.BodyId fails { core.Diagnostic } {
+        let w = std.hot.box_take<bbox3d.World>(handle)
+        defer std.hot.box_put(handle, move w)
+        add(mut w, body)?
+    }
+
+    fn remove_body(id: box3d_api.BodyId) fails { core.Diagnostic } {
+        let w = std.hot.box_take<bbox3d.World>(handle)
+        defer std.hot.box_put(handle, move w)
+        let key = body_id(w, id)?
+        try { w.destroy_body(key)? } catch { _ => fail stale("body", id.raw) }
+    }
+
+    fn add_distance(joint: box3d_api.DistanceJoint) -> box3d_api.JointId fails { core.Diagnostic } {
+        let w = std.hot.box_take<bbox3d.World>(handle)
+        defer std.hot.box_put(handle, move w)
+        let a = body_id(w, joint.a)?
+        let b = body_id(w, joint.b)?
+        if a == b { fail problem("distance.b", "a different body from a", "${joint.b.raw}") }
+        if !joint.length.is_finite() || joint.length < bbox3d.LINEAR_SLOP {
+            fail problem("distance.length", "at least ${bbox3d.LINEAR_SLOP} metres", "${joint.length}")
+        }
+        if joint.hertz < 0.0f32 || joint.damping_ratio < 0.0f32 || !joint.anchor_a.is_finite() || !joint.anchor_b.is_finite() {
+            fail problem("distance", "finite anchors and nonnegative spring settings", std.json.encode(joint))
+        }
+        let def = bbox3d.DistanceJointDef {
+            base: bbox3d.JointDef {
+                body_a: a, body_b: b, collide_connected: joint.collide_connected,
+                local_frame_a: bbox3d.Transform { p: vector(joint.anchor_a) },
+                local_frame_b: bbox3d.Transform { p: vector(joint.anchor_b) },
+            },
+            length: joint.length, enable_spring: joint.hertz > 0.0f32, hertz: joint.hertz, damping_ratio: joint.damping_ratio,
+        }
+        let key = try { w.create_distance_joint(def)? } catch { _ => fail problem("distance", "a valid distance joint", std.json.encode(joint)) }
+        box3d_api.JointId { raw: key.to_u64() }
+    }
+
+    fn remove_joint(id: box3d_api.JointId) fails { core.Diagnostic } {
+        let w = std.hot.box_take<bbox3d.World>(handle)
+        defer std.hot.box_put(handle, move w)
+        let key = bbox3d.JointId.from_u64(id.raw)
+        if key.index1 <= 0 { fail stale("joint", id.raw) }
+        try { w.destroy_joint(key, true)? } catch { _ => fail stale("joint", id.raw) }
+    }
+
+    fn pose(id: box3d_api.BodyId) -> box3d_api.Pose fails { core.Diagnostic } {
+        let w = std.hot.box_take<bbox3d.World>(handle)
+        defer std.hot.box_put(handle, move w)
+        let key = body_id(w, id)?
+        try {
+            let t = w.body_transform(key)?
+            box3d_api.Pose {
+                pos: point(t.p.to_vec3()), rot: core.Quat { x: t.q.v.x, y: t.q.v.y, z: t.q.v.z, w: t.q.s },
+                velocity: point(w.body_linear_velocity(key)?),
+            }
+        } catch { _ => fail stale("body", id.raw) }
+    }
+
+    fn step(dt: f32, sub_steps: i32) fails { core.Diagnostic } {
+        if !size(dt) || sub_steps < 1 { fail problem("step", "a positive finite duration and at least one substep", "${dt}, ${sub_steps}") }
+        let w = std.hot.box_take<bbox3d.World>(handle)
+        defer std.hot.box_put(handle, move w)
+        try { w.step(dt, sub_steps)? } catch { e => fail problem("step", "a valid solver step", reason(e)) }
+    }
+
+    fn inspect() -> box3d_api.WorldView {
+        let w = std.hot.box_take<bbox3d.World>(handle)
+        defer std.hot.box_put(handle, move w)
+        let c = w.counters()
+        box3d_api.WorldView { steps: w.step_count(), bodies: c.body_count, shapes: c.shape_count, joints: c.joint_count, contacts: c.contact_count, awake: w.awake_body_count() }
+    }
+}
+
+priv fn reason(e: bbox3d.WorldError) -> str {
+    match e {
+        .StaleId => "stale id", .InvalidInput => "invalid input", .TooManyShapes => "too many shapes",
+        .NotStatic => "a moving body", .WrongJointType => "wrong joint type",
+    }
+}

@@ -13,6 +13,7 @@ This says what the files are and what they ask for, in short. It is not legal ad
   tonemap.txt       The renderer: curves of Godot and Baking Lab. MIT: the notice comes along
   SDL3.txt          Window, input, GPU and sound. zlib: asks for nothing in a program. Parts of it are under MIT, BSD and the like: their notices come along
   Jolt.txt          Physics. MIT: the notice comes along
+  bbox3d-LICENSE, bbox3d-THIRD-PARTY-NOTICES.md   Physics with packages/box3d. Ship both files.
   stdc++.txt, gcc_eh.txt   Linux only: the C++ runtime of GCC. An exception to the GPL lets any program have it; notices of parts come along
   stb_vorbis.txt    Reads .ogg. Public domain or MIT, as you choose
   enet.txt          Only with packages/net. MIT: the notice comes along
@@ -25,7 +26,7 @@ The fonts and tools of `sausage dev` do not ship, and so are not in it.
 
 Put a file into `licenses/` in your game's folder for each font, sound, model or piece of code of others that asks for it, such as licenses/Lato-OFL.txt. All files there ship, but no folders in it. A font under the SIL Open Font License wants its text and its copyright with it, also as an atlas of `sausage font`.
 
-A package from elsewhere (`source: .Git`) ships its own LICENSE, NOTICE or COPYING as PACKAGE-LICENSE.
+A package from elsewhere (`source: .Git`) ships its own LICENSE, NOTICE or COPYING as PACKAGE-LICENSE. When the licence sits above the fetched directory, a local package that depends directly on it can supply licenses/PACKAGE-LICENSE.
 
 ## When the build refuses: build.missing_license
 
