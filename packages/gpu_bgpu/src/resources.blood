@@ -1,0 +1,103 @@
+namespace gpu_bgpu
+
+/// The low sixteen bits are a table index. Never recycle the last generation.
+priv struct Table<T> { values: Vec<Option<T>> = [], ids: Vec<u32> = [], free: Vec<u64> = [] }
+
+fn Table.add<T: std.Copy + std.Storable>(mut t: Table<T>, value: T) -> u32 {
+    if !t.free.is_empty() {
+        let i = t.free.pop() ?? return 0u32
+        t.values[i] = .Some(value)
+        return t.ids[i]
+    }
+    if t.ids.len() >= 65534 { return 0u32 }
+    let raw = t.ids.len().to_u32() + 1u32
+    t.ids.push(raw)
+    t.values.push(.Some(value))
+    raw
+}
+
+fn Table.get<T: std.Copy + std.Storable>(t: Table<T>, raw: u32) -> Option<T> {
+    let slot = (raw & 65535u32).to_u64()
+    if slot == 0 || slot > t.ids.len() || t.ids[slot - 1] != raw { return .None }
+    t.values[slot - 1]
+}
+
+fn Table.remove<T: std.Copy + std.Storable>(mut t: Table<T>, raw: u32) -> Option<T> {
+    if Table.get(t, raw) is .None { return .None }
+    let i = (raw & 65535u32).to_u64() - 1
+    let value = t.values.replace(i, .None) ?? return .None
+    if raw < 0x7fff0000u32 {
+        t.ids[i] += 65536u32
+        t.free.push(i)
+    }
+    value
+}
+
+@derive(Copy)
+priv struct Image { texture: bgpu.Texture, view: bgpu.TextureView }
+@derive(Copy)
+priv struct Shader { module: bgpu.ShaderModule, desc: Stage }
+@derive(Copy)
+priv struct Pipe { pipeline: bgpu.RenderPipeline, vertex: Stage, fragment: Stage }
+
+priv fn pixel(format: platform.PixelFormat, screen: bgpu_types.TextureFormat) -> bgpu_types.TextureFormat {
+    match format {
+        .Screen => screen, .Rgba8 | .None => .Rgba8Unorm, .Rgba8Srgb => .Rgba8UnormSrgb,
+        .Rgba16Float => .Rgba16Float, .Depth32 => .Depth32Float, .R8 => .R8Unorm, .Rg8 => .Rg8Unorm,
+        .Rg11b10Float => .Rg11b10Ufloat, .DepthStencil => .Depth24PlusStencil8,
+    }
+}
+
+fn State.checked(mut s: State, d: bgpu.Device) -> bool {
+    let errors = d.take_errors()
+    if errors.is_empty() { return true }
+    s.error = "gpu.validation\n${errors[0].text()}"
+    false
+}
+
+fn State.image(s: State, id: platform.TextureId) -> Option<Image> {
+    if id == platform.SCREEN { s.screen } else { Table.get(s.images, id.raw) }
+}
+
+fn State.texture(mut s: State, d: bgpu.Device, desc: platform.TextureDesc, data: [u8]) -> platform.TextureId needs { bgpu.Gpu, std.Log } {
+    let format = pixel(desc.format, s.format)
+    let usage = 0u32
+    if desc.usage & platform.TEX_TARGET != 0u32 { usage |= bgpu_types.TextureUsages.RENDER_ATTACHMENT }
+    if desc.usage & platform.TEX_SAMPLED != 0u32 { usage |= bgpu_types.TextureUsages.TEXTURE_BINDING }
+    if desc.samples == 1u32 { usage |= bgpu_types.TextureUsages.COPY_SRC | bgpu_types.TextureUsages.COPY_DST }
+    let size = bgpu_types.Extent3d { width: desc.width, height: desc.height, depth_or_array_layers: 1 }
+    let levels = if desc.mipmaps != 0u32 { size.max_mips(.D2) } else { 1u32 }
+    if levels > 1u32 { usage |= bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING }
+    let texture = d.create_texture(size: size, format: format, usage: usage, sample_count: desc.samples, mip_level_count: levels)
+    if !State.checked(mut s, d) { d.drop(texture); return platform.TextureId {} }
+    if !data.is_empty() {
+        d.write_texture(texture.as_image_copy(), data, .{ bytes_per_row: .Some((data.len() / desc.height.to_u64()).to_u32()) }, size)
+        if levels > 1u32 {
+            let encoder = d.create_command_encoder()
+            generate_mips(d, mut encoder, texture)
+            let _ = d.submit([encoder.finish()])
+        }
+    }
+    let view = d.create_view(texture)
+    if !State.checked(mut s, d) { d.drop(view); d.drop(texture); return platform.TextureId {} }
+    platform.TextureId { raw: Table.add(mut s.images, Image { texture, view }) }
+}
+
+fn State.read(mut s: State, d: bgpu.Device, id: platform.TextureId, mut out: [u8]) -> u64 needs { bgpu.Gpu, std.Log } {
+    let image = State.image(s, id) ?? return 0
+    let t = image.texture
+    let width = t.width().to_u64() * 4
+    let height = t.height().to_u64()
+    if !(t.format() is .Rgba8Unorm | .Rgba8UnormSrgb) || out.len() < width * height { return 0 }
+    let pitch = (width + 255) / 256 * 256
+    let pixels = d.create_buffer(size: pitch * height, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    defer d.drop(pixels)
+    let encoder = d.create_command_encoder()
+    encoder.copy_texture_to_buffer(t.as_image_copy(), .{ buffer: pixels, layout: .{ bytes_per_row: .Some(pitch.to_u32()) } }, t.size())
+    let _ = d.submit([encoder.finish()])
+    if !State.checked(mut s, d) { return 0 }
+    let bytes = try { d.read_buffer(pixels)? } catch { e => { s.error = "gpu.readback\n${e.text()}"; return 0 } }
+    for y in 0..height { for x in 0..width { out[y * width + x] = bytes[y * pitch + x] } }
+    s.stats.readbacks += 1
+    width * height
+}

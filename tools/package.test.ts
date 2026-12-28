@@ -85,7 +85,7 @@ test("the workspace of a release has all packages and the pin, and nothing that 
   const own = readFileSync(join(ROOT, "workspace.blood"), "utf8");
   const made = releaseWorkspace(own);
   const members = (t: string) => [...t.matchAll(/^\s*"([^"]+)",$/gm)].map((m) => m[1]);
-  expect(members(made)).toEqual(members(own).filter((m) => m.startsWith("packages/")));
+  expect(members(made)).toEqual(members(own).filter((m) => m.startsWith("packages/") || m.startsWith("third_party/")));
   expect(made.match(/toolchain: ".*"/)).toEqual(own.match(/toolchain: ".*"/));
 });
 

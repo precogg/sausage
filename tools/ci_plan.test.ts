@@ -74,3 +74,9 @@ test("the packages to test elsewhere are there, and have tests", () => {
   for (const path of NATIVE) expect(memberOf(`${path}/x`)).toBe(path);
   expect(withTests(NATIVE)).toEqual(NATIVE);
 });
+
+test("changes in named workspace dependencies reach the renderer proof", () => {
+  const reached = reachedBy(["third_party/bgpu/pkg/bgpu-vk/package.blood"]);
+  for (const member of ["packages/gpu_bgpu", "examples/render_proof"]) expect(reached).toContain(member);
+  expect(reached).not.toContain("packages/world");
+});
