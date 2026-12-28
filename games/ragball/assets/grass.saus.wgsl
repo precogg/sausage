@@ -17,3 +17,4 @@
     out.extra_1.x = meadow_stripe(root.xz);
     return project_vertex(out);
 }
+// A trial of CI, not to be merged.
