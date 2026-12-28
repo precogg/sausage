@@ -8,7 +8,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { RELEASE_TARGETS, archiveName, sha256 } from "./lib/package";
 import {
   type ArtifactInfo,
@@ -210,7 +210,7 @@ function makeWorld(version = "0.0.2"): FakeWorld {
       if (world.failAt === "upload") throw new Error("simulated failure at step 1 (upload)");
       const r = world.releases.get(tag)!;
       for (const path of files) {
-        const name = path.split("/").at(-1)!;
+        const name = basename(path);
         const bytes = readFileSync(path);
         r.assetBytes.set(name, bytes);
         r.assets = r.assets.filter((a) => a.name !== name);
