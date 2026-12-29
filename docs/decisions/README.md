@@ -121,4 +121,4 @@ How to write one is in [ADR 0092](0092-how-we-write-adrs.md); begin with [TEMPLA
 | [0112](0112-procedural-textures.md) | Procedural Textures and PBR Map Baking (`packages/tex` and `packages/tex_bake`) | Accepted | 0/6 |
 | [0113](0113-bounded-smooth-voxels.md) | Bounded Smooth Voxel Volumes, Surface Nets Extraction, and Volumetric Spatial Queries (`packages/voxel`) | Accepted | 0/5, 1 deferred |
 | [0114](0114-web-stack.md) | Composable Backend Ingredients, Pure-Blood Default Preset, and Browser Targets | Accepted | 0/11, 1 undecided |
-| [0115](0115-held-world-inspection.md) | Held World Inspection, Free Camera, and Subject Picking (`packages/inspect`) | Accepted | 0/5 |
+| [0115](0115-held-world-inspection.md) | Held World Inspection, Free Camera, and Subject Picking (`packages/inspect`) | Accepted | 1/5 |
