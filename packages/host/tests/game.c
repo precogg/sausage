@@ -58,14 +58,14 @@ EXPORT uint32_t sausage_game_read(uint64_t inst, uint8_t *out, size_t len) { ret
 EXPORT uint32_t sausage_game_close(uint64_t inst) { return (void)inst, OK; }
 
 #ifndef NO_INSPECT
-EXPORT uint64_t sausage_game_inspect(uint64_t inst, float w, float h, const uint8_t *body, size_t len) {
+EXPORT uint64_t sausage_game_inspect(uint64_t inst, const uint8_t *body, size_t len) {
     char op[32] = "", reply[256];
     (void)inst;
     memcpy(op, body, len < sizeof op ? len : sizeof op - 1);
     if (!strcmp(op, "trap")) return g_ticks += 1000, 0;
     if (!strcmp(op, "garble")) return say("no reply");
     if (!strcmp(op, "refuse")) return say("{\"ok\":false,\"diagnostic\":{\"code\":\"inspect.refused\",\"fix\":\"ask for the world\"}}");
-    snprintf(reply, sizeof reply, "{\"ok\":true,\"reply\":\"%s %g %g %u %u\"}", op, w, h, (unsigned)g_ticks, (unsigned)len);
+    snprintf(reply, sizeof reply, "{\"ok\":true,\"reply\":\"%s %u %u\"}", op, (unsigned)g_ticks, (unsigned)len);
     return say(reply);
 }
 #endif

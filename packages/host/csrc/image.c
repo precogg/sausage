@@ -271,7 +271,7 @@ typedef struct Image {
     /* Optional: a game without a binding for the visual editor has none (ADR 0093). */
     uint64_t (*edit)(uint64_t inst, float width, float height, const uint8_t *body, size_t body_len);
     /* Optional: a game without a binding for looking around in its world has none (ADR 0115). */
-    uint64_t (*inspect)(uint64_t inst, float width, float height, const uint8_t *body, size_t body_len);
+    uint64_t (*inspect)(uint64_t inst, const uint8_t *body, size_t body_len);
     /* Optional: a game that names no `frame` in its [targets] has none (ADR 0100). */
     uint32_t (*frame)(uint64_t inst);
     int32_t (*trap_code)(void);
@@ -389,9 +389,8 @@ uint64_t sausage_host_game_edit(uint64_t h, uint64_t inst, float width, float he
     return IMAGE(h)->edit ? IMAGE(h)->edit(inst, width, height, body, body_len) : 0;
 }
 uint32_t sausage_host_has_inspect(uint64_t h) { return IMAGE(h)->inspect != NULL; }
-uint64_t sausage_host_game_inspect(uint64_t h, uint64_t inst, float width, float height, const uint8_t *body,
-                                   size_t body_len) {
-    return IMAGE(h)->inspect ? IMAGE(h)->inspect(inst, width, height, body, body_len) : 0;
+uint64_t sausage_host_game_inspect(uint64_t h, uint64_t inst, const uint8_t *body, size_t body_len) {
+    return IMAGE(h)->inspect ? IMAGE(h)->inspect(inst, body, body_len) : 0;
 }
 int32_t sausage_host_trap_code(uint64_t h) { return IMAGE(h)->trap_code(); }
 size_t sausage_host_trap_msg(uint64_t h, uint8_t *out, size_t out_len) {
