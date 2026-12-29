@@ -4,6 +4,7 @@
 - **Status:** Accepted
 - **Refines:** [ADR 0003](0003-two-tier-gpu-and-renderer.md), [ADR 0007](0007-gpu-and-render-as-built.md), [ADR 0015](0015-rich-text-prompts-and-i18n.md), [ADR 0035](0035-wgsl-shaders.md)
 - **Builds on:** [ADR 0014](0014-game-options.md), [ADR 0018](0018-unified-time-timelines-and-feel.md)
+- **Amended by:** [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md) (adds plain wrapped labels, `Style.tabular_digits`/`FontToken.tabular_digits`, `View.last_size`, tagged pointer capture/`pointer_only`, `View.focus_enabled`, `View.virtual_list`, `place_popup`/`TooltipHost`, and a read-only query seam)
 
 ## Context
 
@@ -201,4 +202,4 @@ moss = "#44aa77"
 - **Clips are upright rectangles.** In a turned transform a clip or a list is cut at the box around it; put it in a `clip_shape` for the exact edge.
 - **Some things are a frame late:** the size of a canvas that is not fixed, the message of a dragged slider, and the state of a scrolled list.
 - **An outline that crosses itself** is told and drawn only in part. A stroke whose bends are nearer to each other than it is wide covers itself there, which shows when it lets light through.
-- **Text boxes** have one line, no selection and no clipboard, and hear one seat at a time.
+- **Text boxes** have one line, ~~no selection and no clipboard~~ (paste via [ADR 0067](0067-text-entry-in-the-state-and-controls-the-game-draws.md); single-line selection and ordered clipboard drain via [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md)), and hear one seat at a time.

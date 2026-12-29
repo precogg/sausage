@@ -3,6 +3,7 @@
 - **Date:** 2026-12-24
 - **Status:** Accepted
 - **Refines:** [ADR 0015](0015-rich-text-prompts-and-i18n.md), [ADR 0037](0037-typography-precision-font-cooking-and-studio-harness.md), [ADR 0038](0038-procedural-geometry-and-parametric-layout.md)
+- **Amended by:** [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md) (exposes `FontMetrics.tabular_glyph` so `packages/ui` shares `packages/text`'s tabular digit tables)
 
 ## Context
 A game wrote "68°" and "RB · SALEM HEX", and had to add `·`, `°`, `×` and the accented letters with `extra_chars` to each font. It had cut a static file from a variable font for each weight it wanted, and its clock had digits padded to the widest, though the font had tabular figures. Letters painted on fields or standing in a scene came from a script of the game's own, which read the outlines and the GPOS kerning that the engine did not, into a JSON file in git.

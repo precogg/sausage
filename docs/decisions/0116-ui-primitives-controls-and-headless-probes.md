@@ -1,7 +1,8 @@
 # ADR 0116: UI Primitives, Optional Composite Controls, and Headless UI Probes
 
 - **Date:** 2026-12-28
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-28, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0015](0015-rich-text-prompts-and-i18n.md), [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0059](0059-shared-focus-dialogs-and-headless-navigation.md), [ADR 0063](0063-variable-fonts-tabular-figures-gpos-kerning-and-glyph-outlines.md), [ADR 0066](0066-text-paint-and-keyed-motion.md), [ADR 0067](0067-text-entry-in-the-state-and-controls-the-game-draws.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0093](0093-visual-editor.md), [ADR 0101](0101-hot-state-save-and-load.md), [ADR 0107](0107-dev-deck.md)
 - **Amends:**
   - [ADR 0015](0015-rich-text-prompts-and-i18n.md): adds `{link:<id>}...{/link}` spans, locale link-parity checks, unified stateful cluster/line-break helpers, and `TextLayout` hit-testing/extent/span geometry to `packages/text`
@@ -11,12 +12,12 @@
   - [ADR 0067](0067-text-entry-in-the-state-and-controls-the-game-draws.md): adds single-line selection (`anchor`, drag with frozen shift, Shift+click, `Ctrl+A`, ordered clipboard drain) to `TextBuf` and programmatic `View.begin_writing` with explicit key/byte boundaries
   - [ADR 0074](0074-core-and-optional-modules.md) and `AGENTS.md`: adds Optional Ring 1 `packages/ui_kit` and Dev-only Ring 1 `packages/ui_probe` (listed in `dev_in_ship`)
 
-## Open questions
+## Open questions (all four answered on 2026-12-28, as recommended)
 
-1. **Separate optional `packages/ui_kit` vs. keeping composite controls in `packages/ui`?** Placing heavy composite controls (columnar `table`, rich `prose` viewer, and future `text_area`) in an opt-in Ring 1 package (`packages/ui_kit`, following `options_ui` and `input_ui`) keeps `packages/ui` lean for arcade/action games while using clean public primitives (`View.last_size`, `View.pointer_area`, `View.pointer_in`, `View.focus_enabled`); keeping them in `packages/ui` avoids an extra `package.blood` dependency for games that want them. *(Recommended: separate `packages/ui_kit`.)*
-2. **Dev-only `packages/ui_probe` vs. extending `packages/ui/src/inspect.blood`?** Putting semantic UI querying, occlusion sampling, and BFS focus-navigation pathfinding in a dev-only Ring 1 package (`packages/ui_probe`, refused in production `app/` by `dev_in_ship`) enforces Hard Invariant 7 (Ship vs. Dev isolation) via an explicit read-only query seam on `packages/ui`; placing it in `packages/ui/src/inspect.blood` beside `dump_tree` avoids that seam but exposes test-driver code to every production dependency graph. *(Recommended: dev-only `packages/ui_probe`.)*
-3. **Defer multiline `text_area` (with undo) until a real consumer drives it, and keep `ui_kit` opt-in for games?** Neither `games/ragball`, `examples/fireflies`, `packages/edit`, nor `packages/deck` currently needs a multiline editor, whereas `packages/edit` (`outliner`, `inspector`) and `packages/deck` immediately use shaped hit-testing, wrapped labels, tabular digits, `begin_writing`, single-line selection, `virtual_list`, tooltips, and `ui_probe`. Strategy/RPG/codex/server-browser games motivate opt-in `ui_kit.table` and `ui_kit.prose` (kept out of `runner`/`deck` so `ui_kit` remains strictly opt-in). *(Recommended: build Slices 1–5 and keep `ui_kit.text_area` as `deferred` in Slice 6.)*
-4. **Tooltip rendering via isolated scratch `View<Msg>` (`TooltipHost`):** Rather than mutating the finished tree's `nodes`/`spaces`/`clips` and re-running `resolve(mut ctx)` across the whole view (as Issue #8's prototype does), `TooltipHost<Msg, T>.draw(mut v, ...)` temporarily swaps `v.ctx.fonts` and `v.ctx.mono` into a pre-allocated scratch `View<Msg>` (restoring ownership unconditionally before returning), lays out and emits the tooltip in isolation, and appends its `DrawList` onto `v.ctx.draws`. *(Recommended: yes—preserves strict post-finish immutability of the main frame with zero font cloning.)*
+1. **Separate optional `packages/ui_kit` vs. keeping composite controls in `packages/ui`?** *Answered on 2026-12-28:* **separate `packages/ui_kit`**. Placing heavy composite controls (columnar `table`, rich `prose` viewer, and future `text_area`) in an opt-in Ring 1 package (`packages/ui_kit`, following `options_ui` and `input_ui`) keeps `packages/ui` lean for arcade/action games while using clean public primitives (`View.last_size`, `View.pointer_area`, `View.pointer_in`, `View.focus_enabled`).
+2. **Dev-only `packages/ui_probe` vs. extending `packages/ui/src/inspect.blood`?** *Answered on 2026-12-28:* **dev-only `packages/ui_probe`**. Putting semantic UI querying, occlusion sampling, and BFS focus-navigation pathfinding in a dev-only Ring 1 package (`packages/ui_probe`, refused in production `app/` by `dev_in_ship`) enforces Hard Invariant 7 (Ship vs. Dev isolation) via an explicit read-only query seam on `packages/ui`.
+3. **Defer multiline `text_area` (with undo) until a real consumer drives it, and keep `ui_kit` opt-in for games?** *Answered on 2026-12-28:* **yes**—build Slices 1–5 and keep `ui_kit.text_area` as `deferred` in Slice 6 (with `ui_kit` kept out of `runner`/`deck` so it remains strictly opt-in).
+4. **Tooltip rendering via isolated scratch `View<Msg>` (`TooltipHost`):** *Answered on 2026-12-28:* **yes**. `TooltipHost<Msg, T>.draw(mut v, ...)` temporarily swaps `v.ctx.fonts` and `v.ctx.mono` into a pre-allocated scratch `View<Msg>` (restoring ownership unconditionally before returning), lays out and emits the tooltip in isolation, and appends its `DrawList` onto `v.ctx.draws`, preserving strict post-finish immutability of the main frame with zero font cloning.
 
 ## Context
 
@@ -235,3 +236,17 @@ Enforce Hard Invariant 7 (`dev_in_ship`) while giving tests and agents a single-
 - **Desktop / GPU / IME gap:** Issue #8's prototype ran only in the Blood 0.0.25 VM with synthetic fonts and zero GPU/desktop/allocation checks. Real-window verification (high-DPI scaling, trackpad inertia wheel, SDL clipboard/paste timing, GPU glyph rendering, and native `@budget(max_heap_allocs: 0)`) is gated in Slice 5 and tracked by a passing `compat/checks.toml` run.
 
 ## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4a
+
+### Slice 4b
+
+### Slice 5
+
+### Slice 6
