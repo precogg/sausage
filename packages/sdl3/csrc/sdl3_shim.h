@@ -111,6 +111,7 @@ uint64_t sausage_sdl_error(uint8_t *out, size_t out_len);
 
 // headless != 0 renders offscreen: no display, and no input devices but virtual pads.
 uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height, uint32_t headless, uint32_t shaders, uint32_t resizable);
+uint32_t sausage_sdl_native_window(uint64_t ctx, uint64_t *out, size_t count);
 void sausage_sdl_destroy(uint64_t ctx);
 
 void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len);
