@@ -1,0 +1,567 @@
+/// A long list of rows of one height, of which only those near the window are declared, however many there are:
+///
+///     let spec = ui.ListSpec { count: names.len(), row_h: 32.0 }
+///     v.virtual_list("names", area, spec, mut s.names, { i => ids[i] }, { id => row_of_id(id) }) { mut v, i =>
+///         v.button("pick", names[i], ui.Box { w: .Fill, h: .Fill }, .Pick(ids[i]))
+///     }
+///     ...
+///     v.finish_draws(seats, mut msgs)
+///     v.sync_list(v.id("names"), mut s.names)        // only needed where `s` is saved now, or read before the next frame
+///
+/// The game keeps the rows, their order, what is selected and how they look. The list knows a row by its key, which goes along when
+/// the row moves: so do its ids and the focus of each seat. `s.names` is a `ListState` in the game's state, one for each list.
+namespace ui
+
+/// More than this on each side of the window are not declared, whatever `ListSpec.beyond` says.
+priv const MAX_ROWS_BEYOND: u32 = 64u32
+/// How many rows with nothing to focus, such as headings, up and down pass over at once.
+priv const MAX_SKIP: u64 = 16u64
+priv const MAX_EXTRA_ROWS: u64 = 8u64
+
+/// How many rows there are, and how high each is, in the units of the area: 1 or more.
+@derive(Copy, Eq, std.Json)
+pub struct ListSpec {
+    pub count: u64 = 0u64
+    pub row_h: f32 = 0.0f32
+    /// Rows to declare on each side of those in sight, up to 64. The wheel moves the list after they were declared, so there are
+    /// always at least as many as one notch goes.
+    pub beyond: u32 = 8u32
+}
+
+/// Rows of a list, each pair from the first one up to the one after the last: `first..end` are in sight, also in part, and
+/// `from..to` are those declared for the window. Single rows elsewhere, such as one with the focus, are not told here.
+@derive(Copy, Eq, std.Json)
+pub struct ListWindow {
+    pub first: u64 = 0u64
+    pub end: u64 = 0u64
+    pub from: u64 = 0u64
+    pub to: u64 = 0u64
+}
+
+priv fn ListSpec.extent(l: ListSpec) -> f32 { l.count.to_f32() * l.row_h }
+priv fn ListSpec.is_sound(l: ListSpec) -> bool { std.f32.is_finite(l.row_h) && l.row_h >= 1.0f32 && std.f32.is_finite(l.extent()) }
+/// How far it can go.
+priv fn ListSpec.room(l: ListSpec, tall: f32) -> f32 { std.f32.max(0.0f32, l.extent() - tall) }
+/// Rows on each side: enough for a notch of the wheel.
+priv fn ListSpec.overscan(l: ListSpec) -> u64 { std.num.min(std.num.max(l.beyond, std.f32.ceil(WHEEL_STEP / l.row_h).to_u32() + 1u32), MAX_ROWS_BEYOND).to_u64() }
+/// So many rows can be in sight at once, those cut off too.
+priv fn ListSpec.capacity(l: ListSpec, tall: f32) -> u64 { l.rows_in(std.f64.ceil(tall.to_f64() / l.row_h.to_f64())) + 1 }
+/// A number of rows, and no more than there are.
+priv fn ListSpec.rows_in(l: ListSpec, rows: f64) -> u64 { std.num.min(l.count, std.num.min(rows, l.count.to_f64()).to_u64()) }
+/// The rows of a window that is `tall`, for a sound list that went to `y`, which is within its ends.
+priv fn list_window(l: ListSpec, y: f32, tall: f32) -> ListWindow {
+    if l.count == 0 { return ListWindow {} }
+    // In f64, for a sliver of a row not to be rounded away.
+    let (at, row_h) = (y.to_f64(), l.row_h.to_f64())
+    let first = std.num.min(l.rows_in(std.f64.floor(at / row_h)), l.count - 1)
+    let end = std.num.max(first + 1, l.rows_in(std.f64.ceil((at + tall.to_f64()) / row_h)))
+    let beyond = l.overscan()
+    ListWindow { first, end, from: first - std.num.min(first, beyond), to: end + std.num.min(l.count - end, beyond) }
+}
+
+/// Something to focus in a row: its id, the row's key and place, and which one of that row it is.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct ListSeatSpot {
+    pub id: u64 = 0u64
+    pub key: u64 = 0u64
+    pub row: u64 = 0u64
+    pub part: u32 = 0u32
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct ListAsk { pub seat: u32 = 0u32, pub row: u64 = 0u64 }
+
+/// How far a list went, and who is where in it. The game keeps one for each, as a `ScrollState`, and may set `scroll.y`.
+@derive(std.Default)
+pub struct ListState {
+    pub scroll: ScrollState = ScrollState {}
+    /// Where each seat is, or where a dialog that is over the list will put it back.
+    priv seats: [Option<ListSeatSpot>; 4] = [Option.None<ListSeatSpot>; 4]
+    priv reveal_row: Option<u64> = .None
+    /// The row that each seat is to go to.
+    priv asks: [Option<u64>; 4] = [Option.None<u64>; 4]
+    /// Somebody asked for a seat that is none. It is told when the list is declared.
+    priv bad_seat: bool = false
+    /// The frame of the view, counted from 1, that `sync_list` was done for. It is not saved: a view after a reload counts anew.
+    priv synced: u64 = 0u64
+}
+/// All that is saved: two that behave the same are the same.
+impl Eq for ListState { fn eq(a: ListState, b: ListState) -> bool { a.scroll == b.scroll && a.seats == b.seats && a.reveal_row == b.reveal_row && a.asks == b.asks && a.bad_seat == b.bad_seat } }
+
+/// A `ListState` as the state has it: lists, for fixed arrays cannot cross a reload. `seats` has one for each seat, with an id of 0
+/// for none.
+@derive(std.Json, core.HotState)
+priv struct SavedList {
+    pub scroll: ScrollState = ScrollState {}
+    pub seats: Vec<ListSeatSpot> = []
+    pub reveal: Option<u64> = .None
+    pub asks: Vec<ListAsk> = []
+}
+priv fn saved_list(s: ListState) -> SavedList {
+    let out = SavedList { scroll: s.scroll, reveal: s.reveal_row }
+    if s.seats != [Option.None<ListSeatSpot>; 4] { for k in s.seats { out.seats.push(k ?? ListSeatSpot {}) } }
+    for i in 0..4 { if s.asks[i] is .Some(row) { out.asks.push(ListAsk { seat: i.to_u32(), row }) } }
+    if s.bad_seat { out.asks.push(ListAsk { seat: 4u32 }) }
+    out
+}
+/// As much as fits: four seats, and one row for each to go to.
+priv fn restored_list(s: SavedList) -> ListState {
+    let out = ListState { scroll: s.scroll, reveal_row: s.reveal }
+    for i in 0..std.num.min(s.seats.len(), 4) { if s.seats[i].id != 0u64 { out.seats[i] = .Some(s.seats[i]) } }
+    for a in s.asks { if a.seat < 4u32 { out.asks[a.seat.to_u64()] = .Some(a.row) } else { out.bad_seat = true } }
+    out
+}
+impl core.HotState for ListState {
+    fn describe(path: str, mut out: Vec<str>) { core.HotState.describe<SavedList>(path, mut out) }
+    fn save(x: ListState, mut out: core.HotWriter) { core.HotState.save(saved_list(x), mut out) }
+    fn load(bytes: [u8], mut r: core.HotReader) -> ListState fails { std.Malformed } { let s: SavedList = core.HotState.load(bytes, mut r)?; restored_list(s) }
+}
+impl std.Json for ListState {
+    fn to_json(x: ListState, mut out: [u8], mut at: u64) { std.Json.to_json(saved_list(x), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> ListState fails { std.json.Bad } { let s: SavedList = std.Json.from_json(bytes, mut at)?; restored_list(s) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ListState fails { std.json.Bad } { let s: SavedList = std.Json.from_json_at(bytes, mut at, depth)?; restored_list(s) }
+    fn absent() -> ListState fails { std.json.Bad } { let s: SavedList = std.Json.absent()?; restored_list(s) }
+}
+
+/// At the top, with nobody in it: the default of a field in the state.
+pub fn ListState.new() -> ListState { ListState {} }
+
+/// Brings a row into sight in the next frame that declares the list, no further than it has to go. Past the end it is the last row.
+pub fn ListState.reveal(mut s: ListState, row: u64) { s.reveal_row = .Some(row) }
+
+/// The same, and `seat` gets the first thing that it may focus in that row, or in the nearest one after or before it that has such.
+/// The row need not be in sight. Of several seats that are sent in one frame each gets its row, and the list ends up at that of the
+/// last seat. A seat that is in a dialog over the list goes there when that shut. There are the seats 0 to 3; for another nothing
+/// happens but `ui.bad_seat`.
+pub fn ListState.focus_row(mut s: ListState, row: u64, seat: u32 = 0u32) {
+    if seat >= 4u32 { s.bad_seat = true; return }
+    s.reveal(row)
+    s.asks[seat.to_u64()] = .Some(row)
+}
+
+/// The row that a seat is on, or that a dialog over the list will put it back on: as of the last frame after `View.sync_list`, else as
+/// that frame was declared. It is the place that the row had then, also when the game put it elsewhere since.
+pub fn ListState.row_of(s: ListState, seat: u32) -> Option<u64> { if seat < 4u32 && s.seats[seat.to_u64()] is .Some(k) { .Some(k.row) } else { .None } }
+
+/// The id of a row, for `hash_key(row, "pick")` and with that `focus_override`. `list` is what `View.id` says of the list's key where it
+/// is declared.
+pub fn list_row_id(list: u64, key: u64) -> u64 { hash_row_key(hash_key(list, "rows"), key) }
+
+/// `hash_key` for a number.
+@overflow(wrap)
+priv fn hash_row_key(parent: u64, key: u64) -> u64 {
+    let h = parent ^ 0x9e3779b97f4a7c15u64
+    for i in 0u64..8u64 { h = (h ^ ((key >> (i * 8u64)) & 255u64)) * 0x100000001b3u64 }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// A list of this frame. Its rows are in `Context.list_rows` and what can be focused in them in `Context.list_spots`, by its place in
+/// `Context.lists` from 1.
+priv struct ListRec {
+    id: u64
+    /// Its scroll.
+    node: u64 = 0u64
+    spec: ListSpec
+    win: ListWindow = ListWindow {}
+    /// Who is where: as it was declared, and after `finish` as it is then.
+    seats: [Option<ListSeatSpot>; 4] = [Option.None<ListSeatSpot>; 4]
+    /// What a dialog will give back but is gone, and what stands in its place.
+    lost: [u64; 4] = [0u64; 4]
+    instead: [u64; 4] = [0u64; 4]
+    /// How far it was when it was declared and how far it is after `finish`; and whether a `ListState` has that already.
+    before: ScrollState = ScrollState {}
+    after: ScrollState = ScrollState {}
+    taken: bool = false
+}
+@derive(Copy)
+priv struct ListRowRec { list: u32, row: u64, key: u64 }
+@derive(Copy)
+priv struct ListSpotRec { list: u32, spot: ListSeatSpot }
+
+/// A list while it is declared: its place in `Context.lists` from 1.
+priv struct ListFrame { at: u32, id: u64, spec: ListSpec, area: core.Rect, win: ListWindow = ListWindow {} }
+
+/// Brings `state` up to date with the last frame: how far the wheel and the focus moved the list, and on which row each seat is.
+/// `virtual_list` does the same when the list is declared again, so this is for a game that saves its state in between, or reads
+/// `scroll` or `row_of`. Call it after `finish`, or in the next frame before the list, as often as you like. `id` is what `View.id`
+/// says of the list's key where it is declared. For a list that was not there it does nothing.
+pub fn View.sync_list<Msg: Copy>(mut v: View<Msg>, id: u64, mut state: ListState) {
+    if id == 0u64 || state.synced == v.ctx.frames { return }
+    if v.ctx.settled { take_settled(mut v.ctx.lists, mut v.ctx.scrolls, id, mut state) } else { take_settled(mut v.ctx.lists_before, mut v.ctx.scrolls_before, id, mut state) }
+    state.synced = v.ctx.frames
+}
+priv fn take_settled(mut lists: Vec<ListRec>, mut scrolls: Vec<ScrollRec>, id: u64, mut state: ListState) {
+    let .Some(i) = list_at(lists, id) else { return }
+    let (a, b, s) = (lists[i].before, lists[i].after, state.scroll)
+    // One that was saved after it was brought up to date, and is back, has the way already; a copy from before that has not.
+    if !lists[i].taken || s.x == a.x && s.y == a.y { state.scroll.x = s.x + b.x - a.x; state.scroll.y = s.y + b.y - a.y }
+    state.scroll.max_x = b.max_x
+    state.scroll.max_y = b.max_y
+    state.seats = lists[i].seats
+    lists[i].taken = true
+    // Else `View.scroll` would add it once more.
+    let rows = hash_key(id, "rows")
+    for k in 0..scrolls.len() { if scrolls[k].id == rows { scrolls[k].from_x = scrolls[k].to_x; scrolls[k].from_y = scrolls[k].to_y } }
+}
+priv fn list_at(lists: [ListRec], id: u64) -> Option<u64> { for i in 0..lists.len() { if lists[i].id == id { return .Some(i) } }; .None }
+
+/// A list in `area`, which is as a pane's `rect`. `key_of` gives the key of a row: any number that no other row has and that the row
+/// keeps wherever it goes, such as an entity's id or `hash_key(0, path)`. `find_row` is the way back, none for a row that is gone; it
+/// is asked only when a row that a seat is on is not where it was, at most 4 times a frame. `body` declares what is in a row, which
+/// is a pane at its place; the pointer finds it only within the row. Returns which rows are in sight and which were declared.
+///
+/// Up and down go from row to row, over up to 16 with nothing to focus, and keep to the same one of several things in a row. A
+/// `focus_override` of the game goes before that, wherever it is said. For one that leads further away give the row that it leads to
+/// in `extra_rows`, up to 8, and take its id from `list_row_id`. When the override was said before the list, the rows around the place
+/// that it leads to are there too in the frame in which it is taken.
+///
+/// A seat that is on a row stays on it when the wheel takes that out of sight or the game moves it, and goes to what stands in its
+/// place when the row is gone. Go on declaring the list while a `View.dialog` is open, for a seat to get back to its row.
+///
+/// Where the wheel goes further in one frame than rows were declared, there is nothing for that frame. A click there is lost, and
+/// does not go to what is under the list.
+pub fn View.virtual_list<Msg: Copy>(mut v: View<Msg>, key: str, area: core.Rect, spec: ListSpec, mut state: ListState, key_of: u64 -> u64, find_row: u64 -> Option<u64>, extra_rows: [u64] = [], body: (mut View<Msg>, u64) -> ()) -> ListWindow {
+    let (id, mine) = (v.id(key), state.seats)
+    v.sync_list(id, mut state)
+    let placed = std.f32.is_finite(area.x + area.y + area.w + area.h)
+    if !spec.is_sound() || !placed {
+        tell(mut v.ctx, core.Diagnostic {
+            code: "ui.bad_list", path: key.clone(), field: if placed { "row_h" } else { "area" }, message: "a list cannot have rows or an area of this size", expected: "rows 1 or more high, and finite numbers",
+            actual: "${spec.count} rows of ${spec.row_h} in (${area.x}, ${area.y}, ${area.w}, ${area.h})", fix: "check what they are computed from; the list shows nothing until then",
+        })
+        return ListWindow {}
+    }
+    if state.bad_seat {
+        state.bad_seat = false
+        tell(mut v.ctx, core.Diagnostic {
+            code: "ui.bad_seat", path: key.clone(), field: "seat", message: "a seat that is none is to go to a row of a list", expected: "a seat from 0 to 3", actual: "4 or more", fix: "give focus_row the seat that is to go there; nobody goes until then",
+        })
+    }
+    // Without any room there is nothing to see.
+    if !(area.w > 0.0f32 && area.h > 0.0f32) { return ListWindow {} }
+    let on = list_seats(mut v.ctx, id, state.seats, mine)
+    v.ctx.lists.push(ListRec { id, spec })
+    let f = ListFrame { at: v.ctx.lists.len().to_u32(), id, spec, area }
+
+    // Where any message may come, Blood refuses a block that captures something (ADR 0014). So each container is declared with an
+    // empty one and then gone into, as `within` does it.
+    let (outer, pane) = (v.ctx.here, v.ctx.nodes.len())
+    v.pane(key, area, .None) { mut _v => }
+    v.ctx.stack.push(pane)
+    v.ctx.here = Here { rect: area, picture: area, ..outer }
+    if outer.set == 0u32 {
+        v.ctx.sets.push(SetRec { id, rule: NavRule { wrap: false }, alone: false })
+        v.ctx.here.set = v.ctx.sets.len().to_u32()
+    }
+    list_sink(mut v, f)
+
+    let (clip, node, around) = (v.ctx.clips.len().to_u32(), v.ctx.nodes.len(), v.ctx.here)
+    v.scroll("rows", Box { w: .Fill, h: .Fill }, mut state.scroll) { mut _v => }
+    v.ctx.stack.push(node)
+    v.ctx.here = Here { clip, ..around }
+    list_place(mut v, node, spec, area.h, mut state)
+    f.win = list_window(spec, state.scroll.y, area.h)
+    v.ctx.lists[f.at.to_u64() - 1].node = node
+    v.ctx.lists[f.at.to_u64() - 1].win = f.win
+    // It is as long as all of its rows.
+    if spec.count > 0 { v.pane("extent", core.Rect.new(area.x, area.y, area.w, spec.extent()), .None) { mut _v => } }
+    for i in f.win.from..f.win.to { list_row(mut v, f, i, key_of, body) }
+    list_extras(mut v, f, extra_rows, key_of, body)
+    list_focus(mut v, f, mut on, mut state, key_of, find_row, body)
+    shut(mut v)
+    shut(mut v)
+    v.ctx.here = outer
+    state.seats = on
+    f.win
+}
+
+/// Who is in the list, by the frame before. A seat that the game put on something of it since is there, and so is one whose focus came
+/// back together with an older state.
+priv fn list_seats<Msg: Copy>(mut ctx: Context<Msg>, id: u64, settled: [Option<ListSeatSpot>; 4], mine: [Option<ListSeatSpot>; 4]) -> [Option<ListSeatSpot>; 4] {
+    let on = settled
+    for s in 0..4 {
+        let at = ctx.focus[s]
+        if at == 0u64 { continue }
+        if on[s] is .Some(k) && k.id == at {
+            // After a reload: it was brought into sight before that, and the wheel may have moved it since. Not so when a dialog
+            // that was declared before the list just gave it back.
+            if ctx.frames == 0u64 && !ctx.given_back[s] { ctx.shown[s] = at }
+            continue
+        }
+        if mine[s] is .Some(k) && k.id == at { on[s] = .Some(k) }
+        if list_at(ctx.lists_before, id) is .Some(i) { for k in ctx.list_spots_before { if k.list.to_u64() == i + 1 && k.spot.id == at { on[s] = .Some(k.spot); break } } }
+    }
+    on
+}
+
+/// Lies under the rows and over all that was declared before the list, for clicks where a row belongs that is not declared.
+priv fn list_sink<Msg: Copy>(mut v: View<Msg>, f: ListFrame) {
+    let (id, a) = (hash_key(f.id, "sink"), f.area)
+    let idx = push_node(mut v, Node { kind: .Pane, id, x: a.x, y: a.y, w: a.w, h: a.h, focus_idx: v.ctx.focus_items.len().to_i32() })
+    v.ctx.focus_items.push(FocusEntry { pointer_only: true, sink: f.at, ..focus_entry(v, id, idx) })
+}
+
+/// Puts the scroll where the list is in this frame, before any row is chosen: within its ends, also when it just got shorter, and with
+/// the row in sight that was asked for.
+priv fn list_place<Msg: Copy>(mut v: View<Msg>, node: u64, spec: ListSpec, tall: f32, mut state: ListState) {
+    let room = spec.room(tall)
+    let y = std.f32.clamp(state.scroll.y, 0.0f32, room)
+    if state.reveal_row is .Some(asked) && spec.count > 0 {
+        let row = std.num.min(asked, spec.count - 1)
+        y = std.f32.clamp(y + needed(row.to_f32() * spec.row_h - y, spec.row_h, 0.0f32, tall), 0.0f32, room)
+    }
+    state.reveal_row = .None
+    state.scroll.y = y
+    state.scroll.max_y = room
+    v.ctx.nodes[node].pin_y = y
+    let last = v.ctx.scrolls.len() - 1
+    v.ctx.scrolls[last].from_y = y
+}
+
+/// Declares one row, and notes what can be focused in it.
+priv fn list_row<Msg: Copy>(mut v: View<Msg>, f: ListFrame, row: u64, key_of: u64 -> u64, body: (mut View<Msg>, u64) -> ()) {
+    let key = key_of(row)
+    for r in v.ctx.list_rows {
+        if r.list != f.at || r.key != key { continue }
+        tell(mut v.ctx, core.Diagnostic {
+            code: "ui.same_row", path: "${f.id}", field: "key_of", message: "two rows of a list have the key ${key}", expected: "a key of its own for each row", actual: "row ${r.row} and row ${row} have the same",
+            fix: "make the key from what the row stands for, and not from what several have; the focus goes to the first one until then",
+        })
+        break
+    }
+    v.ctx.list_rows.push(ListRowRec { list: f.at, row, key })
+    let at = core.Rect.new(f.area.x, f.area.y + row.to_f32() * f.spec.row_h, f.area.w, f.spec.row_h)
+    let (outer, before) = (v.ctx.here, v.ctx.focus_items.len())
+    // A pane, whose key is a number. What is safe is a matter of the list's area: a row far down is not outside of it.
+    let _ = open_node(mut v, Node { kind: .Pane, id: list_row_id(f.id, key), x: at.x, y: at.y, w: at.w, h: at.h })
+    v.ctx.here = Here { rect: at, picture: at, keep: at, list: f.at, row, ..outer }
+    body(mut v, row)
+    v.ctx.here = outer
+    shut(mut v)
+    // What is for the pointer only is not counted. What is another seat's is, for a part to be the same one for every seat.
+    let part = 0u32
+    for i in before..v.ctx.focus_items.len() {
+        if v.ctx.focus_items[i].pointer_only { continue }
+        v.ctx.list_spots.push(ListSpotRec { list: f.at, spot: ListSeatSpot { id: v.ctx.focus_items[i].id, key, row, part } })
+        part += 1u32
+    }
+}
+
+priv fn list_has_row<Msg: Copy>(ctx: Context<Msg>, list: u32, row: u64) -> bool { for r in ctx.list_rows { if r.list == list && r.row == row { return true } }; false }
+
+/// Declares a row outside the window, once.
+priv fn list_ensure<Msg: Copy>(mut v: View<Msg>, f: ListFrame, row: u64, key_of: u64 -> u64, body: (mut View<Msg>, u64) -> ()) {
+    if row >= f.win.from && row < f.win.to || list_has_row(v.ctx, f.at, row) { return }
+    list_row(mut v, f, row, key_of, body)
+}
+/// All rows that may be in sight when the list goes to `row`, from above or from below.
+priv fn list_ensure_around<Msg: Copy>(mut v: View<Msg>, f: ListFrame, row: u64, key_of: u64 -> u64, body: (mut View<Msg>, u64) -> ()) {
+    let most = f.spec.capacity(f.area.h)
+    for i in row - std.num.min(row, most - 1)..row + std.num.min(most, f.spec.count - row) { list_ensure(mut v, f, i, key_of, body) }
+}
+
+/// The rows that the game's own links lead to.
+priv fn list_extras<Msg: Copy>(mut v: View<Msg>, f: ListFrame, extra_rows: [u64], key_of: u64 -> u64, body: (mut View<Msg>, u64) -> ()) {
+    if extra_rows.len() > MAX_EXTRA_ROWS || extra_rows.any({ r => r >= f.spec.count }) {
+        tell(mut v.ctx, core.Diagnostic {
+            code: "ui.bad_list", path: "${f.id}", field: "extra_rows", message: "a list cannot have these rows beside those near the window", expected: "at most ${MAX_EXTRA_ROWS} rows, each below ${f.spec.count}", actual: "${extra_rows.len()}: ${std.text.join(["${r}" for r in extra_rows], ", ")}",
+            fix: "give only the rows that a focus_override of this frame leads to; the others are left out",
+        })
+    }
+    for i in 0..std.num.min(extra_rows.len(), MAX_EXTRA_ROWS) { if extra_rows[i] < f.spec.count { list_ensure(mut v, f, extra_rows[i], key_of, body) } }
+}
+
+/// It is open to the seat, and in a set for one at a time no other seat is on it.
+priv fn list_spot_free<Msg: Copy>(ctx: Context<Msg>, id: u64, seat: u64) -> bool {
+    for i in 0..ctx.focus_items.len() {
+        let e = ctx.focus_items[i]
+        if e.id != id || e.off || e.pointer_only || e.seats & seat_bit(seat.to_u32()) == 0u32 { continue }
+        if is_alone(ctx, i) { for o in 0..4 { if o != seat && ctx.focus[o] == id { return false } } }
+        return true
+    }
+    false
+}
+/// What a seat may focus in a row that is declared: the one that is `part` in it, or the last one before that, or its first.
+priv fn list_spot_in<Msg: Copy>(ctx: Context<Msg>, list: u32, row: u64, part: u32, seat: u64) -> Option<ListSeatSpot> {
+    let best: Option<ListSeatSpot> = .None
+    for k in ctx.list_spots { if k.list == list && k.spot.row == row && (best is .None || k.spot.part <= part) && list_spot_free(ctx, k.spot.id, seat) { best = .Some(k.spot) } }
+    best
+}
+priv fn list_spot_of(spots: [ListSpotRec], list: u32, id: u64) -> Option<ListSeatSpot> { for k in spots { if k.list == list && k.spot.id == id { return .Some(k.spot) } }; .None }
+
+/// The nearest row that way with something for the seat, declared if it is not yet.
+priv fn list_seek<Msg: Copy>(mut v: View<Msg>, f: ListFrame, start: u64, down: bool, part: u32, seat: u64, key_of: u64 -> u64, body: (mut View<Msg>, u64) -> ()) -> Option<ListSeatSpot> {
+    let row = start
+    for _ in 0..MAX_SKIP + 1 {
+        if down { row += 1; if row >= f.spec.count { return .None } } else { if row == 0 { return .None }; row -= 1 }
+        list_ensure(mut v, f, row, key_of, body)
+        let found = list_spot_in(v.ctx, f.at, row, part, seat)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+/// The same in `row` itself first, and then in the rows around it.
+priv fn list_nearest<Msg: Copy>(mut v: View<Msg>, f: ListFrame, row: u64, down: bool, part: u32, seat: u64, key_of: u64 -> u64, body: (mut View<Msg>, u64) -> ()) -> Option<ListSeatSpot> {
+    list_ensure(mut v, f, row, key_of, body)
+    let to = list_spot_in(v.ctx, f.at, row, part, seat)
+    if to is .None { to = list_seek(mut v, f, row, down, part, seat, key_of, body) }
+    if to is .None { to = list_seek(mut v, f, row, !down, part, seat, key_of, body) }
+    to
+}
+
+/// Where the rows of the seats are now: mostly where they were, and else where `find_row` says. It is asked once for each key.
+priv fn list_find<Msg: Copy>(mut ctx: Context<Msg>, f: ListFrame, on: [Option<ListSeatSpot>; 4], key_of: u64 -> u64, find_row: u64 -> Option<u64>) -> [Option<u64>; 4] {
+    let (rows, asked) = ([Option.None<u64>; 4], [false; 4])
+    for s in 0..4 {
+        let .Some(k) = on[s] else { continue }
+        if k.row < f.spec.count && key_of(k.row) == k.key { rows[s] = .Some(k.row); continue }
+        let known = for o in 0..s { if asked[o] && on[o] is .Some(x) && x.key == k.key { rows[s] = rows[o]; break true } } else { false }
+        if known { continue }
+        asked[s] = true
+        let .Some(row) = find_row(k.key) else { continue }
+        if row < f.spec.count && key_of(row) == k.key { rows[s] = .Some(row); continue }
+        tell(mut ctx, core.Diagnostic {
+            code: "ui.bad_list_lookup", path: "${f.id}", field: "find_row", message: "find_row says row ${row} for the key ${k.key}, which has another", expected: "the row for which key_of gives that key, or none", actual: if row < f.spec.count { "a row with the key ${key_of(row)}" } else { "a list of ${f.spec.count} rows" },
+            fix: "make find_row the way back of key_of, by the rows of this frame; the row counts as gone until then",
+        })
+    }
+    rows
+}
+
+/// Whether a seat is in a dialog that is over this list. One that the list is in was declared before it.
+priv fn is_covered<Msg: Copy>(ctx: Context<Msg>, seat: u64) -> bool {
+    let id = ctx.focus_dialog[seat]
+    if id == 0u64 { return false }
+    for i in 0..ctx.here.layer.to_u64() { if ctx.open_now[i] == id { return false } }
+    true
+}
+
+/// The rows that seats are on, are sent to or can go to from there.
+priv fn list_focus<Msg: Copy>(mut v: View<Msg>, f: ListFrame, mut on: [Option<ListSeatSpot>; 4], mut state: ListState, key_of: u64 -> u64, find_row: u64 -> Option<u64>, body: (mut View<Msg>, u64) -> ()) {
+    let (rec, count) = (f.at.to_u64() - 1, f.spec.count)
+    let rows = list_find(mut v.ctx, f, on, key_of, find_row)
+    // Where each seat is or will be. That is not `on` where a dialog holds on to something that is gone.
+    let to = [Option.None<ListSeatSpot>; 4]
+    for s in 0..4 {
+        let .Some(k) = on[s] else { continue }
+        let active = v.ctx.focus[s] == k.id
+        if count == 0 { if active { on[s] = .None }; continue }
+        if rows[s] is .Some(row) {
+            list_ensure(mut v, f, row, key_of, body)
+            on[s] = .Some(ListSeatSpot { row, ..k })
+            if list_spot_of(v.ctx.list_spots, f.at, k.id) is .Some(now) { on[s] = .Some(now); to[s] = .Some(now); continue }
+        }
+        // It is gone, or its row has it no more: what stands in its place is next.
+        to[s] = list_nearest(mut v, f, std.num.min(rows[s] ?? k.row, count - 1), false, k.part, s, key_of, body)
+        if !active { if to[s] is .Some(t) { v.ctx.lists[rec].lost[s] = k.id; v.ctx.lists[rec].instead[s] = t.id }; continue }
+        on[s] = to[s]
+        let .Some(t) = to[s] else { continue }
+        // The list does not jump for a row that was out of sight anyway.
+        if v.ctx.shown[s] == k.id && (t.row < f.win.first || t.row >= f.win.end) { v.ctx.shown[s] = t.id }
+        v.ctx.focus[s] = t.id
+    }
+    for s in 0..4 {
+        let .Some(row) = state.asks[s] else { continue }
+        if is_covered(v.ctx, s) { continue }
+        state.asks[s] = .None
+        if count == 0 { continue }
+        let .Some(t) = list_nearest(mut v, f, std.num.min(row, count - 1), true, 0u32, s, key_of, body) else { continue }
+        on[s] = .Some(t)
+        to[s] = .Some(t)
+        v.ctx.focus[s] = t.id
+        v.ctx.lists[rec].lost[s] = 0u64
+    }
+    for s in 0..4 {
+        let .Some(k) = on[s] else { continue }
+        if v.ctx.focus[s] != k.id { continue }
+        for down in [false, true] {
+            if list_seek(mut v, f, k.row, down, k.part, s, key_of, body) is .Some(t) { v.ctx.links.push(FocusLink { from: k.id, dir: if down { .Down } else { .Up }, to: t.id, by_list: true }) }
+        }
+    }
+    list_ahead(mut v, f, to, state.scroll.y, key_of, body)
+    v.ctx.lists[rec].seats = on
+}
+
+/// Declares what may be in sight at the end of the frame, two windows for each seat at most. When a seat was sent somewhere, or a
+/// dialog may give it back, `finish` brings its row into sight, from above or from below, and then the row of the next seat. Else a
+/// seat may take a link of the game's to a row far away.
+priv fn list_ahead<Msg: Copy>(mut v: View<Msg>, f: ListFrame, to: [Option<ListSeatSpot>; 4], y: f32, key_of: u64 -> u64, body: (mut View<Msg>, u64) -> ()) {
+    let (jumps, hidden) = (false, false)
+    for s in 0..4 {
+        let .Some(k) = to[s] else { continue }
+        if v.ctx.shown[s] != k.id { jumps = true }
+        let top = k.row.to_f32() * f.spec.row_h
+        if top < y || top + f.spec.row_h > y + f.area.h { hidden = true }
+    }
+    for s in 0..4 {
+        let .Some(k) = to[s] else { continue }
+        if jumps && hidden { list_ensure_around(mut v, f, k.row, key_of, body); continue }
+        for i in 0..v.ctx.links.len() {
+            let l = v.ctx.links[i]
+            if l.by_list || l.from != k.id || l.to == k.id { continue }
+            if list_spot_of(v.ctx.list_spots, f.at, l.to) is .Some(t) && (t.row < f.win.from || t.row >= f.win.to) { list_ensure_around(mut v, f, t.row, key_of, body); break }
+        }
+    }
+}
+
+// -------- in `settle` --------
+
+/// The row of a list that a place on the target belongs to, declared or not.
+priv fn list_row_at<Msg: Copy>(ctx: Context<Msg>, list: u32, p: core.V2) -> Option<u64> {
+    let (at, spec) = (ctx.lists[list.to_u64() - 1].node, ctx.lists[list.to_u64() - 1].spec)
+    let n = ctx.nodes[at]
+    let q = into_space(ctx.spaces, n.space, p)?
+    let row = std.f64.floor((q.y.to_f64() - n.y.to_f64() + n.pin_y.to_f64()) / spec.row_h.to_f64())
+    if row >= 0.0f64 && row < spec.count.to_f64() { .Some(spec.rows_in(row)) } else { .None }
+}
+/// Whether the mouse may have an entry at `p` as far as lists go. What is in a row only within that: two rows share an edge, and a row
+/// that is just out of sight would be hit on it. A sink only where a row is missing.
+priv fn list_lets_hit<Msg: Copy>(ctx: Context<Msg>, e: FocusEntry<Msg>, p: core.V2) -> bool {
+    if e.list > 0u32 && list_row_at(ctx, e.list, p) != .Some(e.row) { return false }
+    if e.sink == 0u32 { return true }
+    let .Some(row) = list_row_at(ctx, e.sink, p) else { return false }
+    !list_has_row(ctx, e.sink, row)
+}
+/// In a row that is declared but not in sight.
+priv fn is_beyond<Msg: Copy>(ctx: Context<Msg>, e: FocusEntry<Msg>) -> bool {
+    if e.list == 0u32 { return false }
+    let w = ctx.lists[e.list.to_u64() - 1].win
+    e.row < w.first || e.row >= w.end
+}
+
+/// A dialog that shut gave a seat something back that is gone: it goes to what stands in its place.
+priv fn mend_given_back<Msg: Copy>(mut ctx: Context<Msg>) {
+    for i in 0..ctx.lists.len() { for s in 0..4 { let id = ctx.lists[i].lost[s]; if id != 0u64 && ctx.focus[s] == id { ctx.focus[s] = ctx.lists[i].instead[s] } } }
+}
+
+/// For `sync_list`: how far each list is, and which row each seat is on, or will be when the dialogs over the list shut.
+priv fn settle_lists<Msg: Copy>(mut ctx: Context<Msg>) {
+    for i in 0..ctx.lists.len() {
+        for r in ctx.scrolls {
+            if r.node != ctx.lists[i].node { continue }
+            ctx.lists[i].before = ScrollState { x: r.from_x, y: r.from_y }
+            ctx.lists[i].after = ScrollState { x: r.to_x, y: r.to_y, max_x: r.max_x, max_y: r.max_y }
+        }
+        for s in 0..4 {
+            let was = ctx.lists[i].seats[s]
+            let now = list_spot_of(ctx.list_spots, (i + 1).to_u32(), ctx.focus[s])
+            for (seat, id) in ctx.dialog_back {
+                if now is .Some(_) { break }
+                if seat != s { continue }
+                now = list_spot_of(ctx.list_spots, (i + 1).to_u32(), id)
+                // What is gone keeps its place, for what stands there.
+                if now is .None && was is .Some(k) && k.id == id { now = was }
+            }
+            ctx.lists[i].seats[s] = now
+        }
+    }
+}
+
+/// A list for tests and tools: `declared` counts all its rows of the frame, and `seats` says who is where.
+@derive(std.Json)
+pub struct ListDump { pub id: u64 = 0u64, pub spec: ListSpec = ListSpec {}, pub window: ListWindow = ListWindow {}, pub declared: u64 = 0u64, pub seats: Vec<ListSeatSpot> = [] }
+priv fn dump_lists<Msg: Copy>(ctx: Context<Msg>) -> Vec<ListDump> {
+    let out: Vec<ListDump> = []
+    for i in 0..ctx.lists.len() { out.push(ListDump { id: ctx.lists[i].id, spec: ctx.lists[i].spec, window: ctx.lists[i].win, declared: ctx.list_rows.count({ r => r.list.to_u64() == i + 1 }), seats: [k ?? ListSeatSpot {} for k in ctx.lists[i].seats] }) }
+    out
+}
