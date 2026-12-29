@@ -95,7 +95,32 @@ typedef struct Staging {
     uint32_t first, count;
 } Staging;
 
+// Query slots and labels travel with the submission. Never wait for a slot or reuse one before its fence.
+#ifndef __APPLE__
+void *sg_clock_open(SDL_GPUCommandBuffer *, Uint32);
+void sg_clock_close(void *);
+void sg_clock_mark(void *, SDL_GPUCommandBuffer *, Uint32, Uint32);
+bool sg_clock_read(void *, Uint32, Uint32, Uint64 *);
+enum { SLOTS = 4, PASSES = 128, MARKS = PASSES + 1 };
+typedef struct {
+    SDL_GPUFence *fence;
+    Uint32 first, count, frame;
+    Uint8 labels[PASSES][24];
+} Sample;
+typedef struct {
+    void *pool;
+    Sample slots[SLOTS];
+    SgTiming last[PASSES];
+    Uint32 count, frame;
+    Uint32 every;
+    bool tried;
+} Timings;
+#endif
+
 struct SgGpu {
+#ifndef __APPLE__
+    Timings *timings;
+#endif
     SDL_GPUDevice *dev;
     SDL_Window *window;
     SDL_GPUTextureFormat screen_format;
@@ -608,6 +633,14 @@ void sg_gpu_destroy(SgGpu *g) {
         for (Job *j = g->jobs; j; j = j->other) j->state = JOB_ENDED;
         if (g->frame_cmd) SDL_SubmitGPUCommandBuffer(g->frame_cmd); // an acquired image cannot be cancelled
         SDL_WaitForGPUIdle(g->dev);
+#ifndef __APPLE__
+        if (g->timings) {
+            for (unsigned i = 0; i < SLOTS; ++i)
+                if (g->timings->slots[i].fence) SDL_ReleaseGPUFence(g->dev, g->timings->slots[i].fence);
+            if (g->timings->pool) sg_clock_close(g->timings->pool);
+            free(g->timings);
+        }
+#endif
         for (uint32_t kind = 0; kind < SG_KIND_COUNT; ++kind)
             for (uint32_t i = 0; i < g->tables[kind].count; ++i)
                 if (g->tables[kind].slots[i].alive) free_slot(g, kind, &g->tables[kind].slots[i]);
@@ -1565,6 +1598,63 @@ static bool finish_private_screen(SgGpu *g, SDL_GPUCommandBuffer *cmd, bool *emp
     return true;
 }
 
+// Reading opts in. Apps that never profile pay no fence or timestamp cost.
+uint32_t sg_gpu_timings(SgGpu *g, SgTiming *out, size_t cap, uint32_t every) {
+#ifndef __APPLE__
+    if (g->driver != SG_DRIVER_VULKAN) return 0;
+    if (!every) {
+        if (g->timings) g->timings->every = 0;
+        return 0;
+    }
+    if (!g->timings) g->timings = calloc(1, sizeof(Timings));
+    if (g->timings) g->timings->every = every;
+    if (g->timings && g->timings->count && g->timings->count <= cap) {
+        memcpy(out, g->timings->last, g->timings->count * sizeof(*out));
+        return g->timings->count;
+    }
+#endif
+    return 0;
+}
+
+#ifndef __APPLE__
+static Sample *sample_begin(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f) {
+    Timings *t = g->timings;
+    if (!t) return NULL;
+    if (!t->tried) {
+        t->tried = true;
+        t->pool = sg_clock_open(cmd, SLOTS * MARKS);
+    }
+    if (!t->pool) return NULL;
+    Sample *free_slot = NULL;
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        Sample *s = &t->slots[i];
+        if (s->fence) {
+            if (!SDL_QueryGPUFence(g->dev, s->fence)) continue;
+            SDL_ReleaseGPUFence(g->dev, s->fence);
+            s->fence = NULL;
+            Uint64 ns[MARKS];
+            if ((!t->count || (Sint32)(s->frame - t->frame) > 0) && sg_clock_read(t->pool, s->first, s->count + 1, ns)) {
+                t->frame = s->frame;
+                t->count = s->count;
+                for (unsigned j = 0; j < s->count; ++j) {
+                    t->last[j].frame = s->frame;
+                    t->last[j].ms = (float)(ns[j] * 1e-6);
+                    memcpy(t->last[j].label, s->labels[j], sizeof(s->labels[j]));
+                }
+            }
+        }
+        free_slot = s;
+        s->first = i * MARKS;
+    }
+    if (!t->every || g->stats.frames % t->every) return NULL;
+    if (!free_slot || !f->pass_count || f->pass_count > PASSES) return NULL;
+    free_slot->frame = g->stats.frames;
+    free_slot->count = (Uint32)f->pass_count;
+    sg_clock_mark(t->pool, cmd, free_slot->first, free_slot->count + 1);
+    return free_slot;
+}
+#endif
+
 bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     g->stats = (SgGpuStats){ .frames = g->stats.frames + 1, .data_words = (uint32_t)f->data_count };
     SDL_GPUCommandBuffer *cmd = g->frame_cmd ? g->frame_cmd : SDL_AcquireGPUCommandBuffer(g->dev);
@@ -1572,11 +1662,29 @@ bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     memset(g->pushed, 0, sizeof g->pushed);
     if (g->jobs || g->gone_count) tidy(g);
     bool ok = upload(g, cmd, f);
-    for (size_t i = 0; i < f->pass_count; ++i) ok = run_pass(g, cmd, f, i) && ok;
+#ifndef __APPLE__
+    Sample *sample = sample_begin(g, cmd, f);
+#endif
+    for (size_t i = 0; i < f->pass_count; ++i) {
+        ok = run_pass(g, cmd, f, i) && ok;
+#ifndef __APPLE__
+        if (sample) {
+            memcpy(sample->labels[i], f->passes[i].label, sizeof(sample->labels[i]));
+            sg_clock_mark(g->timings->pool, cmd, sample->first + (Uint32)i + 1, 0);
+        }
+#endif
+    }
     bool empty = false;
     const bool acquired = !g->frame_cmd || !g->private_screen || finish_private_screen(g, cmd, &empty);
     // Even without an image, uploads and offscreen passes belong to this submission.
-    const bool ran = SDL_SubmitGPUCommandBuffer(cmd);
+    bool ran;
+#ifndef __APPLE__
+    if (sample) {
+        sample->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        ran = sample->fence != NULL;
+    } else
+#endif
+    ran = SDL_SubmitGPUCommandBuffer(cmd);
     if (!ran) ok = gpu_fail("gpu.frame_failed");
     if (!acquired) ok = false;
     if (g->frame_cmd) {

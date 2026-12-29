@@ -15,6 +15,7 @@
 #include <pthread.h>
 #endif
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -275,6 +276,20 @@ typedef struct Image {
     int32_t (*trap_code)(void);
     const char *(*trap_msg)(void);
     void (*thread_leave)(void);
+    uint64_t (*snapshot_json)(const uint8_t *, size_t, uint8_t *, size_t);
+    int32_t (*thread_enter)(void);
+    uint8_t *packed, *json;
+    size_t packed_len, json_len;
+    atomic_bool ready;
+    int running, written;
+    char path[4096];
+    uint8_t *prefix;
+    size_t prefix_len;
+#ifdef _WIN32
+    HANDLE worker;
+#else
+    pthread_t worker;
+#endif
     Hooks hooks;
 } Image;
 
@@ -344,6 +359,9 @@ uint64_t sausage_host_open(const uint8_t *path, size_t path_len) {
         free(im);
         return 0;
     }
+    im->thread_enter = thread_enter;
+    *(void **)&im->snapshot_json = symbol(lib, "sausage_game_snapshot_json");
+    atomic_init(&im->ready, 0);
     find_hooks(&im->hooks, lib, thread_enter);
     return (uint64_t)(uintptr_t)im;
 }
@@ -351,6 +369,108 @@ uint64_t sausage_host_open(const uint8_t *path, size_t path_len) {
 size_t sausage_host_error(uint8_t *out, size_t out_len) { return copy_text(g_error, out, out_len); }
 
 #define IMAGE(h) ((Image *)(uintptr_t)(h))
+
+// Publish atomically, as the foreground writer does. Only the worker owns .next until it is joined.
+static int publish_snapshot(Image *im) {
+    char next[4102];
+    snprintf(next, sizeof next, "%s.next", im->path);
+#ifdef _WIN32
+    wchar_t tmp[4096], dest[4096];
+    if (!wide_path(next, tmp, 4096) || !wide_path(im->path, dest, 4096)) return 0;
+    FILE *f = _wfopen(tmp, L"wb");
+#else
+    FILE *f = fopen(next, "wb");
+#endif
+    if (!f) return 0;
+    int ok = fwrite(im->prefix, 1, im->prefix_len, f) == im->prefix_len &&
+             fwrite(im->json, 1, im->json_len, f) == im->json_len &&
+             fputs("}\n", f) >= 0;
+    if (fclose(f) || !ok) return 0;
+#ifdef _WIN32
+    return MoveFileExW(tmp, dest, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return rename(next, im->path) == 0;
+#endif
+}
+
+/* One private snapshot per loaded image. No instance handles or host callbacks on this thread. */
+#ifdef _WIN32
+static DWORD WINAPI encode_snapshot(void *data)
+#else
+static void *encode_snapshot(void *data)
+#endif
+{
+    Image *im = data;
+    im->thread_enter();
+    size_t cap = im->packed_len * 4 + 4096;
+    const size_t limit = 0x10000000;
+    if (cap > limit) cap = limit;
+    for (;;) {
+        im->json = malloc(cap);
+        if (!im->json) break;
+        uint64_t n = im->snapshot_json(im->packed, im->packed_len, im->json, cap);
+        if (n <= cap) { im->json_len = (size_t)n; break; }
+        free(im->json);
+        im->json = NULL;
+        if (n > limit) break;
+        cap = (size_t)n;
+    }
+    im->thread_leave();
+    im->written = im->json_len && publish_snapshot(im);
+    atomic_store(&im->ready, 1);
+    return 0;
+}
+
+static void finish_snapshot(Image *im) {
+    if (!im->running) return;
+#ifdef _WIN32
+    WaitForSingleObject(im->worker, INFINITE);
+    CloseHandle(im->worker);
+#else
+    pthread_join(im->worker, NULL);
+#endif
+    free(im->prefix);
+    free(im->packed);
+    free(im->json);
+    im->packed = im->json = NULL;
+    im->running = 0;
+}
+
+uint32_t sausage_host_snapshot_begin(uint64_t h, const uint8_t *bytes, size_t len,
+                                     const uint8_t *path, size_t path_len, const uint8_t *prefix, size_t prefix_len) {
+    Image *im = IMAGE(h);
+    if (!im || !im->snapshot_json || path_len >= sizeof im->path || memchr(path, 0, path_len)) return 0;
+    if (im->running) {
+        if (!atomic_load(&im->ready)) return 1; // coalesce instead of blocking
+        finish_snapshot(im);
+        if (!im->written) return 0; // retry through the ordinary diagnostic path
+    }
+    memcpy(im->path, path, path_len);
+    im->path[path_len] = 0;
+    im->prefix = malloc(prefix_len);
+    im->packed = malloc(len ? len : 1);
+    if (!im->packed || !im->prefix) { free(im->packed); free(im->prefix); return 0; }
+    memcpy(im->prefix, prefix, prefix_len);
+    im->prefix_len = prefix_len;
+    if (len) memcpy(im->packed, bytes, len);
+    im->packed_len = len;
+    im->json_len = 0;
+    im->written = 0;
+    atomic_store(&im->ready, 0);
+#ifdef _WIN32
+    im->worker = CreateThread(NULL, 0, encode_snapshot, im, 0, NULL);
+    im->running = im->worker != NULL;
+#else
+    im->running = pthread_create(&im->worker, NULL, encode_snapshot, im) == 0;
+#endif
+    if (!im->running) { free(im->packed); free(im->prefix); }
+    return im->running;
+}
+
+// Before an explicit reply or shutdown, no older heartbeat may still replace the file.
+void sausage_host_snapshot_finish(uint64_t h) {
+    if (h) finish_snapshot(IMAGE(h));
+}
 
 uint32_t sausage_host_abi(uint64_t h) { return IMAGE(h)->abi(); }
 size_t sausage_host_blood(uint64_t h, uint8_t *out, size_t out_len) {
@@ -398,6 +518,7 @@ size_t sausage_host_trap_msg(uint64_t h, uint8_t *out, size_t out_len) {
  */
 uint32_t sausage_host_close(uint64_t h) {
     Image *im = IMAGE(h);
+    finish_snapshot(im);
     void *code = (void *)im->abi;
     im->thread_leave();
     if (remove_hooks(&im->hooks)) unload(im->lib);

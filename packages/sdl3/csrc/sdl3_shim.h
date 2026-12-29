@@ -227,6 +227,7 @@ uint32_t sausage_sdl_gpu_submit(
     const SgBufferWrite *writes, size_t write_count,
     const uint32_t *data, size_t data_count);
 uint64_t sausage_sdl_gpu_read(uint64_t ctx, uint32_t texture, uint8_t *out, size_t len);
+uint32_t sausage_sdl_gpu_timings(uint64_t ctx, SgTiming *out, size_t cap, uint32_t every);
 void sausage_sdl_gpu_stats(uint64_t ctx, SgGpuStats *out, size_t out_len);
 
 // The languages that the system's user reads, best first, as "fr-CA\nfr\nen". It needs no session. Returns the length of all of it, of

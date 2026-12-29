@@ -23,6 +23,8 @@ function makeFixture(): { root: string; cmakeDir: string; csrcDir: string; tc: T
     writeFileSync(join(root, rel), content);
   };
   put("tools/build_deps.ts", "const SODIUM_FLAGS = ['-O2'];\n");
+  put("tools/lib/vulkan_clock.c", "/* timestamp queries */");
+  put("tools/lib/vulkan_clock.cmake", "# SDL adapter");
   put("tools/lib/sources.ts", "export const PINS = {};\n");
   put("tools/lib/licenses.ts", "export const LICENSES = {};\n");
   put("tools/lib/run.ts", "export const ROOT = '';\n");
