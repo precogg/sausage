@@ -338,7 +338,29 @@ In [frame.blood](../../packages/runner/src/frame.blood), the runner executes one
 
 ### Slice 2
 
+2026-12-28. The runner's part is as planned but for this:
+
+- **The state of `InspectPart` is grouped:** Follow is one `inspect.Follow` (`on`, `pivot`), the flat camera one `inspect.Cam2D`, and all that is wanted in a frame one `Wants`. `has_last()` is asked of `last_kind`, and is no field.
+- **The free camera takes over with the first thing that moves it:** a drag, the wheel or a key that flies. Holding `RMB` alone hides the cursor and leaves the picture. It begins at the pane under the mouse each time, and `C` goes back to where it was in the same hold. A new hold begins with the game's camera and keeps the selection.
+- **`Shift+C` works for the same kind of world only:** a place in 3D is none in a flat world.
+- **A click on nothing selects nothing,** and going back to the game's camera ends Follow.
+- **Only what the camera had is muted:** the keys that flew it and the buttons that went down on the picture, until they are up or go down anew. Mouse movement is muted as long as such a button is down.
+- **`F5` from a held loop ends it, and `dvr branch` does the same.** Both tell `loop` when that changed the tape, so that whoever waits for the loop hears of it.
+- **A loop that waited starts over in the first frame in which the game is not held.** After `request --resume` that is the frame after it.
+- **An answer of the inspector that cannot be read, or a refusal, latches `failed_epoch` too.** The game did not stop then, so `go_back` is left out.
+- **When the game's own `draw` stops it while a picture is taken, the game is halted as ever.** That is no fault of the inspector.
+- **`edit look` always asks the game's `editor`,** within the clean frame, so its answer is as before.
+- **Blocked writes to the physics** are told once each time the game draws, with the name of the call in `field`: a call for which there is no answer gets 0.
+- **Not there yet:** measured frame times with 2 and 500 subjects. `world_us` in `state.json` says what the last answer took.
+
 ### Slice 3
+
+2026-12-28. The runner's part is as planned but for this:
+
+- **The banner of the world is in the deck's line only while that has nothing else to say:** no tape is open and nothing was said.
+- **`F3` while the camera is free goes back to the game's camera,** and moves in time only when the drawing of the shown message is not to be seen at the shown tick.
+- **The card gets its decisions when something in it changed,** and not in each frame: another tick, another answer of the game, or other events.
+- **Not run yet:** `dev_proof --inspect`. The runner's tests use the C game of `packages/runner/tests/game.c`, built with `INSPECT`, whose GPU takes no pictures. They prove which camera drew and what lies over it, and compare no pixels.
 
 ### Slice 4a
 
