@@ -270,6 +270,8 @@ typedef struct Image {
     uint64_t (*request)(uint64_t inst, const uint8_t *body, size_t body_len);
     /* Optional: a game without a binding for the visual editor has none (ADR 0093). */
     uint64_t (*edit)(uint64_t inst, float width, float height, const uint8_t *body, size_t body_len);
+    /* Optional: a game without a binding for looking around in its world has none (ADR 0115). */
+    uint64_t (*inspect)(uint64_t inst, float width, float height, const uint8_t *body, size_t body_len);
     /* Optional: a game that names no `frame` in its [targets] has none (ADR 0100). */
     uint32_t (*frame)(uint64_t inst);
     int32_t (*trap_code)(void);
@@ -333,6 +335,7 @@ uint64_t sausage_host_open(const uint8_t *path, size_t path_len) {
     *(void **)&im->engine = symbol(lib, "sausage_game_engine");
     *(void **)&im->request = symbol(lib, "sausage_game_request");
     *(void **)&im->edit = symbol(lib, "sausage_game_edit");
+    *(void **)&im->inspect = symbol(lib, "sausage_game_inspect");
     *(void **)&im->frame = symbol(lib, "sausage_game_frame");
     *(void **)&im->trap_code = need(lib, "blood_last_trap_code", &missing);
     *(void **)&im->trap_msg = need(lib, "blood_last_trap_msg", &missing);
@@ -384,6 +387,11 @@ uint32_t sausage_host_has_edit(uint64_t h) { return IMAGE(h)->edit != NULL; }
 uint64_t sausage_host_game_edit(uint64_t h, uint64_t inst, float width, float height, const uint8_t *body,
                                 size_t body_len) {
     return IMAGE(h)->edit ? IMAGE(h)->edit(inst, width, height, body, body_len) : 0;
+}
+uint32_t sausage_host_has_inspect(uint64_t h) { return IMAGE(h)->inspect != NULL; }
+uint64_t sausage_host_game_inspect(uint64_t h, uint64_t inst, float width, float height, const uint8_t *body,
+                                   size_t body_len) {
+    return IMAGE(h)->inspect ? IMAGE(h)->inspect(inst, width, height, body, body_len) : 0;
 }
 int32_t sausage_host_trap_code(uint64_t h) { return IMAGE(h)->trap_code(); }
 size_t sausage_host_trap_msg(uint64_t h, uint8_t *out, size_t out_len) {
