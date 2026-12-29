@@ -49,6 +49,6 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage guide [topic]                    Explain a topic
   sausage --version | -V                   Which release this is, its Blood, and what the game around you asks for
 
-Topics: overview, project, spine, play, api, traps, test, options, ship, releases, licenses, rings, world, hotreload, ask, say, request, observe, dvr, commands, json, input, audio, assets, packs, delivery, mods, scenes, edit, figures, looks, geo, jobs, ui, net, online, voice, steam
+Topics: overview, project, spine, play, api, traps, test, options, ship, releases, licenses, rings, world, hotreload, ask, say, request, observe, dvr, commands, json, input, audio, assets, packs, delivery, mods, scenes, edit, inspect, figures, looks, geo, jobs, ui, net, online, voice, steam
 
 Begin with spine, then play, api and traps.
