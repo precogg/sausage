@@ -16,6 +16,9 @@ From a terminal:
   sausage dvr state [PATH] [--at TICK]          The state, or one path such as actors[3].pos, now or after a kept tick. --find WORDS searches paths, --depth N unfolds, --most N rows; --json has the whole value
   sausage dvr diff [FROM [TO]] [--last SECONDS] [--find WORDS]   The fields that differ between two kept ticks, with both values; alone, what the last tick did. Exit code 0 also when they differ
   sausage dvr timeline --actor 7 --at 412       What was in force after that tick: what the actor chose, when, why and about whom. Or --tag decision --last 5 for all that was chosen; --kind, --from, --to, --most N
+  sausage dvr world [--select ID]               What a held game says is in its world, and all about one thing; needs an inspector (`sausage guide inspect`)
+  sausage dvr look [OUT.png] [--cam EX,EY,EZ,TX,TY,TZ] [--fov D] [--frame ID]   A picture of the held world from any side, while the window keeps its own camera
+  sausage dvr branch                            Play on from the tick that is shown, as F5 does
   sausage dvr export --last 5 --name fall       The last 5 seconds, or --from TICK --to TICK, in .sausage/dev/takes/fall
   sausage tape timeline DIR [--json]            Clocks, windows, cues, areas and marks, over the ticks
   sausage tape timeline DIR --diff DIR2         The first place where they differ, and exit code 1

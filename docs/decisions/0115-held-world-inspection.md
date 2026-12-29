@@ -364,4 +364,16 @@ In [frame.blood](../../packages/runner/src/frame.blood), the runner executes one
 
 ### Slice 4a
 
+2026-12-28. `sausage dvr world`, `sausage dvr look` and `sausage dvr branch`, as planned but for this:
+
+- **The runner's commands are `world` and `inspect_look`,** in `packages/runner/src/inspect_ask.blood`. They wait in `Play.views` and are answered once the frame is drawn, as `edit look` is, so they are of the tick that the window shows, also right after a hold in the same frame. A diagnostic `of: "inspect"` stays what it was: the inspector of the window failed.
+- **Each asks for a world of its own, with `publish: false`,** and nothing of `InspectPart` takes it up. A look uses the lines that the library keeps for the window, with the window's `cache_id`, so they are about what the window has selected. The bounds that are lit are those of `--frame`, or else of the window's selection.
+- **What a look needs to know about its camera is in `packages/inspect/src/look.blood`** (`LookAsk`, `Looked`, `find_subject`), so that both sides have it. `packages/cli` therefore links `packages/inspect`, and not only in its tests.
+- **A look begins at the camera of the window,** the free one or the game's. `--cam` keeps its near and far; `--cam` with `--frame` looks at the subject from that side. A seventh number in `--cam` is the angle, as `--fov` is. A flat world takes `--frame` alone, and refuses the others with `inspect.flat_world`.
+- **More refusals than planned:** `inspect.not_found` with the nearest id, also for `world --select`; `inspect.failed` while the window does not ask the inspector either; `inspect.nothing_drawn`. `inspect.not_held` says whether the game plays, stopped at a trap or has its editor open. A game that shows a menu still answers `world`.
+- **An inspector that traps while somebody asks from outside** is latched as if the window had asked, and the shown tick is back. Whoever asked gets the trap as the answer.
+- **`dvr branch` from the command line refuses `dvr.not_held`** when nothing is held. Without a request id the runner still says nothing.
+- **The command `input` also reaches a held game with an inspector,** and not only F4, for `dev_proof --inspect`. It is refused while the game plays, and what is left of it goes with the hold.
+- **Not run yet:** `dev_proof --inspect`, which is written and checked for types only, and has a world in 3D but none in 2D. The GPU of the runner's tests takes no pictures: they prove which camera the inspector drew from and that the window's frame, lines and camera stay, and not that a PNG has the right pixels.
+
 ### Slice 4b

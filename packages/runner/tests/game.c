@@ -29,7 +29,8 @@
  * Built with INSPECT it has an inspector (ADR 0115), told by requests that change nothing of the state: {"world":"3d"}, {"world":"split"} with
  * two panes, {"world":"2d"} with a letterbox, {"world":"menu"}, {"menu_after":N} for a menu from the tick N on, {"blank":0|1} for a `draw`
  * without a frame, {"breaks":"world"}, "track", "draw" or "" for the op that stops it, {"wet":0|1} for a draw of the game that changes its
- * physics. {"seen":1} tells how often it drew and was asked, what the last op had, and how much of the picture the host said was covered.
+ * physics. {"seen":1} tells how often it drew and was asked, what the last op had, how much of the picture the host said was covered,
+ * whose lines it keeps ("cached", the cache_id of the last world that was published) and whether the last "draw" was for those.
  * In 3D there is a ball around the middle of the game's picture that moves a little, and a box behind it at even ticks. In the right pane
  * there is a post.
  * Built with TABLE it takes a table of that version only, as packages/guest did when the version was that.
@@ -67,7 +68,8 @@ static char g_out[8192];
 static float g_loads, g_ran;
 static int g_brittle, g_shows;
 #ifdef INSPECT
-static int g_kind = 3, g_blank, g_wet, g_draws, g_asked[3];
+static int g_kind = 3, g_blank, g_wet, g_draws, g_asked[3], g_matched;
+static uint64_t g_cached;
 static uint64_t g_menu_after = UINT64_MAX;
 static char g_breaks[16], g_last[64];
 static float g_covered;
@@ -383,7 +385,7 @@ EXPORT uint64_t sausage_game_request(uint64_t inst, const uint8_t *body, size_t 
     if (wet) g_wet = atoi(wet + 6);
     if (breaks) { size_t n = 0; for (breaks += 10; breaks[n] && breaks[n] != '"' && n < sizeof g_breaks - 1; n++) g_breaks[n] = breaks[n]; g_breaks[n] = 0; }
     if (strstr(text, "\"seen\"")) {
-        g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"ok\":true,\"reply\":\"{\\\"draws\\\":%d,\\\"asked\\\":[%d,%d,%d],\\\"last\\\":\\\"%s\\\",\\\"covered\\\":%d}\"}", g_draws, g_asked[0], g_asked[1], g_asked[2], g_last, (int)g_covered);
+        g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"ok\":true,\"reply\":\"{\\\"draws\\\":%d,\\\"asked\\\":[%d,%d,%d],\\\"last\\\":\\\"%s\\\",\\\"covered\\\":%d,\\\"cached\\\":%llu,\\\"matched\\\":%s}\"}", g_draws, g_asked[0], g_asked[1], g_asked[2], g_last, (int)g_covered, (unsigned long long)g_cached, g_matched ? "true" : "false");
         return g_len + 1;
     }
 #endif
@@ -459,13 +461,17 @@ EXPORT uint64_t sausage_game_inspect(uint64_t inst, const uint8_t *body, size_t 
     const int is_draw = !strcmp(op, "draw"), is_track = !strcmp(op, "track");
     if (*g_breaks && !strcmp(op, g_breaks)) return g_state.x = 0;
     g_asked[is_draw ? 2 : is_track]++;
+    const char *cache = strstr(text, "\"cache_id\":");
+    const uint64_t cache_id = cache ? strtoull(cache + 11, NULL, 10) : 0;
     if (is_draw) {
+        g_matched = cache_id == g_cached;
         const char *x = strstr(text, "\"eye_x\":"), *z = strstr(text, "\"zoom\":");
         snprintf(g_last, sizeof g_last, "draw eye %.2f zoom %.2f%s", x ? atof(x + 8) : 0, z ? atof(z + 7) : 0, strstr(text, "\"highlight\":null") ? "" : " lit");
         if (!g_blank) render(x ? (float)atof(x + 8) : 0, 50, 50, 100, 100, 2);
-        g_at = 0, PUT("{\"matched\":true,\"lines\":2}");
+        g_at = 0, PUT("{\"matched\":%s,\"lines\":2}", g_matched ? "true" : "false");
         return say_json();
     }
+    if (is_track || strstr(text, "\"publish\":true")) g_cached = cache_id;
     const int kind = g_state.ticks >= g_menu_after ? 0 : g_kind;
     snprintf(g_last, sizeof g_last, "%s %s %llu", op, who, (unsigned long long)g_state.ticks);
     g_at = 0;
