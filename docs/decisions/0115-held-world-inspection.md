@@ -1,16 +1,17 @@
 # ADR 0115: Held World Inspection, Free Camera, and Subject Picking (`packages/inspect`)
 
 - **Date:** 2026-12-28
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-28, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0008](0008-build-run-dev.md), [ADR 0020](0020-live-timeline-and-rolling-dvr.md), [ADR 0032](0032-core-math-geometry-and-rng.md), [ADR 0057](0057-dev-request-and-reply.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0085](0085-state-inspector.md), [ADR 0087](0087-decision-trace.md), [ADR 0093](0093-visual-editor.md), [ADR 0107](0107-dev-deck.md)
 - **Requires:** [ADR 0107](0107-dev-deck.md) Slice 4 (for Slice 4b only: F7 `note.json` free-cam metadata)
 - **Amends:** [ADR 0010](0010-record-and-loop.md) (a held reload defers automatic loop restart until live resume and tells `loop wait`), [ADR 0093](0093-visual-editor.md) (`FlyOrbitCam`, `CamGrab`, `CamMove`, `CamSpec`, and fixed-direction framing move to `packages/inspect`), [ADR 0107](0107-dev-deck.md) (the deck gains a camera/follow pill, a Subject Card, structured actor decisions, and exact `State` focus while held)
 
-## Open questions
+## Open questions (all three answered by the user on 2026-12-28, as recommended)
 
-1. **Camera pose on a fresh F8 after resuming live play:** Should each new F8 hold start seamlessly on the current live game camera (resetting detach), or reopen at the last detached free-cam pose from earlier in the session? *(Recommended: always start on the current live game camera so the picture never jumps to a stale vantage point from minutes ago, while preserving `FlyOrbitCam.speed` and keeping the previous free-cam pose reachable via a `Last cam` button / `Shift+C`.)*
-2. **Games with `[targets] editor` (ADR 0093) but no `[targets] inspect`:** Should F8 automatically fall back to `editor.draw` for camera detach without subject inspection, or stay explicit and require `[targets] inspect` (with a one-line `edit.world_of(snapshot)` helper for scene-based games)? *(Recommended: stay explicit with `[targets] inspect`, plus a helper in `packages/edit`. That keeps `runner` and F8 completely independent of `packages/scene` and makes opt-in behavior predictable.)*
-3. **CLI and agent inspection while held (`sausage dvr world` / `sausage dvr look --cam`):** Should Slice 4a expose the same read-only world snapshot and free-cam picture capture to CLI/agents, or keep ADR 0115 strictly interactive in the window? *(Recommended: include as Slice 4a; it reuses the exact same `sausage_game_inspect` carrier with zero extra game code and lets agents inspect the same actors and angles the player sees.)*
+1. **Camera pose on a fresh F8 after resuming live play:** Should each new F8 hold start seamlessly on the current live game camera (resetting detach), or reopen at the last detached free-cam pose from earlier in the session? **Answered: always start on the current live game camera** so the picture never jumps to a stale vantage point from minutes ago, while preserving `FlyOrbitCam.speed` and keeping the previous free-cam pose reachable via a `Last cam` button / `Shift+C`.
+2. **Games with `[targets] editor` (ADR 0093) but no `[targets] inspect`:** Should F8 automatically fall back to `editor.draw` for camera detach without subject inspection, or stay explicit and require `[targets] inspect` (with a one-line `edit.world_of(snapshot)` helper for scene-based games)? **Answered: stay explicit with `[targets] inspect`**, plus a helper in `packages/edit`. That keeps `runner` and F8 completely independent of `packages/scene` and makes opt-in behavior predictable.
+3. **CLI and agent inspection while held (`sausage dvr world` / `sausage dvr look --cam`):** Should Slice 4a expose the same read-only world snapshot and free-cam picture capture to CLI/agents, or keep ADR 0115 strictly interactive in the window? **Answered: include as Slice 4a**; it reuses the exact same `sausage_game_inspect` carrier with zero extra game code and lets agents inspect the same actors and angles the player sees.
 
 ## Context
 
@@ -320,3 +321,13 @@ In [frame.blood](../../packages/runner/src/frame.blood), the runner executes one
 - **Known boundary:** In 2D games that render through `ui.View` without a `platform.Camera`, `inspect.world` must emit `InspectPane` (`world_to_px`) for attached picking, and `inspect.draw` must apply `view.view2d` (`center`, `zoom`, `y_up`) when `detached == true` (rotation/shear are dropped on detach).
 
 ## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4a
+
+### Slice 4b
