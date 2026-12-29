@@ -1,0 +1,220 @@
+/// The game over `netlab`: a host and 7 guests in one process, on links that lose packets by the dice of a seed.
+namespace sandbox_netcode
+
+pub const GUESTS: u32 = 7u32
+/// Players on each machine, the host's first: 14 in all.
+pub const PLAYERS: [u32; 8] = [2u32, 1u32, 2u32, 1u32, 2u32, 1u32, 2u32, 3u32]
+/// After the match the session goes on for as long as the last facts need, and after the host has ended it, as long as that needs.
+priv const REST: u32 = 120u32
+priv const FAREWELL: u32 = 90u32
+
+/// What happens to a session, by its ticks counted from 0.
+@derive(Copy)
+pub enum Happening {
+    /// The connection of a guest breaks; it dials again, with its ticket.
+    Drop(u32), Dial(u32)
+    /// One of a guest's players gives up its seat.
+    Leave(u32)
+    /// The host keeps a copy of its state; it goes back to one, by its number. 0 is the beginning, before anybody was seated.
+    Keep, GoBack(u64)
+}
+pub struct Script { pub name: str, pub seed: u64, pub first: u32 = 0u32, pub ticks: u32 = 3600u32, pub at: Vec<(u32, Happening)> = [], pub link: netlab.Faults = LINK }
+
+/// 100 ms there and back, 2 % lost, 10 ms more or less.
+pub const LINK: netlab.Faults = netlab.Faults { rtt_ms: 100.0f32, jitter_ms: 10.0f32, drop_pct: 2.0f32 }
+
+pub fn match_script(seed: u64) -> Script { Script { name: "match", seed, at: [(1500u32, .Drop(7u32)), (1700u32, .Dial(7u32))] } }
+
+/// The state goes back three times. Guest 5 was there in the first copy and is away when the host goes back to it. In the second
+/// it is away, and is there when that one comes back. In the third nobody has a seat. A player of guest
+/// 7 has given up its seat when the host goes back to a copy in which it still sat there.
+pub fn rewind_script(seed: u64) -> Script {
+    Script {
+        name: "rewind", seed, ticks: 2700u32,
+        at: [(600u32, .Keep), (700u32, .Drop(5u32)), (780u32, .Keep), (900u32, .GoBack(1u64)), (1100u32, .Dial(5u32)), (1400u32, .Leave(7u32)), (1500u32, .GoBack(2u64)), (2001u32, .GoBack(0u64))],
+    }
+}
+
+/// The 16 bits of a tick come round in the middle, a second after a guest has come back.
+pub fn wrap_script(seed: u64) -> Script { Script { name: "wrap", seed, first: 64636u32, ticks: 1800u32, at: [(600u32, .Drop(2u32)), (840u32, .Dial(2u32))] } }
+
+/// 21 minutes from tick 0: the ticks come round, and the numbers of the state packets and of the input packets of one connection.
+pub fn long_script(seed: u64) -> Script { Script { name: "long", seed, ticks: 75600u32, at: [(30000u32, .Drop(3u32)), (30200u32, .Dial(3u32)), (50000u32, .Keep), (50600u32, .GoBack(1u64))] } }
+
+/// Tickets have to be random, and the same for the same seed.
+pub layer Dice(box_id: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> { std.hot.with_box_mut<core.Rng, Vec<u8>>(box_id) { mut r => [(r.next_u32() & 255u32).to_u8() for _ in 0u64..n] } }
+}
+
+/// How far off one guest was, as it goes.
+priv struct Watch { roots: Spread = Spread {}, bones: Spread = Spread {}, missing: u64 = 0u64, between: u64 = 0u64, reached: u64 = 0u64, held: u64 = 0u64, slid: u64 = 0u64, stood: f64 = 0.0f64, worst: Worst = Worst {} }
+priv fn Watch.look(mut w: Watch, g: GuestMachine, truth: Truth) {
+    if !g.settled { return }
+    for slot in 0u32..FIGURES {
+        let i = slot.to_u64()
+        match g.how[i] { .Nothing => { w.missing += 1u64; continue }, .Between => { w.between += 1u64 }, .Reached => { w.reached += 1u64 }, .Held => { w.held += 1u64 } }
+        for b in 0u64..BONES {
+            let .Some(right) = truth.bone(slot, b, g.drawn_at) else { w.missing += 1u64; break }
+            let off = right.distance(g.drawn[i * BONES + b])
+            w.bones.add(off)
+            if b != 0u64 { continue }
+            w.roots.add(off)
+            if off > w.worst.off_cm * 0.01f32 && !truth.after_cut(g.drawn_at) { w.worst = Worst { off_cm: off * 100.0f32, tick: g.drawn_at, figure: slot, how: g.how[i], lost_pct: g.guest.view().lost_pct } }
+            if off < 1.0f32 { continue }
+            let .Some(cut) = truth.last_cut(g.drawn_at) else { w.slid += 1u64; continue }
+            // What is blended is where it was. Without a newer sample a row may move on for 6 ticks and then stand, and a figure
+            // that is shoved while it sprints does 12.6 m/s.
+            let may = if g.how[i] == .Between { 0.3f32 } else { 1.3f32 }
+            if truth.roots[(cut - 1u64) * FIGURES.to_u64() + i].distance(g.drawn[i * BONES]) > may { w.slid += 1u64 }
+            w.stood = std.f64.max(w.stood, g.drawn_at - (truth.first.to_u64() + cut).to_f64())
+        }
+    }
+}
+
+/// Which member a peer of the host's was.
+priv fn note_peers(mut seen: Vec<(u32, u32)>, v: netcode.HostView) {
+    for m in v.members.members { if m.peer is .Some(peer) { if !seen.any({ p => p == (peer, m.member) }) { seen.push((peer, m.member)) } } }
+}
+
+pub fn play(s: Script) -> Run fails { core.Diagnostic } {
+    let lab = netlab.Lab.open(GUESTS, s.seed, s.link)?
+    let dice = std.hot.box_new(core.Rng.from_seed(s.seed ^ 0xD1CEu64))
+    let meters = [std.hot.box_new(Meter {}) for _ in 0u32..=GUESTS]
+    // Only the facts: the counters of 20 minutes would fill the memory.
+    for n in 0u32..=GUESTS { std.hot.with_box_mut<platform.TelemetryProbeState, ()>(lab.ear(n)) { mut e => e.mask = 1u64 << observe.CHAN_TIMELINE.to_u64() } }
+    let out = play_in(mut lab, s, dice, meters)
+    lab.close()
+    std.hot.box_drop<core.Rng>(dice)
+    for m in meters { std.hot.box_drop<Meter>(m) }
+    match out { .Ok(run) => run, .Err(d) => fail d }
+}
+
+priv fn play_in(mut lab: netlab.Lab, s: Script, dice: u64, meters: [u64]) -> Result<Run, core.Diagnostic> { try { played(mut lab, s, dice, meters)? } }
+
+priv fn played(mut lab: netlab.Lab, s: Script, dice: u64, meters: [u64]) -> Run fails { core.Diagnostic } {
+    let h = HostMachine.open(s.seed, s.first, PLAYERS[0], GUESTS)?
+    let guests: Vec<GuestMachine> = []
+    for n in 1u32..=GUESTS { guests.push(GuestMachine.open(s.seed, n, PLAYERS[n.to_u64()], [])?) }
+    let watches = [Watch {} for _ in 0u32..GUESTS]
+    let peers: Vec<(u32, u32)> = []
+    let (state, live, view, goes_back) = ("", netcode.HostView {}, netcode.HostView {}, false)
+    let sent: Vec<Vec<Sent>> = []
+    // What guests think of their seats just before the host ends it, and what the host does.
+    let seated: Vec<Vec<Option<u32>>> = []
+    let table = netcode.Seats {}
+    for t in 0u32..s.ticks + REST + FAREWELL {
+        for (at, what) in s.at {
+            if at != t { continue }
+            match what {
+                .Drop(n) => { note_peers(mut peers, h.host.view()); lab.disconnect(n)? },
+                .Dial(n) => { guests[(n - 1u32).to_u64()].dial_again()?; lab.reconnect(n)? },
+                .Leave(n) => guests[(n - 1u32).to_u64()].player_leaves(),
+                .Keep => { let _ = h.keep() },
+                .GoBack(copy) => { h.go_back(copy); goes_back = true },
+            }
+        }
+        // What is measured ends with the match: a picture of figures that stand still is easy to send.
+        if t == s.ticks {
+            state = h.game.bytes()
+            live = h.host.view()
+            note_peers(mut peers, live)
+            sent = [std.hot.with_box<Meter, Vec<Sent>>(m) { x => x.sent.clone() } for m in meters]
+        }
+        if t == s.ticks + REST { view = h.host.view(); note_peers(mut peers, view); seated = [g.seats() for g in guests]; table = h.game.seats.clone() }
+        provide { netlab.Chaos(lab.net, 0u32), Metered(meters[0]), platform.TelemetryProbe(lab.ear(0u32)), Dice(dice), platform.NoKeeper } {
+            if t == s.ticks + REST { h.host.close("that was it") }
+            h.tick(t < s.ticks)
+        }
+        for i in 0u64..guests.len() {
+            let node = guests[i].node
+            provide { netlab.Chaos(lab.net, node), Metered(meters[node.to_u64()]), platform.TelemetryProbe(lab.ear(node)), platform.NoKeeper } { guests[i].tick() }
+            if t < s.ticks { watches[i].look(guests[i], h.truth) }
+        }
+        for m in meters { std.hot.with_box_mut<Meter, ()>(m) { mut x => x.next_tick() } }
+        lab.advance()
+    }
+
+    let seconds = s.ticks.to_f32() / HZ.to_f32()
+    let run = Run {
+        name: s.name.clone(), seed: s.seed, first_tick: s.first + 1u32, last_tick: view.tick, facts: h.told.len(),
+        motion: motion_of(h.truth, s.ticks, h.told), figures: h.costs(), kinds: kinds_of(live, seconds * GUESTS.to_f32()),
+    }
+    let heard = lab.report(netlab.Compare { min_events: LEAST_FACTS })
+    for i in 0u64..guests.len() {
+        let g = guests[i]
+        let w = watches[i]
+        let member = g.guest.member() ?? 0u32
+        let own = Spread {}
+        let alone = Spread {}
+        for f in g.foreseen {
+            if f.tick > s.first + s.ticks { continue }
+            let .Some(right) = h.truth.body(f.slot, f.tick) else { continue }
+            own.add(right.distance(f.at))
+            if h.truth.alone(f.slot, f.tick) { alone.add(right.distance(f.at)) }
+        }
+        let line = GuestLine {
+            node: g.node, member, players: PLAYERS[g.node.to_u64()], facts_agreed: heard.guests[i].agreed, facts_told: heard.guests[i].events,
+            root_p95_cm: w.roots.cm(95u64), root_max_cm: w.roots.most * 100.0f32, roots: w.roots.count,
+            bone_p95_cm: w.bones.cm(95u64), bone_max_cm: w.bones.most * 100.0f32,
+            own_p95_cm: own.cm(95u64), own_max_cm: own.most * 100.0f32, own_alone_p95_cm: alone.cm(95u64), own_alone_max_cm: alone.most * 100.0f32, own_alone: alone.count, longest_correction_cm: g.corrected * 100.0f32,
+            between: w.between, reached: w.reached, held: w.held, missing: w.missing, worst: w.worst, slid: w.slid, stood_ticks: w.stood.to_f32(),
+            ended: if g.guest.problem() is .Some(d) { d.code.clone() } else { "" },
+        }
+        line.take_sent(sent[0], peers, sent[g.node.to_u64()])
+        let seen = g.guest.view()
+        line.broken = seen.got.malformed + seen.got.no_baseline + seen.broken
+        line.take_host(view)
+        run.guests.push(line)
+    }
+    run.check_guests(GUESTS.to_u64())
+    if goes_back {
+        let slid = run.guests.fold(0u64) { n, g => n + g.slid }
+        run.check("figures seen to slide or jump where nothing led", "0", "${slid}", slid == 0u64)
+        // The seats may be others now, but everyone has as many as it wants, and the host knows the same.
+        let wrong = 0u64
+        for i in 0u64..guests.len() { for k in 0u64..seated[i].len() { if seated[i][k].is_some() != guests[i].wants_seat(k) || seated[i][k] != table.of_player(guests[i].guest.member() ?? 0u32, k.to_u32()) { wrong += 1u64 } } }
+        run.check("players without their seat, or with one they gave up, after the state went back", "0", "${wrong}", wrong == 0u64)
+    }
+    for (_, what) in s.at {
+        let .Drop(n) = what else { continue }
+        let g = guests[(n - 1u32).to_u64()]
+        run.check("guest ${n} is back as the member it was", "member ${g.first_member ?? 0u32}", "member ${g.guest.member() ?? 0u32}", g.first_member.is_some() && g.first_member == g.guest.member())
+        if !goes_back { run.check("guest ${n} is back in its seats", seats_text(g.first_seats), seats_text(seated[(n - 1u32).to_u64()]), !g.first_seats.is_empty() && g.first_seats == seated[(n - 1u32).to_u64()]) }
+    }
+    if s.first < 65536u32 && view.tick > 65536u32 { run.check("the session went past tick 65536", "yes", "from ${run.first_tick} to ${view.tick}", true) }
+    let again = h.replayed().bytes()
+    run.check("the recorded inputs alone make the same match", "the same bytes", if again == state { "the same ${state.len()} bytes" } else { "others" }, again == state)
+    run
+}
+
+pub fn seats_text(seats: [Option<u32>]) -> str { std.text.join([if s is .Some(n) { "${n}" } else { "none" } for s in seats], " ") }
+
+pub fn GuestLine.take_sent(mut l: GuestLine, host: [Sent], peers: [(u32, u32)], own: [Sent]) {
+    let (bytes, ticks) = (0u64, 0u64)
+    for s in host {
+        if !peers.any({ p => p == (s.peer, l.member) }) { continue }
+        l.state_most_kb_s = std.num.max(l.state_most_kb_s, s.flow_most_a_second.to_f32() / 1000.0f32)
+        l.state_packets = std.num.max(l.state_packets, s.flow_packets)
+        bytes += s.flow_bytes
+        ticks += s.last_tick + 1u64 - s.first_tick
+    }
+    if ticks > 0u64 { l.state_mean_kb_s = bytes.to_f32() * HZ.to_f32() / 1000.0f32 / ticks.to_f32() }
+    let (out, for_ticks) = (0u64, 0u64)
+    for s in own {
+        out += s.flow_bytes
+        for_ticks += s.last_tick + 1u64 - s.first_tick
+        l.input_packets = std.num.max(l.input_packets, s.flow_packets)
+    }
+    if for_ticks > 0u64 { l.input_mean_kb_s = out.to_f32() * HZ.to_f32() / 1000.0f32 / for_ticks.to_f32() }
+}
+pub fn GuestLine.take_host(mut l: GuestLine, host: netcode.HostView) {
+    for v in host.guests {
+        if v.member != l.member { continue }
+        l.starved = v.state.starved
+        l.state_lost_pct = v.state.lost.to_f32() * 100.0f32 / std.num.max(v.state.came + v.state.lost, 1u64).to_f32()
+        l.longest_wait = v.state.longest_wait
+        l.commands_late = v.input.late
+        l.commands_repeated = v.input.repeated
+        l.broken += v.input.malformed
+    }
+}

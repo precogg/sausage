@@ -1,0 +1,243 @@
+/// What the OpenType tables `GPOS` and `GSUB` say of a font's glyphs beside their outlines: kerning, and its own tabular
+/// figures. Only these are read; a shaper for other scripts would read more. Every offset is read in the bytes of its own table,
+/// so none can reach past it.
+namespace cook
+
+/// The script whose features are used: Latin, else the font's default script. Its default language system counts, not those
+/// of single languages, such as Catalan's or Turkish's own kerning.
+priv const SCRIPTS: [str; 3] = ["latn", "DFLT", "dflt"]
+
+/// A lookup to apply: where it is in its table, and which glyphs it skips, by its flags and `GDEF`.
+@derive(Copy)
+priv struct Lookup { at: u64 = 0u64, flags: u32 = 0u32, filter: u32 = 0u32 }
+
+/// The lookups of the features with this tag, in the order they are applied, each once: those of the default language system
+/// of the first of `SCRIPTS` the table has, with its required feature.
+pub fn Font.feature_lookups(f: Font, b: [u8], tag: str, mut work: u64) -> Vec<Lookup> fails { core.Diagnostic } {
+    if b.len() == 0 { return [] }
+    let (scripts, features, lookups) = (u16_at(b, 4)?.to_u64(), u16_at(b, 6)?.to_u64(), u16_at(b, 8)?.to_u64())
+    let langsys: Option<u64> = .None
+    for name in SCRIPTS {
+        let count = u16_at(b, scripts)?.to_u64()
+        spend_work(mut work, f.work_limit, count)?
+        for i in 0..count {
+            let record = scripts + 2 + i * 6
+            if tag_at(b, record)? != name { continue }
+            let script = scripts + u16_at(b, record + 4)?.to_u64()
+            let default = u16_at(b, script)?.to_u64()
+            if default != 0 { langsys = Option.Some(script + default) }
+            break
+        }
+        if langsys is .Some(_) { break }
+    }
+    let .Some(ls) = langsys else { return [] }
+    let (required, count) = (u16_at(b, ls + 2)?, u16_at(b, ls + 4)?.to_u64())
+    let indices: Vec<u64> = if required == 0xffffu32 { [] } else { [required.to_u64()] }
+    for k in 0..count { indices.push(u16_at(b, ls + 6 + k * 2)?.to_u64()) }
+    spend_work(mut work, f.work_limit, indices.len())?
+    // Many features can share one list of lookups; each list and each lookup is read once.
+    let (feature_count, lookup_count) = (u16_at(b, features)?.to_u64(), u16_at(b, lookups)?.to_u64())
+    let (seen_features, seen_lists, seen_lookups) = (Set.new<u64>(), Set.new<u64>(), Set.new<u64>())
+    let which: Vec<u64> = []
+    for i in indices {
+        if i >= feature_count || !seen_features.insert(i) { continue }
+        let record = features + 2 + i * 6
+        if tag_at(b, record)? != tag { continue }
+        let feature = features + u16_at(b, record + 4)?.to_u64()
+        if !seen_lists.insert(feature) { continue }
+        let n = u16_at(b, feature + 2)?.to_u64()
+        spend_work(mut work, f.work_limit, n)?
+        for k in 0..n {
+            let l = u16_at(b, feature + 4 + k * 2)?.to_u64()
+            if l < lookup_count && seen_lookups.insert(l) { which.push(l) }
+        }
+    }
+    which.sort()
+    let out: Vec<Lookup> = []
+    for l in which {
+        let at = lookups + u16_at(b, lookups + 2 + l * 2)?.to_u64()
+        let flags = u16_at(b, at + 2)?
+        let filter = if flags & 0x10u32 != 0u32 { u16_at(b, at + 6 + u16_at(b, at + 4)?.to_u64() * 2)? } else { 0u32 }
+        out.push(Lookup { at, flags, filter })
+    }
+    out
+}
+
+/// Whether a lookup passes over a glyph, by its flags and the glyph's class in `GDEF`: bases, ligatures, marks, marks of
+/// another kind, or marks not in its set. A font without `GDEF` has no classes, so nothing is passed over.
+pub fn Font.skips(f: Font, l: Lookup, glyph: u32) -> bool fails { core.Diagnostic } {
+    if l.flags & 0xff1eu32 == 0u32 || f.gdef.len < 12 { return false }
+    let g = f.table_bytes(f.gdef)
+    let classes = u16_at(g, 4)?.to_u64()
+    let class = if classes == 0 { 0u64 } else { class_of(g, classes, glyph)? }
+    if class == 1 { return l.flags & 2u32 != 0u32 }
+    if class == 2 { return l.flags & 4u32 != 0u32 }
+    if class != 3 { return false }
+    if l.flags & 8u32 != 0u32 { return true }
+    if l.flags & 0x10u32 != 0u32 {
+        // Version 1.2 has the sets of marks.
+        if u16_at(g, 2)? < 2u32 || g.len() < 14 { return false }
+        let sets = u16_at(g, 12)?.to_u64()
+        if sets == 0 || l.filter.to_u64() >= u16_at(g, sets + 2)?.to_u64() { return true }
+        let set = sets + u32_at(g, sets + 4 + l.filter.to_u64() * 4)?.to_u64()
+        return coverage_index(g, set, glyph)? is .None
+    }
+    let kind = (l.flags >> 8u32).to_u64()
+    if kind != 0 {
+        let marks = u16_at(g, 10)?.to_u64()
+        return marks == 0 || class_of(g, marks, glyph)? != kind
+    }
+    false
+}
+
+/// The kind and place of each subtable of a lookup, through those of the kind `extension`, which only point further.
+pub fn Font.subtables(f: Font, b: [u8], lookup: u64, extension: u32, mut work: u64) -> Vec<(u32, u64)> fails { core.Diagnostic } {
+    let kind = u16_at(b, lookup)?
+    let count = u16_at(b, lookup + 4)?.to_u64()
+    spend_work(mut work, f.work_limit, count)?
+    let out: Vec<(u32, u64)> = []
+    for k in 0..count {
+        let at = lookup + u16_at(b, lookup + 6 + k * 2)?.to_u64()
+        out.push(if kind == extension { (u16_at(b, at + 2)?, at + u32_at(b, at + 4)?.to_u64()) } else { (kind, at) })
+    }
+    out
+}
+
+/// The place of a glyph in a coverage table, or none when it is not covered.
+priv fn coverage_index(b: [u8], at: u64, glyph: u32) -> Option<u64> fails { core.Diagnostic } {
+    let (format, count) = (u16_at(b, at)?, u16_at(b, at + 2)?.to_u64())
+    let (low, high) = (0u64, count)
+    // Both lists are in order, so halving finds it.
+    while low < high {
+        let mid = (low + high) / 2
+        if format == 1u32 {
+            let g = u16_at(b, at + 4 + mid * 2)?
+            if g == glyph { return .Some(mid) }
+            if g < glyph { low = mid + 1 } else { high = mid }
+        } else if format == 2u32 {
+            let range = at + 4 + mid * 6
+            let (first, last) = (u16_at(b, range)?, u16_at(b, range + 2)?)
+            if glyph >= first && glyph <= last { return .Some(u16_at(b, range + 4)?.to_u64() + (glyph - first).to_u64()) }
+            if last < glyph { low = mid + 1 } else { high = mid }
+        } else { return .None }
+    }
+    .None
+}
+
+/// The class of a glyph in a class table; 0 for one it does not name.
+priv fn class_of(b: [u8], at: u64, glyph: u32) -> u64 fails { core.Diagnostic } {
+    let format = u16_at(b, at)?
+    if format == 1u32 {
+        let first = u16_at(b, at + 2)?
+        if glyph < first || (glyph - first).to_u64() >= u16_at(b, at + 4)?.to_u64() { return 0 }
+        return u16_at(b, at + 6 + (glyph - first).to_u64() * 2)?.to_u64()
+    }
+    if format != 2u32 { return 0 }
+    let (low, high) = (0u64, u16_at(b, at + 2)?.to_u64())
+    while low < high {
+        let mid = (low + high) / 2
+        let range = at + 4 + mid * 6
+        let (first, last) = (u16_at(b, range)?, u16_at(b, range + 2)?)
+        if glyph >= first && glyph <= last { return u16_at(b, range + 4)?.to_u64() }
+        if last < glyph { low = mid + 1 } else { high = mid }
+    }
+    0
+}
+
+priv fn bits_in(x: u32) -> u64 { let n = 0u64; for k in 0u32..8u32 { if x & (1u32 << k) != 0u32 { n += 1 } }; n }
+/// How much a value record moves the pen on, in units.
+priv fn x_advance(b: [u8], at: u64, format: u32) -> f32 fails { core.Diagnostic } { if format & 4u32 == 0u32 { 0.0f32 } else { i16_at(b, at + bits_in(format & 3u32) * 2)? } }
+
+/// How much further apart than their widths two glyphs stand, in ems, for the pairs of `glyphs` that have some, keyed
+/// `left << 16 | right`; pairs of none are left out. It is from `GPOS`, of pairs of glyphs and of classes; or from the older `kern` table, if `GPOS` has no
+/// feature `kern`, as shapers do. A lookup that passes over one of the two glyphs does not kern them.
+pub fn Font.kerning(mut f: Font, glyphs: [u32]) -> Map<u64, f32> fails { core.Diagnostic } {
+    let work = f.work
+    let out = f.kerning_with(glyphs, mut work)?
+    f.work = work
+    out
+}
+
+priv fn Font.kerning_with(f: Font, glyphs: [u32], mut work: u64) -> Map<u64, f32> fails { core.Diagnostic } {
+    let b = f.table_bytes(f.gpos)
+    let lookups = f.feature_lookups(b, "kern", mut work)?
+    if lookups.is_empty() { return f.old_kerning(mut work)? }
+    let wanted = Set.new<u32>()
+    for g in glyphs { let _ = wanted.insert(g) }
+    let out = Map.new<u64, f32>()
+    for lookup in lookups {
+        let shown = [g for g in glyphs if !f.skips(lookup, g)?]
+        let taken = Set.new<u32>()
+        for g in shown { let _ = taken.insert(g) }
+        // In one lookup, the first subtable that has a pair decides it.
+        let done = Set.new<u64>()
+        for (kind, at) in f.subtables(b, lookup.at, 9u32, mut work)? {
+            if kind != 2u32 { continue }
+            let (format, coverage, one, two) = (u16_at(b, at)?, at + u16_at(b, at + 2)?.to_u64(), u16_at(b, at + 4)?, u16_at(b, at + 6)?)
+            let size = (bits_in(one) + bits_in(two)) * 2
+            if format == 1u32 {
+                let sets = u16_at(b, at + 8)?.to_u64()
+                for left in shown {
+                    let .Some(place) = coverage_index(b, coverage, left)? else { continue }
+                    if place >= sets { continue }
+                    let set = at + u16_at(b, at + 10 + place * 2)?.to_u64()
+                    let pairs = u16_at(b, set)?.to_u64()
+                    spend_work(mut work, f.work_limit, pairs)?
+                    for p in 0..pairs {
+                        let record = set + 2 + p * (2 + size)
+                        let right = u16_at(b, record)?
+                        let key = left.to_u64() << 16 | right.to_u64()
+                        if !taken.contains(right) || !done.insert(key) { continue }
+                        let by = x_advance(b, record + 2, one)?
+                        if by != 0.0f32 { out.insert(key, (out.lookup(key) ?? 0.0f32) + by / f.units) }
+                    }
+                }
+            } else if format == 2u32 {
+                let (lefts, rights, count1, count2) = (at + u16_at(b, at + 8)?.to_u64(), at + u16_at(b, at + 10)?.to_u64(), u16_at(b, at + 12)?.to_u64(), u16_at(b, at + 14)?.to_u64())
+                // The matrix must all be there, though only some of it is read.
+                let _ = u16_at(b, at + 16 + count1 * count2 * size - 2)?
+                let second = [class_of(b, rights, g)? for g in shown]
+                for left in shown {
+                    if coverage_index(b, coverage, left)? is .None { continue }
+                    let first = class_of(b, lefts, left)?
+                    if first >= count1 { continue }
+                    spend_work(mut work, f.work_limit, shown.len())?
+                    for j in 0..shown.len() {
+                        let key = left.to_u64() << 16 | shown[j].to_u64()
+                        if second[j] >= count2 || !done.insert(key) { continue }
+                        // Most pairs of classes are 0, which is no kerning to keep.
+                        let by = x_advance(b, at + 16 + (first * count2 + second[j]) * size, one)?
+                        if by != 0.0f32 { out.insert(key, (out.lookup(key) ?? 0.0f32) + by / f.units) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The glyph that the font's own tabular figures (`tnum` in `GSUB`) put for `glyph`, which is as wide as the other figures; the
+/// same glyph when they change nothing.
+pub fn Font.tabular_of(mut f: Font, glyph: u32) -> u32 fails { core.Diagnostic } {
+    let work = f.work
+    let out = f.tabular_with(glyph, mut work)?
+    f.work = work
+    out
+}
+
+priv fn Font.tabular_with(f: Font, glyph: u32, mut work: u64) -> u32 fails { core.Diagnostic } {
+    let b = f.table_bytes(f.gsub)
+    let g = glyph
+    for lookup in f.feature_lookups(b, "tnum", mut work)? {
+        if f.skips(lookup, g)? { continue }
+        for (kind, at) in f.subtables(b, lookup.at, 7u32, mut work)? {
+            if kind != 1u32 { continue }
+            let .Some(place) = coverage_index(b, at + u16_at(b, at + 2)?.to_u64(), g)? else { continue }
+            let format = u16_at(b, at)?
+            if format == 1u32 { g = (g + u16_at(b, at + 4)?) & 0xffffu32 }
+            else if format == 2u32 && place < u16_at(b, at + 4)?.to_u64() { g = u16_at(b, at + 6 + place * 2)? }
+            break
+        }
+    }
+    if g.to_u64() < f.glyph_count { g } else { glyph }
+}

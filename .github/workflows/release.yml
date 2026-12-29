@@ -1,0 +1,243 @@
+# Builds and verifies a release candidate (ADR 0104, ADR 0111). Publishes nothing: a green run's artifacts are published
+# afterward by `.github/workflows/publish.yml`, which creates the tag vX.Y.Z last.
+#
+# No job in this workflow may be skipped via `if:`, so a green run guarantees every check and platform succeeded.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # The images of the jobs. GitHub logs in to ghcr.io with this.
+  packages: read
+
+jobs:
+  # What the Linux jobs run in, each by its digest. On another branch than main it fails where main has not pushed them yet.
+  images:
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/images.yml
+
+  # In Debian 11, as what is built there runs and links on everything later.
+  linux:
+    needs: images
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.images.outputs.maker }}
+      options: --init --user 1001:1001
+    timeout-minutes: 60
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - &checkout-full
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: bun tools/build_deps.ts --with voice
+      - run: blood pkg fetch
+      - run: bun tools/release.ts package --out dist
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: dist
+          retention-days: 14
+          if-no-files-found: error
+
+  # The archive on the oldest system that it is for, which cannot play. It runs beside `play` and `installers`.
+  oldest:
+    needs: [images, linux]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.images.outputs.player }}
+      options: --init --user 1001:1001
+    timeout-minutes: 60
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+          path: build/dist
+      - run: bun tools/release.ts verify build/dist/sausage-*.tar.gz --no-gpu
+
+  # The same archive on a later system, where games can be played too: Mesa draws without a graphics card. A game that is built here needs
+  # the glibc of here, so only `oldest` looks at that.
+  play:
+    needs: [images, linux]
+    runs-on: ubuntu-24.04
+    container: &ci
+      image: ${{ needs.images.outputs.ci }}
+      options: --init --user 1001:1001
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - &setup
+        uses: ./.github/actions/ci-setup
+      - *archive
+      - run: bun tools/release.ts verify build/dist/sausage-*.tar.gz --any-glibc
+
+  installers:
+    needs: [images, linux]
+    runs-on: ubuntu-24.04
+    container: *ci
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *setup
+      - *archive
+      - name: The installers
+        run: SAUSAGE_ARCHIVE="$(ls "$PWD"/build/dist/sausage-*.tar.gz)" bun test ./tools/install_script.test.ts ./tools/install_ps1.test.ts
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - *checkout-full
+      - uses: ./.github/actions/windows-setup
+      # The runner has no driver for Vulkan, so nothing is played.
+      - name: Package and verify the Windows archive
+        run: |
+          # Bun launches Windows PowerShell 5.1. Let it discover its own modules.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          bun tools/release.ts package --out dist --verify --no-gpu
+      - name: The installer
+        run: |
+          $archives = @(Get-ChildItem dist/sausage-*.zip -File)
+          if ($archives.Count -ne 1) { throw 'Expected one Sausage archive.' }
+          $env:SAUSAGE_ARCHIVE = $archives[0].FullName
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          bun test ./tools/install_ps1.test.ts
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist
+          retention-days: 14
+          if-no-files-found: error
+
+  # The runner has a GPU for Metal, so the games are played too.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - *checkout-full
+      - uses: ./.github/actions/mac-setup
+      - run: bun tools/release.ts package --out dist --verify
+      - name: The installer
+        run: SAUSAGE_ARCHIVE="$(ls "$PWD"/dist/sausage-*.tar.gz)" bun test ./tools/install_script.test.ts
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: dist
+          retention-days: 14
+          if-no-files-found: error
+
+  # What AGENTS.md asks for before a release, but for dev_proof, which runs elsewhere. The tests are in `suite`, all else is here.
+  checks:
+    needs: images
+    runs-on: ubuntu-24.04
+    container: *ci
+    timeout-minutes: 60
+    steps:
+      - *checkout-full
+      - *setup
+      - run: bun tools/release.ts check
+      - run: blood check
+      - run: blood lint
+      - run: bun tools/check_adrs.ts --main
+      - run: blood build packages/cli -o build/sausage
+      - run: bun tools/sync_guides.ts --check
+      - run: bun test ./tools/
+      - run: bun site/build.ts
+      - run: cd games/ragball && ../../build/sausage test
+
+  suite:
+    name: Suite (${{ matrix.shard }})
+    needs: images
+    runs-on: ubuntu-24.04
+    container: *ci
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    env:
+      SHARDS: 6
+    steps:
+      - *checkout
+      - *setup
+      - run: bun tools/test_shard.ts "$TEST_SHARD" "$SHARDS"
+        env:
+          TEST_SHARD: ${{ matrix.shard }}
+          BLOOD_NO_VERDICT_CACHE: '1'
+          # Only against a test that hangs. The renderer's draw on the processor here and share it, so one that takes 23 seconds
+          # alone has taken from 97 to more than 120 beside the others.
+          BLOOD_TEST_TIMEOUT_MS: '300000'
+
+  # Binds the verified producer artifact IDs and digests (including inherited outputs on partial re-runs) for publish.yml.
+  manifest:
+    needs: [images, linux, oldest, play, installers, windows, macos, checks, suite]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.5.0
+          no-cache: true
+      - name: Write candidate manifest
+        env:
+          MAKER: ${{ needs.images.outputs.maker }}
+          PLAYER: ${{ needs.images.outputs.player }}
+          CI_IMAGE: ${{ needs.images.outputs.ci }}
+          LINUX_ID: ${{ needs.linux.outputs.artifact_id }}
+          LINUX_DIGEST: ${{ needs.linux.outputs.artifact_digest }}
+          WINDOWS_ID: ${{ needs.windows.outputs.artifact_id }}
+          WINDOWS_DIGEST: ${{ needs.windows.outputs.artifact_digest }}
+          MACOS_ID: ${{ needs.macos.outputs.artifact_id }}
+          MACOS_DIGEST: ${{ needs.macos.outputs.artifact_digest }}
+        run: |
+          bun -e '
+            import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+            const manifest = {
+              schema_version: 1,
+              head_sha: process.env.GITHUB_SHA,
+              version: readFileSync("VERSION", "utf8").trim(),
+              images: { maker: process.env.MAKER, player: process.env.PLAYER, ci: process.env.CI_IMAGE },
+              artifacts: {
+                linux: { id: Number(process.env.LINUX_ID), name: "linux", digest: process.env.LINUX_DIGEST || undefined },
+                windows: { id: Number(process.env.WINDOWS_ID), name: "windows", digest: process.env.WINDOWS_DIGEST || undefined },
+                macos: { id: Number(process.env.MACOS_ID), name: "macos", digest: process.env.MACOS_DIGEST || undefined },
+              },
+            };
+            for (const [k, v] of Object.entries(manifest.artifacts)) {
+              if (!Number.isSafeInteger(v.id) || v.id <= 0) throw new Error(`missing artifact id for ${k}`);
+            }
+            mkdirSync("candidate-manifest", { recursive: true });
+            writeFileSync("candidate-manifest/candidate-manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-manifest
+          path: candidate-manifest/candidate-manifest.json
+          retention-days: 14
+          if-no-files-found: error

@@ -1,0 +1,258 @@
+/// Plays a `TimelineDef`. One playhead moves everything on it, so nothing on it can drift apart.
+namespace time
+
+/// What happened on a timeline in a tick, in order. `at` is where on it.
+///
+/// Every `WindowEnter` is followed by one `WindowExit`, also when the timeline is cancelled or plays something else.
+@derive(Eq, std.Json, core.HotState)
+pub enum TimelineEvent {
+    WindowEnter { name: str, at: SimTime }
+    /// `cut` when the window did not get to its end.
+    WindowExit { name: str, at: SimTime, cut: bool }
+    Cue { name: str, at: SimTime }
+    /// It began again. `times` is 1, or more when a tick was so long that whole rounds were passed over without their events.
+    Looped { times: u32 }
+    Finished
+    Cancelled
+}
+
+/// The most rounds of a loop that one tick plays with all their events.
+priv const MAX_ROUNDS: i64 = 8i64
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum PlayState {
+    /// Not begun, or cancelled.
+    Idle
+    Playing
+    /// It reached its end and holds what it showed there.
+    Finished
+}
+
+/// Where a timeline is, without what is on it. Many of these can share one built `TimelineDef`, which each call takes: keep
+/// one for each actor, and the definitions once. `Timeline` is the two together.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Playhead {
+    pub at: SimTime = SimTime {}
+    pub state: PlayState = .Idle
+    /// What is at 0 has happened.
+    priv begun: bool = false
+    /// A bit for each window that is open.
+    priv open: u64 = 0u64
+}
+
+pub fn Playhead.new() -> Playhead { Playhead {} }
+
+/// From the start, whatever it did before. What is at 0 happens in the first `step` that moves.
+pub fn Playhead.play(mut p: Playhead, d: TimelineDef, mut out: Vec<TimelineEvent>)
+    requires check_built(d)
+{
+    p.cancel(d, mut out)
+    p = Playhead { state: .Playing }
+}
+
+/// Moves on by `dt` and adds what happened to `out`. With no time, as in a hitstop, nothing happens.
+pub fn Playhead.step(mut p: Playhead, d: TimelineDef, dt: SimTime, mut out: Vec<TimelineEvent>)
+    requires p.state != .Playing || check_built(d)
+{
+    if p.state != .Playing || dt.subticks == 0i64 { return }
+    if dt.subticks < 0i64 { p.seek(d, p.at.add(dt), mut out); return }
+    let length = d.length.subticks
+    let to = p.at.subticks + dt.subticks
+    if !d.looping {
+        p.pass(d, SimTime { subticks: std.num.min(to, length) }, mut out)
+        if to >= length {
+            p.state = .Finished
+            out.push(.Finished)
+        }
+        return
+    }
+    let rounds = to / length
+    let played = std.num.min(rounds, MAX_ROUNDS)
+    for i in 0i64..played {
+        p.pass(d, d.length, mut out)
+        p.at = SimTime {}
+        p.begun = false
+        out.push(.Looped { times: if i + 1i64 == played { (rounds - played + 1i64).to_u32() } else { 1u32 } })
+    }
+    p.pass(d, SimTime { subticks: to % length }, mut out)
+}
+
+/// Everything after where it is, up to and with `to`.
+priv fn Playhead.pass(mut p: Playhead, d: TimelineDef, to: SimTime, mut out: Vec<TimelineEvent>) {
+    for m in d.marks {
+        if m.at.subticks > to.subticks { break }
+        if m.at.subticks < p.at.subticks || m.at.subticks == p.at.subticks && p.begun { continue }
+        let i = m.index.to_u64()
+        match m.kind {
+            .Open => {
+                p.open = p.open | 1u64 << i
+                out.push(.WindowEnter { name: d.windows[i].name.clone(), at: m.at })
+            },
+            .Close => if p.open >> i & 1u64 == 1u64 {
+                p.open = p.open & ~(1u64 << i)
+                out.push(.WindowExit { name: d.windows[i].name.clone(), at: m.at, cut: false })
+            },
+            .Cue => out.push(.Cue { name: d.cues[i].name.clone(), at: m.at }),
+        }
+    }
+    p.at = to
+    p.begun = true
+}
+
+/// Stops it where it is. Every open window exits now.
+pub fn Playhead.cancel(mut p: Playhead, d: TimelineDef, mut out: Vec<TimelineEvent>) {
+    p.close(d, 0u64, mut out)
+    if p.state == .Playing { out.push(.Cancelled) }
+    p.state = .Idle
+}
+
+/// Closes what is open and not in `keep`.
+priv fn Playhead.close(mut p: Playhead, d: TimelineDef, keep: u64, mut out: Vec<TimelineEvent>) {
+    for i in 0..d.windows.len() {
+        if (p.open & ~keep) >> i & 1u64 == 1u64 { out.push(.WindowExit { name: d.windows[i].name.clone(), at: p.at, cut: true }) }
+    }
+    p.open = p.open & keep
+}
+
+/// Jumps, also backwards, as when somebody drags the playhead. Windows open and close to fit; the cues it jumps
+/// over, or lands on, do not happen. It plays on from there.
+pub fn Playhead.seek(mut p: Playhead, d: TimelineDef, to: SimTime, mut out: Vec<TimelineEvent>)
+    requires check_built(d)
+{
+    let at = SimTime { subticks: std.num.clamp(to.subticks, 0i64, d.length.subticks) }
+    let inside = 0u64
+    for i in 0..d.windows.len() {
+        if d.windows[i].from.subticks <= at.subticks && at.subticks < d.windows[i].to.subticks { inside = inside | 1u64 << i }
+    }
+    p.close(d, inside, mut out)
+    p.at = at
+    p.begun = true
+    for i in 0..d.windows.len() {
+        if (inside & ~p.open) >> i & 1u64 == 1u64 { out.push(.WindowEnter { name: d.windows[i].name.clone(), at }) }
+    }
+    p.open = inside
+    p.state = .Playing
+}
+
+/// Between the window's enter and its exit. False for a name that is not on it.
+pub fn Playhead.in_window(p: Playhead, d: TimelineDef, name: str) -> bool { p.open_window(d, name) is .Some(_) }
+/// 0 to 1, and 0 outside.
+pub fn Playhead.window_progress(p: Playhead, d: TimelineDef, name: str) -> f32 {
+    if p.open_window(d, name) is .Some(i) { progress_in(d.windows[i], p.at) } else { 0.0f32 }
+}
+priv fn Playhead.open_window(p: Playhead, d: TimelineDef, name: str) -> Option<u64> {
+    for i in 0..d.windows.len() { if p.open >> i & 1u64 == 1u64 && d.windows[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A named value, where the playhead is. None for a name that is not on it.
+pub fn Playhead.value(p: Playhead, d: TimelineDef, name: str) -> Option<Channel> {
+    for i in 0..d.values.len() { if d.values[i].name == name { return .Some(sample_values(d.values[i], p.at)) } }
+    .None
+}
+
+/// A clip to sample now: `rig.sample(rig.clip(d.poses[track].clip), secs, mut pose)`, mixed in by `weight`.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct PoseSample {
+    /// Which of the definition's `poses`.
+    pub track: u32 = 0u32
+    pub secs: f32 = 0.0f32
+    pub weight: f32 = 1.0f32
+}
+
+/// The clips under the playhead, added to `out`. At its very end it still shows the last ones.
+pub fn Playhead.poses(p: Playhead, d: TimelineDef, mut out: Vec<PoseSample>) {
+    if p.state == .Idle { return }
+    for i in 0..d.poses.len() {
+        let (from, to) = (d.poses[i].from, d.poses[i].to)
+        let holds = p.at == d.length && to == d.length
+        if p.at.subticks < from.subticks || p.at.subticks >= to.subticks && !holds { continue }
+        let rise = p.at.sub(from).fraction_of(d.poses[i].blend_in)
+        let fall = to.sub(p.at).fraction_of(d.poses[i].blend_out)
+        let secs = d.poses[i].offset.to_secs_f64() + p.at.sub(from).to_secs_f64() * d.poses[i].speed.to_f64()
+        out.push(PoseSample { track: i.to_u32(), secs: secs.to_f32(), weight: std.num.min(rise, fall) })
+    }
+}
+
+/// A definition and its playhead, on a clock.
+@derive(Eq, std.Json, core.HotState)
+pub struct Timeline {
+    pub clock: Clock = .WORLD
+    pub head: Playhead = Playhead {}
+    priv def: TimelineDef = TimelineDef {}
+}
+
+/// Builds `def` if nobody did. It is idle until `play`.
+pub fn Timeline.new(move def: TimelineDef, clock: Clock) -> Timeline fails { core.Diagnostic } { Timeline { clock, def: def.build()? } }
+/// With nothing on it, for a field that gets its timeline later, by `replace_def`. Playing it is a mistake.
+pub fn Timeline.idle() -> Timeline { Timeline {} }
+pub fn Timeline.def(tl: Timeline) -> view TimelineDef { tl.def }
+/// From the start.
+pub fn Timeline.play(mut tl: Timeline, mut out: Vec<TimelineEvent>) { tl.head.play(tl.def, mut out) }
+/// Call it once in a tick, after `clocks.step`.
+pub fn Timeline.step(mut tl: Timeline, clocks: ClockTree, mut out: Vec<TimelineEvent>) { tl.head.step(tl.def, clocks.step_of(tl.clock).dt, mut out) }
+/// Stops it. Every open window exits now.
+pub fn Timeline.cancel(mut tl: Timeline, mut out: Vec<TimelineEvent>) { tl.head.cancel(tl.def, mut out) }
+pub fn Timeline.seek(mut tl: Timeline, to: SimTime, mut out: Vec<TimelineEvent>) { tl.head.seek(tl.def, to, mut out) }
+pub fn Timeline.playing(tl: Timeline) -> bool { tl.head.state == .Playing }
+pub fn Timeline.in_window(tl: Timeline, name: str) -> bool { tl.head.in_window(tl.def, name) }
+pub fn Timeline.window_progress(tl: Timeline, name: str) -> f32 { tl.head.window_progress(tl.def, name) }
+pub fn Timeline.value(tl: Timeline, name: str) -> Option<Channel> { tl.head.value(tl.def, name) }
+pub fn Timeline.poses(tl: Timeline, mut out: Vec<PoseSample>) { tl.head.poses(tl.def, mut out) }
+pub fn Timeline.progress(tl: Timeline) -> f32 { tl.head.at.fraction_of(tl.def.length) }
+
+/// Goes on in an edited definition from where it is. A window that is open in both stays open without an event.
+pub fn Timeline.replace_def(mut tl: Timeline, move def: TimelineDef, mut out: Vec<TimelineEvent>) fails { core.Diagnostic } {
+    let next = def.build()?
+    let at = tl.head.at.min(next.length)
+    let kept = 0u64
+    for i in 0..next.windows.len() {
+        let inside = next.windows[i].from.subticks <= at.subticks && at.subticks < next.windows[i].to.subticks
+        if inside && tl.in_window(next.windows[i].name) { kept = kept | 1u64 << i }
+    }
+    // Close the old ones that the new one does not have open.
+    let stay = 0u64
+    for i in 0..tl.def.windows.len() {
+        for k in 0..next.windows.len() { if kept >> k & 1u64 == 1u64 && next.windows[k].name == tl.def.windows[i].name { stay = stay | 1u64 << i } }
+    }
+    tl.head.close(tl.def, stay, mut out)
+    tl.def = move next
+    tl.head.at = at
+    tl.head.open = kept
+    if tl.head.state == .Playing && tl.head.begun { tl.head.seek(tl.def, at, mut out) }
+}
+
+/// What `Timeline.inspect` shows.
+@derive(std.Json)
+pub struct TimelineView {
+    pub name: str = ""
+    pub clock: str = ""
+    pub state: PlayState = .Idle
+    pub at_secs: f32 = 0.0f32
+    pub length_secs: f32 = 0.0f32
+    pub looping: bool = false
+    pub open_windows: Vec<str> = []
+    /// The cues up to the playhead, in this round.
+    pub passed_cues: Vec<str> = []
+    pub clips: Vec<str> = []
+}
+pub fn Timeline.view_of(tl: Timeline) -> TimelineView {
+    let samples: Vec<PoseSample> = []
+    tl.poses(mut samples)
+    let windows: Vec<str> = []
+    for i in 0..tl.def.windows.len() { if tl.head.open >> i & 1u64 == 1u64 { windows.push(tl.def.windows[i].name.clone()) } }
+    TimelineView {
+        name: tl.def.name.clone(), clock: tl.clock.label(), state: tl.head.state, at_secs: tl.head.at.to_secs(), length_secs: tl.def.length.to_secs(),
+        looping: tl.def.looping, open_windows: windows,
+        passed_cues: [c.name.clone() for c in tl.def.cues if tl.head.begun && c.at.subticks <= tl.head.at.subticks],
+        clips: [tl.def.poses[s.track.to_u64()].clip.clone() for s in samples],
+    }
+}
+/// As a JSON object.
+pub fn Timeline.inspect(tl: Timeline) -> str { std.json.encode(tl.view_of()) }
+/// As one line.
+pub fn Timeline.inspect_text(tl: Timeline) -> str {
+    let v = tl.view_of()
+    let state = match v.state { .Idle => "idle", .Playing => "playing", .Finished => "finished" }
+    "${v.name} on ${v.clock}: ${state} at ${v.at_secs} of ${v.length_secs} s; open: ${std.text.join(v.open_windows, ", ")}"
+}

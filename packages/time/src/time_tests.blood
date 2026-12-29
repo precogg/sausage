@@ -1,0 +1,519 @@
+namespace time
+
+priv const TICK: SimTime = SimTime { subticks: 600i64 }
+priv fn ticks(n: i64) -> SimTime { TICK.times(n) }
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 1.0e-4f32 }
+
+/// Packed, and as text into a layout that is the same, it is what it was.
+priv fn survives<T: std.Json + core.HotState>(x: T) -> bool {
+    let text = std.json.encode(x)
+    let packed: T = try { core.unpack_state(core.pack_state(x))? } catch { std.Malformed { .. } => return false }
+    let (moved, report) = core.migrate_state<T>(text, core.layout_of<T>())
+    let .Some(back) = moved else { return false }
+    std.json.encode(packed) == text && std.json.encode(back) == text && report.diagnostics.is_empty()
+}
+
+// -------- SimTime --------
+
+test "a frame of every usual rate is a whole number of sub-ticks" {
+    for (hz, one) in [(24u32, 1500i64), (30u32, 1200i64), (60u32, 600i64), (120u32, 300i64), (144u32, 250i64), (240u32, 150i64)] {
+        assert Duration.ticks(1i64, hz)?.subticks == one
+        assert Duration.ticks(hz.to_i64(), hz)?.subticks == SUBTICKS_PER_SEC
+    }
+    assert SimTime.ms(1i64).subticks == 36i64 && Duration.ms(150i64)? == SimTime.ms(150i64)
+    assert Duration.ticks(9i64, 60u32)? == Duration.secs(0.15f64)?
+    // 7 per second has no whole frames, and still seven of them are a second.
+    assert Duration.ticks(7i64, 7u32)?.subticks == SUBTICKS_PER_SEC
+}
+
+test "a hundred thousand ticks do not drift" {
+    for hz in [24u32, 30u32, 60u32, 120u32, 144u32, 240u32] {
+        let one = Duration.ticks(1i64, hz)?
+        let sum = SimTime.zero()
+        for _ in 0..100_000 { sum = sum.add(one) }
+        assert sum == Duration.ticks(100_000i64, hz)?
+        assert sum.to_secs_f64() == 100_000.0f64 / hz.to_f64()
+    }
+}
+
+test "durations as people write them" {
+    for text in ["9f", "9t", " 9 Ticks ", "9 frames", "0.15s", "0.15", ".15 sec", "150ms", "150 MS", "15e-2s"] { assert Duration.parse(text, 60u32)?.subticks == 5400i64 }
+    assert Duration.parse("9f", 30u32)?.subticks == 10_800i64
+    assert Duration.parse("0", 60u32)? == SimTime.zero()
+    assert Duration.parse_offset("-3f", 60u32)?.subticks == -1800i64
+}
+
+priv fn refused(text: str, hz: u32) -> (str, str) {
+    try { let _ = Duration.parse(text, hz)?; ("", "") } catch { d => (if d.fix.is_empty() || d.actual.is_empty() && !text.is_empty() { "incomplete" } else { d.code }, d.did_you_mean) }
+}
+test "what is no duration is refused with the likely meaning" {
+    for (text, meant) in [("", ""), ("abc", ""), ("NaN", ""), ("inf", ""), ("nans", ""), ("5x", ""), ("5m", "5ms"), ("5 secnds", "5seconds"), ("-3f", "3f"), ("1e300s", ""), ("9é", "")] {
+        assert refused(text, 60u32) == ("time.bad_duration", meant.clone())
+    }
+    assert refused("9f", 0u32).0 == "time.bad_duration"
+    for bad in [std.f64.from_bits(0x7FF8_0000_0000_0000u64), -1.0f64, 1.0e300f64] {
+        assert try { let _ = Duration.secs(bad)?; "" } catch { d => d.code } == "time.bad_duration"
+    }
+    assert try { let _ = Duration.ticks(-1i64, 60u32)?; "" } catch { d => d.code } == "time.bad_duration"
+}
+
+// -------- clocks --------
+
+pub const ACTOR: Clock = .LOCAL { id: 7u32 }
+pub const TEAM: Clock = .GROUP { id: 1u32 }
+
+priv fn clocks() -> ClockTree fails { core.Diagnostic } {
+    let c = ClockTree.with_capacity(8u32)
+    c.add(TEAM, Clock.WORLD)?
+    c.add(ACTOR, TEAM)?
+    c
+}
+
+test "a child's speed is on top of its parent's" {
+    let c = clocks()?
+    c.set_scale(.WORLD, 0.5f32)?
+    c.set_scale(TEAM, 0.5f32)?
+    c.set_scale(ACTOR, 2.0f32)?
+    c.step(TICK)
+    assert c.step_of(.REAL).dt == TICK
+    assert c.step_of(.WORLD).dt.subticks == 300i64
+    assert c.step_of(TEAM).dt.subticks == 150i64
+    assert c.step_of(ACTOR).dt.subticks == 300i64
+    assert c.effective_scale(ACTOR) == 0.5f32
+}
+
+test "scaling loses nothing to rounding" {
+    let c = clocks()?
+    c.set_scale(.WORLD, 0.001f32)?
+    for _ in 0..100_000 { c.step(TICK) }
+    // 60,000 but for how near an f32 and 2^-24 come to a thousandth.
+    assert (c.step_of(.WORLD).now.subticks - 60_000i64).abs() <= 2i64
+}
+
+test "a hitstop is exactly its ticks, and only for its clock" {
+    let c = clocks()?
+    c.step(TICK)
+    c.freeze(ACTOR, 3u32)?
+    c.freeze(ACTOR, 2u32)?
+    for _ in 0..3 {
+        c.step(TICK)
+        let s = c.step_of(ACTOR)
+        assert s.frozen && s.dt == SimTime.zero() && s.now == TICK
+        assert c.step_of(.WORLD).dt == TICK && !c.step_of(.WORLD).frozen
+    }
+    c.step(TICK)
+    assert !c.step_of(ACTOR).frozen && c.step_of(ACTOR).dt == TICK
+}
+
+test "a hitstop of the world stops all but the real clock, and waits while the game is paused" {
+    let c = clocks()?
+    c.freeze(.WORLD, 2u32)?
+    c.freeze(ACTOR, 1u32)?
+    c.set_paused(.WORLD, true)?
+    for _ in 0..5 { c.step(TICK) }
+    assert c.step_of(ACTOR).paused && c.freeze_ticks(.WORLD) == 2u32
+    c.set_paused(.WORLD, false)?
+    for _ in 0..2 {
+        c.step(TICK)
+        assert c.step_of(ACTOR).frozen && c.step_of(.WORLD).frozen && c.freeze_ticks(ACTOR) == 1u32
+    }
+    // Now the actor's own.
+    c.step(TICK)
+    assert c.step_of(ACTOR).frozen && c.step_of(.WORLD).dt == TICK
+    c.step(TICK)
+    assert c.step_of(ACTOR).dt == TICK
+    assert c.step_of(.REAL).now == ticks(9i64)
+}
+
+test "ramps end exactly where they should" {
+    let c = clocks()?
+    c.ramp(.WORLD, 0.25f32, .Linear, ticks(4i64))?
+    let seen: Vec<i64> = []
+    for _ in 0..6 {
+        c.step(TICK)
+        seen.push(c.step_of(.WORLD).dt.subticks)
+    }
+    assert seen == [600i64, 487i64, 375i64, 263i64, 150i64, 150i64]
+
+    let d = clocks()?
+    d.set_scale(ACTOR, 0.5f32)?
+    d.dilate(ACTOR, Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 1.0f32)])?, SimTime.ms(150i64))?
+    d.step(TICK)
+    assert d.step_of(ACTOR).dt == SimTime.zero() && !d.step_of(ACTOR).frozen
+    for _ in 0..9 { d.step(TICK) }
+    assert d.step_of(ACTOR).dt.subticks == 300i64
+}
+
+priv fn scale_code(mut c: ClockTree, clock: Clock, scale: f32) -> str { try { c.set_scale(clock, scale)?; "" } catch { d => if d.fix.is_empty() { "no fix" } else { d.code } } }
+test "speeds that make no sense never get in" {
+    let c = clocks()?
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    for bad in [nan, -1.0f32, 1.0f32 / 0.0f32, 1001.0f32] {
+        assert scale_code(mut c, .WORLD, bad) == "time.invalid_scale"
+        assert try { c.ramp(.WORLD, bad, .Linear, TICK)?; "" } catch { d => d.code } == "time.invalid_scale"
+    }
+    let below = Curve { keys: [CurveKey { value: -1.0f32 }] }
+    assert try { c.dilate(.WORLD, below, TICK)?; "" } catch { d => d.code } == "time.invalid_scale"
+    assert try { c.dilate(.WORLD, Curve {}, TICK)?; "" } catch { d => d.code } == "time.bad_curve"
+    assert try { c.ramp(.WORLD, 1.0f32, .Linear, SimTime.zero())?; "" } catch { d => d.code } == "time.bad_duration"
+    assert scale_code(mut c, .REAL, 0.5f32) == "time.real_clock"
+    assert try { c.freeze(.LOCAL { id: 8u32 }, 1u32)?; "" } catch { d => "${d.code} ${d.did_you_mean}" } == "time.unknown_clock local:7"
+    c.step(TICK)
+    assert c.step_of(ACTOR).dt == TICK
+}
+
+test "clocks come and go" {
+    let c = clocks()?
+    c.add(ACTOR, TEAM)?
+    assert c.len() == 4
+    assert try { c.add(ACTOR, .WORLD)?; "" } catch { d => d.code } == "time.clock_exists"
+    c.add(.LOCAL { id: 8u32 }, ACTOR)?
+    c.set_scale(ACTOR, 0.5f32)?
+    assert c.remove(TEAM) && !c.remove(TEAM) && !c.remove(.WORLD)
+    c.step(TICK)
+    assert c.step_of(.LOCAL { id: 8u32 }).dt.subticks == 300i64
+    // One that is gone goes with the world, and says so.
+    assert c.step_of(TEAM).clock == Clock.WORLD && c.get(TEAM) is .None
+    for i in 0u32..4u32 { c.add(.GROUP { id: 10u32 + i }, .WORLD)? }
+    assert try { c.add(TEAM, .WORLD)?; "" } catch { d => d.code } == "time.clocks_full"
+}
+
+test "a game can keep a tree without making one" {
+    let c = ClockTree {}
+    c.step(TICK)
+    assert c.step_of(.WORLD).dt == TICK
+}
+
+// -------- easings and curves --------
+
+test "easings begin at 0, end at 1 and join in the middle" {
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    for e in EASES {
+        assert e.apply(0.0f32) == 0.0f32 && e.apply(1.0f32) == 1.0f32 && e.apply(-3.0f32) == 0.0f32 && e.apply(9.0f32) == 1.0f32 && e.apply(nan) == 0.0f32
+        assert std.f32.abs(e.apply(0.001f32)) < 0.02f32 && std.f32.abs(e.apply(0.999f32) - 1.0f32) < 0.02f32
+        for i in 0..1000 { assert std.f32.abs(e.apply(i.to_f32() / 1000.0f32)) < 1.5f32 }
+    }
+    assert Ease.QuadIn.apply(0.5f32) == 0.25f32 && Ease.QuadOut.apply(0.5f32) == 0.75f32 && Ease.CubicInOut.apply(0.5f32) == 0.5f32
+    assert Ease.BackIn.apply(0.3f32) < 0.0f32 && Ease.BackOut.apply(0.7f32) > 1.0f32
+}
+
+test "easings by name" {
+    for i in 0..EASES.len() { assert Ease.parse(EASE_NAMES[i])? == EASES[i] }
+    assert Ease.parse("QuadInOut")? == .QuadInOut && Ease.parse(" quad-in-out ")? == .QuadInOut
+    assert try { let _ = Ease.parse("elastc_out")?; "" } catch { d => "${d.code} ${d.did_you_mean}" } == "time.unknown_ease elastic_out"
+}
+
+test "curves go through their keys and not past them" {
+    let c = Curve.through([core.V2.new(1.0f32, 0.0f32), core.V2.new(0.0f32, 1.0f32), core.V2.new(0.25f32, 0.0f32), core.V2.new(0.5f32, 0.8f32)])?
+    assert c.sample(0.0f32) == 1.0f32 && near(c.sample(0.25f32), 0.0f32) && near(c.sample(0.5f32), 0.8f32) && c.sample(2.0f32) == 0.0f32 && c.sample(-1.0f32) == 1.0f32
+    for i in 0..1001 {
+        let v = c.sample(i.to_f32() / 1000.0f32)
+        assert v >= -1.0e-5f32 && v <= 1.00001f32
+    }
+    let line = Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 2.0f32)])?
+    assert near(line.sample(0.3f32), 0.6f32)
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    assert line.sample(nan) == 0.0f32
+    for bad in [[CurveKey { t: nan }, CurveKey { t: 1.0f32 }], [CurveKey { value: nan }, CurveKey { t: 1.0f32 }], [CurveKey {}, CurveKey {}]] {
+        assert try { let _ = Curve.new(bad)?; "" } catch { d => d.code } == "time.bad_curve"
+    }
+    assert try { let _ = Curve.new([])?; "" } catch { d => d.code } == "time.bad_curve"
+}
+
+// -------- timers --------
+
+priv fn tick_step() -> ClockStep { ClockStep.of(TICK) }
+priv fn frozen_step() -> ClockStep { ClockStep { frozen: true } }
+
+test "timers fire on their tick, and stand still with their clock" {
+    let once = Timer.once(ticks(3i64))
+    assert !once.tick(tick_step()) && !once.tick(frozen_step()) && !once.tick(tick_step())
+    assert near(once.progress(), 0.6666667f32) && once.left() == TICK
+    assert once.tick(tick_step()) && !once.tick(tick_step()) && once.progress() == 1.0f32
+
+    let fast = Timer.every(SimTime.new(250i64))
+    let fires = 0u32
+    for _ in 0..250 { fires += fast.tick_count(tick_step()) }
+    assert fires == 600u32
+    let none = Timer.every(SimTime.zero())
+    assert none.tick_count(tick_step()) == 1u32 && !none.tick(frozen_step())
+
+    let c = Cooldown.new(ticks(2i64))
+    assert c.trigger() && !c.trigger() && c.progress() == 0.0f32
+    assert !c.tick(tick_step()) && c.progress() == 0.5f32 && c.tick(tick_step()) && c.ready() && !c.tick(tick_step())
+}
+
+test "coyote time lasts its window and gives one jump" {
+    let c = Coyote.new(ticks(6i64))
+    assert !c.active()
+    for _ in 0..20 { assert c.update(true, tick_step()) }
+    for _ in 0..6 { assert c.update(false, tick_step()) }
+    assert c.update(false, frozen_step())
+    assert !c.update(false, tick_step())
+    assert c.update(true, tick_step()) && c.consume() && !c.consume() && !c.update(false, tick_step())
+    // No window: only while it is true.
+    let strict = Coyote.new(SimTime.zero())
+    assert strict.update(true, tick_step()) && !strict.update(false, tick_step())
+}
+
+test "an early press waits, and is used once" {
+    let b = InputBuffer.new(ticks(6i64))
+    b.press()
+    b.tick(tick_step())
+    assert b.pending()
+    for _ in 0..6 { b.tick(tick_step()) }
+    assert b.pending() && b.consume() && !b.consume() && !b.pending()
+    b.press()
+    for _ in 0..8 { b.tick(tick_step()) }
+    assert !b.consume()
+}
+
+test "a hold counts without a break" {
+    let h = HoldTimer.new(ticks(3i64))
+    assert !h.tick(true, tick_step()) && !h.tick(true, tick_step()) && !h.reached() && near(h.progress(), 0.6666667f32)
+    assert h.tick(true, tick_step()) && h.reached() && !h.tick(true, tick_step())
+    assert !h.tick(false, tick_step()) && !h.reached() && h.progress() == 0.0f32 && h.released == ticks(4i64)
+    assert !h.tick(true, tick_step()) && h.held == TICK
+}
+
+// -------- tweens --------
+
+test "tweens move, end, and follow one another without losing time" {
+    let c = clocks()?
+    let p = TweenPool.with_capacity(4u32)
+    let done = Vec.with_capacity<TweenDone>(4)
+    let a = p.start(TweenDesc { to: .F32 { v: 10.0f32 }, length: SimTime.new(900i64), tag: 1u64 })?
+    let b = p.start_after(a, TweenDesc { from: .V3 { v: core.V3 {} }, to: .V3 { v: core.V3.one() }, length: TICK, tag: 2u64 })?
+    assert p.value(a) == .Some(.F32 { v: 0.0f32 })
+    assert try { let _ = p.start_after(a, TweenDesc {})?; "" } catch { d => d.code } == "time.bad_tween"
+    c.step(TICK)
+    p.step(c, mut done)
+    let .Some(v) = p.value(a) else { assert false; return }
+    assert near(v.as_f32() ?? 0.0f32, 6.6666665f32) && done.is_empty()
+    assert p.value(b) == .Some(.V3 { v: core.V3 {} })
+    c.step(TICK)
+    p.step(c, mut done)
+    assert done.len() == 1 && done[0].tag == 1u64 && done[0].value == .F32 { v: 10.0f32 } && p.value(a) is .None
+    // It had the second half of that tick.
+    let .Some(w) = p.value(b) else { assert false; return }
+    assert (w.as_v3() ?? core.V3 {}).x == 0.5f32
+    c.step(TICK)
+    p.step(c, mut done)
+    assert p.len() == 0 && done[1].tag == 2u64
+}
+
+test "all that end in one tick end, whatever place they had" {
+    let c = clocks()?
+    let p = TweenPool.with_capacity(32u32)
+    let done = Vec.with_capacity<TweenDone>(32)
+    let last = p.start(TweenDesc { length: TICK })?
+    let second = p.start(TweenDesc { length: ticks(2i64) })?
+    for _ in 0..10 {
+        let x = p.start(TweenDesc { length: SimTime.new(300i64) })?
+        let _ = p.start_after(x, TweenDesc { length: SimTime.new(200i64) })?
+    }
+    c.step(TICK)
+    p.step(c, mut done)
+    assert done.len() == 21 && p.len() == 1 && p.value(last) is .None && p.value(second) == .Some(.F32 { v: 0.5f32 })
+
+    // A follower in the first place, whose end moves one there that has not had its turn.
+    let q = TweenPool.with_capacity(8u32)
+    let gone = q.start(TweenDesc { length: TICK })?
+    let first = q.start(TweenDesc { length: SimTime.new(100i64) })?
+    let _ = q.start_after(first, TweenDesc { length: SimTime.new(100i64) })?
+    assert q.cancel(gone)
+    let late = q.start(TweenDesc { length: ticks(2i64) })?
+    q.step(c, mut done)
+    assert q.len() == 1 && q.value(late) == .Some(.F32 { v: 0.5f32 })
+}
+
+test "an owner's tweens go with it" {
+    let c = clocks()?
+    let p = TweenPool.with_capacity(8u32)
+    let done = Vec.with_capacity<TweenDone>(8)
+    let mine = p.start(TweenDesc { length: ticks(5i64), owner: 7u64 })?
+    let after = p.start_after(mine, TweenDesc { length: TICK, owner: 7u64 })?
+    let other = p.start(TweenDesc { length: ticks(5i64), owner: 8u64, clock: ACTOR })?
+    assert p.cancel_owner(7u64) == 2u32 && p.cancel_owner(7u64) == 0u32
+    assert p.value(mine) is .None && p.value(after) is .None && p.value(other) is .Some(_)
+    c.freeze(ACTOR, 1u32)?
+    c.step(TICK)
+    p.step(c, mut done)
+    assert p.value(other) == .Some(.F32 { v: 0.0f32 }) && done.is_empty()
+}
+
+test "tweens that cannot work are refused" {
+    let p = TweenPool.with_capacity(1u32)
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    for bad in [TweenDesc { to: .V2 { v: core.V2 {} } }, TweenDesc { to: .F32 { v: nan } }, TweenDesc { length: SimTime.new(-1i64) }, TweenDesc { shape: .Curve { id: 0u32 } }] {
+        assert try { let _ = p.start(bad)?; "" } catch { d => d.code } == "time.bad_tween"
+    }
+    let shape = p.add_curve(Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(0.5f32, 2.0f32), core.V2.new(1.0f32, 1.0f32)])?)?
+    let _ = p.start(TweenDesc { shape, length: TICK })?
+    assert try { let _ = p.start(TweenDesc {})?; "" } catch { d => d.code } == "time.tweens_full"
+}
+
+// -------- springs and shakes --------
+
+test "a spring's one long step is its many short ones" {
+    for zeta in [0.0f32, 0.3f32, 1.0f32, 3.0f32] {
+        let (long, short) = (Spring.new(0.0f32, 2.0f32, zeta)?, Spring.new(0.0f32, 2.0f32, zeta)?)
+        long.target = 1.0f32
+        short.target = 1.0f32
+        let _ = long.step(ticks(30i64))
+        for _ in 0..30 { let _ = short.step(TICK) }
+        assert std.f32.abs(long.value - short.value) < 1.0e-3f32 && std.f32.abs(long.velocity - short.velocity) < 1.0e-2f32
+    }
+}
+
+test "only a bouncy spring passes its goal" {
+    for (zeta, passes) in [(0.3f32, true), (1.0f32, false), (4.0f32, false)] {
+        let s = Spring.new(0.0f32, 3.0f32, zeta)?
+        s.target = 1.0f32
+        let most = 0.0f32
+        for _ in 0..1200 { most = std.num.max(most, s.step(TICK)) }
+        assert most > 1.01f32 == passes && std.f32.abs(s.value - 1.0f32) < 1.0e-3f32
+    }
+}
+
+test "no step is too long for a spring, and no number breaks it" {
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    for hz in [0.01f32, 60.0f32, 100_000.0f32] {
+        for zeta in [0.05f32, 1.0f32, 1000.0f32] {
+            for dt in [SimTime.new(1i64), TICK, MAX_STEP, SimTime.new(1_000_000_000_000_000i64)] {
+                let s = Spring.new(5.0f32, hz, zeta)?
+                s.target = -5.0f32
+                s.velocity = 100.0f32
+                for _ in 0..5 { let _ = s.step(dt) }
+                assert std.f32.is_finite(s.value) && std.f32.is_finite(s.velocity)
+            }
+        }
+    }
+    let s = SpringV3.new(core.V3.one(), 4.0f32, 1.0f32)?
+    s.target = core.V3.new(nan, 0.0f32, 0.0f32)
+    assert s.step(TICK) == core.V3.one()
+    s.target = core.V3.zero()
+    let _ = s.step(MAX_STEP)
+    assert s.value.len() < 1.0e-6f32
+    for (hz, zeta) in [(0.0f32, 1.0f32), (nan, 1.0f32), (1.0f32, -1.0f32), (1.0f32, nan)] {
+        assert try { let _ = Spring.new(0.0f32, hz, zeta)?; "" } catch { d => d.code } == "time.bad_spring"
+    }
+    let broken = Spring { value: 1.0f32, target: 2.0f32, hz: nan }
+    assert broken.step(TICK) == 2.0f32
+}
+
+test "a turning spring takes the short way and arrives" {
+    let up = core.V3.new(0.0f32, 1.0f32, 0.0f32)
+    let s = SpringQuat.new(core.Quat.identity(), 3.0f32, 1.0f32)?
+    let goal = core.Quat.from_axis_angle(up, -1.5f32)
+    // The same turn, written the long way.
+    s.target = core.Quat { x: -goal.x, y: -goal.y, z: -goal.z, w: -goal.w }
+    let _ = s.step(TICK)
+    assert s.velocity.y < 0.0f32 && s.value.y < 0.0f32
+    for _ in 0..300 { let _ = s.step(TICK) }
+    assert std.f32.abs(s.value.dot(goal)) > 0.99999f32
+    s.target = core.Quat { w: std.f32.from_bits(0x7FC0_0000u32) }
+    let held = s.value
+    assert s.step(TICK) == held
+}
+
+test "the same shake again, within its bounds, and then stillness" {
+    let (a, b, c) = (Trauma.new(5u64), Trauma.new(5u64), Trauma.new(6u64))
+    assert a.shake(0u32) == 0.0f32
+    assert a.add(0.7f32) && a.add(0.7f32) && a.level == 1.0f32 && b.add(1.0f32) && c.add(1.0f32)
+    assert !a.add(-1.0f32) && !a.add(std.f32.from_bits(0x7FC0_0000u32)) && a.level == 1.0f32
+    let (differs, moved) = (false, 0.0f32)
+    let last = a.shake(0u32)
+    for i in 0..60 {
+        if i == 20 {
+            // Over a checkpoint.
+            let again: Trauma = core.unpack_state(core.pack_state(b))?
+            b = again
+        }
+        a.step(TICK)
+        b.step(TICK)
+        c.step(TICK)
+        assert a.offset() == b.offset() && a.turns() == b.turns() && std.f32.abs(a.shake(0u32)) <= a.amount()
+        if a.shake(0u32) != c.shake(0u32) && a.shake(0u32) != a.shake(1u32) { differs = true }
+        moved = std.num.max(moved, std.f32.abs(a.shake(0u32) - last))
+        last = a.shake(0u32)
+    }
+    assert differs && moved > 0.01f32 && moved < 0.8f32
+    a.step(TICK)
+    assert a.level == 0.0f32 && a.offset() == core.V3 {}
+    let half = Trauma { level: 0.5f32 }
+    assert half.amount() == 0.25f32
+    half.cubed = true
+    assert half.amount() == 0.125f32
+}
+
+// -------- memory and state --------
+
+@budget(max_heap_allocs: 0)
+priv fn feel_tick(mut c: ClockTree, mut p: TweenPool, tween: TweenDesc, curve: Curve, mut done: Vec<TweenDone>, mut s: Spring, mut v: SpringV3, mut q: SpringQuat, mut t: Trauma, mut b: InputBuffer) -> bool {
+    try {
+        c.freeze(ACTOR, 1u32)?
+        c.dilate(.WORLD, curve, TICK)?
+        let first = p.start(tween)?
+        let _ = p.start_after(first, tween)?
+    } catch { core.Diagnostic { .. } => return false }
+    c.step(TICK)
+    done.clear()
+    p.step(c, mut done)
+    let step = c.step_of(ACTOR)
+    b.press()
+    b.tick(step)
+    let _ = s.step(TICK)
+    let _ = v.step(TICK)
+    let _ = q.step(TICK)
+    t.step(TICK)
+    std.f32.is_finite(t.offset().x) && p.cancel_owner(3u64) > 0u32
+}
+
+test "a tick of clocks, tweens, springs and shakes takes no memory" {
+    let (c, p, done) = (clocks()?, TweenPool.with_capacity(64u32), Vec.with_capacity<TweenDone>(64))
+    let curve = Curve.through([core.V2.new(0.0f32, 0.5f32), core.V2.new(1.0f32, 1.0f32)])?
+    let (s, v, q, t, b) = (Spring {}, SpringV3 {}, SpringQuat {}, Trauma { level: 1.0f32 }, InputBuffer.new(TICK))
+    for i in 0..20 { let _ = p.start(TweenDesc { length: ticks(i.to_i64()) })? }
+    // The first curve of a clock makes its room.
+    c.dilate(.WORLD, curve, TICK)?
+    let tween = TweenDesc { length: ticks(9i64), owner: 3u64 }
+    for _ in 0..30 { assert feel_tick(mut c, mut p, tween, curve, mut done, mut s, mut v, mut q, mut t, mut b) }
+}
+
+test "time's state crosses a checkpoint and a reload" {
+    let c = clocks()?
+    c.set_scale(ACTOR, 0.3f32)?
+    c.ramp(.WORLD, 0.5f32, .CubicOut, ticks(9i64))?
+    c.dilate(TEAM, Curve.through([core.V2.new(0.0f32, 0.5f32), core.V2.new(1.0f32, 1.0f32)])?, ticks(5i64))?
+    c.freeze(ACTOR, 9u32)?
+    c.step(TICK)
+    assert survives(c) && survives(SimTime.new(-5i64)) && survives(ACTOR) && survives(c.step_of(ACTOR)) && survives(Ease.BackOut)
+    let p = TweenPool.with_capacity(4u32)
+    let shape = p.add_curve(Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 1.0f32)])?)?
+    let a = p.start(TweenDesc { shape, length: ticks(4i64), from: .Color { v: core.Color.white() }, to: .Color { v: core.Color.black() } })?
+    let _ = p.start_after(a, TweenDesc { from: .Quat { v: core.Quat {} }, to: .Quat { v: core.Quat {} } })?
+    assert survives(p)
+    let (o, i, h) = (Coyote.new(TICK), InputBuffer.new(TICK), HoldTimer.new(TICK))
+    let _ = o.update(true, tick_step())
+    i.press()
+    let _ = h.tick(true, tick_step())
+    assert survives(o) && survives(i) && survives(h) && survives(Timer.every(TICK)) && survives(Cooldown.new(TICK))
+    assert survives(Spring { velocity: 0.3f32 }) && survives(SpringV3 {}) && survives(SpringQuat {}) && survives(Trauma.new(0xFFFF_FFFF_FFFF_FFFFu64))
+
+    // And goes on as if nothing had been.
+    let back: ClockTree = core.unpack_state(core.pack_state(c))?
+    for _ in 0..40 { c.step(TICK); back.step(TICK) }
+    assert std.json.encode(back) == std.json.encode(c)
+}
+
+test "clocks and tweens can be looked at" {
+    let c = clocks()?
+    c.freeze(ACTOR, 4u32)?
+    c.step(TICK)
+    assert c.inspect().contains("\"clock\":\"local:7\",\"parent\":\"group:1\"") && c.inspect().contains("\"freeze_ticks\":3")
+    assert c.inspect_text().contains("local:7: 0.0 s, x0.0 frozen, 3 ticks left")
+    let p = TweenPool.with_capacity(4u32)
+    let _ = p.start(TweenDesc { length: TICK, owner: 5u64, tag: 2u64 })?
+    assert p.inspect().contains("\"owner\":5") && p.inspect_text().contains("of 5 on world")
+}

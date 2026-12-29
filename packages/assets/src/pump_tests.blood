@@ -1,0 +1,183 @@
+/// What `AssetStore.pump` does with its limits, and what it asks for (ADR 0100).
+namespace assets
+
+/// A loader that says how often it was asked anything. A file `x-300.mesh` has 300 bytes, or takes up so much in memory if it is `held`.
+priv struct Ledger { pub calls: u32 = 0u32, pub polls: u32 = 0u32, pub asked: u64 = 0u64, pub ready: Vec<(u64, u64, bool)> = [] }
+priv layer Counting(id: u64): platform.AssetLoader {
+    fn enqueue(req: platform.LoadReq) -> platform.LoadToken {
+        let size = 0u64
+        for i in 0..req.name.len() { let c = req.name.byte(i); if c == 45u8 { size = 0u64 } else if c >= 48u8 && c <= 57u8 { size = size * 10u64 + (c - 48u8).to_u64() } }
+        std.hot.with_box_mut<Ledger, platform.LoadToken>(id) { mut l =>
+            l.calls += 1u32
+            l.asked += 1u64
+            l.ready.push((l.asked, size, req.name.contains("held")))
+            platform.LoadToken { raw: l.asked }
+        }
+    }
+    fn poll(max_items: u32, max_bytes: u64, allow_oversized_first: bool) -> Vec<platform.LoadReady> {
+        std.hot.with_box_mut<Ledger, Vec<platform.LoadReady>>(id) { mut l =>
+            l.calls += 1u32
+            l.polls += 1u32
+            let out: Vec<platform.LoadReady> = []
+            let copied = 0u64
+            while !l.ready.is_empty() && out.len() < max_items.to_u64() {
+                let (raw, size, held) = l.ready[0]
+                if size > max_bytes - std.num.min(copied, max_bytes) && !(allow_oversized_first && out.is_empty()) { break }
+                let _ = l.ready.remove(0) ?? break
+                copied += size
+                out.push(platform.LoadReady { token: platform.LoadToken { raw }, ok: true, generation: 1u64, bytes: [1u8 for _ in 0u64..(if held { 1u64 } else { size })], held: if held { size } else { 0u64 } })
+            }
+            out
+        }
+    }
+    fn cancel(_token: platform.LoadToken) { std.hot.with_box_mut<Ledger, ()>(id) { mut l => l.calls += 1u32 } }
+    fn generation() -> u64 { std.hot.with_box_mut<Ledger, u64>(id) { mut l => l.calls += 1u32; 1u64 } }
+}
+priv fn calls(id: u64) -> u32 { std.hot.with_box<Ledger, u32>(id) { l => l.calls } }
+priv fn polls(id: u64) -> u32 { std.hot.with_box<Ledger, u32>(id) { l => l.polls } }
+priv fn held_back(id: u64) -> u64 { std.hot.with_box<Ledger, u64>(id) { l => l.ready.len() } }
+priv fn nothings() -> Vec<PumpLimit> {
+    let out: Vec<PumpLimit> = []
+    for none in [core.Limit.Zero, core.Limit.AtMost(0u64)] {
+        out.push(PumpLimit { time_ns: none, allow_oversized_first: true })
+        out.push(PumpLimit { items: none, allow_oversized_first: true })
+        out.push(PumpLimit { bytes: none, allow_oversized_first: true })
+    }
+    out
+}
+
+test "a pump that may do nothing asks nobody for anything, and says that something waits" {
+    let (q, r, a) = (std.hot.box_new<Ledger>(Ledger {}), std.hot.box_new<Seen>(Seen { busy: true }), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { Counting(q), RenderProbe(r), platform.AudioProbe(a) } {
+        let s = AssetStore.new()
+        for l in nothings() { assert l.is_zero() && s.pump(l) == PumpReport {} }
+        // One waits here, one in the loader, and a pipeline is not made yet.
+        let id = s.preload(arena(), ScopeManifest.new(arena()).mesh("a-100.mesh").mesh("b-100.mesh").ui([platform.PipelineUse.mask()]))
+        assert s.pump(PumpLimit { items: .AtMost(1u64) }).used() == 1u32
+        let (had, on_gpu, uses, pumps) = (calls(q), made(r), asked(r).len(), s.batch(id).pumps)
+        for l in nothings() {
+            let got = s.pump(l)
+            assert got == PumpReport { hit_limit: true, in_flight: 1u64 } && got.used() == 0u32 && !got.made_progress()
+        }
+        assert calls(q) == had && made(r) == on_gpu && asked(r).len() == uses && s.batch(id).pumps == pumps
+    }
+    std.hot.box_drop<Ledger>(q)
+    // With nothing under way but a pack that is not there, not even the packs are asked for.
+    let (f, count) = (std.hot.box_new<Parts>(Parts { away: ["frost"] }), std.hot.box_new<Ledger>(Ledger {}))
+    let files = SyncSession.open()
+    defer files.close()
+    provide { Parted(f), RenderProbe(r), platform.AudioProbe(a) } {
+        let s = AssetStore.new()
+        let id = BatchId {}
+        provide { SyncLoader(files.handle) } {
+            id = s.preload(level(1u64), ScopeManifest.new(level(1u64)).texture("frost/ice.png"))
+            let _ = s.finish_loading()
+        }
+        assert s.state(id) == .Waiting && s.wants_pump()
+        provide { Counting(count) } {
+            for l in nothings() { assert s.pump(l).hit_limit && calls(count) == 0u32 }
+            assert !s.pump(PumpLimit {}).hit_limit && calls(count) > 0u32
+        }
+    }
+    std.hot.box_drop<Parts>(f)
+    std.hot.box_drop<Ledger>(count)
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}
+
+test "what is larger than the limit of bytes stays in the loader, until it may go alone" {
+    let (q, r, a) = (std.hot.box_new<Ledger>(Ledger {}), std.hot.box_new<Seen>(Seen {}), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { Counting(q), RenderProbe(r), platform.AudioProbe(a) } {
+        let s = AssetStore.new()
+        let id = s.preload(menu(), ScopeManifest.new(menu()).mesh("a-60.mesh").mesh("b-300.mesh").mesh("c-60.mesh").mesh("d-held-90.mesh"))
+        let tight = PumpLimit { bytes: .AtMost(100u64), allow_oversized_first: false }
+        let first = s.pump(tight)
+        assert first == PumpReport { copied_bytes: 60u64, uploaded_bytes: 60u64, uploaded_items: 1u32, in_flight: 3u64 } && first.made_progress() && held_back(q) == 3
+        for _ in 0..3 {
+            let none = s.pump(tight)
+            assert none == PumpReport { in_flight: 3u64 } && !none.made_progress() && held_back(q) == 3 && s.view().waiting_upload == 0
+        }
+        // Alone, whatever it is, and nothing with it. After it the small ones go on.
+        assert s.pump(PumpLimit { allow_oversized_first: true, ..tight }) == PumpReport { copied_bytes: 300u64, uploaded_bytes: 300u64, uploaded_items: 1u32, in_flight: 2u64 }
+        assert s.pump(tight).uploaded_bytes == 60u64
+        // Memory that the loader holds for it counts, and not only what comes out.
+        assert s.pump(PumpLimit { bytes: .AtMost(80u64), ..tight }).used() == 0u32 && held_back(q) == 1
+        assert s.pump(tight).copied_bytes == 90u64 && s.state(id) == .Ready && s.pump(tight) == PumpReport {}
+        assert made(r) == 4u32 && wrong(r) == 0u32
+    }
+    std.hot.box_drop<Ledger>(q)
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}
+
+/// A PNG that nobody has decoded: a small file, and 1024 bytes on the GPU.
+priv layer SmallFile: platform.Assets {
+    fn read(_name: str) -> Vec<u8> { stand_in(.Texture) }
+    fn has(_name: str) -> bool { true }
+}
+
+test "a picture that is larger on the GPU than its file keeps its place in the store when it does not fit" {
+    let q = SyncSession.open()
+    defer q.close()
+    let (r, a) = (std.hot.box_new<Seen>(Seen {}), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { SmallFile, SyncLoader(q.handle), RenderProbe(r), platform.AudioProbe(a) } {
+        let s = AssetStore.new()
+        let id = s.preload(menu(), ScopeManifest.new(menu()).texture("a.png").texture("b.png").texture("c.png"))
+        let size = stand_in(.Texture).len()
+        assert size * 3 < 1000
+        let tight = PumpLimit { bytes: .AtMost(1000u64), allow_oversized_first: false }
+        let got = s.pump(tight)
+        assert got.used() == 0u32 && got.copied_bytes == size * 3 && got.hit_limit && !got.made_progress() && s.view().waiting_upload == 3
+        // It is not copied again, and the loader is not asked for more.
+        assert s.pump(tight) == PumpReport { hit_limit: true } && s.view().waiting_upload == 3 && made(r) == 0u32
+        // Two and no third one, though the first may be as large as it likes.
+        let two = s.pump(PumpLimit { bytes: .AtMost(2048u64) })
+        assert two.uploaded_items == 2u32 && two.uploaded_bytes == 2048u64 && two.hit_limit && s.state(id) == .Loading
+        assert s.pump(PumpLimit { bytes: .AtMost(1u64) }).uploaded_bytes == 1024u64 && s.state(id) == .Ready
+    }
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}
+
+test "the renderer is asked so often and no more, and the next pump goes on after that" {
+    let q = SyncSession.open()
+    defer q.close()
+    let (r, a) = (std.hot.box_new<Seen>(Seen { busy: true }), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { Disk, SyncLoader(q.handle), RenderProbe(r), platform.AudioProbe(a) } {
+        let s = AssetStore.new()
+        let u = platform.PipelineUse.ui()
+        let (one, two) = ([platform.PipelineUse.mask(), u.blended(.Additive), u.blended(.Multiply)].to_vec(), [platform.PipelineUse.text().blended(.Additive), platform.PipelineUse.text().blended(.Multiply)].to_vec())
+        let id = s.preload(arena(), ScopeManifest.new(arena()).ui(one))
+        let other = s.preload(menu(), ScopeManifest.new(menu()).ui(two))
+        let all = [one[0], one[1], one[2], two[0], two[1]]
+        let few = PumpLimit { max_pipeline_probes: 2u32 }
+        // Another thread is slow with all of them, and yet each has its turn.
+        for k in 0..5 {
+            let got = s.pump(few)
+            assert got.pipelines_pending == 2u32 && got.pipelines_stepped == 0u32 && got.hit_limit && asked(r).len() == 2 * (k + 1)
+            for j in 0..2 { assert asked(r)[2 * k + j] == all[(2 * k + j) % 5] }
+        }
+        // None at all is none.
+        assert s.pump(PumpLimit { max_pipeline_probes: 0u32 }).pipelines_pending == 0u32 && asked(r).len() == 10
+        std.hot.with_box_mut<Seen, ()>(r) { mut x => x.busy = false }
+        assert s.pump(few).pipelines_stepped == 2u32 && s.pump(few).pipelines_stepped == 2u32 && s.pump(few).pipelines_stepped == 1u32
+        assert s.state(id) == .Ready && s.state(other) == .Ready && asked(r).len() == 15 && s.pump(few) == PumpReport {}
+    }
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}
+
+test "a large copy ends a pump that has little time, and one without a limit takes all" {
+    let (q, r, a) = (std.hot.box_new<Ledger>(Ledger {}), std.hot.box_new<Seen>(Seen {}), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { Counting(q), RenderProbe(r), platform.AudioProbe(a) } {
+        let s = AssetStore.new()
+        let m = ScopeManifest.new(menu())
+        for i in 0..4 { m = m.mesh("m${i}-held-3000000.mesh") }
+        let id = s.preload(menu(), m)
+        assert s.pump(PumpLimit { time_ns: .AtMost(9_000_000_000u64) }).copied_bytes == 3_000_000u64 && held_back(q) == 3 && polls(q) == 1u32
+        assert s.pump(PumpLimit {}).copied_bytes == 9_000_000u64 && s.state(id) == .Ready && polls(q) == 2u32
+    }
+    std.hot.box_drop<Ledger>(q)
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}

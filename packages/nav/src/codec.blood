@@ -1,0 +1,165 @@
+/// A mesh as bytes: what is in its tiles, and its links. See ADR 0082.
+///
+/// All numbers are little-endian. Portals, walls and the rest are worked out again by `decode`, the same way as when the mesh was
+/// made, so a file cannot say something else about them. The bytes of a mesh depend only on what is in it.
+///
+///     0   "SGNAVM01"
+///     8   u16 version, u16 flags (0)
+///     12  u32 length of the body, u32 its CRC-32
+///     20  the body: f32 join_step, u32 tiles, u32 links, then each tile and each link
+///
+///     tile  u32 id (rising), u32 vertices, u32 corners, u32 polygons
+///           vertices: 3 f32. corners: u32. polygons: u8 corners, u8 area, u16 layer, u32 flags
+///     link  u32 id, 6 f32 start and end, u8 kind, u8 bits (1 both ways, 2 enabled), u16 slots, u16 ticks, u16 width
+///           in 256ths of a metre (0 in all that were made before there was one), u32 skills, f32 cost
+namespace nav
+
+pub const MESH_MAGIC: str = "SGNAVM01"
+pub const MESH_FORMAT: u16 = 1u16
+priv const HEAD: u64 = 20u64
+priv const LINK_BYTES: u64 = 44u64
+
+/// The bytes that `decode` takes. The same mesh always gives the same ones, on every machine.
+pub fn NavMesh.encode(m: NavMesh) -> Vec<u8> {
+    let body = body_of_mesh(m)
+    let out = std.bytes.Bytes.with_capacity(HEAD + body.len())
+    out.push_str(MESH_MAGIC)
+    out.push_u16_le(MESH_FORMAT)
+    out.push_u16_le(0u16)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32(body.view_of()))
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn push_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(std.f32.to_bits(x)) }
+priv fn push_v3(mut out: std.bytes.Bytes, p: core.V3) { for x in [p.x, p.y, p.z] { push_f32(mut out, x) } }
+priv fn body_of_mesh(m: NavMesh) -> std.bytes.Bytes {
+    // What was changed since a tile was put in is only in the polygons.
+    let now = [t.polys.clone() for t in m.tiles]
+    for p in m.polys { if p.corners > 0u32 { now[p.tile.to_u64()][p.place.to_u64()] = TilePoly { corners: p.corners.to_u8(), area_id: p.area, layer: p.layer, flags: p.flags } } }
+    let out = std.bytes.Bytes.with_capacity(64 + m.points.len() * 24)
+    push_f32(mut out, m.join_step)
+    out.push_u32_le(m.tiles.len().to_u32())
+    out.push_u32_le(m.links.len().to_u32())
+    for i in 0..m.tiles.len() { push_tile(mut out, m.tiles[i], now[i].view_of()) }
+    for x in m.links { push_link(mut out, x.link) }
+    out
+}
+priv fn push_tile(mut out: std.bytes.Bytes, t: NavTile, polys: [TilePoly]) {
+    for n in [t.id, t.vertices.len().to_u32(), t.corners.len().to_u32(), polys.len().to_u32()] { out.push_u32_le(n) }
+    for v in t.vertices { push_v3(mut out, v) }
+    for c in t.corners { out.push_u32_le(c) }
+    for p in polys {
+        out.push_byte(p.corners)
+        out.push_byte(p.area_id)
+        out.push_u16_le(p.layer)
+        out.push_u32_le(p.flags)
+    }
+}
+priv fn push_link(mut out: std.bytes.Bytes, l: OffMeshLink) {
+    out.push_u32_le(l.id)
+    push_v3(mut out, l.start)
+    push_v3(mut out, l.end)
+    out.push_byte(match l.kind { .Step => 0u8, .Vault => 1u8, .Climb => 2u8, .Drop => 3u8, .Jump => 4u8, .Door => 5u8, .Custom => 6u8 })
+    out.push_byte((if l.bidirectional { 1u8 } else { 0u8 }) | (if l.enabled { 2u8 } else { 0u8 }))
+    out.push_u16_le(l.slot_capacity)
+    out.push_u16_le(l.timeout_ticks)
+    out.push_u16_le((l.width * 256.0f32).to_u16())
+    out.push_u32_le(l.capability_bit)
+    push_f32(mut out, l.cost)
+}
+/// Gives a mesh that was just made its version, a checksum of it and never 0, and the beginning of its trail.
+priv fn seal(mut m: NavMesh) {
+    let body = body_of_mesh(m)
+    m.version = NavVersion { n: std.num.max(std.hash.crc32(body.view_of()), 1u32) }
+    m.trail = std.hash.xxh64(body.view_of(), 0u64)
+}
+priv fn hash_of_tile(t: NavTile) -> u64 { let out = std.bytes.Bytes.new(); push_tile(mut out, t, t.polys.view_of()); std.hash.xxh64(out.view_of(), 0u64) }
+priv fn hash_of_link(l: OffMeshLink) -> u64 { let out = std.bytes.Bytes.new(); push_link(mut out, l); std.hash.xxh64(out.view_of(), 0u64) }
+
+priv fn damaged(field: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    bad_nav("bad_mesh", "mesh", field, message, expected, actual, "cook or encode the mesh again")
+}
+@derive(Copy)
+priv struct Reader { at: u64 }
+priv fn u16_from(b: [u8], mut r: Reader) -> u16 {
+    r.at += 2
+    b[r.at - 2].to_u16() | b[r.at - 1].to_u16() << 8u16
+}
+priv fn u32_from(b: [u8], mut r: Reader) -> u32 {
+    r.at += 4
+    std.bytes.load_u32_le(b, r.at - 4)
+}
+priv fn f32_from(b: [u8], mut r: Reader) -> f32 { std.f32.from_bits(u32_from(b, mut r)) }
+priv fn v3_from(b: [u8], mut r: Reader) -> core.V3 {
+    let (x, y) = (f32_from(b, mut r), f32_from(b, mut r))
+    core.V3.new(x, y, f32_from(b, mut r))
+}
+
+/// The mesh that `encode` wrote. Bytes that are cut off, changed or of something else are refused. It asks for no more memory than
+/// goes with the length of `bytes`.
+pub fn NavMesh.decode(bytes: [u8]) -> NavMesh fails { core.Diagnostic } {
+    if bytes.len() < HEAD { fail damaged("header", "the mesh ends inside its header", "at least ${HEAD} bytes", "${bytes.len()}") }
+    let magic: [u8] = MESH_MAGIC
+    for i in 0u64..8u64 { if bytes[i] != magic[i] { fail damaged("magic", "this is no mesh", "bytes that start with ${MESH_MAGIC}", "something else at byte ${i}") } }
+    let r = Reader { at: 8 }
+    let (version, flags) = (u16_from(bytes, mut r), u16_from(bytes, mut r))
+    if version != MESH_FORMAT || flags != 0u16 { fail bad_nav("unknown_mesh_format", "mesh", "version", "this engine does not know the format", "version ${MESH_FORMAT}, flags 0", "version ${version}, flags ${flags}", "cook the mesh again, or use the engine that wrote it") }
+    let (length, crc) = (u32_from(bytes, mut r).to_u64(), u32_from(bytes, mut r))
+    if bytes.len() != HEAD + length { fail damaged("length", "the length does not agree with the header", "${HEAD + length} bytes", "${bytes.len()}") }
+    let b = bytes[HEAD..bytes.len()]
+    if std.hash.crc32(b) != crc { fail damaged("crc32", "the mesh does not match its checksum", "${crc}", "${std.hash.crc32(b)}") }
+    if length < 12 { fail damaged("body", "the mesh ends before its first tile", "at least 12 bytes", "${length}") }
+    r.at = 0
+    let (join_step, tiles, links) = (f32_from(b, mut r), u32_from(b, mut r).to_u64(), u32_from(b, mut r).to_u64())
+    if tiles * 16 + links * LINK_BYTES > length - r.at { fail damaged("tiles", "the mesh is too short for its tiles and links", "${tiles * 16 + links * LINK_BYTES} bytes or more", "${length - r.at}") }
+    let list = Vec.with_capacity<NavTile>(tiles)
+    for i in 0..tiles {
+        if length - r.at < 16 { fail damaged("tiles[${i}]", "the mesh ends inside a tile", "16 bytes", "${length - r.at}") }
+        let t = NavTile { id: u32_from(b, mut r) }
+        let (vertices, corners, polys) = (u32_from(b, mut r).to_u64(), u32_from(b, mut r).to_u64(), u32_from(b, mut r).to_u64())
+        let need = vertices * 12 + corners * 4 + polys * 8
+        if need > length - r.at { fail damaged("tiles[${i}]", "the mesh ends inside a tile", "${need} bytes", "${length - r.at}") }
+        if i > 0 && list[i - 1].id >= t.id { fail damaged("tiles[${i}].id", "tiles are not in order", "more than ${list[i - 1].id}", "${t.id}") }
+        t.vertices.reserve(vertices)
+        for _ in 0..vertices { t.vertices.push(v3_from(b, mut r)) }
+        t.corners.reserve(corners)
+        for _ in 0..corners { t.corners.push(u32_from(b, mut r)) }
+        t.polys.reserve(polys)
+        for _ in 0..polys {
+            r.at += 2
+            let (n, area_id) = (b[r.at - 2], b[r.at - 1])
+            t.polys.push(TilePoly { corners: n, area_id, layer: u16_from(b, mut r), flags: u32_from(b, mut r) })
+        }
+        list.push(t)
+    }
+    if length - r.at != links * LINK_BYTES { fail damaged("links", "the length of the links does not agree", "${links * LINK_BYTES} bytes", "${length - r.at}") }
+    // `NavMesh.empty()`, which stands in for a mesh that is not there. Nobody builds one by accident: `from_tiles` refuses it.
+    if tiles == 0 && links == 0 { let m = NavMesh { join_step }; seal(mut m); return m }
+    let m = NavMesh.from_tiles(list.view_of(), MeshOptions { join_step })?
+    if links > MOST_LINKS { fail damaged("links", "the mesh has too many links", "at most ${MOST_LINKS}", "${links}") }
+    let ids = Vec.with_capacity<u32>(links)
+    for i in 0..links {
+        let l = OffMeshLink { id: u32_from(b, mut r), start: v3_from(b, mut r), end: v3_from(b, mut r) }
+        r.at += 2
+        let (kind, bits) = (b[r.at - 2], b[r.at - 1])
+        l.slot_capacity = u16_from(b, mut r)
+        l.timeout_ticks = u16_from(b, mut r)
+        l.width = u16_from(b, mut r).to_f32() / 256.0f32
+        l.capability_bit = u32_from(b, mut r)
+        l.cost = f32_from(b, mut r)
+        if kind > 6u8 || bits > 3u8 { fail damaged("links[${i}]", "a link is of no kind that there is", "kind 0 to 6, bits 0 to 3", "kind ${kind}, bits ${bits}") }
+        l.kind = [LinkKind.Step, LinkKind.Vault, LinkKind.Climb, LinkKind.Drop, LinkKind.Jump, LinkKind.Door, LinkKind.Custom][kind.to_u64()]
+        l.bidirectional = bits & 1u8 != 0u8
+        l.enabled = bits & 2u8 != 0u8
+        // Whether two have the same id is asked below, for all at once.
+        check_link(NavMesh {}, l, 0u32)?
+        ids.push(l.id)
+        m.links.push(PlacedLink { link: l })
+    }
+    ids.sort()
+    for i in 1..std.num.max(ids.len(), 1) { if ids[i] == ids[i - 1] { fail damaged("links", "two links have the same number", "a number of its own for each", "${ids[i]} twice") } }
+    if links > 0 { place_links(mut m) }
+    seal(mut m)
+    m
+}

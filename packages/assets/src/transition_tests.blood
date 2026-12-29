@@ -1,0 +1,116 @@
+namespace assets
+
+priv const FRAME: time.SimTime = time.SimTime { subticks: 3_600i64 }
+priv fn spec(hold_frames: i64) -> TransitionSpec { TransitionSpec { out_dur: FRAME.times(2i64), in_dur: FRAME.times(2i64), min_hold: FRAME.times(hold_frames) } }
+/// One letter for each step: the phase after it, and `*` for a swap, `x` for aborted, `!` for the end.
+priv fn mark(s: TransitionStep) -> str {
+    let phase = match s.phase { .Idle => "I", .FadeOut => "O", .Holding => "H", .FadeIn => "F" }
+    "${phase}${if s.swap_now { "*" } else { "" }}${if s.aborted { "x" } else { "" }}${if s.finished { "!" } else { "" }}"
+}
+priv fn play(mut t: Transition, mut s: AssetStore) -> str needs { platform.AssetLoader, platform.Render, platform.Audio } {
+    let out: Vec<str> = []
+    while t.running() && out.len() < 50 {
+        let _ = s.finish_loading()
+        out.push(mark(t.step(FRAME, mut s)))
+    }
+    std.text.join(out, " ")
+}
+priv fn scene(n: u64) -> ScopeManifest { ScopeManifest.new(ScopeId.new(.Scene, n)).texture("shared.png").texture("a${n}.png").texture("b${n}.png") }
+priv fn begin_error(mut t: Transition, s: TransitionSpec, id: BatchId) -> str { try { t.begin(s, id)?; "" } catch { d => d.code.clone() } }
+
+test "a transition covers, loads, swaps once and uncovers" {
+    let q = SyncSession.open(1u32)
+    defer q.close()
+    let (r, a) = (std.hot.box_new<Seen>(Seen {}), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { Disk, SyncLoader(q.handle), RenderProbe(r), platform.AudioProbe(a) } {
+        let (s, t) = (AssetStore.new(), Transition {})
+        assert t.step(FRAME, mut s) == TransitionStep { visual: t.step(FRAME, mut s).visual }
+        // The first scene. Three assets, one in each frame; the last comes in the third.
+        t.begin(spec(0i64), s.preload(ScopeId.new(.Scene, 1u64), scene(1u64)))?
+        assert play(mut t, mut s) == "O H F* F I!"
+        let a1 = s.texture(AssetKey.texture("a1.png")?)
+        // All is there before the screen is covered, but it stays so for three frames.
+        let id = s.switch_scope(ScopeId.new(.Scene, 1u64), scene(2u64))
+        for _ in 0..3 { let _ = s.finish_loading() }
+        t.begin(spec(3i64), id)?
+        assert begin_error(mut t, spec(0i64), id) == "transition.busy"
+        let alphas: Vec<f32> = []
+        for _ in 0..4 {
+            let step = t.step(FRAME, mut s)
+            alphas.push(step.alpha)
+            assert !step.swap_now && step.progress == 1.0f32 && s.texture(AssetKey.texture("a1.png")?) == a1
+        }
+        let swap = t.step(FRAME, mut s)
+        assert swap.swap_now && swap.alpha == 1.0f32 && swap.phase == .FadeIn
+        // The old scene is gone in the very step that says so.
+        assert !s.resident(AssetKey.texture("a1.png")?) && s.resident(AssetKey.texture("a2.png")?) && s.scopes() == [ScopeId.new(.Scene, 2u64)]
+        for _ in 0..2 { alphas.push(t.step(FRAME, mut s).alpha) }
+        assert alphas == [0.5f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.0f32] && !t.running()
+        assert s.leaks() == LeakView { live: 3 }
+    }
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}
+
+test "when the load fails or is cancelled, the old scene comes back" {
+    let q = SyncSession.open()
+    defer q.close()
+    let (r, a) = (std.hot.box_new<Seen>(Seen {}), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { Disk, SyncLoader(q.handle), RenderProbe(r), platform.AudioProbe(a) } {
+        let (s, t) = (AssetStore.new(), Transition {})
+        let first = ScopeId.new(.Scene, 1u64)
+        t.begin(spec(0i64), s.preload(first, scene(1u64)))?
+        let _ = play(mut t, mut s)
+        for broken in [false, true] {
+            std.hot.with_box_mut<Seen, ()>(r) { mut x => x.broken = broken }
+            let id = s.switch_scope(first, scene(2u64))
+            if !broken { let _ = s.cancel(id) }
+            t.begin(spec(0i64), id)?
+            assert play(mut t, mut s) == "O H Fx Fx Ix!"
+            assert s.resident(AssetKey.texture("a1.png")?) && s.scopes() == [first] && s.leaks() == LeakView { live: 3 }
+        }
+    }
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}
+
+test "it runs while the world is paused, and through a code reload" {
+    let q = SyncSession.open()
+    defer q.close()
+    let (r, a) = (std.hot.box_new<Seen>(Seen {}), std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}))
+    provide { Disk, SyncLoader(q.handle), RenderProbe(r), platform.AudioProbe(a) } {
+        let (s, t, clocks) = (AssetStore.new(), Transition {}, time.ClockTree.new())
+        clocks.set_paused(.WORLD, true)?
+        let visual = Visual.Iris { x: 0.5f32, y: 0.25f32, color: core.Color.gold() }
+        t.begin(TransitionSpec { visual, ease: .BackOut, ..spec(0i64) }, s.preload(ScopeId.new(.Scene, 1u64), scene(1u64)))?
+        let marks: Vec<str> = []
+        while t.running() && marks.len() < 50 {
+            clocks.step(FRAME)
+            let _ = s.finish_loading()
+            let step = t.tick(clocks, mut s)
+            // An easing that overshoots covers no more than the screen.
+            assert step.visual == visual && step.alpha >= 0.0f32 && step.alpha <= 1.0f32
+            marks.push(mark(step))
+            t = std.json.decode<Transition>(std.json.encode(t))?
+        }
+        assert std.text.join(marks, " ") == "O H F* F I!"
+        // No length at all still covers the screen for a frame before the swap.
+        t.begin(TransitionSpec { out_dur: time.SimTime {}, in_dur: time.SimTime {} }, s.switch_scope(ScopeId.new(.Scene, 1u64), scene(2u64)))?
+        assert play(mut t, mut s) == "H F* I!"
+    }
+    let lines: Vec<str> = []
+    core.HotState.describe<Transition>("t", mut lines)
+    assert lines.contains("t.batch.raw: u64")
+    std.hot.box_drop<Seen>(r)
+    std.hot.box_drop<platform.AudioProbeState>(a)
+}
+
+test "a transition that cannot be shown is refused" {
+    let t = Transition {}
+    assert begin_error(mut t, TransitionSpec { min_hold: time.SimTime.ms(-1i64) }, BatchId {}) == "transition.bad_duration"
+    for bad in [0.0f32 / 0.0f32, -0.1f32, 1.5f32] {
+        assert begin_error(mut t, TransitionSpec { visual: Visual.Wipe { dir: .Left, softness: bad, color: core.Color {} } }, BatchId {}) == "transition.bad_visual"
+        assert begin_error(mut t, TransitionSpec { visual: Visual.Iris { x: 0.5f32, y: bad, color: core.Color {} } }, BatchId {}) == "transition.bad_visual"
+    }
+    assert !t.running()
+}

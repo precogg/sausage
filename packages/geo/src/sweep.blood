@@ -1,0 +1,227 @@
+/// Outlines pulled along a path: walls, rails, curbs, roads, stands, trim, pipes.
+namespace geo
+
+@derive(Copy, Eq, std.Json)
+pub enum Join {
+    /// Corners stay sharp. One so sharp that it would reach out more than `MITER_LIMIT` times is cut as a bevel.
+    Miter
+    /// Corners are cut off on their outer side.
+    Bevel
+}
+pub const MITER_LIMIT: f32 = 4.0f32
+
+@derive(Copy, Eq, std.Json)
+pub struct SweepOptions {
+    pub join: Join = .Miter
+    /// The path goes on from its last point to its first.
+    pub closed: bool = false
+    pub caps: Caps = .Both
+    /// Where the profile's y points on a path at a right angle to it.
+    pub up: core.V3 = core.V3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    /// The profile is a line and not an outline: a sheet that is seen from one side, from above when it goes from left to
+    /// right. A profile of two points always is. There is nothing to cap.
+    pub open_profile: bool = false
+    pub crease_deg: f32 = CREASE_DEG
+}
+
+/// Which way the profile's x and y point along one piece of the path.
+@derive(Copy)
+priv struct Frame { side: core.V3, up: core.V3, dir: core.V3 }
+
+/// Pulls a profile along a path. The profile's x points to the right of the way and its y up, both in metres from the path,
+/// so (0, 0) is the path itself. Texture coordinates are metres along the path and along the profile.
+pub fn MeshBuilder.sweep_profile(mut b: MeshBuilder, path: [core.V3], profile_2d: [core.V2], options: SweepOptions = SweepOptions {}) fails { core.Diagnostic } {
+    let points = clean_path(path, options.closed)?
+    let up = checked_up(options.up)?
+    swept(mut b, points.view_of(), profile_2d, options, level_frames(points.view_of(), options.closed, up)?.view_of(), false)?
+}
+
+/// Along a path on the ground, at the height `y`. The profile's x points along the path's normal, so away from a closed one.
+pub fn MeshBuilder.sweep_along(mut b: MeshBuilder, path: Path2D, y: f32, profile_2d: [core.V2], options: SweepOptions = SweepOptions {}, max_chord_err: f32 = 0.01f32) fails { core.Diagnostic } {
+    check_finite("y", y)?
+    let o = SweepOptions { closed: path.is_closed(), up: core.V3.new(0.0f32, 1.0f32, 0.0f32), ..options }
+    let line = [core.V3.new(p.x, y, p.y) for p in path.to_polyline(max_chord_err)?]
+    let points = clean_path(line.view_of(), o.closed)?
+    swept(mut b, points.view_of(), profile_2d, o, level_frames(points.view_of(), o.closed, o.up)?.view_of(), path.normal_side() < 0.0f32)?
+}
+
+/// A pipe. Its bends are sharp where the path's are; give the path more points for a round one.
+pub fn MeshBuilder.add_tube(mut b: MeshBuilder, path_3d: [core.V3], radius: f32, segments: u32 = 12u32, closed: bool = false, caps: Caps = .Both) fails { core.Diagnostic } {
+    check_above("radius", radius)?
+    check_count("segments", segments, 3u32)?
+    let points = clean_path(path_3d, closed)?
+    let circle: Vec<core.V2> = []
+    for i in 0..segments {
+        let a = i.to_f32() / segments.to_f32() * TAU
+        circle.push(core.V2.new(std.f32.cos(a) * radius, std.f32.sin(a) * radius))
+    }
+    let crease = std.f32.clamp(360.0f32 / segments.to_f32() + 1.0f32, CREASE_DEG, 80.0f32)
+    swept(mut b, points.view_of(), circle.view_of(), SweepOptions { closed, caps, crease_deg: crease }, rolling_frames(points.view_of(), closed).view_of(), false)?
+}
+
+/// Without points in the place of the one before.
+priv fn clean_path(path: [core.V3], closed: bool) -> Vec<core.V3> fails { core.Diagnostic } {
+    check_points3("path", path)?
+    let out: Vec<core.V3> = []
+    for p in path { if out.is_empty() || unit(p.sub(out[out.len() - 1])) != core.V3.zero() { out.push(p) } }
+    while closed && out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+    let least = if closed { 3u64 } else { 2u64 }
+    if out.len() < least { fail bad("too_few_points", "path", "${out.len()} different points make no ${if closed { "closed " } else { "" }}path", "${least} or more", "${out.len()}", "add points along the way") }
+    out
+}
+priv fn checked_up(up: core.V3) -> core.V3 fails { core.Diagnostic } {
+    check_direction("up", up)?
+    unit(up)
+}
+
+priv fn piece_dir(points: [core.V3], i: u64) -> core.V3 { unit(points[wrap_add(i, points.len())].sub(points[i])) }
+priv fn piece_count(points: [core.V3], closed: bool) -> u64 { if closed { points.len() } else { points.len() - 1 } }
+
+/// Carries a direction over from one piece to the next with the least turn.
+priv fn carried(side: core.V3, from: core.V3, to: core.V3) -> core.V3 {
+    let turned = core.Quat.from_to(from, to).rotate(side)
+    let flat = unit(turned.sub(to.scale(turned.dot(to))))
+    if flat == core.V3.zero() { beside(to) } else { flat }
+}
+priv fn frame_of(dir: core.V3, side: core.V3) -> Frame { Frame { side, up: side.cross(dir), dir } }
+
+/// The side stays level, so that a road does not roll. Where the path runs along `up` it is carried over, and past the top
+/// of a loop it goes on upside down.
+priv fn level_frames(points: [core.V3], closed: bool, up: core.V3) -> Vec<Frame> fails { core.Diagnostic } {
+    let n = piece_count(points, closed)
+    let start: Option<u64> = .None
+    for i in 0..n { if start is .None && piece_dir(points, i).cross(up).len() > 0.02f32 { start = .Some(i) } }
+    let first = start ?? 0
+    let out = Vec.filled<Frame>(n, Frame { side: core.V3.zero(), up, dir: core.V3.zero() })
+    let dir = piece_dir(points, first)
+    let level = unit(dir.cross(up))
+    out[first] = frame_of(dir, if start is .None { beside(dir) } else { level })
+    for i in first + 1..n { out[i] = level_after(out[i - 1], piece_dir(points, i), up) }
+    for k in 0..first { let i = first - 1 - k; out[i] = level_after(out[i + 1], piece_dir(points, i), up) }
+    if closed && level_after(out[n - 1], out[0].dir, up).side.dot(out[0].side) < 0.0f32 {
+        fail bad("twisted_path", "path", "the profile comes back upside down", "a loop that goes over the top an even number of times", "${points.len()} points", "sweep it as two open paths, or choose another up")
+    }
+    out
+}
+priv fn level_after(before: Frame, dir: core.V3, up: core.V3) -> Frame {
+    let side = carried(before.side, before.dir, dir)
+    let level = dir.cross(up)
+    if level.len() <= 0.02f32 { return frame_of(dir, side) }
+    let flat = unit(level)
+    frame_of(dir, if flat.dot(side) < 0.0f32 { flat.scale(-1.0f32) } else { flat })
+}
+
+/// Without any turn about the path, but for what a closed one needs to meet itself, spread over all of it.
+priv fn rolling_frames(points: [core.V3], closed: bool) -> Vec<Frame> {
+    let n = piece_count(points, closed)
+    let out: Vec<Frame> = []
+    for i in 0..n {
+        let dir = piece_dir(points, i)
+        out.push(frame_of(dir, if i == 0 { beside(dir) } else { carried(out[i - 1].side, out[i - 1].dir, dir) }))
+    }
+    if closed {
+        let (first, back) = (out[0], carried(out[n - 1].side, out[n - 1].dir, out[0].dir))
+        let gap = std.f32.atan2(first.dir.dot(back.cross(first.side)), back.dot(first.side))
+        for i in 0..n {
+            let turn = core.Quat.from_axis_angle(out[i].dir, gap * i.to_f32() / n.to_f32())
+            out[i] = frame_of(out[i].dir, unit(turn.rotate(out[i].side)))
+        }
+    }
+    out
+}
+
+/// The profile at one end of a piece of the path, `s` metres along it.
+priv struct Station { at: Vec<core.V3>, s: f32 }
+
+priv fn offset(f: Frame, p: core.V2, side: f32) -> core.V3 { f.side.scale(p.x * side).add(f.up.scale(p.y)) }
+
+priv fn swept(mut b: MeshBuilder, points: [core.V3], profile: [core.V2], o: SweepOptions, frames: [Frame], mirrored: bool) fails { core.Diagnostic } {
+    let outline = without_repeats(profile)
+    let sheet = o.open_profile || outline.len() == 2
+    if sheet {
+        // A line may end where it began.
+        outline.clear()
+        for p in profile { if outline.is_empty() || outline[outline.len() - 1] != p { outline.push(p) } }
+        check_points2("profile_2d", profile)?
+        if outline.len() < 2 { fail bad("too_few_points", "profile_2d", "a profile of one point has no surface", "2 or more different points", "${outline.len()}", "add a point to the side") }
+    } else { check_simple("profile_2d", outline.view_of())? }
+    let (n, k) = (points.len(), outline.len())
+    let pieces = frames.len()
+    let side = if mirrored { -1.0f32 } else { 1.0f32 }
+    let along: Vec<f32> = [0.0f32]
+    for i in 0..pieces { along.push(along[i] + points[i].distance(points[wrap_add(i, n)])) }
+
+    // Two stations for each piece. At a mitered corner the end of one and the start of the next are the same.
+    let (starts, ends) = (Vec.new<Station>(), Vec.new<Station>())
+    for i in 0..pieces {
+        starts.push(Station { at: [points[i].add(offset(frames[i], p, side)) for p in outline], s: along[i] })
+        ends.push(Station { at: [points[wrap_add(i, n)].add(offset(frames[i], p, side)) for p in outline], s: along[i + 1] })
+    }
+    for i in 0..pieces {
+        let next = if i + 1 < pieces { i + 1 } else if o.closed { 0 } else { break }
+        let corner = points[wrap_add(i, n)]
+        let (f, g) = (frames[i], frames[next])
+        let half = unit(f.dir.add(g.dir))
+        let reach = f.dir.dot(half)
+        if f.dir.dot(g.dir) < -0.9999f32 || !(reach > 0.0f32) { fail bad("path_turns_back", "path[${wrap_add(i, n)}]", "the path goes back over itself", "a turn of less than 180 degrees", "a half turn", "add two points to make the turn wider, or end the path there") }
+        let straight = f.dir.dot(g.dir) > 0.99999f32
+        let bevel = !straight && (o.join is .Bevel || reach * MITER_LIMIT < 1.0f32)
+        let outer = f.dir.sub(g.dir)
+        for j in 0..k {
+            let (p, q) = (offset(f, outline[j], side), offset(g, outline[j], side))
+            if bevel && p.add(q).dot(outer) > 0.0f32 { continue }
+            // Both slide along their piece to the plane between the two.
+            let (from, to) = (p.sub(f.dir.scale(p.dot(half) / reach)), q.sub(g.dir.scale(q.dot(half) / reach)))
+            let at = corner.add(from.add(to).scale(0.5f32))
+            ends[i].at[j] = at
+            starts[next].at[j] = at
+        }
+    }
+    let size = 0.0f32
+    for p in outline { size = std.num.max(size, p.len()) }
+    for i in 0..pieces {
+        for j in 0..k {
+            let left = ends[i].at[j].sub(starts[i].at[j]).dot(frames[i].dir)
+            if left < -1e-4f32 * size { fail bad("sweep_folds", "path[${i}]", "the bend is so tight that the inside of the profile runs backwards", "a bend wider than the profile reaches to its inside", "${-left} m too little at the profile's point ${j}", "make the bend wider, the profile narrower, or the points of the path further apart") }
+        }
+    }
+
+    let part = MeshBuilder {}
+    let columns = if sheet { k } else { k + 1 }
+    let across: Vec<f32> = [0.0f32]
+    for j in 0..columns - 1 { across.push(across[j] + outline[j].distance(outline[wrap_add(j, k)])) }
+    // From above on a path to the right: with x to the right of the way, an outline that turns from +x to +y looks outward.
+    let flip = (if sheet { true } else { signed_area(outline.view_of()) < 0.0f32 }) != mirrored
+    for i in 0..pieces {
+        let from = put_row(mut part, starts[i], across.view_of(), k)
+        let to = put_row(mut part, ends[i], across.view_of(), k)
+        put_strip(mut part, from, to, columns.to_u32() - 1u32, flip)
+        let next = if i + 1 < pieces { i + 1 } else if o.closed { 0 } else { break }
+        // The cut of a bevel.
+        if ends[i].at != starts[next].at {
+            let over = put_row(mut part, Station { at: starts[next].at.clone(), s: ends[i].s }, across.view_of(), k)
+            put_strip(mut part, to, over, columns.to_u32() - 1u32, flip)
+        }
+    }
+    if !sheet && !o.closed {
+        for (on, station, start) in [(at_start(o.caps), 0u64, true), (at_end(o.caps), pieces - 1, false)] {
+            if !on { continue }
+            let first = part.vertices.len().to_u32()
+            for j in 0..k { let _ = put_vertex(mut part, if start { starts[station].at[j] } else { ends[station].at[j] }, core.V3.zero(), outline[j].x * if start { side } else { -side }, -outline[j].y) }
+            for (x, y, z) in ears(outline.view_of()) { if start != flip { put_triangle(mut part, first + x, first + y, first + z) } else { put_triangle(mut part, first + x, first + z, first + y) } }
+        }
+    }
+    part.compute_normals(.Crease(o.crease_deg))?
+    take_part(mut b, mut part)
+}
+
+priv fn put_row(mut b: MeshBuilder, s: Station, across: [f32], k: u64) -> u32 {
+    let first = b.vertices.len().to_u32()
+    for j in 0..across.len() { let _ = put_vertex(mut b, s.at[j % k], core.V3.zero(), s.s, across[j]) }
+    first
+}
+priv fn put_strip(mut b: MeshBuilder, from: u32, to: u32, count: u32, flip: bool) {
+    for j in 0..count {
+        if flip { put_quad(mut b, from + j, from + j + 1u32, to + j + 1u32, to + j) } else { put_quad(mut b, from + j, to + j, to + j + 1u32, from + j + 1u32) }
+    }
+}
