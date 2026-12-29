@@ -1,0 +1,158 @@
+namespace audio_baudio_native
+
+/// 15 ms shared plus at most 5 ms in the worker. No device call holds the mutex.
+priv struct Board {
+    fifo: baudio.device.Queue
+    stop: bool = false
+    stats: Stats = Stats {}
+}
+@derive(Copy, std.Json)
+pub struct Stats {
+    pub written: u64 = 0
+    pub retries: u64 = 0
+    pub queued: u64 = 0
+    pub connected: bool = false
+}
+pub fn Stats.text(s: Stats) -> str { "${s.written} frames written, ${s.queued} queued, ${s.retries} retries" }
+pub linear struct Output {
+    priv board: std.sync.Shared<std.sync.Mutex<Board>>
+    priv thread: u64
+}
+
+priv fn unavailable() -> core.Diagnostic {
+    core.Diagnostic { code: "audio.no_device", path: "output", message: "no playback device is accepting audio", expected: "48 kHz stereo output", actual: "unavailable",
+        fix: "check the default playback device and on Linux install libpulse.so.0 or libasound.so.2, or use offline rendering" }
+}
+
+pub fn Output.open() -> Output needs { Threads } fails { core.Diagnostic } {
+    let fifo = try { baudio.device.Queue.new(baudio.Format {},720)? } catch { _ => fail unavailable() }
+    let board = std.sync.Shared.new_mutex<Board>(Board { fifo: move fifo })
+    errdefer std.sync.Shared.release_mutex(move board)
+    let id = match std.hot.try_box_new_shared(board.share()) {
+        .Ok(h) => h,
+        .Err(b) => { std.sync.Shared.release_mutex(move b); fail unavailable() },
+    }
+    let thread = [0u64]
+    if std.os.target() is .Windows {
+        thread[0] = Threads.create_win(0,0,Threads.entry_win().raw(),id,0u32,0)
+    } else if std.os.target() is .Linux || std.os.target() is .MacOs {
+        if Threads.create(mut thread,0,Threads.entry().raw(),id) != 0 { thread[0] = 0 }
+    }
+    if thread[0] == 0 {
+        std.sync.Shared.release_mutex(std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Board>>>(id))
+        fail core.Diagnostic { code: "audio.no_thread", fix: "check native thread resources" }
+    }
+    Output { board: move board, thread: thread[0] }
+}
+pub fn Output.close(move o: Output) needs { Threads } {
+    let Output { board, thread } = move o
+    board.with_mutex({ mut b => b.stop = true })
+    if std.os.target() is .Windows {
+        let _ = Threads.wait(thread,0xffffffffu32)
+        let _ = Threads.release(thread)
+    } else if std.os.target() is .Linux || std.os.target() is .MacOs {
+        let _ = Threads.join(thread,0)
+    }
+    std.sync.Shared.release_mutex(move board)
+}
+pub fn Output.stats(o: Output) -> Stats { o.board.with_mutex({ mut b => Stats { queued: b.fifo.len(), ..b.stats } }) }
+
+/// One producer advances the synchronous game mixer only for space already available.
+pub fn Output.pump(o: Output, m: audio_baudio.Mixer) -> u64 fails { core.Diagnostic } {
+    let stats = o.stats()
+    if !stats.connected && stats.retries > 0 && stats.queued == 720 { fail unavailable() }
+    let n = 720-stats.queued
+    if n == 0 { return 0 }
+    let block = [0.0f32;1440]
+    if !m.render_into(mut block[0..n*2]) { fail unavailable() }
+    let written = o.board.with_mutex({ mut b => try { b.fifo.write(block[0..n*2])? } })
+    let .Ok(count) = written else { fail unavailable() }
+    count
+}
+
+priv fn refill(board: std.sync.Shared<std.sync.Mutex<Board>>, mut q: baudio.device.Queue) -> bool {
+    board.with_mutex({ mut b =>
+        match try { q.write(b.fifo.peek(q.free()))? } {
+            .Ok(n) => !b.stop && try { b.fifo.consume(n)? } is .Ok,
+            .Err(_) => false,
+        }
+    })
+}
+priv fn progress(board: std.sync.Shared<std.sync.Mutex<Board>>, n: u64) needs { std.sys.Clock } {
+    if n == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 1000000 }); return }
+    board.with_mutex({ mut b => b.stats.connected = true; b.stats.written += n })
+}
+
+/// The worker opens its own thread-affine host services. No Unsafe capability crosses threads.
+pub extern service Threads {
+    @c_symbol("sausage_audio_worker") fn entry() -> std.ffi.CFn<u64>
+    @c_symbol("sausage_audio_worker_win") fn entry_win() -> std.ffi.CFn<u64>
+    @target(os: "linux", os: "macos") fn create(@ptr mut thread: [u64], attr: u64, entry: u64, id: u64) -> i32 = "pthread_create"
+    @target(os: "linux", os: "macos") fn join(thread: u64, result: u64) -> i32 = "pthread_join"
+    @target(os: "windows") fn create_win(attr: u64, stack: u64, entry: u64, id: u64, flags: u32, result: u64) -> u64 = "CreateThread"
+    @target(os: "windows") fn wait(thread: u64, timeout: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows") fn release(thread: u64) -> i32 = "CloseHandle"
+}
+
+@c_fn("sausage_audio_worker_win")
+priv fn worker_win(id: u64) -> u32 {
+    provide { std.sys.Host, std.Unsafe } { provide { baudio.device.alsa.Pcm, baudio.device.pulse.Pulse, baudio.device.wasapi.Api, baudio.device.coreaudio.Api } { run(id) } }
+    0u32
+}
+@c_fn("sausage_audio_worker")
+priv fn worker(id: u64) -> u64 {
+    provide { std.sys.Host, std.Unsafe } { provide { baudio.device.alsa.Pcm, baudio.device.pulse.Pulse, baudio.device.wasapi.Api, baudio.device.coreaudio.Api } { run(id) } }
+    0u64
+}
+
+priv fn run(id: u64) needs { std.sys.Clock, std.Unsafe, baudio.device.alsa.Pcm, baudio.device.pulse.Pulse, baudio.device.wasapi.Api, baudio.device.coreaudio.Api } {
+    let board = std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Board>>>(id)
+    defer std.sync.Shared.release_mutex(move board)
+    let format = baudio.Format {}
+    let queue: Option<baudio.device.Queue> = try { baudio.device.Queue.new(format,240)? }
+    let .Some(q) = move queue else { board.with_mutex({ mut b => b.stats.retries += 1 }); return }
+    while !board.with_mutex({ mut b => b.stop }) {
+        if std.os.linux() {
+            if try { baudio.device.pulse.Output.open(format,.None)? } is .Ok(dev) {
+                defer dev.close()
+                let last = std.sys.Clock.now()
+                while refill(board,mut q) {
+                    let .Ok(n) = try { dev.pump(mut q,240)? } else { break }
+                    if n > 0 || q.len() == 0 { last = std.sys.Clock.now() }
+                    if std.sys.Clock.now()-last > 1000000000 { break }
+                    progress(board,n)
+                }
+            }
+            if board.with_mutex({ mut b => b.stop }) { break }
+            if try { baudio.device.alsa.Output.open(format,c"default")? } is .Ok(dev) {
+                defer { let _ = try { dev.close()? } }
+                while refill(board,mut q) {
+                    let .Ok(n) = try { dev.pump(mut q,240)? } else { break }
+                    progress(board,n)
+                }
+            }
+        } else if std.os.target() is .Windows {
+            if try { baudio.device.wasapi.Output.open(format,720)? } is .Ok(dev) {
+                defer dev.close()
+                if try { dev.start()? } is .Ok {
+                    while refill(board,mut q) {
+                        let .Ok(n) = try { dev.write(mut q)? } else { break }
+                        progress(board,n)
+                    }
+                }
+            }
+        } else if std.os.target() is .MacOs {
+            if try { baudio.device.coreaudio.Output.open(format,240)? } is .Ok(dev) {
+                defer { let _ = try { dev.close()? } }
+                if try { dev.start()? } is .Ok {
+                    while refill(board,mut q) {
+                        let .Ok(n) = try { dev.write(mut q)? } else { break }
+                        progress(board,n ?? 0u64)
+                    }
+                }
+            }
+        }
+        board.with_mutex({ mut b => b.stats.connected = false; b.stats.retries += 1 })
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+    }
+}

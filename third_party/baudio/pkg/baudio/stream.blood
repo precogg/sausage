@@ -1,0 +1,182 @@
+/// Bounded, single-consumer PCM streams. Producers submit between render calls.
+namespace baudio
+
+@derive(Copy, Eq, Show)
+pub struct StreamId {
+    priv index: u64
+    priv generation: u64
+}
+
+@derive(Copy, Show)
+pub struct StreamInfo {
+    pub format: Format
+    pub capacity: u64
+    pub queued: u64
+    pub consumed: u64
+    pub underrun_frames: u64
+    pub ended: bool
+    pub playing: bool
+}
+
+pub fn StreamInfo.free(info: StreamInfo) -> u64 { info.capacity - info.queued }
+
+priv struct Stream {
+    priv generation: u64 = 1
+    priv format: Format
+    priv capacity: u64
+    priv samples: Vec<f32>
+    priv voice: Option<VoiceId> = .None
+    priv head: u64 = 0
+    priv queued: u64 = 0
+    priv consumed: u64 = 0
+    priv missing: u64 = 0
+    priv ended: bool = false
+}
+
+priv fn stream_index(mixer: Mixer, id: StreamId) -> u64 fails { Error } {
+    if id.index >= mixer.streams.len() || mixer.streams[id.index].generation != id.generation ||
+       mixer.streams[id.index].capacity == 0 { fail .UnknownStream }
+    id.index
+}
+
+priv fn playing_stream(mixer: Mixer, index: u64) -> bool {
+    if mixer.streams[index].voice is .Some(id) { return mixer.is_active(id) }
+    false
+}
+
+/// Setup only. At least two source frames are needed to allow fractional reads.
+pub fn Mixer.add_stream(mut mixer: Mixer, format: Format, capacity: u64) -> StreamId fails { Error } {
+    format.validate()?
+    check_layout(format.channels, mixer.format.channels)?
+    if capacity < 2 || capacity > 16777216 / format.channels { fail .InvalidCapacity }
+    let samples = Vec.filled(capacity * format.channels, 0.0f32)
+    for index in 0..mixer.streams.len() {
+        if mixer.streams[index].capacity == 0 {
+            let generation = mixer.streams[index].generation
+            mixer.streams[index] = Stream { format, capacity, generation, samples: move samples }
+            return StreamId { index, generation }
+        }
+    }
+    let index = mixer.streams.len()
+    mixer.streams.push(Stream { format, capacity, samples: move samples })
+    StreamId { index, generation: 1 }
+}
+
+pub fn Mixer.stream_info(mixer: Mixer, id: StreamId) -> StreamInfo fails { Error } {
+    let i = stream_index(mixer, id)?
+    let s = mixer.streams[i]
+    StreamInfo {
+        format: s.format, capacity: s.capacity, queued: s.queued, consumed: s.consumed,
+        underrun_frames: s.missing, ended: s.ended, playing: playing_stream(mixer, i)
+    }
+}
+
+/// Write the prefix that fits. The return value counts accepted input frames.
+pub fn Mixer.write_stream(mut mixer: Mixer, id: StreamId, samples: [f32]) -> u64 fails { Error } {
+    let i = stream_index(mixer, id)?
+    write_frames(mut mixer.streams[i], samples)?
+}
+
+priv fn write_frames(mut s: Stream, input: [f32]) -> u64 fails { Error } {
+    if s.ended { fail .StreamEnded }
+    let channels = s.format.channels
+    let count = std.num.min(s.format.frames(input.len())?, s.capacity - s.queued)
+    let size = count * channels
+    for sample in input[..size] { if !sample.is_finite() { fail .InvalidSample } }
+    let tail = (s.head + s.queued) % s.capacity
+    let first = std.num.min(count, s.capacity - tail) * channels
+    let at = tail * channels
+    let dst = s.samples.view_of_mut()
+    let _ = std.slice.copy_from(mut dst[at..at + first], input[..first])
+    let _ = std.slice.copy_from(mut dst[..size - first], input[first..size])
+    s.queued += count
+    count
+}
+
+/// Start at the oldest queued frame. A stream permits one live voice, including when paused.
+pub fn Mixer.play_stream(mut mixer: Mixer, stream: StreamId, options: Options) -> VoiceId fails { Error } {
+    let i = stream_index(mixer, stream)?
+    if playing_stream(mixer, i) { fail .StreamInUse }
+    if options.looping { fail .NonSeekable }
+    if mixer.streams[i].ended && mixer.streams[i].queued == 0 { fail .StreamEnded }
+    let rate = mixer.streams[i].format.sample_rate
+    let voice = start_voice(mut mixer, i, rate, true, options)?
+    mixer.streams[i].voice = .Some(voice)
+    voice
+}
+
+/// Signal end of input. The last sample is held for fractional reads until the voice ends.
+pub fn Mixer.finish_stream(mut mixer: Mixer, id: StreamId) fails { Error } {
+    let i = stream_index(mixer, id)?
+    mixer.streams[i].ended = true
+    if mixer.streams[i].queued == 0 && playing_stream(mixer, i) {
+        if mixer.streams[i].voice is .Some(voice) {
+            let current = voice
+            mixer.stop(current)?
+        }
+    }
+}
+
+/// Reuse the preallocated storage after playback stops. Reset all counters and end-of-input.
+pub fn Mixer.reset_stream(mut mixer: Mixer, id: StreamId) fails { Error } {
+    let i = stream_index(mixer, id)?
+    if playing_stream(mixer, i) { fail .StreamInUse }
+    mixer.streams[i].head = 0
+    mixer.streams[i].queued = 0
+    mixer.streams[i].consumed = 0
+    mixer.streams[i].missing = 0
+    mixer.streams[i].ended = false
+    mixer.streams[i].voice = .None
+}
+
+/// Free storage off the audio thread, invalidating the stream ID.
+pub fn Mixer.remove_stream(mut mixer: Mixer, id: StreamId) fails { Error } {
+    let i = stream_index(mixer, id)?
+    if playing_stream(mixer, i) { fail .StreamInUse }
+    mixer.streams[i] = Stream {
+        generation: id.generation.wrapping_add(1), format: .{}, capacity: 0, samples: []
+    }
+}
+
+// For streams, voice.frame is the number of input frames still to skip. Keep any outstanding
+// skip across a refill when the playback step is larger than the queued span.
+priv fn discard_played(mut voice: Voice, mut s: Stream) {
+    let count = std.num.min(s.queued, voice.frame)
+    if count > 0 {
+        s.head = (s.head + count) % s.capacity
+        s.queued -= count
+        s.consumed = s.consumed.saturating_add(count)
+        voice.frame -= count
+    }
+    if s.ended && s.queued == 0 { voice.active = false }
+}
+
+priv fn render_stream(mut voice: Voice, mut s: Stream, format: Format, mut output: [f32], base: u64, frames: u64) {
+    let skip = std.num.min(voice.delay, frames)
+    voice.delay -= skip
+    if skip == frames { return }
+    let period = format.sample_rate.to_u64() * PITCH_SCALE
+    let whole = voice.step / period
+    let fraction = voice.step % period
+    let inputs = s.format.channels
+    discard_played(mut voice, mut s)
+    for i in skip..frames {
+        if !voice.active { break }
+        // A temporary empty queue contributes silence and freezes all source clocks. Never
+        // interpolate across a gap or invent a final sample before finish_stream.
+        if s.queued == 0 || (s.queued == 1 && voice.fraction != 0 && !s.ended) {
+            s.missing = s.missing.saturating_add(frames - i)
+            break
+        }
+        if voice.virtualized || voice.volume == 0.0 {
+            let _ = next_gain(mut voice.fader)
+        } else {
+            let next = if s.queued == 1 { s.head } else if s.head + 1 == s.capacity { 0 } else { s.head + 1 }
+            mix_frame(mut voice, s.samples.view_of(), inputs, s.head * inputs, next * inputs,
+                      mut output, format.channels, base + i * format.channels, period)
+        }
+        advance_frame(mut voice, whole, fraction, period)
+        discard_played(mut voice, mut s)
+        if release_finished(voice) { voice.active = false }
+    }
+}

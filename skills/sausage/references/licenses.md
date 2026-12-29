@@ -15,6 +15,7 @@ This says what the files are and what they ask for, in short. It is not legal ad
   Jolt.txt          Physics. MIT: the notice comes along
   bbox3d-LICENSE, bbox3d-THIRD-PARTY-NOTICES.md   Physics with packages/box3d. Ship both files.
   bgpu-LICENSE, bgpu-THIRD-PARTY-NOTICES.md       Graphics with packages/gpu_bgpu, including bnaga. Ship both files.
+  baudio-LICENSE, baudio-THIRD-PARTY-NOTICES.md   Audio with packages/audio_baudio and its native output. Ship both files.
   stdc++.txt, gcc_eh.txt   Linux only: the C++ runtime of GCC. An exception to the GPL lets any program have it; notices of parts come along
   stb_vorbis.txt    Reads .ogg. Public domain or MIT, as you choose
   enet.txt          Only with packages/net. MIT: the notice comes along

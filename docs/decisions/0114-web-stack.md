@@ -295,6 +295,10 @@ Slice 1 and Slice 2a can begin in parallel (2a merges cleanly once `licenses.blo
 
 ### Slice 3
 
+- Run `blood run examples/audio_proof` for a silent stereo check. Add `-- --listen` at low volume to hear four short tones, first left and right, then left and right with the high frequencies filtered out. [The proof](../../examples/audio_proof/src/main.blood) reports the device and mixer counters.
+- [The mixer](../../packages/audio_baudio/src/mixer.blood) owns one baudio voice pool. A local patch renders dry stems into caller storage for [the rack](../../packages/audio_baudio/src/rack.blood). The game thread owns the mixer and calls [Output.pump](../../packages/audio_baudio_native/src/output.blood) frequently enough to keep the 15 ms FIFO supplied. The native worker takes up to 5 ms at a time and retries failed devices. Linux loads PulseAudio and ALSA at runtime. The mixer currently decodes an Ogg stream into memory at open with a 64 MiB decoded limit. Long files still need incremental decoding.
+- [The oracle tests](../../examples/audio_proof/src/parity_tests.blood) compare the settled stereo signal for each effect and the Sfx settings in the pause and slow-motion snapshots. At unity pitch the RMS difference must stay within 0.01 full scale. At 1.25× pitch the amplitudes at 1.25 and 7.5 kHz must stay within 6% of the Catmull-Rom reference. These tests do not cover every transition or resampling ratio.
+
 ### Slice 4
 
 ### Slice 5

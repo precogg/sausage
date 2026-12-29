@@ -1,0 +1,137 @@
+/// Push interleaved Float32 to the default macOS output on a single owner thread.
+namespace baudio.device.coreaudio
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Create, Allocate, Enqueue, Start, Dispose }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Unsupported
+    InvalidFormat
+    InvalidBuffer
+    FormatMismatch
+    WrongThread
+    Native { stage: Stage, code: i32 }
+}
+
+pub linear struct Output {
+    priv _pin: std.Pinned = .{}
+    priv format: baudio.Format
+    priv frames: u64
+    priv thread: u64
+    priv mode: u64
+    priv pool: u64
+    priv handle: u64
+    priv playing: bool = false
+}
+
+// The same teardown order applies on a partial open and a normal close.
+priv fn teardown(handle: u64, dispose: u64 -> i32 from { dispose }, release: () -> () from { release }) -> i32 {
+    if handle != 0 {
+        let code = dispose(handle)
+        // If disposal failed the callback could still run. Keep its storage alive.
+        if code != 0 { return code }
+    }
+    release()
+    0
+}
+
+priv fn destroy(handle: u64, pool: u64, mode: u64) -> i32 needs { Api } {
+    if std.os.target() is .MacOs {
+        return teardown(handle, { queue => Api.dispose(queue, 1) }, { =>
+            Api.free(pool)
+            Api.release(mode)
+        })
+    }
+    0
+}
+
+/// Open stopped, with three buffers of up to one second each. Prime before starting.
+pub fn Output.open(format: baudio.Format, frames: u64) -> Output needs { std.Unsafe, Api } fails { Error } {
+    let stream = stream_format(format, frames)?
+    if std.os.target() is .MacOs {
+        let thread = Api.current()
+        if thread == 0 { fail .WrongThread }
+        // kCFStringEncodingUTF8. Keep this mode separate from application events.
+        let mode = Api.string(0, c"baudio.device.coreaudio.output", 0x08000100)
+        if mode == 0 { fail .InvalidBuffer }
+        let pool = Api.allocate(1, std.mem.size_of<Pool>())
+        let handle = 0u64
+        errdefer { let _ = destroy(handle, pool, mode) }
+        if pool == 0 { fail .InvalidBuffer }
+        let result = Address {}
+        check(.Create, Api.create(stream, Api.callback().raw(), pool, thread, mode, 0, mut result))?
+        handle = result.value
+        if handle == 0 { fail .InvalidBuffer }
+        let slots = std.ffi.MutPtr.from_raw<u64>(pool)
+        for i in 0..3 {
+            let buffer = Address {}
+            check(.Allocate, Api.buffer(handle, frames.to_u32() * stream.frame_bytes, mut buffer))?
+            if buffer.value == 0 { fail .InvalidBuffer }
+            slots.write_at(i, buffer.value)
+        }
+        return Output { format, frames, thread, mode, pool, handle }
+    }
+    fail .Unsupported
+}
+
+pub fn Output.format(output: Output) -> baudio.Format { output.format }
+
+pub fn Output.start(mut output: Output) needs { Api } fails { Error } {
+    if std.os.target() is .MacOs {
+        if output.thread != Api.current() { fail .WrongThread }
+        if !output.playing {
+            check(.Start, Api.start(output.handle, 0))?
+            output.playing = true
+        }
+    } else { fail .Unsupported }
+}
+
+priv fn submit(pool: u64, limit: u64, mut queue: baudio.device.Queue, enqueue: u64 -> i32 from { enqueue })
+    -> Option<u64> needs { std.Unsafe } fails { Error } {
+    let slots = std.ffi.MutPtr.from_raw<u64>(pool)
+    for i in 0..3 {
+        let buffer = slots.read_at(i)
+        if buffer == 0 { continue }
+        let samples = queue.peek(limit)
+        let channels = queue.format().channels
+        let frames = samples.len() / channels
+        let count = if frames == 0 { limit * channels } else { samples.len() }
+        fill(buffer, samples, count)?
+        // Reserve before crossing the ABI, in case the host returns another buffer inline.
+        slots.write_at(i, 0)
+        let code = enqueue(buffer)
+        if code != 0 {
+            for j in 0..3 {
+                if slots.read_at(j) == 0 {
+                    slots.write_at(j, buffer)
+                    break
+                }
+            }
+            fail .Native { stage: .Enqueue, code }
+        }
+        try { queue.consume(frames)? } catch { _ => fail .InvalidBuffer }
+        return .Some(frames)
+    }
+    .None
+}
+
+/// Pump one pass of the callback run loop and submit at most one buffer.
+/// None means busy. Some(0) queues silence. Some(n) consumes n contiguous frames.
+pub fn Output.write(mut output: Output, mut queue: baudio.device.Queue) -> Option<u64>
+    needs { std.Unsafe, Api } fails { Error } {
+    if queue.format() != output.format { fail .FormatMismatch }
+    if std.os.target() is .MacOs {
+        if output.thread != Api.current() { fail .WrongThread }
+        let _ = Api.poll(output.mode, 0.0, 1)
+        let handle = output.handle
+        return submit(output.pool, output.frames, mut queue, { buffer => Api.enqueue(handle, buffer, 0, 0) })?
+    }
+    fail .Unsupported
+}
+
+/// Synchronously discard pending audio, stop callbacks and release the queue and its buffers.
+pub fn Output.close(move output: Output) needs { Api } fails { Error } {
+    let Output { handle, pool, mode, .. } = move output
+    check(.Dispose, destroy(handle, pool, mode))?
+}
