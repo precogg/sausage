@@ -288,6 +288,11 @@ Slice 1 and Slice 2a can begin in parallel (2a merges cleanly once `licenses.blo
 
 ### Slice 2b
 
+- [The desktop proof](../../examples/desktop_proof/src/main.blood) uses the two bgpu adapters and no engine C archives. Run `blood run examples/desktop_proof -- --trace`. Move with WASD or the arrows. Space or F1 changes the colour, F5 saves it, F9 loads it and F2 switches between play and typing. Escape exits. `--smoke` runs offscreen and `--window-smoke` opens a window. Both save, change and reload the colour during 30 frames.
+- [Input](../../packages/window_bgpu/src/input.blood) keeps USB positions separate from layout characters. Poll input before draining window events. A poll takes at most 256 native events and keeps up to 64 key events with whole UTF-8 characters. Focus loss releases held controls. The host resizes its GPU surface when the window reports a new nonzero pixel size.
+- [Desktop storage](../../packages/desktop_io/src/storage.blood) uses a lifetime file lock and synchronous atomic writes with one backup. The [asset reader](../../packages/desktop_io/src/loader.blood) owns its library on a worker thread, decodes PNGs and passes compressed audio to the audio service. Startup diagnostics use stderr when no native dialog is available.
+- [SDL window-only mode](../../packages/sdl3/src/session.blood) keeps SDL input, pads and window management. Pass its borrowed native window to `gpu_bgpu.Session.native` and close the GPU first. [The mixed test](../../examples/render_proof/src/bgpu_tests.blood) renders after resize and checks a disk round trip. Linux X11 was exercised under Xvfb. Wayland, Windows and macOS still need native verification.
+
 ### Slice 3
 
 ### Slice 4

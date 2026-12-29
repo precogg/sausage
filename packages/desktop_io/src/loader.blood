@@ -1,0 +1,123 @@
+namespace desktop_io
+
+/// File I/O and decoding run outside the mutex. Only the worker owns the open packs.
+priv struct Board {
+    next: u64 = 1
+    stop: bool = false
+    active: u64 = 0
+    waiting: Vec<(platform.LoadToken, platform.LoadReq)> = []
+    ready: Vec<platform.LoadReady> = []
+}
+priv linear struct Start { files: assets.Library, board: std.sync.Shared<std.sync.Mutex<Board>> }
+pub linear struct Loader {
+    priv thread: std.sys.Thread<()>
+    priv board: std.sync.Shared<std.sync.Mutex<Board>>
+    priv generation: u64
+}
+
+priv fn finish(move s: Start) needs { std.sys.Fs } {
+    let Start { files, board } = move s
+    files.close()
+    std.sync.Shared.release_mutex(move board)
+}
+
+pub fn Loader.open(move files: assets.Library) -> Loader needs { std.sys.Threads, std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    let generation = files.now.id
+    let board = std.sync.Shared.new_mutex<Board>(Board {})
+    errdefer std.sync.Shared.release_mutex(move board)
+    let id = match std.hot.try_box_new_shared<Start>(Start { files: move files, board: board.share() }) {
+        .Ok(h) => h,
+        .Err(s) => { finish(move s); fail core.Diagnostic { code: "assets.no_room", message: "cannot allocate loader" } },
+    }
+    let thread = match std.sys.Thread.spawn(id, std.sys.Thread.Options { name: .Some("asset reader") }, { move handle => run_worker(handle) }) {
+        .Ok(t) => t,
+        .Err(e) => {
+            finish(std.hot.box_into_inner<Start>(id))
+            fail core.Diagnostic { code: "assets.no_thread", message: "cannot start asset reader: ${e.error.kind}", fix: "provide std.sys.Threads.Live" }
+        }
+    }
+    Loader { thread: move thread, board: move board, generation }
+}
+
+pub fn Loader.close(move loader: Loader) {
+    let Loader { thread, board, .. } = move loader
+    board.with_mutex({ mut b => { b.stop = true } })
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move board)
+}
+
+priv fn fetch(mut files: assets.Library, token: platform.LoadToken, req: platform.LoadReq) -> platform.LoadReady needs { std.sys.Fs } {
+    let generation = files.now.id
+    let bytes = match move files.try_read(req.name) {
+        .Ok(data) => move data,
+        .Err(e) => return platform.LoadReady { token, generation, error: e.message(), pack_id: files.stat(req.name).pack_id },
+    }
+    if req.kind == .Rgba8FromPng {
+        let pixels = image.decode(bytes, image.Caps.default()) ?? return platform.LoadReady { token, generation, error: "invalid PNG" }
+        return platform.LoadReady { token, generation, ok: true, width: pixels.w, height: pixels.h, bytes: pixels.pixels }
+    }
+    // As with assets.SyncLoader, compressed audio passes to the audio service.
+    platform.LoadReady { token, generation, ok: true, bytes: move bytes }
+}
+
+priv fn run_worker(id: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let s = std.hot.box_into_inner<Start>(id)
+    defer finish(move s)
+    while !std.tasks.scope_cancelled() {
+        let (stop, job) = s.board.with_mutex({ mut b =>
+            let item: Option<(platform.LoadToken, platform.LoadReq)> = try { .Some(b.waiting.remove(0)?) } catch { std.NotFound { .. } => .None }
+            if item is .Some(pair) { b.active = pair.0.raw }
+            (b.stop, move item)
+        })
+        if stop { break }
+        let .Some(pair) = move job else { sleep_ns(1_000_000u64); continue }
+        let result = fetch(mut s.files, pair.0, pair.1)
+        s.board.with_mutex({ mut b =>
+            if b.active == pair.0.raw { b.ready.push(move result) }
+            b.active = 0
+        })
+    }
+}
+
+pub layer AssetLoader(loader: Loader): platform.AssetLoader {
+    fn generation() -> u64 { loader.generation }
+    fn enqueue(req: platform.LoadReq) -> platform.LoadToken {
+        loader.board.with_mutex({ mut b =>
+            if b.waiting.len() + b.ready.len() >= 256 { return platform.LoadToken {} }
+            let token = platform.LoadToken { raw: b.next }
+            b.next += 1
+            b.waiting.push((token, req.clone()))
+            token
+        })
+    }
+    fn cancel(token: platform.LoadToken) {
+        loader.board.with_mutex({ mut b =>
+            if b.active == token.raw { b.active = 0 }
+            if b.waiting.find_index({ x => x.0 == token }) is .Some(i) { let _ = b.waiting.remove(i) ?? return }
+            if b.ready.find_index({ x => x.token == token }) is .Some(i) { let _ = b.ready.remove(i) ?? return }
+        })
+    }
+    fn poll(max_items: u32, max_bytes: u64, allow_oversized_first: bool) -> Vec<platform.LoadReady> {
+        loader.board.with_mutex({ mut b =>
+            let out: Vec<platform.LoadReady> = []
+            let total = 0u64
+            while out.len() < max_items.to_u64() && !b.ready.is_empty() {
+                let n = b.ready[0].cost()
+                if total + n > max_bytes && !(out.is_empty() && allow_oversized_first) { break }
+                total += n
+                out.push(b.ready.remove(0) ?? break)
+            }
+            out
+        })
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct LoaderStats { pub generation: u64, pub queued: u64, pub reading: u64, pub ready: u64 }
+
+pub fn Loader.stats(l: Loader) -> LoaderStats {
+    let generation = l.generation
+    l.board.with_mutex({ mut b => LoaderStats { generation, queued: b.waiting.len(), reading: b.active, ready: b.ready.len() } })
+}
+
+pub fn LoaderStats.text(s: LoaderStats) -> str { "generation ${s.generation}, ${s.queued} queued, active token ${s.reading}, ${s.ready} ready" }
