@@ -1,0 +1,183 @@
+namespace netlab
+
+priv fn open_code(guests: u32, faults: Faults, hz: u32) -> str {
+    try { let lab = Lab.open(guests, 1u64, faults, hz)?; lab.close(); "opened" } catch { d => "${d.code} ${d.field}" }
+}
+
+test "a lab that cannot be says why" {
+    assert open_code(0u32, Faults {}, 60u32) == "netlab.bad_limit guests"
+    assert open_code(16u32, Faults {}, 60u32) == "netlab.bad_limit guests"
+    assert open_code(1u32, Faults {}, 0u32) == "netlab.bad_limit hz"
+    assert open_code(1u32, Faults { drop_pct: 101.0f32 }, 60u32) == "netlab.bad_fault drop_pct"
+    assert open_code(3u32, Faults.link(100.0f32, 2.0f32), 60u32) == "opened"
+    let lab = Lab.open(1u32, 1u64, Faults {})?
+    defer lab.close()
+    let code = try { lab.track(0u32, 1u32, core.V3 { x: std.f32.NAN })?; "kept" } catch { d => d.code }
+    assert code == "netlab.bad_sample" && lab.take(0u32).samples.is_empty()
+    let bad = try { lab.track(2u32, 1u32, core.V3 {})?; "kept" } catch { d => "${d.code} ${d.expected}" }
+    assert bad == "netlab.bad_node 0 to 1"
+    let gone = try { lab.disconnect(1u32)?; lab.disconnect(1u32)?; "twice" } catch { d => d.code }
+    assert gone == "netlab.not_connected"
+    let wrong = try { lab.set_faults(0u32, 0u32, Faults {})?; "set" } catch { d => d.code }
+    assert wrong == "netlab.bad_node"
+}
+
+test "the guests dial the host, and a tick is the game's" {
+    let lab = Lab.open(3u32, 1u64, Faults.link(100.0f32, 0.0f32), 60u32)?
+    defer lab.close()
+    for _ in 0..8 { lab.advance() }
+    // 8 ticks is 133 ms: each guest has heard it is connected, the host not yet.
+    assert lab.nodes() == 4u32 && lab.network().now_us == 133_333u64
+    for node in 1u32..4u32 { provide { Chaos(lab.net, node) } { assert platform.Net.peer_count() == 1u32 } }
+    provide { Chaos(lab.net, 0u32) } { assert platform.Net.peer_count() == 0u32 }
+    for _ in 0..52 { lab.advance() }
+    // 60 ticks are a second to the microsecond.
+    assert lab.tick() == 60u64 && lab.network().now_us == 1_000_000u64
+    provide { Chaos(lab.net, 0u32) } { assert platform.Net.peer_count() == 3u32 }
+}
+
+test "what a node tells with observe.event goes into its own take" {
+    let lab = Lab.open(1u32, 1u64, Faults {})?
+    defer lab.close()
+    lab.advance()
+    for node in 0u32..2u32 {
+        provide { platform.TelemetryProbe(lab.ear(node)) } {
+            observe.event("count", 7u32, "${node}")
+            observe.mark("not an event")
+        }
+    }
+    lab.event(1u32, "said", 0u32, "directly")?
+    lab.advance()
+    let host = lab.take(0u32)
+    assert host.events.len() == 1 && host.events[0].name == "count" && host.events[0].detail == "0" && host.events[0].tick == 1u64
+    let guest = lab.take(1u32)
+    assert guest.events.len() == 2 && guest.events[0].detail == "1" && guest.events[0].actor == 7u32 && guest.events[1].name == "said"
+}
+
+test "a report measures how far each guest was from the host, and where their events part" {
+    let lab = Lab.open(2u32, 1u64, Faults {}, 10u32)?
+    defer lab.close()
+    for t in 0u64..20u64 {
+        let x = t.to_f32()
+        lab.track(0u32, 1u32, core.V3 { x })?
+        // Guest 1 is a tick behind; guest 2 is right but has one tick without a sample of the host's.
+        lab.track(1u32, 1u32, core.V3 { x: x - 1.0f32 })?
+        lab.track(2u32, 1u32, core.V3 { x })?
+        lab.track(2u32, 9u32, core.V3 {})?
+        if t % 5u64 == 0u64 {
+            lab.event(0u32, "count", 0u32, "${t / 5u64}")?
+            if t != 15u64 { lab.event(1u32, "count", 0u32, "${t / 5u64}")? } else { lab.event(1u32, "count", 0u32, "wrong")? }
+        }
+        if t % 5u64 == 2u64 { lab.event(2u32, "count", 0u32, "${t / 5u64}")? }
+        lab.advance()
+    }
+    let r = lab.report(Compare {})
+    assert r.ticks == 20u64 && r.seconds == 2.0f32 && r.guests.len() == 2
+    let one = r.guests[0]
+    let two = r.guests[1]
+    assert one.node == 1u32 && one.compared == 20u64 && one.mean_error == 1.0f32 && one.p95_error == 1.0f32 && one.max_error == 1.0f32
+    assert one.agreed == 3u64 && !one.converged && one.host_said == "event:count@0 3" && one.guest_said == "event:count@0 wrong"
+    assert two.compared == 20u64 && two.unmatched == 20u64 && two.missing == 0u64 && two.max_error == 0.0f32
+    // Its events agree, but it tracked an actor the host did not.
+    assert !two.converged && two.agreed == 4u64 && two.host_said == "" && two.guest_said == "" && two.mean_lag_ticks == 2.0f32 && two.max_lag_ticks == 2i64
+    assert !r.converged()
+    // Compared with where the host was a tick before, guest 1 is right.
+    let lagged = lab.report(Compare { lag_ticks: 1u64, from_tick: 3u64 })
+    assert lagged.guests[0].max_error == 0.0f32 && lagged.guests[0].compared == 16u64 && lagged.guests[0].missing == 0u64 && lagged.guests[0].host_events == 3u64
+    let text = r.show()
+    assert text.contains("NOT converged") && text.contains("guest 1: error mean 1.0") && text.contains("first apart: host 'event:count@0 3'")
+    assert std.json.decode<Report>(std.json.encode(r))? == r
+}
+
+test "a report says how much each link carried a second" {
+    let lab = Lab.open(1u32, 1u64, Faults {}, 50u32)?
+    defer lab.close()
+    lab.advance()
+    let peer = provide { Chaos(lab.net, 1u32) } { platform.Net.poll().peer_id }
+    let _ = provide { Chaos(lab.net, 0u32) } { platform.Net.poll() }
+    for _ in 0..49 {
+        provide { Chaos(lab.net, 1u32) } { platform.Net.send_unreliable(peer, 1u8, Vec.filled<u8>(100u64, 1u8).view_of()) }
+        lab.advance()
+    }
+    let r = lab.report(Compare {})
+    let up = r.links[1]
+    // 49 packets of 100 bytes in a second, and 40 more bytes each on the wire; and the handshake, pings and acknowledgements.
+    assert up.from == 1u32 && up.to == 0u32 && up.payload_kbps == 4.9f32 && r.max_payload_kbps() == 4.9f32
+    assert up.wire_kbps > 6.86f32 + 0.07f32 && up.wire_kbps < 6.86f32 + 0.25f32
+    assert r.links[0].payload_kbps == 0.0f32 && r.links[0].wire_kbps > 0.0f32 && r.show().contains("1 -> 0: 4.9 KB/s sent")
+    let v = lab.view()
+    assert v.tick == 50u64 && v.network.links.len() == 2 && std.json.decode<LabView>(std.json.encode(v))? == v
+}
+
+// Review of e71d7f77: each of these failed before.
+
+test "a guest that recorded nothing has not converged, and its missing samples are counted" {
+    let lab = Lab.open(1u32, 1u64, Faults {}, 10u32)?
+    defer lab.close()
+    for t in 0u64..10u64 {
+        lab.track(0u32, 1u32, core.V3 { x: t.to_f32() })?
+        if t == 5u64 { lab.event(0u32, "count", 0u32, "1")? }
+        lab.advance()
+    }
+    let r = lab.report(Compare {})
+    let g = r.guests[0]
+    assert !g.converged && !r.converged() && g.missing == 10u64 && g.compared == 0u64 && g.host_said == "event:count@0 1"
+    // Nothing on either side is no evidence either, unless the caller says no events are to be expected.
+    let quiet = Lab.open(1u32, 1u64, Faults {}, 10u32)?
+    defer quiet.close()
+    quiet.advance()
+    assert !quiet.report(Compare {}).converged() && quiet.report(Compare { min_events: 0u64 }).converged()
+}
+
+test "with a lag, the host's last samples are not counted missing, and the guest's first are not unmatched" {
+    let lab = Lab.open(1u32, 1u64, Faults {}, 10u32)?
+    defer lab.close()
+    for t in 0u64..10u64 {
+        lab.track(0u32, 1u32, core.V3 { x: t.to_f32() })?
+        if t >= 2u64 { lab.track(1u32, 1u32, core.V3 { x: t.to_f32() - 2.0f32 })? }
+        lab.advance()
+    }
+    let g = lab.report(Compare { lag_ticks: 2u64, min_events: 0u64 }).guests[0]
+    assert g.compared == 8u64 && g.missing == 0u64 && g.unmatched == 0u64 && g.max_error == 0.0f32 && g.converged
+}
+
+test "events a node tells both ways stay in the order it told them" {
+    let lab = Lab.open(1u32, 1u64, Faults {})?
+    defer lab.close()
+    lab.event(0u32, "a", 0u32, "")?
+    lab.event(0u32, "b", 0u32, "")?
+    provide { platform.TelemetryProbe(lab.ear(1u32)) } { observe.event("a", 0u32, "") }
+    lab.event(1u32, "b", 0u32, "")?
+    lab.advance()
+    let take = lab.take(1u32)
+    assert take.events.len() == 2 && take.events[0].name == "a" && take.events[1].name == "b"
+    assert lab.report(Compare {}).converged()
+}
+
+test "events whose details were cut cannot be told apart, and do not let a guest converge" {
+    let lab = Lab.open(1u32, 1u64, Faults {})?
+    defer lab.close()
+    let long = ""
+    for _ in 0..300 { long.push("x") }
+    for node in 0u32..2u32 {
+        provide { platform.TelemetryProbe(lab.ear(node)) } { observe.event("state", 0u32, "${long}${node}") }
+    }
+    lab.advance()
+    assert lab.take(0u32).events[0].cut > 0u32
+    let g = lab.report(Compare {}).guests[0]
+    assert !g.converged && g.inconclusive == 1u64
+}
+
+test "a sample of the host's in the last tick counts as missing, as one of the guest's counts as unmatched" {
+    let lab = Lab.open(1u32, 1u64, Faults {}, 10u32)?
+    defer lab.close()
+    for t in 0u64..5u64 {
+        for node in 0u32..2u32 { lab.track(node, 1u32, core.V3 { x: t.to_f32() })? }
+        if t == 2u64 { lab.event(0u32, "e", 0u32, "")?; lab.event(1u32, "e", 0u32, "")? }
+        lab.advance()
+    }
+    assert lab.report(Compare {}).converged()
+    lab.track(0u32, 1u32, core.V3 {})?
+    let g = lab.report(Compare {}).guests[0]
+    assert !g.converged && g.missing == 1u64 && g.unmatched == 0u64
+}

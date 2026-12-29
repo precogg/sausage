@@ -1,0 +1,225 @@
+/// `@derive(options.Schema)`.
+namespace options
+
+@budget(max_steps: 8000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        match std.meta.def_info(s, s.target).shape {
+            std.meta.DefShape.Struct { linear: false, fields } => struct_plan(s, fields)?,
+            std.meta.DefShape.Enum { linear: false, variants } => enum_plan(s, variants)?,
+            _ => fail std.meta.Refused { field: "", reason: "options are a plain struct, or an enum to choose from" },
+        }
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn refuse(f: std.meta.Field, reason: str) -> std.meta.Refused { std.meta.Refused { field: f.name.clone(), reason: reason.clone() } }
+
+/// The type whose impl reads and writes the field: under a refined type, what it refines.
+priv fn plain_ty(f: std.meta.Field) -> std.meta.Ty { if f.refined is .Some(r) { r.base } else { f.ty } }
+
+priv fn on(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, member: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.trait_call_typed(mut b, s.trait_def, member, [plain_ty(f)], args)
+}
+
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+priv fn struct_plan(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if std.meta.recursive(s) { fail std.meta.Refused { field: "", reason: "options cannot contain themselves" } }
+    let b = std.meta.builder(s)
+    let no_value = std.meta.declared_use(s, "options.no_value")?
+
+    let inits: Vec<std.meta.FieldInit> = []
+    let count = std.meta.u64_lit(mut b, 0)
+    let stmts: Vec<std.meta.Expr> = []
+    for f in fields {
+        check_field(s, f)?
+        if f.default is .Required { inits.push(std.meta.FieldInit { name: f.name.clone(), value: on(mut b, s, f, "defaults", []) }) }
+        let one = on(mut b, s, f, "field_count", [])
+        count = std.meta.bin(mut b, .Add, count, one)
+        stmts.push(describe_field(mut b, s, f)?)
+    }
+
+    // One test after the other, built from the last: `if i0 < n0 { field 0 } else { let i1 = i0 - n0; if i1 < n1 { .. } }`.
+    let read = std.meta.fn_call(mut b, no_value, [])
+    let write = std.meta.bool_lit(mut b, false)
+    let k = fields.len()
+    while k > 0 {
+        k -= 1
+        let f = fields[k]
+        read = pick_field(mut b, s, f, k, read_one(mut b, s, f, k), read)
+        write = pick_field(mut b, s, f, k, write_one(mut b, s, f, k), write)
+    }
+    let index = std.meta.param(mut b, 1)
+    let u = std.meta.u64_ty(mut b)
+    read = std.meta.let_expr(mut b, "i0", u, index, read)
+    write = std.meta.let_expr(mut b, "i0", u, index, write)
+
+    std.meta.emit(b, [
+        impl_fn("defaults", quote { $(s.target) { ..$inits } }),
+        impl_fn("field_count", count),
+        impl_fn("describe", std.meta.block_stmts(mut b, stmts)),
+        impl_fn("read_field", read),
+        impl_fn("write_field", write),
+    ])
+}
+
+priv fn pick_field(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, k: u64, here: std.meta.Expr, rest: std.meta.Expr) -> std.meta.Expr {
+    let u = std.meta.u64_ty(mut b)
+    let (i, n, next) = (std.meta.numbered("i", k), std.meta.numbered("n", k), std.meta.numbered("i", k + 1))
+    let (left, size) = (std.meta.local(mut b, i), std.meta.local(mut b, n))
+    let after = std.meta.bin(mut b, .Sub, left, size)
+    let otherwise = std.meta.let_expr(mut b, next, u, after, rest)
+    let inside = std.meta.bin(mut b, .Lt, left, size)
+    let choose = std.meta.if_expr(mut b, inside, here, otherwise)
+    let count = on(mut b, s, f, "field_count", [])
+    std.meta.let_expr(mut b, n, u, count, choose)
+}
+
+priv fn read_one(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, k: u64) -> std.meta.Expr {
+    let x = std.meta.param(mut b, 0)
+    let place = std.meta.field_expr(mut b, x, f.name)
+    let i = std.meta.local(mut b, std.meta.numbered("i", k))
+    on(mut b, s, f, "read_field", [std.meta.read_arg(place), std.meta.read_arg(i)])
+}
+
+priv fn write_one(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, k: u64) -> std.meta.Expr {
+    let x = std.meta.param(mut b, 0)
+    let v = std.meta.param(mut b, 2)
+    let place = std.meta.field_expr(mut b, x, f.name)
+    let i = std.meta.local(mut b, std.meta.numbered("i", k))
+    let .Some(r) = f.refined else { return on(mut b, s, f, "write_field", [std.meta.inout_arg(place), std.meta.read_arg(i), std.meta.read_arg(v)]) }
+    // The rule is asked first, so a refined field never holds what it forbids.
+    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, f.ty) else { return std.meta.bool_lit(mut b, false) }
+    let raw = std.meta.local(mut b, "raw")
+    let done = on(mut b, s, f, "write_field", [std.meta.inout_arg(raw), std.meta.read_arg(i), std.meta.read_arg(v)])
+    let holds = std.meta.holds(mut b, r, raw)
+    let kept = std.meta.refined_value(mut b, def, raw)
+    std.meta.let_expr(mut b, "raw", r.base, place, quote { if $done && $holds { $place = $kept; true } else { false } })
+}
+
+/// `<field type>.describe(options.field_meta(at, "name", Hint { .. }), mut out)`.
+priv fn describe_field(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field) -> std.meta.Expr fails { std.meta.Refused } {
+    let hint = std.meta.declared_use(s, "options.Hint")?
+    let field_meta = std.meta.declared_use(s, "options.field_meta")?
+    let inits: Vec<std.meta.FieldInit> = []
+    let labelled = false
+    for a in f.attrs {
+        if a.key == "label" { labelled = true }
+        let value = match a.value {
+            .Bool { value } => std.meta.bool_lit(mut b, value),
+            .Int { value } => std.meta.push_expr(mut b, .LitI64 { value }),
+            .Str { value } => std.meta.str_lit(mut b, value),
+            .Variant { name } => std.meta.enum_unit(mut b, std.meta.declared_use(s, if a.key == "scope" { "options.Scope" } else { "options.Listens" })?, name),
+            .Fn => fail refuse(f, "this is not a value"),
+        }
+        inits.push(std.meta.FieldInit { name: a.key.clone(), value })
+    }
+    if !labelled { inits.push(std.meta.FieldInit { name: "label", value: std.meta.str_lit(mut b, title(f.name)) }) }
+    inits.push(std.meta.FieldInit { name: "doc", value: std.meta.str_lit(mut b, f.doc.trim()) })
+    let at = std.meta.param(mut b, 0)
+    let name = std.meta.str_lit(mut b, f.name)
+    let made = std.meta.quote_record(mut b, hint, inits)
+    let meta = std.meta.fn_call(mut b, field_meta, [std.meta.read_arg(at), std.meta.read_arg(name), std.meta.read_arg(made)])
+    let out = std.meta.param(mut b, 1)
+    on(mut b, s, f, "describe", [std.meta.read_arg(meta), std.meta.inout_arg(out)])
+}
+
+/// A number written as `min: 5` or `min_text: "0.5"`.
+priv fn bound(f: std.meta.Field, key: str) -> Option<f64> fails { std.meta.Refused } {
+    for a in f.attrs {
+        if a.key == key && a.value is .Int { value } { return .Some(value.to_f64()) }
+        if a.key == "${key}_text" && a.value is .Str { value } {
+            let n = std.num.parse_f64(value) ?? fail refuse(f, "`${key}_text` is not a number")
+            if !std.f64.is_finite(n) { fail refuse(f, "`${key}_text` is not a number") }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// What would only show in the menu, much later, is refused here.
+priv fn check_field(s: std.meta.Schema, f: std.meta.Field) fails { std.meta.Refused } {
+    if !(std.meta.ty_node(s, plain_ty(f)) is .Scalar) { return }
+    let .Some(lo) = bound(f, "min")? else { fail refuse(f, "a number needs `min` and `max`: @options.Schema(min: 0, max: 100)") }
+    let .Some(hi) = bound(f, "max")? else { fail refuse(f, "a number needs `min` and `max`: @options.Schema(min: 0, max: 100)") }
+    if !(lo < hi) { fail refuse(f, "`min` is not below `max`") }
+    if !((bound(f, "step")? ?? 1.0) > 0.0) { fail refuse(f, "`step` is not above 0") }
+    let .Literal { value } = f.default else { return }
+    let given = match value {
+        .U8 { value: n } => n.to_f64(), .U16 { value: n } => n.to_f64(), .U32 { value: n } => n.to_f64(), .U64 { value: n } => n.to_f64(),
+        .I8 { value: n } => n.to_f64(), .I16 { value: n } => n.to_f64(), .I32 { value: n } => n.to_f64(), .I64 { value: n } => n.to_f64(),
+        .F32 { bits } => std.f32.from_bits(bits).to_f64(), .F64 { bits } | .Float { bits } => std.f64.from_bits(bits),
+        _ => return,
+    }
+    // As f32, so that a default of 0.1 is not below a `min_text` of "0.1".
+    if !(given.to_f32() >= lo.to_f32() && given.to_f32() <= hi.to_f32()) { fail refuse(f, "the default is not between `min` and `max`") }
+}
+
+priv fn enum_plan(s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if variants.is_empty() { fail std.meta.Refused { field: "", reason: "there is nothing to choose from" } }
+    let b = std.meta.builder(s)
+    let choice_meta = std.meta.declared_use(s, "options.choice_meta")?
+    let choice_value = std.meta.declared_use(s, "options.choice_value")?
+    let choice_index = std.meta.declared_use(s, "options.choice_index")?
+    let push = std.meta.declared_use(s, "options.push_meta")?
+    let names: Vec<str> = []
+    let labels: Vec<str> = []
+    let reads: Vec<std.meta.MatchArm> = []
+    let writes: Vec<std.meta.MatchArm> = []
+    let x = std.meta.param(mut b, 0)
+    for k in 0..variants.len() {
+        let v = variants[k]
+        if v.fields.len() > 0 { fail std.meta.Refused { field: v.name.clone(), reason: "a menu can only choose between variants without fields" } }
+        let label = std.meta.attr_str(v.attrs, "label", "")?
+        if label.contains("\n") { fail std.meta.Refused { field: v.name.clone(), reason: "a label is one line" } }
+        names.push(snake(v.name))
+        labels.push(if label.is_empty() { title(v.name) } else { label })
+        let number = std.meta.u64_lit(mut b, k)
+        let value = std.meta.fn_call(mut b, choice_value, [std.meta.read_arg(number)])
+        reads.push(std.meta.arm(mut b, std.meta.variant_bind_pat(mut b, s.target, v.name, "", []), value))
+        let unit = std.meta.enum_unit(mut b, s.target, v.name)
+        writes.push(std.meta.arm(mut b, std.meta.push_pat(mut b, .U64 { value: k }), quote { { $x = $unit; true } }))
+    }
+    let (at, out, v) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let (names_lit, labels_lit) = (std.meta.str_lit(mut b, std.text.join(names, "\n")), std.meta.str_lit(mut b, std.text.join(labels, "\n")))
+    let meta = std.meta.fn_call(mut b, choice_meta, [std.meta.read_arg(at), std.meta.read_arg(names_lit), std.meta.read_arg(labels_lit)])
+    let pushed = std.meta.fn_call(mut b, push, [std.meta.read_arg(meta), std.meta.inout_arg(out)])
+    let chosen = std.meta.fn_call(mut b, choice_index, [std.meta.read_arg(v)])
+    let first = std.meta.enum_unit(mut b, s.target, variants[0].name)
+    std.meta.emit(b, [
+        impl_fn("defaults", first),
+        impl_fn("field_count", std.meta.u64_lit(mut b, 1)),
+        impl_fn("describe", pushed),
+        impl_fn("read_field", quote { match $x { ..$reads } }),
+        impl_fn("write_field", quote { match $chosen { ..$writes, _ => false } }),
+    ])
+}
+
+/// `HighContrast` is "high_contrast" in a file.
+priv fn snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let upper = c >= 'A' && c <= 'Z'
+        if upper && i > 0 { out.push_byte('_') }
+        out.push_byte(if upper { c + 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `invert_y` and `InvertY` are "Invert Y".
+priv fn title(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' { start = true; continue }
+        let upper = c >= 'A' && c <= 'Z'
+        if (start || upper) && !out.is_empty() { out.push_byte(' ') }
+        out.push_byte(if start && c >= 'a' && c <= 'z' { c - 32u8 } else { c })
+        start = false
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

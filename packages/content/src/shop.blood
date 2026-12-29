@@ -1,0 +1,421 @@
+/// Packs that a player buys, and mods that a player chose in a shop, whichever shop it is (`Store`).
+///
+///     let from_shop = content.with_workshop(start.mods(folders))
+///     let files = assets.Session.open_own(from_shop, start.later_packs(folders))?
+///     let shop = content.Shop.open(files, from_shop.folder)?
+///     defer shop.close()
+///     shop.start()?
+///     provide { content.Bought(shop.handle) } {
+///         while !state.quit {
+///             if shop.tend(files) && loader.follow(files) { game.on_reload(mut state, mut show) }
+///             ..
+///         }
+///     }
+///
+/// **Packs.** The shop puts the file of a pack beside the program, where the game looks for it anyway. This asks the shop for it, says how
+/// far it is in the words of `Delivery`, and says when the game can take it. It never takes one away: to give up a download is up to the
+/// player, in the shop.
+///
+/// **Mods.** The shop may write a new version over the old one while the game runs, so a game never reads from the shop's folder. A
+/// worker on a thread of its own copies the one pack of each mod into `workshop` in the player's folder of mods, looks at all of the
+/// copy, and only then gives it a name. From there on it is a mod as any other, and `assets` looks at it as strictly. When a new version
+/// is cut or damaged, or the rules of the game refuse it, the last good one stays. Without a network, or without the shop, the copies are there.
+namespace content
+
+pub linear struct Shop {
+    /// For `Bought`. Only the thread that opened it uses this.
+    pub handle: u64
+    /// For `carry`, on any thread, once.
+    pub work: u64
+}
+
+/// What the game's thread knows.
+pub linear struct Counter {
+    pub off: StoreOff
+    pub packs: Vec<assets.LaterPack>
+    /// For each pack, the places of itself and of those that come with it.
+    pub groups: Vec<Vec<u64>>
+    pub offers: Vec<Offer>
+    /// When to ask the shop again.
+    pub next_look: u64 = 0u64
+    /// None when the game takes no mods, or the shop has none: `mods_off` says why.
+    pub mods_off: str
+    pub mods: Vec<StoreMod>
+    pub n_mods: u64 = 0u64
+    /// `mods` as the worker was told of them.
+    pub told: Vec<StoreMod>
+    pub fetches: Vec<Fetch>
+    pub board: std.sync.Shared<std.sync.Mutex<ModBoard>>
+    pub arrivals: u64 = 0u64
+    /// The set of files whose mods the worker was told of.
+    pub generation: u64 = 0u64
+    /// More than the game takes were chosen.
+    pub too_many: bool = false
+    /// The `std.hot` box of the thread that runs `carry`, once `start` was called.
+    pub thread: u64 = 0u64
+}
+/// One pack, as it is now.
+pub struct Offer {
+    pub state: PackState = .Unknown
+    pub changed: bool = false
+    pub said: StorePack = StorePack {}
+    pub asked: bool = false
+    pub priority: u8 = 0u8
+    pub problem: Option<core.Diagnostic> = .None
+    /// How far it was, and since when.
+    pub done: u64 = 0u64
+    pub since: u64 = 0u64
+    /// When to ask the shop for it once more, and how often that was.
+    pub next_ask: u64 = 0u64
+    pub asks: u32 = 0u32
+    /// The same for taking what the shop says is there.
+    pub next_take: u64 = 0u64
+    pub takes: u32 = 0u32
+}
+/// A mod that is not here, or old.
+@derive(Copy)
+pub struct Fetch { pub id: u64 = 0u64, pub next: u64 = 0u64, pub fails: u32 = 0u32, pub code: i32 = 0i32 }
+
+/// How often the shop is asked, when it has no news.
+priv const LOOK_EVERY: u64 = 250_000_000u64
+/// How long a download may stand still before it is `Stalled`.
+priv const STILL: u64 = 10_000_000_000u64
+/// Between two times that the shop is asked for the same thing: twice as long each time, up to about ten minutes.
+priv const FIRST_ASK: u64 = 10_000_000_000u64
+priv const MOST_NEWS: u64 = 64u64
+
+priv const SHOP_CAPS: DeliveryCaps = DeliveryCaps { can_cancel: false, can_prioritize: false }
+
+/// `mods_folder` is that of the player's mods (`ModSource.folder`). Empty: none from the shop.
+pub fn Shop.open(files: assets.Session, mods_folder: str) -> Shop needs { Store } fails { core.Diagnostic } {
+    let packs = files.later_packs()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..packs.len() {
+        let all = [i].to_vec()
+        for w in packs[i].with { if packs.find_index({ p => p.id == w }) is .Some(k) { all.push(k) } }
+        groups.push(all)
+    }
+    let off = Store.off()
+    let taken = files.view().mods
+    let mods_off = if mods_folder.is_empty() || taken.folder.is_empty() { "the game looks for no mods" } else if !taken.off.is_empty() { taken.off.clone() } else { off.mods.clone() }
+    let folder = if mods_off.is_empty() { "${mods_folder}/${WORKSHOP}" } else { "" }
+    let board = std.sync.Shared.new_mutex<ModBoard>(ModBoard {})
+    let offers = [Offer { state: if files.has_pack(p.id) { PackState.Resident } else { PackState.Unknown }, said: StorePack { id: p.store_id } } for p in packs]
+    let work = match std.hot.try_box_new_shared<ModStart>(ModStart { board: board.share(), folder }) { .Ok(h) => h, .Err(s) => { s.drop(); 0u64 } }
+    let counter = Counter { off, packs: move packs, groups: move groups, offers: move offers, mods_off, mods: Vec.filled<StoreMod>(STORE_MODS, StoreMod {}), told: [], fetches: [], board: move board }
+    let handle = match std.hot.try_box_new<Counter>(move counter) { .Ok(h) => h, .Err(c) => { c.drop(); 0u64 } }
+    if work != 0u64 && handle != 0u64 { return Shop { handle, work } }
+    if work != 0u64 { std.hot.box_into_inner<ModStart>(work).drop() }
+    if handle != 0u64 { std.hot.box_into_inner<Counter>(handle).drop() }
+    fail no_room()
+}
+priv fn Counter.drop(move c: Counter) { let Counter { board, .. } = c; std.sync.Shared.release_mutex(move board) }
+
+/// Copies mods on a thread of its own until `close`. A second call does nothing, and neither does one where there are no mods.
+pub fn Shop.start(s: Shop) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock } fails { core.Diagnostic } {
+    if std.hot.with_box<Counter, bool>(s.handle, { c => c.thread != 0u64 || !c.mods_off.is_empty() }) { return }
+    let t = match std.sys.Thread.spawn(s.work, std.sys.Thread.Options { name: .Some("sausage mods") }, { move work => carry(work) }) {
+        .Ok(t) => t,
+        .Err(e) => fail core.Diagnostic { code: "content.no_thread", message: "no thread can be started to copy mods (${e.error.kind})", expected: "one thread more", actual: "none", fix: "provide std.sys.Threads.Live in main, or take the `porter` and call its `step`" },
+    }
+    let thread = match std.hot.try_box_new<std.sys.Thread<()>>(move t) { .Ok(h) => h, .Err(t) => { s.stop(); std.sys.Thread.join(move t); 0u64 } }
+    if thread == 0u64 { fail no_room() }
+    std.hot.with_box_mut<Counter, ()>(s.handle) { mut c => { c.thread = thread } }
+}
+/// The worker ends as soon as it can.
+pub fn Shop.stop(s: Shop) { std.hot.with_box<Counter, ()>(s.handle) { c => c.board.with_mutex({ mut b => { b.stop = true } }) } }
+/// Stops the thread that `start` began, and waits for it. False when it did not end in 2 seconds, as its disk hangs: then it is left
+/// alone, as `LocalDelivery.close` does.
+pub fn Shop.close(move s: Shop) -> bool needs { std.sys.Clock } {
+    s.stop()
+    let Shop { handle, work } = s
+    let thread = std.hot.with_box<Counter, u64>(handle) { c => c.thread }
+    std.hot.box_into_inner<Counter>(handle).drop()
+    if std.hot.try_box_into_inner<ModStart>(work) is .Some(s) { s.drop() }
+    if thread == 0u64 { return true }
+    end_thread(thread)
+}
+
+/// Call it once a frame, outside of a tick. True when the game can have another set of files: a pack or a mod came, one has to go, or
+/// `hold_sim` is off again. Then `loader.follow(files)`, or `files.stage()` and `files.publish()`. No heap while nothing changes.
+pub fn Shop.tend(s: Shop, files: assets.Session) -> bool needs { Store, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let lost = files.take_lost_packs()
+    let c = std.hot.box_take<Counter>(s.handle)
+    defer std.hot.box_put<Counter>(s.handle, move c)
+    let more = !lost.is_empty() || files.held_can_come()
+    for _ in 0..MOST_NEWS {
+        match Store.news() {
+            .None => break,
+            .ModFailed { id, code } => c.fetch_failed(id, code, now),
+            _ => (),
+        }
+        c.next_look = 0u64
+    }
+    if now >= c.next_look {
+        c.next_look = now + LOOK_EVERY
+        if c.look_at_packs(files, now) { more = true }
+        if c.mods_off.is_empty() { c.look_at_mods(now) }
+    }
+    if c.take_mods(files) { more = true }
+    c.tell_verdicts(files)
+    more
+}
+
+// --- packs ---
+
+/// Whether the game should look for files again.
+priv fn Counter.look_at_packs(mut c: Counter, files: assets.Session, now: u64) -> bool needs { Store } {
+    let was = [StorePack {}; 32]
+    let from = 0u64
+    let gone = false
+    while from < c.offers.len() {
+        let n = std.num.min(c.offers.len() - from, STORE_PACKS)
+        for i in 0..n { was[i] = StorePack { id: c.offers[from + i].said.id } }
+        if c.off.packs.is_empty() { Store.packs(mut was[0..n]) }
+        for i in 0..n {
+            let o = from + i
+            // The player took it away in the shop, while the game reads it.
+            if c.offers[o].said.installed && !was[i].installed && c.offers[o].state is .Resident { gone = true }
+            c.offers[o].said = was[i]
+        }
+        from += n
+    }
+    let more = gone
+    for i in 0..c.offers.len() { if c.judge(i, files, now) { more = true } }
+    more
+}
+
+/// What pack `i` is, with those that come with it. True when its files are there and nobody has taken them yet.
+priv fn Counter.judge(mut c: Counter, i: u64, files: assets.Session, now: u64) -> bool needs { Store } {
+    if files.has_pack(c.packs[i].id) { c.offers[i].asked = false; c.offers[i].takes = 0u32; c.settle(i, .Resident, .None); return false }
+    let (done, total, lacking, moving) = (0u64, 0u64, false, false)
+    for g in 0..c.groups[i].len() {
+        let k = c.groups[i][g]
+        let s = c.offers[k].said
+        if files.has_pack(c.packs[k].id) || s.id != 0u64 && s.installed { continue }
+        if s.id == 0u64 || !s.owned { c.offers[i].asked = false; c.refuse(i, k); return false }
+        lacking = true
+        // Two packs of one DLC count once.
+        if s.downloading && !c.groups[i][0..g].any({ x => c.offers[x].said.id == s.id }) { moving = true; done += s.done; total += s.total }
+    }
+    if !lacking { return c.take_pack(i, files, now) }
+    c.offers[i].takes = 0u32
+    c.offers[i].next_take = 0u64
+    if !moving && !c.offers[i].asked { c.settle(i, if files.needs_update(c.packs[i].id) { .NeedsUpdate { bytes: c.packs[i].bytes } } else { .Available { bytes: c.packs[i].bytes } }, .None); c.offers[i].since = now; return false }
+    if done != c.offers[i].done || !(c.offers[i].state.on_its_way()) { c.offers[i].done = done; c.offers[i].since = now; c.offers[i].asks = 0u32 }
+    if c.offers[i].asked && now >= c.offers[i].next_ask {
+        c.offers[i].next_ask = now + (FIRST_ASK << std.num.min(c.offers[i].asks, 6u32).to_u64())
+        c.offers[i].asks += 1u32
+        for k in c.groups[i] { let s = c.offers[k].said; if s.owned && !s.installed { let _ = Store.install_pack(s.id) } }
+    }
+    if now - c.offers[i].since < STILL { c.settle(i, if moving { PackState.Downloading { done, total } } else { PackState.Queued }, .None); return false }
+    if !(c.offers[i].state is .Stalled(_)) {
+        c.settle(i, .Stalled(.Paused), .Some(core.Diagnostic {
+            code: "content.stalled", severity: "warning", field: c.packs[i].id.clone(), message: "the pack ${c.packs[i].id} does not come for now: ${StallReason.Paused.text()}", expected: "a download that goes on", actual: "${done} of ${total} bytes for ${STILL / SECOND} seconds",
+            fix: "look at the downloads in the shop: it may wait for the game to end, or for a network. It goes on by itself",
+        }))
+    }
+    false
+}
+/// The shop says that all of it is there. The game takes it with its next set of files, unless something is wrong with them.
+priv fn Counter.take_pack(mut c: Counter, i: u64, files: assets.Session, now: u64) -> bool {
+    let again = now >= c.offers[i].next_take
+    // Beside the program is still the one of another version of the game, or its patch is not there yet, or that is so with one that it
+    // needs. The shop brings the right one by itself.
+    let other = c.groups[i].find({ k => files.needs_update(c.packs[k].id) })
+    // For the first time, or it waits for the end of a session.
+    if c.offers[i].takes == 0u32 && (other is .None || c.offers[i].state.on_its_way()) || c.offers[i].state is .Arrived && files.held_packs().contains(c.packs[i].id) { c.settle(i, .Arrived, .None) }
+    else if other is .Some(k) {
+        if !(c.offers[i].state is .NeedsUpdate) { c.settle(i, .NeedsUpdate { bytes: c.packs[i].bytes }, files.update_problem(c.packs[k].id)) }
+    }
+    else if !(c.offers[i].state is .Corrupt) {
+        c.settle(i, .Corrupt, .Some(core.Diagnostic {
+            code: "content.not_as_bought", severity: "warning", field: c.packs[i].id.clone(), message: "the shop says that the pack ${c.packs[i].id} is installed, but the game cannot take it", expected: "${c.packs[i].id}${assets.PACK_ENDING} of this very build beside the program", actual: "none, or one that cannot be used; `files.pack_problems()` may say more",
+            fix: "let the shop check the files of the game, and see that the DLC has the pack that `sausage build` made together with this program",
+        }))
+    }
+    if !again { return false }
+    c.offers[i].next_take = now + (FIRST_REST << std.num.min(c.offers[i].takes, 5u32).to_u64())
+    c.offers[i].takes += 1u32
+    true
+}
+/// The player cannot have pack `i`, as `k` is not theirs.
+priv fn Counter.refuse(mut c: Counter, i: u64, k: u64) {
+    if c.offers[i].state is .NotOwned { return }
+    let why: Option<core.Diagnostic> = if !c.off.packs.is_empty() { .Some(no_store(c.off.packs)) }
+        else if c.offers[k].said.id == 0u64 { .Some(core.Diagnostic {
+            code: "content.not_sold", severity: "warning", field: c.packs[k].id.clone(), message: "the shop does not know the pack ${c.packs[k].id}", expected: "a line for it in [steam.packs]", actual: "none", fix: "write ${c.packs[k].id} = { dlc_app_id = NUMBER } under [steam.packs] in sausage.toml",
+        }) }
+        else if k != i { .Some(core.Diagnostic {
+            code: "content.not_owned", severity: "warning", field: c.packs[k].id.clone(), message: "the pack ${c.packs[i].id} is of no use without ${c.packs[k].id}, which the player does not own", expected: "both", actual: "one", fix: "sell them together, or tell the player",
+        }) }
+        else { .None }
+    c.settle(i, .NotOwned, why)
+}
+priv fn no_store(why: str) -> core.Diagnostic { core.Diagnostic { code: "content.no_store", severity: "warning", message: "packs cannot be had now, as there is no shop", expected: "a game that was started from its shop", actual: why.clone(), fix: "start the shop, and the game from it" } }
+
+priv fn Counter.settle(mut c: Counter, i: u64, state: PackState, problem: Option<core.Diagnostic>) {
+    if state != c.offers[i].state { c.offers[i].state = state; c.offers[i].changed = true }
+    if c.offers[i].problem is .Some(_) || problem is .Some(_) { c.offers[i].problem = problem.clone() }
+}
+priv fn Counter.place(c: Counter, id: str) -> Option<u64> { c.packs.find_index({ p => p.id == id }) }
+priv fn Counter.wrong_name(c: Counter, id: str) -> core.Diagnostic { unknown_pack(id, [p.id.clone() for p in c.packs]) }
+
+priv fn Counter.ask(mut c: Counter, id: str, priority: u8) -> Option<core.Diagnostic> {
+    let i = c.place(id) ?? return .Some(c.wrong_name(id))
+    match c.offers[i].state {
+        .Resident | .Arrived => return .None,
+        .NotOwned => return if c.offers[i].problem.clone() is .Some(d) { Option.Some(d) } else { Option.Some(core.Diagnostic { code: "content.not_owned", severity: "warning", field: id.clone(), message: "the player does not own the pack ${id}", expected: "one that was bought", actual: "one that was not", fix: "show where it can be bought" }) },
+        // It is looked at once more.
+        .Corrupt => { c.offers[i].takes = 0u32; c.offers[i].next_take = 0u64 },
+        .NeedsUpdate => { c.offers[i].next_take = 0u64 },
+        _ => (),
+    }
+    if !c.offers[i].asked || c.offers[i].state is .Stalled(_) { c.offers[i].next_ask = 0u64 }
+    c.offers[i].asked = true
+    c.offers[i].priority = priority
+    if !c.offers[i].state.on_its_way() { c.settle(i, .Queued, .None) }
+    c.next_look = 0u64
+    .None
+}
+priv fn Counter.packs_now(c: Counter) -> Vec<PackStatus> {
+    let out: Vec<PackStatus> = []
+    for i in 0..c.packs.len() {
+        let (p, o) = (c.packs[i].clone(), c.offers[i].state)
+        out.push(PackStatus { id: p.id.clone(), state: o, bytes: p.bytes, priority: c.offers[i].priority, with: p.with.clone(), problem: c.offers[i].problem.clone() })
+    }
+    out
+}
+
+/// `Delivery` over an open `Shop`, on the game's thread. A download is given up in the shop and not here: `cancel_pack` says so.
+pub layer Bought(handle: u64): Delivery needs { platform.Assets } {
+    fn caps() -> DeliveryCaps { SHOP_CAPS }
+    fn packs() -> Vec<PackStatus> { std.hot.with_box<Counter, Vec<PackStatus>>(handle) { c => c.packs_now() } }
+    fn pack_state(pack_id: str) -> PackState { std.hot.with_box<Counter, PackState>(handle) { c => if c.place(pack_id) is .Some(i) { c.offers[i].state } else { PackState.Unknown } } }
+    fn owner_of(asset_name: str) -> Option<str> {
+        let id = platform.Assets.stat(asset_name).pack_id
+        if id.is_empty() { .None } else { .Some(id) }
+    }
+    fn request_pack(pack_id: str, priority: u8) fails { core.Diagnostic } {
+        let no = std.hot.with_box_mut<Counter, Option<core.Diagnostic>>(handle) { mut c => c.ask(pack_id, priority) }
+        if no is .Some(d) { fail d }
+    }
+    fn cancel_pack(pack_id: str) fails { core.Diagnostic } {
+        let no = std.hot.with_box<Counter, Option<core.Diagnostic>>(handle) { c => if c.place(pack_id) is .None { Option.Some(c.wrong_name(pack_id)) } else { Option.None } }
+        if no is .Some(d) { fail d }
+        fail core.Diagnostic { code: "content.cannot_cancel", field: pack_id.clone(), message: "a shop's download cannot be given up from the game", expected: "a `Delivery` whose `caps` have `can_cancel`", actual: "one without", fix: "show the button only when `Delivery.caps().can_cancel`; the player can stop it in the shop" }
+    }
+    fn poll(mut out: [ContentEvent]) -> u32 {
+        let c = std.hot.box_take<Counter>(handle)
+        defer std.hot.box_put<Counter>(handle, move c)
+        let n = 0u64
+        for i in 0..c.offers.len() {
+            if n == out.len() { break }
+            if c.offers[i].changed { out[n] = ContentEvent { pack: i.to_u32(), state: c.offers[i].state }; c.offers[i].changed = false; n += 1 }
+        }
+        n.to_u32()
+    }
+}
+
+// --- mods ---
+
+/// Asks what the player chose, tells the worker when that changed, and asks the shop for what is not here.
+priv fn Counter.look_at_mods(mut c: Counter, now: u64) needs { Store } {
+    let all = Store.mods(mut c.mods.slice_mut(0u64, STORE_MODS)).to_u64()
+    c.too_many = all > STORE_MODS
+    c.n_mods = std.num.min(all, STORE_MODS)
+    let same = c.n_mods == c.told.len()
+    for i in 0..c.n_mods { if same && !c.mods[i].stands_as(c.told[i]) { same = false } }
+    if same { c.board.with_mutex({ mut b => { b.looks += 1 } }) } else {
+        let wants: Vec<ModWant> = []
+        let whole = true
+        for i in 0..c.n_mods {
+            let m = c.mods[i]
+            let folder = if m.ready { Store.mod_folder(m.id) } else { "" }
+            // It changed since.
+            if m.ready && folder.is_empty() { whole = false }
+            wants.push(ModWant { id: m.id, stamp: m.stamp, ready: !folder.is_empty(), folder })
+        }
+        c.told = if whole { c.mods.slice(0u64, c.n_mods) } else { [] }
+        c.board.with_mutex({ mut b => { b.wants = wants.clone(); b.known = true; b.order += 1; b.looks += 1 } })
+    }
+    for i in 0..c.n_mods { let m = c.mods[i]; if m.behind && !m.busy { c.fetch(m.id, now) } }
+}
+priv fn StoreMod.stands_as(a: StoreMod, b: StoreMod) -> bool { a.id == b.id && a.ready == b.ready && a.stamp == b.stamp }
+
+priv fn Counter.fetch(mut c: Counter, id: u64, now: u64) needs { Store } {
+    let at = c.fetches.find_index({ f => f.id == id }) ?? { c.fetches.push(Fetch { id }); c.fetches.len() - 1 }
+    if now < c.fetches[at].next { return }
+    let wait = FIRST_ASK << std.num.min(c.fetches[at].fails, 6u32).to_u64()
+    c.fetches[at] = Fetch { next: now + wait, fails: c.fetches[at].fails + 1u32, ..c.fetches[at] }
+    let _ = Store.fetch_mod(id)
+}
+priv fn Counter.fetch_failed(mut c: Counter, id: u64, code: i32, now: u64) {
+    if c.fetches.find_index({ f => f.id == id }) is .Some(i) { c.fetches[i].code = code; c.fetches[i].next = std.num.max(c.fetches[i].next, now + FIRST_ASK) }
+}
+
+/// Tells `files` which copies there are, when the worker made or left out one. True when that is another list than before.
+priv fn Counter.take_mods(mut c: Counter, files: assets.Session) -> bool {
+    let n = c.board.with_mutex({ mut b => b.arrivals })
+    if n == c.arrivals { return false }
+    c.arrivals = n
+    let (names, spares) = c.board.with_mutex({ mut b => (b.files.clone(), b.spares.clone()) })
+    files.also_mods(names, spares)
+}
+/// Tells the worker which copies the game took and which it refused, once for each set of files.
+priv fn Counter.tell_verdicts(mut c: Counter, files: assets.Session) {
+    let now = files.generation()
+    if now == c.generation || !c.mods_off.is_empty() { return }
+    c.generation = now
+    let (mods, folder) = (files.mods(), "${WORKSHOP}/")
+    let used = [m.file[folder.len()..].clone() for m in mods.loaded if m.file.starts_with(folder)]
+    let refused = [RefusedCopy { file: r.file[folder.len()..].clone(), why: r.why.clone() } for r in mods.refused if r.file.starts_with(folder)]
+    c.board.with_mutex({ mut b => { b.used = used.clone(); b.refused = refused.clone(); b.verdicts += 1 } })
+}
+
+// --- for people and tools ---
+
+/// One mod that the player chose in the shop.
+@derive(Eq, std.Json)
+pub struct ShopMod {
+    pub id: u64 = 0u64
+    pub state: ModState = .Waiting
+    /// Of the copy that the game has: a path in the folder of mods. Empty when there is none.
+    pub file: str = ""
+    pub problem: Option<core.Diagnostic> = .None
+}
+@derive(Eq, std.Json)
+pub struct ShopView {
+    pub off: StoreOff = StoreOff {}
+    pub packs: Vec<PackStatus> = []
+    /// Why no mods come from the shop, for a reason of the shop or of the game.
+    pub mods_off: str = ""
+    pub mods: Vec<ShopMod> = []
+    /// The player chose more than `STORE_MODS`, and the rest is left out.
+    pub too_many_mods: bool = false
+}
+pub fn Shop.view(s: Shop) -> ShopView {
+    std.hot.with_box<Counter, ShopView>(s.handle) { c => {
+        let v = ShopView { off: c.off.clone(), packs: c.packs_now(), mods_off: c.mods_off.clone(), too_many_mods: c.too_many }
+        let rows = c.board.with_mutex({ mut b => b.rows.clone() })
+        for i in 0..c.n_mods {
+            let m = c.mods[i]
+            let r = rows.find({ x => x.id == m.id }) ?? ShopMod { id: m.id }
+            // What the shop is at says more than that the worker waits for it.
+            if m.busy { r.state = .Fetching { done: m.done, total: m.total } }
+            else if !m.ready && c.fetches.find({ f => f.id == m.id && f.code != 0i32 }) is .Some(f) { r.problem = .Some(core.Diagnostic {
+                code: "content.mod_not_fetched", severity: "warning", field: "${m.id}", message: "the shop could not fetch this mod", expected: "a download that ends well", actual: "the shop's answer ${f.code}", fix: "look at it in the shop; it is tried again by itself",
+            }) }
+            v.mods.push(r)
+        }
+        v
+    } }
+}
+pub fn ShopView.format(v: ShopView) -> str {
+    let lines = [if v.off.packs.is_empty() { "${v.packs.len()} packs to buy" } else { "no packs to buy: ${v.off.packs}" }].to_vec()
+    for p in v.packs { lines.push("${p.id}: ${p.state.text()}"); if p.problem is .Some(d) { lines.push("  ${d.format_human()}") } }
+    lines.push(if v.mods_off.is_empty() { "${v.mods.len()} mods from the shop${if v.too_many_mods { ", and more than the game takes" } else { "" }}" } else { "no mods from the shop: ${v.mods_off}" })
+    for m in v.mods { lines.push("${m.id}: ${m.state.text()}${if m.file.is_empty() { "" } else { ", ${m.file}" }}"); if m.problem is .Some(d) { lines.push("  ${d.format_human()}") } }
+    std.text.join(lines, "\n")
+}

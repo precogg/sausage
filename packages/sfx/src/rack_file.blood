@@ -1,0 +1,214 @@
+/// Audio rack TOML. Numeric effect times are milliseconds. Snapshot fade numbers retain ADR 0021's seconds.
+namespace sfx
+
+priv fn table(v: toml.Value, field: str, keys: [str]) fails { core.Diagnostic } {
+    known_keys(entries_of(v, field)?, field, keys)?
+}
+
+priv fn objects(v: toml.Value) -> Vec<toml.Value> {
+    if v is .Array { items } { items.clone() } else { [v.clone()] }
+}
+
+priv fn number_or(v: toml.Value, at: str, key: str, fallback: f32) -> f32 fails { core.Diagnostic } {
+    if v.get(key) is .Some(n) { number(n, inside(at, key))? } else { fallback }
+}
+
+priv fn milliseconds(v: toml.Value, at: str, key: str, fallback: f32) -> f32 fails { core.Diagnostic } {
+    let .Some(x) = v.get(key) else { return fallback }
+    let field = inside(at, key)
+    if x is .Str { length(x, field, 60u32)?.to_ms().to_f32() } else { number(x, field)? }
+}
+
+priv fn unique(v: toml.Value, at: str, keys: [str]) fails { core.Diagnostic } {
+    let found = ""
+    for key in keys {
+        if v.get(key) is .None { continue }
+        if !found.is_empty() { fail bad(at, "conflicting keys", "one of ${std.text.join(keys.to_vec(), ", ")}", "${found} and ${key}", "remove ${key}") }
+        found = key.clone()
+    }
+}
+
+priv fn gain_from(v: toml.Value, at: str) -> f32 fails { core.Diagnostic } {
+    unique(v, at, ["gain", "gain_db", "db"])?
+    for key in ["gain_db", "db"] {
+        if v.get(key) is .Some(n) {
+            let field = inside(at, key)
+            let db = number(n, field)?
+            check_number(field, db, -120.0f32, 12.0412f32)?
+            return std.f32.pow(10.0f32, db / 20.0f32)
+        }
+    }
+    number_or(v, at, "gain", 1.0f32)?
+}
+
+priv fn reference(v: toml.Value, field: str) -> str fails { core.Diagnostic } {
+    let name = words(v, field)?
+    need_text(field, name, "a bus name")?
+    bus_name(name)
+}
+
+priv fn sends_from(v: toml.Value, field: str) -> Vec<Send> fails { core.Diagnostic } {
+    let all = objects(v)
+    let sends: Vec<Send> = []
+    for i in 0..all.len() {
+        let at = "${field}[${i}]"
+        let item = all[i]
+        if item is .Str { sends.push(Send { to: reference(item, at)? }); continue }
+        table(item, at, ["to", "gain", "gain_db", "db"])?
+        let .Some(dest) = item.get("to") else { fail route_error("${at}.to", "an Aux bus", "missing", "write to = \"space\"") }
+        sends.push(Send { to: reference(dest, "${at}.to")?, gain: gain_from(item, at)? })
+    }
+    sends
+}
+
+priv fn bands_from(v: toml.Value, field: str) -> Vec<platform.BusBand> fails { core.Diagnostic } {
+    let all = objects(v)
+    effect_count(field, all.len(), 3u64)?
+    let bands: Vec<platform.BusBand> = []
+    for i in 0..all.len() {
+        let at = "${field}[${i}]"
+        table(all[i], at, ["hz", "db"])?
+        bands.push(platform.BusBand { hz: number_or(all[i], at, "hz", 1000.0f32)?, db: number_or(all[i], at, "db", 0.0f32)? })
+    }
+    bands
+}
+
+priv fn delay_from(v: toml.Value, field: str) -> Delay fails { core.Diagnostic } {
+    table(v, field, ["dry", "taps", "feedback"])?
+    let d = Delay { dry: number_or(v, field, "dry", 1.0f32)? }
+    if v.get("taps") is .Some(taps) {
+        let all = objects(taps)
+        effect_count("${field}.taps", all.len(), 2u64)?
+        for i in 0..all.len() {
+            let at = "${field}.taps[${i}]"
+            let item = all[i]
+            table(item, at, ["ms", "db", "pan"])?
+            d.taps.push(platform.BusTap { ms: milliseconds(item, at, "ms", 250.0f32)?, db: number_or(item, at, "db", -6.0f32)?, pan: number_or(item, at, "pan", 0.0f32)? })
+        }
+    }
+    if v.get("feedback") is .Some(f) {
+        let at = "${field}.feedback"
+        table(f, at, ["ms", "db", "lowpass_hz"])?
+        d.feedback_ms = milliseconds(f, at, "ms", if d.taps.is_empty() { 0.0f32 } else { d.taps[0].ms })?
+        d.feedback_db = number_or(f, at, "db", d.feedback_db)?
+        d.lowpass_hz = number_or(f, at, "lowpass_hz", d.lowpass_hz)?
+    }
+    d
+}
+
+priv fn compressor_from(v: toml.Value, at: str, duck: bool, name: str) -> Compressor fails { core.Diagnostic } {
+    table(v, at, ["by", "threshold_db", "ratio", "attack", "release", "makeup_db"])?
+    let c = Compressor {}
+    if v.get("by") is .Some(x) { c.by = reference(x, "${at}.by")? }
+    if duck && (c.by.is_empty() || c.by == name) { fail route_error("${at}.by", "an external detector", if c.by.is_empty() { "missing" } else { c.by.clone() }, "use by = \"voice\" or use compressor for an internal detector") }
+    c.threshold_db = number_or(v, at, "threshold_db", c.threshold_db)?
+    c.ratio = number_or(v, at, "ratio", c.ratio)?
+    c.attack_ms = milliseconds(v, at, "attack", c.attack_ms)?
+    c.release_ms = milliseconds(v, at, "release", c.release_ms)?
+    c.makeup_db = number_or(v, at, "makeup_db", c.makeup_db)?
+    c
+}
+
+priv fn bus_from(v: toml.Value, name: str) -> BusDef fails { core.Diagnostic } {
+    let at = "buses.${name}"
+    table(v, at, ["parent", "gain", "gain_db", "sends", "highpass_hz", "lowpass_hz", "eq", "drive", "delay", "reverb", "compressor", "duck", "limiter"])?
+    unique(v, at, ["compressor", "duck"])?
+    let b = BusDef { name: bus_name(name), gain: gain_from(v, at)? }
+    if v.get("parent") is .Some(x) { b.parent = reference(x, "${at}.parent")? }
+    if v.get("sends") is .Some(x) { b.sends = sends_from(x, "${at}.sends")? }
+    if v.get("highpass_hz") is .Some(x) { b.highpass_hz = .Some(number(x, "${at}.highpass_hz")?) }
+    if v.get("lowpass_hz") is .Some(x) { b.lowpass_hz = .Some(number(x, "${at}.lowpass_hz")?) }
+    if v.get("eq") is .Some(x) { b.eq = bands_from(x, "${at}.eq")? }
+    if v.get("drive") is .Some(x) {
+        let f = "${at}.drive"
+        table(x, f, ["amount", "pre_db", "post_db", "hf_keep"])?
+        let d = platform.BusDrive {}
+        d.amount = number_or(x, f, "amount", d.amount)?
+        d.pre_db = number_or(x, f, "pre_db", d.pre_db)?
+        d.post_db = number_or(x, f, "post_db", d.post_db)?
+        d.hf_keep = number_or(x, f, "hf_keep", d.hf_keep)?
+        b.drive = .Some(d)
+    }
+    if v.get("delay") is .Some(x) { b.delay = .Some(delay_from(x, "${at}.delay")?) }
+    if v.get("reverb") is .Some(x) {
+        let f = "${at}.reverb"
+        table(x, f, ["room", "damping", "spread", "hipass_hz", "predelay_ms", "dry", "wet"])?
+        let r = platform.BusReverb {}
+        r.room = number_or(x, f, "room", r.room)?
+        r.damping = number_or(x, f, "damping", r.damping)?
+        r.spread = number_or(x, f, "spread", r.spread)?
+        r.hipass_hz = number_or(x, f, "hipass_hz", r.hipass_hz)?
+        r.predelay_ms = milliseconds(x, f, "predelay_ms", r.predelay_ms)?
+        r.dry = number_or(x, f, "dry", r.dry)?
+        r.wet = number_or(x, f, "wet", r.wet)?
+        b.reverb = .Some(r)
+    }
+    for key in ["compressor", "duck"] {
+        if v.get(key) is .Some(x) { b.compressor = .Some(compressor_from(x, "${at}.${key}", key == "duck", b.name)?) }
+    }
+    if v.get("limiter") is .Some(x) {
+        table(x, "${at}.limiter", ["ceiling_db"])?
+        b.ceiling_db = .Some(number_or(x, "${at}.limiter", "ceiling_db", -1.0f32)?)
+    }
+    b
+}
+
+priv fn parse_bus_rack(path: str, text: str) -> BusRack fails { core.Diagnostic } {
+    try {
+        let entries = parse_toml(path, text)?
+        known_keys(entries, "", ["buses"])?
+        let rack = BusRack {}
+        for e in entries {
+            for bus in entries_of(e.value, "buses")? { rack.buses.push(bus_from(bus.value, bus.key)?) }
+        }
+        rack
+    } catch { d => {
+        if d.code == "sfx.not_finite" || d.code == "time.bad_duration" { d.code = "audio.bad_effect" }
+        fail at_path(move d, path)
+    } }
+}
+
+/// Read and check the entire graph, including references to buses declared later in the file.
+pub fn read_bus_rack(path: str, text: str) -> BusRack fails { core.Diagnostic } {
+    let rack = parse_bus_rack(path, text)?
+    try { rack.check()? } catch { d => fail at_path(move d, path) }
+    rack
+}
+
+priv fn sends_text(sends: Vec<Send>) -> str {
+    std.text.join(["{ to = ${quoted(s.to)}, gain = ${num(s.gain)} }" for s in sends], ", ")
+}
+
+/// Write linear gains and numeric milliseconds, independent of the spelling on input.
+pub fn write_bus_rack(rack: BusRack) -> str {
+    let lines: Vec<str> = []
+    for b in rack.buses {
+        lines.push("[buses.${quoted(b.name)}]")
+        if !b.parent.is_empty() { lines.push("parent = ${quoted(b.parent)}") }
+        lines.push("gain = ${num(b.gain)}")
+        if !b.sends.is_empty() { lines.push("sends = [${sends_text(b.sends)}]") }
+        if b.highpass_hz is .Some(hz) { lines.push("highpass_hz = ${num(hz)}") }
+        if b.lowpass_hz is .Some(hz) { lines.push("lowpass_hz = ${num(hz)}") }
+        if !b.eq.is_empty() {
+            let bands = ["{ hz = ${num(e.hz)}, db = ${num(e.db)} }" for e in b.eq]
+            lines.push("eq = [${std.text.join(bands, ", ")}]")
+        }
+        if b.drive is .Some(d) {
+            lines.push("drive = { amount = ${num(d.amount)}, pre_db = ${num(d.pre_db)}, post_db = ${num(d.post_db)}, hf_keep = ${num(d.hf_keep)} }")
+        }
+        if b.delay is .Some(d) {
+            let taps = ["{ ms = ${num(t.ms)}, db = ${num(t.db)}, pan = ${num(t.pan)} }" for t in d.taps]
+            let feedback = "{ ms = ${num(d.feedback_ms)}, db = ${num(d.feedback_db)}, lowpass_hz = ${num(d.lowpass_hz)} }"
+            lines.push("delay = { dry = ${num(d.dry)}, taps = [${std.text.join(taps, ", ")}], feedback = ${feedback} }")
+        }
+        if b.reverb is .Some(r) {
+            lines.push("reverb = { room = ${num(r.room)}, damping = ${num(r.damping)}, spread = ${num(r.spread)}, hipass_hz = ${num(r.hipass_hz)}, predelay_ms = ${num(r.predelay_ms)}, dry = ${num(r.dry)}, wet = ${num(r.wet)} }")
+        }
+        if b.compressor is .Some(c) {
+            let by = if c.by.is_empty() { "" } else { "by = ${quoted(c.by)}, " }
+            lines.push("compressor = { ${by}threshold_db = ${num(c.threshold_db)}, ratio = ${num(c.ratio)}, attack = ${num(c.attack_ms)}, release = ${num(c.release_ms)}, makeup_db = ${num(c.makeup_db)} }")
+        }
+        if b.ceiling_db is .Some(db) { lines.push("limiter = { ceiling_db = ${num(db)} }") }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}

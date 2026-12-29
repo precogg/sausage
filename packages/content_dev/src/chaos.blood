@@ -1,0 +1,141 @@
+/// A disk that goes wrong when a test says so, or by chance from a seed: under `content.LocalDelivery` it is the stick that is
+/// pulled out, the disk that is full, and the byte that is another one. The same seed gives the same trouble.
+///
+///     let trouble = std.hot.box_new<content_dev.Chaos>(content_dev.Chaos.of([content_dev.Fault { on: .Write, file: ".part", after: 2u64, what: .Full }]))
+///     provide { content_dev.ContentChaos(trouble) } { while worker.step() {} }
+///     assert std.hot.with_box<content_dev.Chaos, bool>(trouble) { c => c.log.len() == 1 }
+///
+/// Provide it around the worker, on the thread where the box was made. What the game itself reads goes past it.
+namespace content_dev
+
+/// What a program does with a file.
+@derive(Copy, Eq, std.Json)
+pub enum FileAct { Open, Look, Read, Write, Sync, Rename, Remove, Lock }
+
+@derive(Copy, Eq, std.Json)
+pub enum Trouble {
+    /// No room is left.
+    Full
+    /// Not allowed.
+    Denied
+    /// The disk says that it is broken.
+    Broken
+    /// There is no such file any more.
+    Gone
+    /// One byte is another one than it was, and nobody says so. For `Read` and `Write`.
+    Changed
+    /// It is held by somebody else. For `Lock`.
+    Held
+}
+
+/// One thing that goes wrong: from the `after`-th time on that a program does `on` with a file whose path has `file` in it, `times` times.
+@derive(Eq, std.Json)
+pub struct Fault {
+    pub on: FileAct = .Read
+    /// Empty: any file.
+    pub file: str = ""
+    pub after: u64 = 0u64
+    pub times: u64 = 1u64
+    pub what: Trouble = .Broken
+    pub seen: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct OpenFile { fd: i32 = 0i32, path: str = "" }
+
+/// Something that went wrong.
+@derive(Eq, std.Json)
+pub struct Happened { pub on: FileAct = .Read, pub what: Trouble = .Broken, pub path: str = "" }
+
+@derive(std.Json)
+pub struct Chaos {
+    pub faults: Vec<Fault> = []
+    pub log: Vec<Happened> = []
+    /// Of `by_chance`: how many of a thousand things go wrong, and how many may still do so.
+    pub per_mille: u32 = 0u32
+    pub left: u64 = 0u64
+    pub rng: core.Rng = core.Rng.from_seed(0u64)
+    /// Which file a number stands for.
+    pub open: Vec<OpenFile> = []
+}
+/// Goes wrong exactly as told.
+pub fn Chaos.of(faults: [Fault]) -> Chaos { Chaos { faults: faults.to_vec() } }
+/// Of a thousand things that the program does with a file, `per_mille` go wrong, until that was `most` times.
+pub fn Chaos.by_chance(seed: u64, per_mille: u32, most: u64) -> Chaos { Chaos { per_mille, left: most, rng: core.Rng.from_seed(seed) } }
+
+priv fn Chaos.next(mut c: Chaos, on: FileAct, path: str) -> Option<Trouble> {
+    let out: Option<Trouble> = .None
+    for f in mut c.faults {
+        if f.on != on || !path.contains(f.file) { continue }
+        f.seen += 1
+        if out is .None && f.seen > f.after && f.seen - f.after <= f.times { out = .Some(f.what) }
+    }
+    if out is .None && c.left > 0 && c.rng.next_u32() % 1000u32 < c.per_mille {
+        let some: [Trouble; 5] = [.Full, .Denied, .Broken, .Gone, .Changed]
+        let what = some[(c.rng.next_u32() % 5u32).to_u64()]
+        // A byte can only be another one where bytes go.
+        out = .Some(if on == .Lock { .Held } else if what == .Changed && on != .Read && on != .Write { .Broken } else { what })
+        c.left -= 1
+    }
+    if out is .Some(what) { c.log.push(Happened { on, what, path: path.clone() }) }
+    out
+}
+priv fn Chaos.path_of(c: Chaos, fd: i32) -> str { for x in c.open { if x.fd == fd { return x.path.clone() } }; "" }
+
+/// Fails if this is to go wrong now. True: a byte has to be changed.
+priv fn meet(id: u64, on: FileAct, path: str) -> bool fails { std.sys.IoError } {
+    let what = std.hot.with_box_mut<Chaos, Option<Trouble>>(id) { mut c => c.next(on, path) } ?? return false
+    let kind: std.sys.IoKind = match what {
+        .Changed => return true,
+        .Full => .Other { code: std.os.ENOSPC },
+        .Denied => .Denied,
+        .Broken => .Other { code: std.os.EIO },
+        .Gone => .NotFound,
+        .Held => .WouldBlock,
+    }
+    fail std.sys.IoError { kind, path: path.clone() }
+}
+priv fn meet_open(id: u64, on: FileAct, fd: std.os.Fd) -> bool fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    meet(id, on, std.hot.with_box<Chaos, str>(id) { c => c.path_of(raw) })?
+}
+
+/// `std.sys.Fs` over the real one, with the trouble of a `Chaos` in a `std.hot` box.
+pub layer ContentChaos(box_id: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = meet(box_id, .Open, path)?
+        let fd = std.sys.Fs.open(path, how)?
+        let raw = fd.borrow().raw_fd()
+        std.hot.with_box_mut<Chaos, ()>(box_id) { mut c => { c.open.retain { x => x.fd != raw }; c.open.push(OpenFile { fd: raw, path: path.clone() }) } }
+        fd
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { let _ = meet(box_id, .Look, path)?; std.sys.Fs.stat(path)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let change = meet_open(box_id, .Read, fd)?
+        let from = into.len()
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if change && n > 0 { let other = into.view_of()[from + n / 2] ^ 1u8; into.set(from + n / 2, other) }
+        n
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if !meet_open(box_id, .Write, fd)? || bytes.is_empty() { return std.sys.Fs.write_at(fd, at, bytes)? }
+        let other = bytes.to_vec()
+        let k = other.len() / 2
+        other[k] = other[k] ^ 1u8
+        std.sys.Fs.write_at(fd, at, other)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { let _ = meet(box_id, .Write, path)?; std.sys.Fs.write(path, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { let _ = meet_open(box_id, .Sync, fd)?; std.sys.Fs.sync(fd, how)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { let _ = meet(box_id, .Rename, from)?; std.sys.Fs.rename(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { let _ = meet(box_id, .Remove, path)?; std.sys.Fs.remove(path)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { if !(how is .Unlock) { let _ = meet_open(box_id, .Lock, fd)? }; std.sys.Fs.lock(fd, how)? }
+    ..
+}
+
+/// What was set up and what went wrong, for people. `std.json.encode` gives the same to a tool.
+pub fn Chaos.format(c: Chaos) -> str {
+    let lines = ["${c.log.len()} things went wrong${if c.per_mille > 0u32 { ", ${c.per_mille} of 1000 by chance, ${c.left} left" } else { "" }}"].to_vec()
+    for f in c.faults { lines.push("set: ${std.json.encode(f.on)} of ${if f.file.is_empty() { "any file" } else { f.file.clone() }}, after ${f.after}, ${f.times} times: ${std.json.encode(f.what)}") }
+    for h in c.log { lines.push("${std.json.encode(h.on)} ${h.path}: ${std.json.encode(h.what)}") }
+    std.text.join(lines, "\n")
+}
