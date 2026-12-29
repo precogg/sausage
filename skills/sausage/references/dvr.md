@@ -4,6 +4,7 @@
 
 In the game, by key or by the buttons of the bar below:
 - F8 holds it and opens the tape: marks, cues, windows and areas, what each tick cost, and how fast the clocks ran. Click or drag on it, or use Left and Right (60 ticks with Shift), Home and End, to go to any tick; it is shown exactly as it was. - and = zoom. [ and ] mark a part, L runs that part again and again, Space runs from the shown tick on, Enter saves the part as a take, F5 goes on from the tick that is shown, F8 from where the game was.
+- While it is held, a game with an inspector can be flown through and its things clicked: `sausage guide inspect`.
 - F9 opens the tape while the game plays, and closes it. The bar tells of the tick under the mouse.
 - A click on `Frame cost` opens `This frame`: each part of the shown tick with what is usual for it, the gauges, the last lines of the log, and switches for what is measured. The costs are processor time. `render.gpu_submit` hands over the picture of the game and that of the deck together, and `render.ui_overlay` is what preparing the deck took.
 - After a crash the tape is open too. `Look 1 s before` goes back that far, and Space runs up to the tick before it.
