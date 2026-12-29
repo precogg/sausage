@@ -64,6 +64,7 @@ const JOLT_FLAGS = [
   "-DUSE_STATIC_MSVC_RUNTIME_LIBRARY=OFF",
 ];
 const SDL_FLAGS = [
+  ...(process.platform === "darwin" ? [] : [`-DCMAKE_PROJECT_SDL3_INCLUDE=${join(ROOT, "tools/lib/vulkan_clock.cmake").replaceAll("\\", "/")}`]),
   "-DSDL_SHARED=OFF",
   "-DSDL_STATIC=ON",
   "-DSDL_TESTS=OFF",

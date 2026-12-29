@@ -345,6 +345,15 @@ EXPORT uint32_t sausage_game_draw(uint64_t inst, float w, float h) {
 }
 
 static uint64_t g_len;
+#if !defined(SEATS) && !defined(KEEPER)
+EXPORT uint64_t sausage_game_snapshot_json(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) {
+    State saved;
+    if (len != sizeof saved) return 0;
+    memcpy(&saved, bytes, len);
+    return (uint64_t)snprintf((char *)out, cap, "{\"x\":%llu,\"ticks\":%llu}",
+                              (unsigned long long)saved.x, (unsigned long long)saved.ticks);
+}
+#endif
 EXPORT uint64_t sausage_game_save(uint64_t inst, uint32_t what) {
     (void)inst;
     if (what == 0) memcpy(g_out, &g_state, g_len = sizeof g_state);

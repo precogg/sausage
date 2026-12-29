@@ -57,6 +57,7 @@ typedef struct SgPassDesc {
     float clear_depth;
     float view[4];
     uint32_t first_draw, draw_count;
+    uint8_t label[24];
 } SgPassDesc;
 typedef struct SgDrawCall {
     uint32_t pipeline;
@@ -106,6 +107,12 @@ typedef struct SgGpu SgGpu;
 // Vulkan, or when there is no Vulkan another one the shaders can run on (ADR 0069).
 SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height, uint32_t shaders);
 void sg_gpu_destroy(SgGpu *g);
+typedef struct SgTiming {
+    uint32_t frame;
+    float ms;
+    uint8_t label[24];
+} SgTiming;
+uint32_t sg_gpu_timings(SgGpu *g, SgTiming *out, size_t cap, uint32_t every);
 SgGpuStats sg_gpu_stats(const SgGpu *g);
 SgGpuCaps sg_gpu_caps(const SgGpu *g);
 // Why the drivers tried before the one that runs are not there, as text: empty when the first one tried opened.
