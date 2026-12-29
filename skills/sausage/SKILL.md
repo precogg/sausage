@@ -58,7 +58,7 @@ Add any engine package in `package.blood` via `Dep { name: "<pkg>", source: .Pat
 | Blueprints, scenes, live 3-way merge, scene physics | `scene` (`.bp.toml`, `.scene.toml`), `scene_physics`, `edit` | [scenes](references/scenes.md), [edit](references/edit.md) |
 | Rendering, custom surface/UI/text shaders, sky/fog/post | `render`, `gpu`, `look` (`.look.toml`), `camera` (`.cam.toml`) | [looks](references/looks.md), [assets](references/assets.md) |
 | Rigid & articulated physics, text rigs, skeletal animation | `jolt` (via `platform.Physics`), `rig` (`.rig.toml`), `anim`, `human` (`.human.toml`) | [figures](references/figures.md) |
-| Declarative 0-alloc UI, 4-seat focus, rich text, fonts | `ui`, `text`, `input_ui`, `options_ui` | [ui](references/ui.md) |
+| Declarative 0-alloc UI, 4-seat focus, rich text, fonts | `ui`, `ui_kit` (optional: tables, rich text to read), `text`, `input_ui`, `options_ui`, `ui_probe` (dev only) | [ui](references/ui.md) |
 | Multi-seat input, keybindings, options, saves, awards | `input`, `options`, `save`, `awards` | [input](references/input.md), [options](references/options.md) |
 | Audio mixer, bus racks, synth cues, particles, haptics | `audio` (via `platform.Audio`), `sfx`, `vfx`, `fx` (`.fx.toml`) | [audio](references/audio.md) |
 | Networking, chaos lab, host-authoritative netcode, voice | `net`, `netcode`, `netlab`, `voice`, `voice_native`, `steam` | [net](references/net.md), [online](references/online.md), [voice](references/voice.md), [steam](references/steam.md) |

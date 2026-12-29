@@ -200,6 +200,7 @@ sausage/
 │   ├── options/                  # Ring 1: Typed `@options.Schema` settings, layers, persistence and profiles (ADR 0014)
 │   ├── options_ui/               # Ring 1: Schema-driven options menu built on `ui` (ADR 0014)
 │   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, stages, transforms, canvases, masks, controls, themes, tree dump
+│   ├── ui_kit/                   # Ring 1 (optional): Tables with columns to sort and drag, and rich text to read, select and follow links in, built on `ui` (ADR 0116)
 │   ├── text/                     # Ring 1: Rich-text markup, locales, seat prompts, line breaking, typewriter and glyph motion (ADR 0015)
 │   ├── deck/                     # Ring 1 (dev only): The deck that `sausage dev` lays over the lower edge of a game: its bar, and the tape with events, costs and clocks (ADR 0107)
 │   ├── edit/                     # Ring 1 (dev/editor only): Scene inspection, picking, gizmos, `sausage edit` commands and in-game editor panels (ADR 0093)
@@ -215,7 +216,7 @@ sausage/
 ├── vendor/                       # Pinned native sources/build scripts (SDL3, JoltPhysics, ENet, libsodium, libopus)
 ├── games/
 │   └── ragball/                  # Full showcase game built with `sausage new` (ADR 0031)
-└── examples/                     # See examples/README.md for all 19 labs, sandboxes, and proofs
+└── examples/                     # See examples/README.md for all 20 labs, sandboxes, and proofs
 ```
 
 ### 4.2 A Consumer Game Repo (e.g., `precogg/my-game`)
