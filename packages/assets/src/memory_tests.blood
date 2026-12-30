@@ -1,0 +1,137 @@
+namespace assets
+
+priv fn preload(ids: [str]) -> Vec<PackBytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<PackBytes> = []
+    for id in ids { out.push(PackBytes { id: id.clone(), bytes: std.sys.Fs.read("g/game.packs/${id}.patty")? }) }
+    out
+}
+
+priv fn compare_memory(ids: [str], names: [str]) needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let disk = Session.open_shipped(small_build(), "g/game")?
+    defer disk.close()
+    let ram = MemorySession.open(small_build(), preload(ids)?)?
+    defer ram.close()
+    let a = SyncSession.open()
+    defer a.close()
+    let b = SyncSession.open()
+    defer b.close()
+    let digest = provide { Live(disk.handle) } { platform.Assets.sim_digest() }
+    let parts = provide { Live(disk.handle) } { platform.Assets.sim_packs() }
+    let files = provide { Live(disk.handle) } { platform.Assets.list("**") }
+    provide { Memory(ram.handle) } {
+        assert platform.Assets.sim_digest() == digest && platform.Assets.sim_packs() == parts
+        assert platform.Assets.list("**") == files && platform.Assets.list("../*").is_empty()
+    }
+    for name in names {
+        let stat = provide { Live(disk.handle) } { platform.Assets.stat(name) }
+        let bytes = provide { Live(disk.handle) } { platform.Assets.read(name) }
+        let got = provide { Live(disk.handle) } { platform.Assets.try_read(name) }
+        provide { Memory(ram.handle) } {
+            assert platform.Assets.stat(name) == stat && platform.Assets.has(name) == stat.resident()
+            assert platform.Assets.read(name) == bytes && platform.Assets.try_read(name) == got
+        }
+        for at in [0u64, CHUNK_BYTES - 3, stat.size, std.u64.MAX] {
+            let left = [7u8; 12]
+            let right = [7u8; 12]
+            let want = provide { Live(disk.handle) } { platform.Assets.read_range(name, at, mut left) }
+            let actual = provide { Memory(ram.handle) } { platform.Assets.read_range(name, at, mut right) }
+            assert want == actual && left == right
+        }
+    }
+    let left = provide { Live(disk.handle), SyncLoader(a.handle) } { ask(names); platform.AssetLoader.poll(100u32, std.u64.MAX, true) }
+    let right = provide { Memory(ram.handle), SyncLoader(b.handle) } { ask(names); platform.AssetLoader.poll(100u32, std.u64.MAX, true) }
+    assert left.len() == names.len() && right.len() == names.len()
+    for i in 0..left.len() {
+        let x = left[i]
+        let y = right[i]
+        assert x.ok == y.ok && x.token == y.token && x.bytes == y.bytes && x.error == y.error && x.pack_id == y.pack_id && x.generation == y.generation
+    }
+}
+
+test "memory and disk read the same chunks and ranges, plain and compressed" {
+    provide { std.sys.MemFs } {
+        for codec in [PackCodec.Plain, .Lz4] {
+            ship_with([PackFile { name: "long.data.txt", source: .Bytes { bytes: std.bytes.of_str("abcdefghijklmnopq".repeat(2 * CHUNK_BYTES / 17)) } }, PackFile { name: "empty.data.txt", source: .Bytes { bytes: [] } }], codec)?
+            compare_memory(["boot"], ["assets/long.data.txt", "empty.data.txt", "missing.png", "../bad"])?
+        }
+    }
+}
+
+test "memory and disk stack patches, tombstones and optional dependencies in catalog order" {
+    provide { std.sys.MemFs } {
+        let c = ship_whole()?
+        let names = ["hero.data.txt", "rules/speed.data.txt", "rules/frost.data.txt", "storm/a.data.txt", "fx/glow.data.txt"]
+        compare_memory(["fix_base", "boot", "base"], names)?
+        put_right(["storm", "frost"])?
+        compare_memory(["storm", "base", "boot", "fix_base", "frost"], names)?
+        put_right(["fix_frost"])?
+        let patch = write_pack("g/game.packs/fix_base.patty", PackMeta { id: "fix_base", patches_target: "base" }, [PackFile { name: "hero.data.txt" }])?
+        for i in 0..c.packs.len() {
+            if c.packs[i].id == "fix_base" { c.packs[i].pack_digest = patch.digest.clone(); c.packs[i].total_bytes = patch.bytes }
+        }
+        write_memory_boot(c)?
+        compare_memory(["storm", "boot", "fix_frost", "base", "frost", "fix_base"], names)?
+    }
+}
+
+priv fn write_memory_boot(c: Catalog) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let _ = write_pack("g/game.packs/boot.patty", PackMeta { id: BOOT_PACK }, [PackFile { name: CATALOG, source: .Bytes { bytes: c.encode() } }])?
+}
+
+priv fn memory_error(move packs: Vec<PackBytes>, own: OwnBuild = small_build()) -> core.Diagnostic {
+    try { MemorySession.open(own, move packs)?.close(); core.Diagnostic {} } catch { d => d }
+}
+
+test "memory refuses incomplete, duplicate, unrelated and mismatched packs" {
+    provide { std.sys.MemFs } {
+        let c = ship_whole()?
+        let ids = ["boot", "base", "fix_base"]
+        assert memory_error([]).code == MISSING
+        assert memory_error(preload(["boot", "boot"])?).code == "content.damaged_pack"
+        assert memory_error(preload(["boot", "base", "base"])?).code == "content.damaged_pack"
+        assert memory_error(preload(ids)?, OwnBuild { game_id: "other", ..small_build() }).code == OTHER_BUILD
+        assert memory_error(preload(ids)?, OwnBuild { build_id: "bad", ..small_build() }).code == OTHER_BUILD
+        assert memory_error(preload(["boot", "base"])?).path.ends_with("/fix_base.patty")
+        assert memory_error(preload(["boot", "fix_base"])?).path.ends_with("/base.patty")
+        let wrong = preload(ids)?
+        wrong[1].id = "unknown"
+        assert memory_error(move wrong).code == "content.damaged_pack"
+        let swapped = preload(ids)?
+        swapped[1].id = "fix_base"
+        swapped[2].id = "base"
+        assert memory_error(move swapped).field == "id"
+        c.packs[0].depends = ["absent"]
+        write_memory_boot(c)?
+        assert memory_error(preload(ids)?).code == MISSING
+        c.packs[0].depends = ["frost"]
+        write_memory_boot(c)?
+        assert memory_error(preload(ids)?).path.ends_with("/frost.patty")
+        c.packs[0].depends = []
+        c.packs[0].total_bytes += 1
+        write_memory_boot(c)?
+        assert memory_error(preload(ids)?).field == "total_bytes"
+        c.packs[0].pack_digest = "00".repeat(32u64)
+        write_memory_boot(c)?
+        assert memory_error(preload(ids)?).code == OTHER_BUILD
+    }
+}
+
+test "memory checks the table, stored chunk and whole asset before publishing" {
+    provide { std.sys.MemFs } {
+        ship_with([PackFile { name: "a.data.txt", source: .Bytes { bytes: b"abc".to_vec() } }], .Plain)?
+        let input = preload(["boot"])?
+        let p = Pack.decode(input[0].bytes)?
+        let i = p.find("a.data.txt") ?? 0u64
+        let at = p.chunk(p.entry(i).chunk_first.to_u64()).at
+        let table = input.clone()
+        table[0].bytes[p.header.toc_offset] ^= 1u8
+        assert memory_error(move table).message.contains("pack.table_damaged")
+        let chunk = input.clone()
+        chunk[0].bytes[at] ^= 1u8
+        assert memory_error(move chunk).message.contains("pack.damaged")
+        // A valid table checksum and unchanged chunk, but a different whole-file hash.
+        input[0].bytes[std.bytes.find(input[0].bytes, p.header.toc_offset, input[0].bytes.len(), p.entry(i).sha256)] ^= 1u8
+        mend(mut input[0].bytes)
+        assert memory_error(move input).message.contains("pack.damaged")
+    }
+}
