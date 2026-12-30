@@ -17,6 +17,7 @@ void sausage_guest_prepare_png(const uint8_t *png, size_t len) { g->prepare_png(
 uint32_t sausage_guest_load_rgba(const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps) { return g->load_rgba(g->ctx, rgba, len, width, mipmaps); }
 uint32_t sausage_guest_replace_rgba(uint32_t id, const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps) { return g->replace_rgba(g->ctx, id, rgba, len, width, mipmaps); }
 uint32_t sausage_guest_add_target(uint32_t width, uint32_t height) { return g->add_target(g->ctx, width, height); }
+uint32_t sausage_guest_add_mipped_target(uint32_t width, uint32_t height) { return g->add_mipped_target(g->ctx, width, height); }
 uint32_t sausage_guest_add_surface(const uint8_t *cooked, size_t len) { return g->add_surface(g->ctx, cooked, len); }
 uint32_t sausage_guest_add_surface_pair(const uint8_t *v, size_t nv, const uint8_t *f, size_t nf) { return g->add_surface_pair(g->ctx, v, nv, f, nf); }
 uint32_t sausage_guest_reload_surface_vertex(uint32_t surface, const uint8_t *v, size_t nv) { return g->reload_surface_vertex(g->ctx, surface, v, nv); }

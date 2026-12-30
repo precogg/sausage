@@ -95,6 +95,10 @@ typedef struct Staging {
     uint32_t first, count;
 } Staging;
 
+// So many frames without a window may wait for the GPU. A window's swapchain holds its frames back; without one nothing did, and
+// SDL gives each frame that waits its own copy of all that is cycled, until no memory is left and SDL crashes.
+#define HEADLESS_FRAMES 3u
+
 // Query slots and labels travel with the submission. Never wait for a slot or reuse one before its fence.
 #ifndef __APPLE__
 void *sg_clock_open(SDL_GPUCommandBuffer *, Uint32);
@@ -140,6 +144,8 @@ struct SgGpu {
     SDL_GPUTransferBuffer *upload;
     size_t upload_capacity;
     Staging staging;
+    SDL_GPUFence *headless[HEADLESS_FRAMES]; // of the last frames without a window; the oldest is at `headless_next`, once all are used
+    uint32_t headless_next;
     SgGpuStats stats;
     SgWords pushed[2][3]; // of this frame, by stage and slot
 
@@ -648,6 +654,8 @@ void sg_gpu_destroy(SgGpu *g) {
         SDL_ReleaseGPUTransferBuffer(g->dev, g->upload);
         while (g->staging.count) forget_oldest(g);
         SDL_ReleaseGPUTransferBuffer(g->dev, g->staging.buffer);
+        for (uint32_t i = 0; i < HEADLESS_FRAMES; ++i)
+            if (g->headless[i]) SDL_ReleaseGPUFence(g->dev, g->headless[i]);
         SDL_ReleaseGPUTexture(g->dev, g->private_screen);
         if (g->window) SDL_ReleaseWindowFromGPUDevice(g->dev, g->window);
         else SDL_ReleaseGPUTexture(g->dev, g->screen.gpu);
@@ -1342,7 +1350,8 @@ SgScreenSize sg_gpu_begin_screen(SgGpu *g) {
 
 static bool in_data(const SgFrame *f, SgWords w) { return (uint64_t)w.at + w.count <= f->data_count; }
 
-static bool upload(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f) {
+// Puts the frame's data where the GPU can copy it from. Without it no pass may run.
+static bool stage(SgGpu *g, const SgFrame *f) {
     if (!f->write_count) return true;
     const size_t bytes = f->data_count * 4;
     if (bytes > g->upload_capacity) {
@@ -1355,7 +1364,11 @@ static bool upload(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f) {
     if (!mapped) return sg_fail("gpu.out_of_memory", "%zu bytes of frame data: %s", bytes, SDL_GetError());
     memcpy(mapped, f->data, bytes);
     SDL_UnmapGPUTransferBuffer(g->dev, g->upload);
+    return true;
+}
 
+static bool upload(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f) {
+    if (!f->write_count) return true;
     bool ok = true;
     SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
     for (size_t i = 0; i < f->write_count; ++i) {
@@ -1516,6 +1529,11 @@ static SDL_GPULoadOp load_op(uint32_t op) {
     return op == SG_LOAD_CLEAR ? SDL_GPU_LOADOP_CLEAR : op == SG_LOAD_LOAD ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
 }
 
+// The smaller copies of a target follow whatever was drawn into it.
+static void refresh_mipmaps(SDL_GPUCommandBuffer *cmd, const Texture *t) {
+    if (t && t->desc.mipmaps && t->desc.usage & SG_TEX_SAMPLED && (t->desc.width > 1 || t->desc.height > 1)) SDL_GenerateMipmapsForGPUTexture(cmd, t->gpu);
+}
+
 static bool run_pass(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f, size_t index) {
     const SgPassDesc *p = &f->passes[index];
     const char *fault = pass_fault(g, f, p);
@@ -1568,6 +1586,8 @@ static bool run_pass(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f, size
         ok = false;
     }
     SDL_EndGPURenderPass(pass);
+    if (p->keep_color) refresh_mipmaps(cmd, ct);
+    refresh_mipmaps(cmd, rt);
     g->stats.passes++;
     return ok;
 }
@@ -1655,17 +1675,31 @@ static Sample *sample_begin(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *
 }
 #endif
 
+// Waits until there is room for one more frame without a window. What the oldest one used is free again after that.
+static bool wait_headless(SgGpu *g) {
+    SDL_GPUFence **oldest = &g->headless[g->headless_next];
+    if (!*oldest) return true;
+    const bool done = SDL_WaitForGPUFences(g->dev, true, oldest, 1);
+    SDL_ReleaseGPUFence(g->dev, *oldest);
+    *oldest = NULL;
+    return done;
+}
+
 bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     g->stats = (SgGpuStats){ .frames = g->stats.frames + 1, .data_words = (uint32_t)f->data_count };
+    if (!g->window && !wait_headless(g)) return gpu_fail("gpu.frame_failed");
     SDL_GPUCommandBuffer *cmd = g->frame_cmd ? g->frame_cmd : SDL_AcquireGPUCommandBuffer(g->dev);
     if (!cmd) return gpu_fail("gpu.frame_failed");
     memset(g->pushed, 0, sizeof g->pushed);
     if (g->jobs || g->gone_count) tidy(g);
-    bool ok = upload(g, cmd, f);
+    // SDL does not check its own allocations as it records, and crashes: with no memory for the data, nothing is recorded. The
+    // commands are still submitted, as they may have an image of the window.
+    const bool staged = stage(g, f);
+    bool ok = staged && upload(g, cmd, f);
 #ifndef __APPLE__
-    Sample *sample = sample_begin(g, cmd, f);
+    Sample *sample = staged ? sample_begin(g, cmd, f) : NULL;
 #endif
-    for (size_t i = 0; i < f->pass_count; ++i) {
+    for (size_t i = 0; staged && i < f->pass_count; ++i) {
         ok = run_pass(g, cmd, f, i) && ok;
 #ifndef __APPLE__
         if (sample) {
@@ -1679,12 +1713,19 @@ bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     // Even without an image, uploads and offscreen passes belong to this submission.
     bool ran;
 #ifndef __APPLE__
-    if (sample) {
+    if (sample) { // has the fence for itself. There are only SLOTS of these, so what waits stays bounded
         sample->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
         ran = sample->fence != NULL;
     } else
 #endif
-    ran = SDL_SubmitGPUCommandBuffer(cmd);
+    if (!g->window) {
+        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        ran = fence != NULL;
+        if (ran) {
+            g->headless[g->headless_next] = fence;
+            g->headless_next = (g->headless_next + 1) % HEADLESS_FRAMES;
+        }
+    } else ran = SDL_SubmitGPUCommandBuffer(cmd);
     if (!ran) ok = gpu_fail("gpu.frame_failed");
     if (!acquired) ok = false;
     if (g->frame_cmd) {
