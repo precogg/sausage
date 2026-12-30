@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LIMITS, checked, isPortable, tarGz, zip } from "./lib/archive";
-import { RELEASE_TARGETS, TARGET, archiveName, describe, releaseWorkspace, sha256, ships, vendor } from "./lib/package";
+import { RELEASE_TARGETS, TARGET, archiveName, describe, releaseFiles, releaseWorkspace, sha256, ships, vendor } from "./lib/package";
 import { ROOT, WINDOWS } from "./lib/run";
 import { addToSite, checkSitePreflight } from "./lib/site";
 import { isLater, tooNew } from "./lib/verify";
@@ -62,6 +62,15 @@ test("the engine's own tests stay behind, and those of a new game come", () => {
   expect(taken).toContain("packages/cli/templates/game/tests/package.blood");
   expect(taken).toContain("packages/core/licenses/blood.txt");
   expect(ships("examples/dev_proof/package.blood")).toBe(false);
+});
+
+test("a release supplies the browser runtime and vendored packages without Bun on the game author’s machine", () => {
+  const files = releaseFiles(ROOT);
+  const js = "packages/web_host/dist/sausage.js";
+  expect(files).toContain(js);
+  expect(readFileSync(join(ROOT, js), "utf8")).toContain("sausage_start");
+  for (const name of ["bgpu", "baudio"]) expect(files).toContain(`third_party/${name}/LICENSE`);
+  if (existsSync(join(ROOT, "tools/rendezvous.ts"))) expect(files).toContain("tools/rendezvous.ts");
 });
 
 test("each native library is there once, and both packages get it", () => {
