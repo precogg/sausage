@@ -4,7 +4,8 @@ const BACKUP = ".bak";
 /** How long a page waits for the one before it to let go, as after a reload. */
 const HANDOVER_MS = 1000;
 
-type Sealed = { bytes: Uint8Array; crc: number };
+/** `crc` says that the bytes are those that were written, and `whole` that the game could load them then. */
+type Sealed = { bytes: Uint8Array; crc: number; whole: boolean };
 type Loaded = { key: Uint8Array; data: Uint8Array; sound: boolean };
 type Memory = { bytes(at: number, n: number): Uint8Array; text(at: number, n: number): string };
 
@@ -17,7 +18,8 @@ function crc32(bytes: Uint8Array) {
   for (const b of bytes) c = table[(c ^ b) & 255] ^ (c >>> 8);
   return ~c >>> 0;
 }
-const seal = (bytes: Uint8Array): Sealed => ({ bytes, crc: crc32(bytes) });
+const seal = (bytes: Uint8Array, whole: boolean): Sealed => ({ bytes, crc: crc32(bytes), whole });
+const isWhole = (x: unknown) => !!sound(x) && (x as Sealed).whole;
 /** What a record holds, if it is what was written. */
 function sound(x: unknown): Uint8Array | undefined {
   const { bytes, crc } = (x ?? {}) as Partial<Sealed>;
@@ -59,28 +61,36 @@ function preload(db: IDBDatabase) {
   });
 }
 /** Replaces a record, or deletes it when there are no bytes. The one before becomes the backup in the same transaction, unless it is
- * damaged. Resolves once the browser has committed all of it. */
-function commit(db: IDBDatabase, key: string, bytes?: Uint8Array) {
+ * damaged and the backup is not. Resolves once the browser has committed all of it. */
+function commit(db: IDBDatabase, key: string, data?: Sealed) {
   return new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite", { durability: "strict" });
     const files = tx.objectStore(STORE);
     let why: unknown;
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(why ?? tx.error ?? Error("The browser ended the transaction"));
-    if (!bytes) {
-      files.delete(key);
-      files.delete(key + BACKUP);
-      return;
-    }
-    read(files.get(key)).then((old) => {
+    /** All of the changes, or none. */
+    const change = (all: () => void) => {
       try {
-        if (sound(old)) files.put(old, key + BACKUP);
-        files.put(seal(bytes), key);
+        all();
       } catch (error) {
         why = error;
         tx.abort();
       }
-    });
+    };
+    if (!data) {
+      change(() => {
+        files.delete(key);
+        files.delete(key + BACKUP);
+      });
+      return;
+    }
+    Promise.all([read(files.get(key)), read(files.get(key + BACKUP))]).then(([old, backup]) =>
+      change(() => {
+        if (sound(old) && (isWhole(old) || !isWhole(backup))) files.put(old, key + BACKUP);
+        files.put(data, key);
+      }),
+    );
   });
 }
 const line = (error: unknown) => {
@@ -145,12 +155,12 @@ export async function openStorage(gameId?: string) {
   let tickets = 0,
     pending = 0;
   const ended = new Map<number, string>();
-  function write(key: string, bytes?: Uint8Array) {
+  function write(key: string, data?: Sealed) {
     if (refusal || closed.signal.aborted) return 0;
     const ticket = ++tickets;
     pending++;
     last = last
-      .then(() => commit(db!, key, bytes))
+      .then(() => commit(db!, key, data))
       .then(
         () => "",
         (error) => line(error) || "Error\n",
@@ -197,7 +207,7 @@ export async function openStorage(gameId?: string) {
           records[i].data = new Uint8Array();
         },
         sausage_web_storage_write: (key: number, k: number, at: number, n: number, keep: number) =>
-          write(memory.text(key, k), keep ? memory.bytes(at, n).slice() : undefined),
+          write(memory.text(key, k), keep ? seal(memory.bytes(at, n).slice(), keep === 1) : undefined),
         sausage_web_storage_poll(ticket: number, at: number, n: number) {
           const said = ended.get(ticket);
           if (said === undefined) return 0;

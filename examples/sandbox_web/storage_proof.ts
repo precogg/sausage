@@ -1,3 +1,5 @@
+import { optionalPacks } from "../../packages/web_host/web/packs";
+
 // Only loaded by the loopback page of tools/web_storage_proof.ts. It opens the game in tabs of its own and closes them.
 type Tab = Window & typeof globalThis & { run: any; failed?: string; sausage: any };
 const token = new URLSearchParams(location.search).get("proof")!;
@@ -72,7 +74,7 @@ const holds = (tab: Tab, saves: number, option = saves) =>
     `holds ${probe(tab, "saves")} and ${probe(tab, "option")}, not ${saves} and ${option}`,
   );
 
-type Entry = { bytes: Uint8Array; crc: number };
+type Entry = { bytes: Uint8Array; crc: number; whole: boolean };
 /** The records themselves, past the game. `change` may put another in their place. */
 function records(change?: (key: string, x: Entry) => Entry | undefined) {
   return new Promise<Record<string, string>>((resolve, reject) => {
@@ -135,7 +137,7 @@ async function recovery() {
     hit++;
     const bytes = x.bytes.slice();
     bytes[bytes.length - 1] ^= 1;
-    return { bytes, crc: x.crc };
+    return { ...x, bytes };
   });
   check(hit === 2, "records: " + hit);
   let tab = await open();
@@ -222,6 +224,70 @@ async function tabs() {
   await close(second);
   return told;
 }
+/** A save whose record is sound and whose contents are not, as the player may bring one. */
+async function imports() {
+  const main = "save/default/main";
+  const tab = await open();
+  holds(tab, 5);
+  const good = (await records())[main];
+  press(tab, "i");
+  await until("import", () => probe(tab, "saved") !== PENDING);
+  const bad = await records();
+  check(probe(tab, "saved") === DONE && bad[main] !== good && bad[main + ".bak"] === good, "no damaged import");
+  await reload(tab);
+  holds(tab, 5);
+  check(probe(tab, "recovered") === 1, "the import was taken for a save");
+  await save(tab, DONE);
+  const after = await records();
+  check(after[main] !== bad[main] && after[main + ".bak"] === good, "the damaged import replaced the good backup");
+  await reload(tab);
+  holds(tab, 6);
+  await close(tab);
+}
+/** Nothing else is written, so nobody asks the store for a status. */
+async function deletes() {
+  const tab = await open();
+  const view = () => tab.sausage.stats().storage;
+  const before = await records();
+  const files = tab.IDBObjectStore.prototype;
+  const remove = files.delete;
+  // The save goes, and then its backup does not: both have to stay.
+  files.delete = function (key) {
+    if (String(key).endsWith(".bak")) throw new tab.DOMException("no", "UnknownError");
+    return remove.call(this, key);
+  };
+  press(tab, "x");
+  check(view().pending === 1 && !view().slots.length, "no delete on its way");
+  await until("refused delete", () => !view().pending);
+  check(view().slots.length === 1 && codes(tab).includes("web.storage_failed default/main"), "untold: " + codes(tab));
+  check(same(before, await records()), "half of a delete was kept");
+  files.delete = remove;
+  press(tab, "x");
+  await until("delete", () => !view().pending);
+  check(!view().slots.length && !codes(tab).length, "still there: " + codes(tab));
+  await reload(tab);
+  holds(tab, 0, 6);
+  await close(tab);
+}
+/** What comes after the page has stopped touches nothing. */
+async function teardown() {
+  const stop = new AbortController();
+  let touched = 0;
+  const memory = {
+    text: () => "extra",
+    bytes(_: number, n: number) {
+      touched++;
+      return new Uint8Array(n);
+    },
+  };
+  const io = optionalPacks(new URL(location.href), [{ id: "extra", url: "extra.patty" }], stop.signal, memory);
+  const ticket = io.sausage_web_pack_fetch(0, 5, 0);
+  stop.abort();
+  await pause(50);
+  io.sausage_web_pack_take(ticket, 0, 0, 0);
+  const late = io.sausage_web_pack_fetch(0, 5, 0);
+  check(!io.sausage_web_pack_poll(ticket, 0, 1, 0, 9) && !io.sausage_web_pack_poll(late, 0, 1, 0, 9) && !touched, "settled after the end");
+}
 async function packs() {
   await serve("good");
   let tab = await open();
@@ -263,7 +329,7 @@ async function packs() {
 }
 async function proof() {
   const ends: Record<string, unknown> = {};
-  for (const part of [persistence, recovery, quota, tabs, packs]) {
+  for (const part of [persistence, recovery, quota, tabs, imports, deletes, teardown, packs]) {
     ends[part.name] = (await part()) ?? "passed";
     done.push(part.name);
   }

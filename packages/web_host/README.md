@@ -21,7 +21,7 @@ The page reads all saves and options from IndexedDB before the game starts. Prov
 - `SaveManager.poll` reports how a save ended, as with every other store. Do not tell the player that a save is done before that.
 - After `options.save`, call `options.still_saving()` once a frame until it returns false. It fails with `options.not_saved` when the write came to nothing. Without `packages/options`, use `platform.OptionStore.poll_status`.
 - `.Ok` means that the browser has committed the record and the backup in one transaction. A write that fails, for example because the disk is full, leaves both as they were. The reason starts with `web.storage_full`, `web.storage_busy` or `web.storage_failed`.
-- A record that is damaged or missing is recovered from its backup. `SaveManager.load` returns the usual warning, and `Session.storage_view` has `web.storage_recovered`. A damaged record never replaces a good backup.
+- A record that is damaged or missing is recovered from its backup. `SaveManager.load` returns the usual warning, and `Session.storage_view` has `web.storage_recovered`. A damaged record never replaces a good backup, and neither does a save that was already damaged when the game wrote it, such as a bad import.
 
 A write that is still pending when the player closes the page may be lost. `SaveManager.drain` cannot wait for it, since the browser ends a write only between two frames. Save at checkpoints, not at the end.
 

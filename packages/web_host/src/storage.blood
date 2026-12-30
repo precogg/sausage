@@ -28,7 +28,9 @@ pub struct Storage {
     /// The page ends them in this order.
     jobs: Vec<Job> = []
     saved: platform.SaveStatus = .Idle
-    options_saved: platform.SaveStatus = .Idle
+    /// Failed writes of the options that nobody has asked for yet, the oldest first, and whether one that went well waits to be told.
+    options_failed: Vec<str> = []
+    options_done: bool = false
     problems: Vec<core.Diagnostic> = []
 }
 
@@ -116,11 +118,24 @@ pub fn Storage.slot(s: Storage, profile: str, slot: str) -> Option<u64> {
     s.slots.find_index({ x => x.profile == profile && x.slot == slot })
 }
 
+/// Whether the bytes are a save that `save.SaveManager` can load, or one of a newer build. The page keeps the answer with the record.
+priv fn is_whole(bytes: [u8]) -> bool {
+    try {
+        let h = save.decode_header(bytes)?
+        let stamp = std.json.decode<save.SlotStamp>(save.decode_summary(h, bytes)?)?
+        let _ = save.decode_payload(h, bytes)?
+        stamp.schema_version == h.schema_version
+    } catch { save.BadFrame.Newer(_) => true, save.BadFrame.Damaged(_) => false, std.json.Bad { .. } => false }
+}
+/// Whether a save may take the place of its backup: not when only the backup is whole. Other bytes, as of a cloud's note, may replace
+/// their like. `commit` in web/storage.ts has the same rule.
+priv fn may_rotate(primary: [u8], backup: Option<Vec<u8>>) -> bool { is_whole(primary) || !(if backup is .Some(b) { is_whole(b) } else { false }) }
+
 /// A write that the page took.
 pub fn Storage.begin(mut s: Storage, ticket: u32, move change: Change) {
     match change {
-        .Save { .. } => if !s.saving() { s.saved = .Pending },
-        .Options(_) => s.options_saved = .Pending,
+        .Save { .. } => if !(s.saved is .Err(_)) { s.saved = .Pending },
+        .Options(_) => s.options_done = false,
         .Delete { .. } => {},
     }
     s.jobs.push(Job { ticket, change: move change })
@@ -141,7 +156,7 @@ pub fn Storage.end(mut s: Storage, said: str) {
                     at
                 }
                 // As in the page: what is damaged never takes the place of a good backup.
-                if s.slots[i].primary is .Some(_) { s.slots[i].backup = std.mem.take(mut s.slots[i].primary) }
+                if s.slots[i].primary is .Some(old) && may_rotate(old, s.slots[i].backup) { s.slots[i].backup = std.mem.take(mut s.slots[i].primary) }
                 s.slots[i].primary = .Some(bytes.clone())
                 s.problems.retain { p => p.path != path }
                 if s.saved is .Pending { s.saved = .Ok }
@@ -158,18 +173,28 @@ pub fn Storage.end(mut s: Storage, said: str) {
         .Options(text) => if said.is_empty() {
             s.options = .Some(text.clone())
             s.problems.retain { p => p.path != "options.toml" }
-            if s.options_saved is .Pending { s.options_saved = .Ok }
+            s.options_done = true
         } else {
             let d = storage_problem("options.toml", said)
-            s.options_saved = status_of(d)
-            s.note(d)
+            s.fail_options(d)
         },
     }
+}
+pub fn Storage.fail_options(mut s: Storage, d: core.Diagnostic) {
+    let why = "${d.code}: ${d.message}; ${d.fix}"
+    // Of a game that never asks, one is enough.
+    if s.options_failed.is_empty() || s.options_failed[s.options_failed.len() - 1] != why { s.options_failed.push(why) }
+    s.note(d)
 }
 
 /// A failure is told even when a write after it went well. Each end is told once.
 pub fn Storage.take_saved(mut s: Storage) -> platform.SaveStatus { if s.saving() { .Pending } else { std.mem.replace(mut s.saved, .Idle) } }
-pub fn Storage.take_options_saved(mut s: Storage) -> platform.SaveStatus { if s.saving_options() { .Pending } else { std.mem.replace(mut s.options_saved, .Idle) } }
+pub fn Storage.take_options_saved(mut s: Storage) -> platform.SaveStatus {
+    // A failure stays until somebody hears it, whatever was written since.
+    if !s.options_failed.is_empty() { return .Err(s.options_failed.remove(0) ?? "") }
+    if s.saving_options() { return .Pending }
+    if std.mem.replace(mut s.options_done, false) { .Ok } else { .Idle }
+}
 
 pub fn Storage.list(s: Storage, profile: str) -> Vec<platform.SlotInfo> {
     [platform.SlotInfo { profile: x.profile.clone(), slot: x.slot.clone(), bytes: if x.primary is .Some(b) { b.len() } else { 0u64 }, has_backup: x.backup is .Some(_) }
@@ -204,7 +229,12 @@ priv fn refusal() -> str needs { Browser } {
     std.text.from_utf8_lossy(out[0..n.to_u64()])
 }
 
-/// Hears of all writes that have ended.
+/// Hears of all writes that have ended. What it hears waits for `poll_status` of the store that it belongs to.
+priv fn pump_storage(storage: u64) needs { Browser } {
+    let s = std.hot.box_take<Storage>(storage)
+    defer std.hot.box_put(storage, move s)
+    s.pump()
+}
 pub fn Storage.pump(mut s: Storage) needs { Browser } {
     while !s.jobs.is_empty() {
         let out = [0u8; 512]
@@ -248,7 +278,7 @@ pub layer SaveStore(storage: u64): platform.SaveStore needs { Browser } {
         let (p, x, key) = slot_key(profile, slot) ?? return false
         let s = std.hot.box_take<Storage>(storage)
         defer std.hot.box_put(storage, move s)
-        let ticket = Browser.storage_write(std.bytes.of_str(key), data, 1u32)
+        let ticket = Browser.storage_write(std.bytes.of_str(key), data, if is_whole(data) { 1u32 } else { 2u32 })
         if ticket == 0u32 {
             let d = storage_problem("${p}/${x}", refusal())
             s.saved = status_of(d)
@@ -292,8 +322,7 @@ pub layer OptionStore(storage: u64): platform.OptionStore needs { Browser } {
         let ticket = Browser.storage_write(std.bytes.of_str(OPTIONS), std.bytes.of_str(toml), 1u32)
         if ticket == 0u32 {
             let d = storage_problem("options.toml", refusal())
-            s.options_saved = status_of(d)
-            s.note(d)
+            s.fail_options(d)
             return false
         }
         s.begin(ticket, .Options(toml.clone()))
@@ -310,7 +339,7 @@ pub layer OptionStore(storage: u64): platform.OptionStore needs { Browser } {
 pub fn Session.storage_view(session: Session) -> StorageView {
     std.hot.with_box<Storage, StorageView>(session.storage) { s => StorageView {
         game_id: s.game_id.clone(), second: s.second, has_options: s.options is .Some(_), pending: s.jobs.len(), problems: s.problems.clone(),
-        slots: [platform.SlotInfo { profile: x.profile.clone(), slot: x.slot.clone(), bytes: if x.primary is .Some(b) { b.len() } else { 0u64 }, has_backup: x.backup is .Some(_) } for x in s.slots],
+        slots: [platform.SlotInfo { profile: x.profile.clone(), slot: x.slot.clone(), bytes: if x.primary is .Some(b) { b.len() } else { 0u64 }, has_backup: x.backup is .Some(_) } for x in s.slots if s.slot(x.profile, x.slot) is .Some(_)],
     } }
 }
 
@@ -318,7 +347,7 @@ pub fn Session.storage_view(session: Session) -> StorageView {
 /// other hosts, and the backup's when the save itself is damaged. `SaveManager.put` takes them back.
 pub fn Session.export_slot(session: Session, profile: str, slot: str) -> Option<Vec<u8>> {
     let (p, x, _) = slot_key(profile, slot) ?? return .None
-    std.hot.with_box<Storage, Option<Vec<u8>>>(session.storage) { s => { let v = s.slots[s.slot(p, x) ?? return .None]; if v.primary is .Some(_) { v.primary.clone() } else { v.backup.clone() } } }
+    std.hot.with_box<Storage, Option<Vec<u8>>>(session.storage) { s => { let v = s.slots[s.slot(p, x) ?? return .None]; if v.primary is .Some(b) && may_rotate(b, v.backup) { .Some(b.clone()) } else { v.backup.clone() } } }
 }
 /// Gives the player a file, as a download. Call it for a key or a click, as browsers may refuse it otherwise.
 pub fn Session.download(session: Session, name: str, bytes: [u8]) needs { Browser } { Browser.download(std.bytes.of_str(name), bytes) }
