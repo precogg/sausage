@@ -4,7 +4,7 @@
 - **Status:** Accepted
 - **Refines:** [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0059](0059-shared-focus-dialogs-and-headless-navigation.md)
 - **Builds on:** [ADR 0015](0015-rich-text-prompts-and-i18n.md), [ADR 0018](0018-unified-time-timelines-and-feel.md), [ADR 0037](0037-typography-precision-font-cooking-and-studio-harness.md)
-- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`)
+- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`), [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md) (adds width-constrained plain labels via `View.label` and `Style.tabular_digits`/`Style.scaled`)
 
 ## Context
 The first full game wanted two things of `packages/ui` that it built itself.
@@ -24,7 +24,7 @@ It is drawn where every one-line label is drawn, in `emit_label`: `text`, `butto
 - Sizes are in the units of the text, so they grow, turn and slant with it in a stage or a transform (`glyph_through` already scales `p0..p2`).
 - A size that is no number, or below 0, counts as 0 and is told (`ui.bad_text_paint`); a shader on the built-in letters is left out and told (`ui.text_fx_needs_font`), both when `text` or `button` is declared.
 - A label in a clip is left out only when its box, grown by how far its outline, glow and shadow reach, is outside the clip.
-- `TextPaint` takes the place of the effects that a game put on `text.Kit` layouts for one line of lettering. Fitting text into a width, wrapping, alignment within a rect, markup and the typewriter still go through `text.Kit` and `v.rich`, whose spans set their own shader.
+- `TextPaint` takes the place of the effects that a game put on `text.Kit` layouts for one line of lettering. ~~Fitting text into a width, wrapping, alignment within a rect,~~ (plain-text fitting, wrapping, and line alignment are provided by `View.label` / `fit_text` since [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md);) markup and the typewriter still go through `text.Kit` and `v.rich`, whose spans set their own shader.
 
 ### 2. In a theme
 `ui.FontToken` has the same parts, by the same names as in TOML (dual parity): `outline`, `outline_px`, `glow_px`, `shadow`, `shadow_x`, `shadow_y`, `shader` and `params` (up to four numbers). In a `.theme.toml`:

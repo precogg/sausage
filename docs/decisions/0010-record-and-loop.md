@@ -3,6 +3,7 @@
 - **Date:** 2026-12-23
 - **Status:** Accepted
 - **Refines:** [ADR 0008](0008-build-run-dev.md), [ADR 0009](0009-physics-snapshots.md)
+- **Amended by:** [ADR 0115](0115-held-world-inspection.md) (a reload while held under F8 defers automatic loop restart until live resume and answers `loop wait` with `loop.held`)
 
 ## Context
 To tune a jump, you make the same jump after every edit, and it is never quite the same. With a checkpoint and the input of each tick after it, the game can make that jump again by itself.

@@ -3,6 +3,7 @@
 - **Date:** 2026-12-23
 - **Status:** Accepted
 - **Refines:** [ADR 0001](0001-three-ring-workspace-and-dependencies.md), [ADR 0007](0007-gpu-and-render-as-built.md), [ADR 0014](0014-game-options.md)
+- **Amended by:** [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md) (adds `{link:<id>}...{/link}` markup spans, locale link-parity checks, unified stateful cluster/line-break helpers, and `TextLayout` hit-testing/extent/span geometry)
 
 ## Context
 Expressive game text—Ace Attorney-style dialogue timelines with audio blips and mid-sentence events, Mario & Luigi-style per-glyph wave/bounce/squash motion and stylized shaders, seat-aware controller/keyboard prompt icons that flip live when a player switches devices or rebinds keys, and real localization—is routinely fragmented across separate plugins in traditional engines. When markup, bindings, typewriter reveal, icons, and shaders do not share one pipeline, words jump lines mid-reveal, prompt icons break baseline alignment, and translations drift out of sync with code.

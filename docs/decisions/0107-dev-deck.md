@@ -6,6 +6,7 @@
 - **Builds on:** [ADR 0008](0008-build-run-dev.md), [ADR 0010](0010-record-and-loop.md), [ADR 0013](0013-pictures-of-play.md), [ADR 0029](0029-window-and-cursor.md), [ADR 0037](0037-typography-precision-font-cooking-and-studio-harness.md), [ADR 0042](0042-game-dev-commands-and-domain-tape-records.md), [ADR 0057](0057-dev-request-and-reply.md), [ADR 0073](0073-host-environment-and-platform-facts.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0087](0087-decision-trace.md), [ADR 0093](0093-visual-editor.md)
 - **Amends:** [ADR 0011](0011-ask-the-player.md) (the card), [ADR 0020](0020-live-timeline-and-rolling-dvr.md) (the F8 strip), [ADR 0030](0030-dev-perf-hud-and-flight-recorder.md) (the F9 HUD), [ADR 0085](0085-state-inspector.md) (the F10 panel)
 - **Extends:** [ADR 0073](0073-host-environment-and-platform-facts.md) (what the safe inset says in `sausage dev`)
+- **Amended by:** [ADR 0115](0115-held-world-inspection.md) (the deck gains a camera/follow pill, a Subject Card, structured actor decisions, and exact `State` focus while held)
 
 ## Open questions (all three answered by the user on 2026-12-26, as recommended)
 

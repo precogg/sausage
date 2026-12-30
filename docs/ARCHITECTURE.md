@@ -200,9 +200,12 @@ sausage/
 │   ├── options/                  # Ring 1: Typed `@options.Schema` settings, layers, persistence and profiles (ADR 0014)
 │   ├── options_ui/               # Ring 1: Schema-driven options menu built on `ui` (ADR 0014)
 │   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, stages, transforms, canvases, masks, controls, themes, tree dump
+│   ├── ui_kit/                   # Ring 1 (optional): Tables with columns to sort and drag, and rich text to read, select and follow links in, built on `ui` (ADR 0116)
 │   ├── text/                     # Ring 1: Rich-text markup, locales, seat prompts, line breaking, typewriter and glyph motion (ADR 0015)
 │   ├── deck/                     # Ring 1 (dev only): The deck that `sausage dev` lays over the lower edge of a game: its bar, and the tape with events, costs and clocks (ADR 0107)
 │   ├── edit/                     # Ring 1 (dev/editor only): Scene inspection, picking, gizmos, `sausage edit` commands and in-game editor panels (ADR 0093)
+│   ├── inspect/                  # Ring 1 (dev only): What a game tells of its world while `sausage dev` holds it, the fly/orbit and 2D cameras, picking and follow (ADR 0115)
+│   ├── ui_probe/                 # Ring 1 (dev only): Finds widgets of a finished `ui` frame by what they are, and gives the clicks and pad steps that use them, for tests and agents (ADR 0116)
 │   ├── observe/                  # Ring 1: Game Tape, PNG/filmstrip compositor, visual/semantic diff, decision traces, video writer
 │   ├── look/                     # Ring 1: Sky, fog and camera effects as `.look.toml` files, presets, and going from one look to another (ADR 0045)
 │   ├── save/                     # Ring 1: Save slots (checked container, backup recovery, migrations, write queue), OS storage paths, and slots in step with a store's cloud (ADR 0094)
@@ -214,7 +217,7 @@ sausage/
 ├── vendor/                       # Pinned native sources/build scripts (SDL3, JoltPhysics, ENet, libsodium, libopus)
 ├── games/
 │   └── ragball/                  # Full showcase game built with `sausage new` (ADR 0031)
-└── examples/                     # See examples/README.md for all 19 labs, sandboxes, and proofs
+└── examples/                     # See examples/README.md for all 20 labs, sandboxes, and proofs
 ```
 
 ### 4.2 A Consumer Game Repo (e.g., `precogg/my-game`)
@@ -277,6 +280,7 @@ The CLI supports both the standard engine commands and game-specific development
 Sausage controls the main loop in `packages/runner` + `packages/host` + `packages/guest`, keeping a stable native host alive while game code reloads:
 - Only `sausage dev` (and `sausage editor`) links `runner`, `host`, `guest`, `deck`, and `edit`; production `app/` binaries never link them.
 - **File-based command & telemetry IPC** under `.sausage/dev/` drives `sausage pad`, `sausage look`, `sausage request`, `sausage ask`, `sausage say`, `sausage loop`, `sausage dvr`, `sausage audio`, and `sausage perf`, while `.sausage/dev/state.json` exposes live runner state and `sausage dev --jsonl` streams lifecycle events.
+- For periodic updates of `state.json`, the runner captures a packed snapshot and the corresponding telemetry together. A worker decodes that private copy, encodes the JSON and replaces the file atomically. It finishes before a synchronous reply or library unload. Libraries without the optional snapshot export use the synchronous path.
 - **Fail-fast crash capture**: Any Blood trap in game code is caught by `packages/host`, rolled back to the last good checkpoint, and saved as a self-contained crash take under `.sausage/dev/crashes/tick_<T>/` (`crash.json`, `take.json`, `trace.jsonl`, `timeline.jsonl`, `perf.jsonl`).
 
 ---
@@ -354,12 +358,14 @@ A clean, explicit, game-agnostic GPU abstraction over `SDL_GPU`:
 - **Shaders & Reflection**: WGSL (`.saus.wgsl`, [ADR 0035](decisions/0035-wgsl-shaders.md)) compiled by `bnaga`, in pure Blood, during `sausage cook` into SPIR-V (Vulkan) and Metal's language, of which `sausage build` ships what its system can use ([ADR 0110](decisions/0110-metal-shaders-by-default.md)), and on request, through Microsoft's DXC, into DXIL for Direct3D 12 ([ADR 0069](decisions/0069-shaders-for-direct3d-12-and-metal.md); that driver is not proven yet). Binding counts and uniform layouts come from shader reflection—never hand-duplicated in C structs.
 - **Render Graph**: A frame is built as a small list of declarative passes (`PassDesc` declaring color/depth attachments, sampled textures, clear/load/store ops, viewport/scissor rects, and draw/compute commands). `gpu` validates pass edges, manages transitions, executes passes onto `SDL_GPU`, and supports **offscreen texture readback** (for PNG screenshots, contact sheets, and portrait baking).
 
+With the render channel enabled, the dev runner samples every 15th Vulkan submission. In `sausage tape perf`, `render.gpu_ms` sums GPU pass intervals. The shadow, AO and scene counters group related passes. `render.gpu_frame` identifies the source submission, since results arrive on a later tick. The latest ordered pass list is in `.sausage/dev/state.json` under `gpu_time.passes`. Uploads and presentation sit outside these timestamps. `render.gpu_submit` remains a CPU span that can include waiting. Drivers without timestamp support return an empty list. The profiler skips submissions over 128 passes or with no free query slot.
+
 What exists so far, and the limits, are in [ADR 0007](decisions/0007-gpu-and-render-as-built.md). Compute passes are still to come; Metal has drawn the renderer's proofs, but no window yet ([ADR 0110](decisions/0110-metal-shaders-by-default.md)); DXIL is cooked but has not run on Direct3D 12 ([ADR 0069](decisions/0069-shaders-for-direct3d-12-and-metal.md)).
 
 #### Tier 2: `packages/render` (Opinionated Default Pipeline on Top of `gpu`)
 Ships with the engine and drives games such as Ragball and Fireflies while proving `gpu` in production:
 - **Standard Frame Graph**:
-  1. **Shadow Pass** (directional sun shadow map, skinned + static + instanced)
+  1. **Shadow Pass** (directional sun shadow map, skinned + static + instanced). Far tiles can be reused only when they contain no transient casters and no transient caster can reach them this frame. Live shadow-casting sets also prevent reuse.
   2. **Scene Pass** (linear HDR, configurable MSAA, per-viewport):
      - Skybox / gradient / dome
      - Instanced static meshes (stadiums, crowds, props)

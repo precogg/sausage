@@ -4,7 +4,7 @@
 - **Status:** Accepted
 - **Refines:** [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0059](0059-shared-focus-dialogs-and-headless-navigation.md)
 - **Builds on:** [ADR 0058](0058-game-key-bindings-pad-makers-and-key-labels.md), [ADR 0010](0010-record-and-loop.md), [ADR 0020](0020-live-timeline-and-rolling-dvr.md)
-- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`)
+- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`), [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md) (adds single-line selection, Shift+click/drag, ordered clipboard drain, and programmatic `View.begin_writing`)
 
 ## Context
 
@@ -51,7 +51,7 @@ It is a `core.HotState`~~, `bind.Pack`~~ and `std.Json` (without `bind.Pack` sin
 
 ### 3. Paste is typed text
 
-While SDL text input is on, the shim turns Ctrl+V, Command+V, Shift+Insert and the Paste key into typed text from the clipboard, as if the player had typed it. So a tape has it, and repeats it without a clipboard; the frame keeps its 64 bytes and the rest comes with the next ticks, as fast typing does, however often the screen polls for a tick ([ADR 0080](0080-a-poll-that-knows-what-waits.md)). One paste gives at most 256 bytes, cut before a character that does not fit whole; a longer one is told as `window.paste_cut`, with both lengths. A name or an address needs far less. The key comes as well, for a game that wants it. Line ends are left out by the box. There is no selection and so no copy or cut.
+While SDL text input is on, the shim turns Ctrl+V, Command+V, Shift+Insert and the Paste key into typed text from the clipboard, as if the player had typed it. So a tape has it, and repeats it without a clipboard; the frame keeps its 64 bytes and the rest comes with the next ticks, as fast typing does, however often the screen polls for a tick ([ADR 0080](0080-a-poll-that-knows-what-waits.md)). One paste gives at most 256 bytes, cut before a character that does not fit whole; a longer one is told as `window.paste_cut`, with both lengths. A name or an address needs far less. The key comes as well, for a game that wants it. Line ends are left out by the box. ~~There is no selection and so no copy or cut.~~ *(Single-line selection and ordered clipboard drain added by [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md).)*
 
 ### 3a. Keys keep their place among the letters
 

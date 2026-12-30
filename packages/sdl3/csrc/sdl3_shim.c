@@ -704,6 +704,11 @@ uint64_t sausage_sdl_gpu_read(uint64_t ctx, uint32_t texture, uint8_t *out, size
     return g ? sg_gpu_read(g, texture, out, len) : 0;
 }
 
+uint32_t sausage_sdl_gpu_timings(uint64_t ctx, SgTiming *out, size_t cap, uint32_t every) {
+    SgGpu *g = sdl_of(ctx)->gpu;
+    return g ? sg_gpu_timings(g, out, cap, every) : 0;
+}
+
 void sausage_sdl_gpu_stats(uint64_t ctx, SgGpuStats *out, size_t out_len) {
     const SgGpu *g = sdl_of(ctx)->gpu;
     if (out_len) *out = g ? sg_gpu_stats(g) : (SgGpuStats){ 0 };

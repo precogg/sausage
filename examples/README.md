@@ -1,6 +1,6 @@
 # Examples
 
-All 19 examples in `examples/`, grouped by how they are run. Build native dependencies once from the repository root (`bun tools/build_deps.ts` and `blood pkg fetch`) before running them.
+All 20 examples in `examples/`, grouped by how they are run. Build native dependencies once from the repository root (`bun tools/build_deps.ts` and `blood pkg fetch`) before running them.
 
 ## Standalone Sausage projects
 
@@ -27,6 +27,7 @@ Workspace members built and run directly from the repository root with `blood ru
 | [`geo_proof`](geo_proof/) | Procedural 3D architecture built in Ring 0 with `packages/geo`, rendered from six sides |
 | [`sandbox_ui_seats`](sandbox_ui_seats/) | 4-seat split-screen and shared couch focus navigation in `packages/ui` |
 | [`sandbox_ui_stage`](sandbox_ui_stage/) | 2D UI stages, affine transforms, vector canvases, masks, text controls, and themes |
+| [`sandbox_ui_kit`](sandbox_ui_kit/) | A reading room of `packages/ui_kit` and `packages/ui`: a table of 100,000 rows, a page with links, a search and notes; checks itself on the GPU at densities 1 and 2, and opens a window with `-- --window` |
 | [`sandbox_audio`](sandbox_audio/) | Multi-bus audio mixer, DSP, and offline sample verification (`SDL_AUDIO_DRIVER=dummy` for headless) |
 | [`sandbox_net_chaos`](sandbox_net_chaos/) | Host + 3 guests synchronized over `netlab.Chaos` at 100 ms RTT and 2% packet loss |
 | [`sandbox_netcode`](sandbox_netcode/) | Full `packages/netcode` session: 8 machines, 22 figures, packet loss, and rewind over both `netlab` and live ENet |
