@@ -76,3 +76,148 @@ test "baudio only replaces a voice of equal or lower priority" {
         assert m.view().voices == 0u32
     }
 }
+
+test "Ogg refills across packets and crossfaded loops without allocations" {
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        let desc = platform.StreamDesc { target_frames: 1u32, start_frame: 16 }
+        let play = platform.StreamPlayback { start_frame: 33u32, looping: 1u32, loop_start: 57u32, loop_end: 1701u32, crossfade_frames: 301u32 }
+        let id = platform.Audio.open_ogg_stream(assets.beep_ogg(),desc,play)
+        assert id.valid() && m.view().streams == 1u32
+        assert platform.Audio.stream_room(id) == 0u32 && platform.Audio.push_pcm(id,[1.0f32]) == 0u32
+        let block = [0.0f32; 512]
+        for i in 0..100u64 {
+            assert steady(m,mut block)
+            if i == 0 { for x in block[..32] { assert x == 0.0f32 } }
+            assert m.view().streams == 1u32 && m.view().refused == 0
+        }
+        assert m.view().peaks[3] > 0.0f32
+        platform.Audio.set_stream_gain(id,0.0f32,0.0f32)
+        assert steady(m,mut block)
+        for x in block { assert x == 0.0f32 }
+        platform.Audio.set_stream_gain(id,1.0f32,0.0f32)
+        platform.Audio.close_stream_at(id,0.0f32,platform.Audio.mix_frame()+121)
+        assert steady(m,mut block)
+        assert m.view().streams == 0u32 && m.view().peaks[3] > 0.0f32
+        for x in block[242..] { assert x == 0.0f32 }
+    }
+}
+
+test "Ogg rejects malformed input and ranges and reaps closed and finished readers" {
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        let file = assets.beep_ogg()
+        let d = platform.StreamDesc {}
+        let p = platform.StreamPlayback {}
+        assert !platform.Audio.open_ogg_stream(file[..file.len()-1],d,p).valid()
+        assert !platform.Audio.open_ogg_stream([],d,p).valid()
+        for target in [0u32,16385u32] {
+            assert !platform.Audio.open_ogg_stream(file,platform.StreamDesc { target_frames: target },p).valid()
+        }
+        for bad in [platform.StreamPlayback { looping: 2u32 },platform.StreamPlayback { start_frame: 16000u32 },
+            platform.StreamPlayback { loop_start: 1u32 },platform.StreamPlayback { loop_end: 22u32 },
+            platform.StreamPlayback { looping: 1u32, loop_end: 16001u32 },
+            platform.StreamPlayback { looping: 1u32, loop_start: 15u32, loop_end: 15u32 },
+            platform.StreamPlayback { looping: 1u32, crossfade_frames: 8001u32 },
+            platform.StreamPlayback { looping: 1u32, start_frame: 15999u32, crossfade_frames: 2u32 }] {
+            assert !platform.Audio.open_ogg_stream(file,d,bad).valid()
+        }
+        let id = platform.Audio.open_ogg_stream(file,d,p)
+        assert id.valid()
+        platform.Audio.close_stream(id,0.0f32)
+        assert m.view().streams == 0u32
+        assert platform.Audio.open_ogg_stream(file,d,p).valid()
+        platform.Audio.stop_all(0.0f32)
+        assert m.view().streams == 0u32
+        assert platform.Audio.open_ogg_stream(file,d,platform.StreamPlayback { start_frame: 15990u32 }).valid()
+        let block = [0.0f32; 128]
+        assert steady(m,mut block) && m.view().streams == 0u32
+        file[file.len()-1] ^= 1u8
+        assert !platform.Audio.open_ogg_stream(file,d,p).valid()
+    }
+}
+
+priv fn put_le(mut page: [u8], offset: u64, value: u32) {
+    for i in 0..4u64 { page[offset+i] = ((value >> (8*i).to_u32()) & 255u32).to_u8() }
+}
+
+priv fn seal(mut page: [u8]) {
+    put_le(mut page,22,0u32)
+    let crc = 0u32
+    for byte in page {
+        crc ^= byte.to_u32() << 24
+        for _ in 0..8 { crc = (crc << 1) ^ (crc >> 31).wrapping_mul(0x04c11db7u32) }
+    }
+    put_le(mut page,22,crc)
+}
+
+test "44.1 kHz Ogg seeks beyond 256 MiB of PCM with a bounded queue" {
+    // Repeat the fixture's final page of 32 silent 256-frame packets.
+    let file = assets.beep_ogg()
+    put_le(mut file,40,44100u32)
+    seal(mut file[..58])
+    let page = file[3312..].to_vec()
+    file[3317] = 0u8
+    put_le(mut file,3318,16128u32)
+    seal(mut file[3312..])
+    let total = 16128u32
+    for seq in 4u32..=8195u32 {
+        total += 8192u32
+        page[5] = if seq == 8195u32 { 4u8 } else { 0u8 }
+        put_le(mut page,6,total)
+        put_le(mut page,18,seq)
+        seal(mut page)
+        for byte in page { file.push(byte) }
+    }
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        let id = platform.Audio.open_ogg_stream(file,platform.StreamDesc { target_frames: 32u32 },
+            platform.StreamPlayback { start_frame: total-441u32 })
+        assert id.valid()
+        let block = [0.0f32; 512]
+        assert steady(m,mut block) && m.view().streams == 1u32
+        assert steady(m,mut block) && m.view().streams == 0u32
+        assert m.view().refused == 0
+    }
+}
+
+test "a malformed floor in a later packet stops only the damaged stream" {
+    let file = assets.beep_ogg()
+    file[3371] = 2u8
+    seal(mut file[3312..])
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        let d = platform.StreamDesc { target_frames: 128u32 }
+        assert platform.Audio.open_ogg_stream(file,d,platform.StreamPlayback {}).valid()
+        assert platform.Audio.open_ogg_stream(assets.beep_ogg(),d,platform.StreamPlayback {}).valid()
+        let block = [0.0f32; 512]
+        for _ in 0..200 { assert steady(m,mut block) }
+        assert m.view().streams == 1u32 && m.view().refused == 1
+    }
+}
+
+test "Ogg close before start cancels playback and a gain change cannot undo a close fade" {
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        let file = assets.beep_ogg()
+        let play = platform.StreamPlayback { looping: 1u32 }
+        let delayed = platform.Audio.open_ogg_stream(file,platform.StreamDesc { start_frame: 1000 },play)
+        assert delayed.valid()
+        platform.Audio.close_stream_at(delayed,0.01f32,50)
+        let block = [0.0f32; 256]
+        assert steady(m,mut block) && m.view().streams == 0u32
+        let id = platform.Audio.open_ogg_stream(file,platform.StreamDesc {},play)
+        assert id.valid() && steady(m,mut block)
+        platform.Audio.close_stream(id,0.002f32)
+        platform.Audio.set_stream_gain(id,1.0f32,0.0f32)
+        assert steady(m,mut block) && m.view().streams == 0u32
+        file[39] = 3u8
+        seal(mut file[..58])
+        assert !platform.Audio.open_ogg_stream(file,platform.StreamDesc {},play).valid()
+    }
+}

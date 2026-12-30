@@ -1,0 +1,93 @@
+namespace audio_baudio
+
+struct Ogg {
+    readers: baudio.vorbis.Readers
+    at: u64
+    start: u64
+    end: u64
+    fade: u64
+    looping: bool
+    main: u64 = 0
+}
+
+// Refill between 128-frame blocks. The queue holds at least one full block
+// at source rate plus linear interpolation lookahead, even for target 1.
+priv fn queue_size(rate: u32, target: u32) -> u64 {
+    std.num.max(target.to_u64(), (128 * rate.to_u64() + 47999) / 48000 + 2)
+}
+
+priv fn Ogg.fill(mut o: Ogg, mut engine: baudio.Mixer, key: baudio.StreamId) -> bool {
+    let .Ok(info) = try { engine.stream_info(key)? } else { return false }
+    if info.ended { return true }
+    let channels = info.format.channels
+    let left = info.free()
+    let samples = [0.0f32; 512]
+    let head = [0.0f32; 512]
+    let overlap = o.end - o.fade
+    while left > 0 {
+        let blending = o.at >= overlap
+        let limit = if blending { o.end } else { overlap }
+        let count = std.num.min(256u64,std.num.min(left,limit-o.at))
+        let n = count*channels
+        let .Ok(got) = try { o.readers.read_into(o.main,mut samples[..n])? } else { return false }
+        if got != count { return false }
+        if blending {
+            let other = 1-o.main
+            if o.at == overlap && try { o.readers.restart(other)? } is .Err { return false }
+            let .Ok(more) = try { o.readers.read_into(other,mut head[..n])? } else { return false }
+            if more != count { return false }
+            for i in 0..count {
+                let t = (o.at-overlap+i+1).to_f32()/(o.fade+1).to_f32()
+                for c in 0..channels {
+                    let k = i*channels+c
+                    samples[k] += (head[k]-samples[k])*t
+                }
+            }
+        }
+        let .Ok(written) = try { engine.write_stream(key,samples[..n])? } else { return false }
+        if written != count { return false }
+        left -= count
+        o.at += count
+        if o.at == o.end {
+            if !o.looping { return try { engine.finish_stream(key)? } is .Ok }
+            // The head reader has already consumed the overlap.
+            if blending { o.main = 1-o.main }
+            else if try { o.readers.restart(o.main)? } is .Err { return false }
+            o.at = o.start+o.fade
+        }
+    }
+    true
+}
+
+fn State.ogg(mut s: State, file: [u8], desc: platform.StreamDesc, p: platform.StreamPlayback) -> u32 {
+    if !s.valid_stream(desc) || p.looping > 1u32 { return s.reject() }
+    let at = p.start_frame.to_u64()
+    let start = p.loop_start.to_u64()
+    let fade = p.crossfade_frames.to_u64()
+    let .Ok(readers) = try { baudio.vorbis.Readers.open(file,at,start,fade != 0)? } else { return s.reject() }
+    let format = readers.format()
+    let rate = format.sample_rate
+    let total = readers.frames()
+    let end = if p.loop_end == 0u32 { total } else { p.loop_end.to_u64() }
+    if rate < 4000u32 || rate > 192000u32 || total > 3600*rate.to_u64() ||
+        end > total || start >= end || at >= end || fade > (end-start)/2 || fade > end-at ||
+        (p.looping == 0u32 && (start != 0 || fade != 0 || end != total)) { return s.reject() }
+    let source = Ogg { readers: move readers, at, start, end, fade, looping: p.looping == 1u32 }
+    let .Ok(k) = try { s.engine.add_stream(format,queue_size(rate,desc.target_frames))? } else { return s.reject() }
+    if !source.fill(mut s.engine,k) {
+        if try { s.engine.remove_stream(k)? } is .Err { s.stats.refused += 1 }
+        return s.reject()
+    }
+    let id = s.start(stream_cue(desc),.None,.Some(k))
+    if id == 0u32 { if try { s.engine.remove_stream(k)? } is .Err { s.stats.refused += 1 } }
+    else { s.playing[s.playing.len()-1].ogg = .Some(move source) }
+    id
+}
+
+fn refill(mut engine: baudio.Mixer, mut p: Playing) -> bool {
+    let .Some(k) = p.stream else { return true }
+    let .Some(source) = p.ogg.take() else { return true }
+    let ok = source.fill(mut engine,k)
+    p.ogg = .Some(move source)
+    ok
+}

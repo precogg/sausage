@@ -90,8 +90,12 @@ priv fn synthesize(config: Setup, packet: std.bytes.Bytes, mut state: Synthesis,
 /// Sequential reader. Keep the compressed data alive until the last read.
 pub struct Decoder {
     priv data: [u8]
-    priv stream: Stream
     priv config: Setup
+    priv cursor: Cursor
+}
+
+priv struct Cursor {
+    priv stream: Stream
     priv state: Synthesis
     priv packet: std.bytes.Bytes
     priv pending: Vec<f32>
@@ -109,22 +113,23 @@ pub fn Decoder.open(data: [u8]) -> Decoder fails { Error } {
     let config = headers(data, mut stream)?
     // Reuse the largest packet capacity seen during the timing pass.
     let packet = std.bytes.Bytes.new()
-    let frames = duration(data, config, stream, mut packet)?
+    let marks: Vec<Mark> = []
+    let frames = duration(data, config, stream, mut packet, [], mut marks)?
     let id = config.id
     Decoder {
-        data, stream, config: move config, state: synthesis(id), frames,
-        packet: move packet, pending: Vec.filled(id.large / 2 * id.format.channels, 0.0f32)
+        data, config: move config, cursor: Cursor { stream, state: synthesis(id), frames,
+            packet: move packet, pending: Vec.filled(id.large / 2 * id.format.channels, 0.0f32) }
     }
 }
 
 pub fn Decoder.format(decoder: Decoder) -> baudio.Format { decoder.config.id.format }
 
-pub fn Decoder.frames(decoder: Decoder) -> u64 { decoder.frames }
+pub fn Decoder.frames(decoder: Decoder) -> u64 { decoder.cursor.frames }
 
-priv fn refill(mut d: Decoder) fails { Error } {
+priv fn refill(data: [u8], config: Setup, mut d: Cursor) fails { Error } {
     d.failed = true
-    read_packet(d.data, mut d.stream, mut d.packet)?
-    let count = synthesize(d.config, d.packet, mut d.state, mut d.pending)?
+    read_packet(data, mut d.stream, mut d.packet)?
+    let count = synthesize(config, d.packet, mut d.state, mut d.pending)?
     d.at = 0
     d.available = std.num.min(d.frames - d.position, count)
     d.failed = false
@@ -133,13 +138,17 @@ priv fn refill(mut d: Decoder) fails { Error } {
 /// Return frames written. Leave the unwritten tail alone. A partial frame
 /// consumes nothing. Discard the decoder and output on a packet error.
 pub fn Decoder.read_into(mut decoder: Decoder, mut output: [f32]) -> u64 fails { Error } {
+    read_frames(decoder.data, decoder.config, mut decoder.cursor, mut output)?
+}
+
+priv fn read_frames(data: [u8], config: Setup, mut decoder: Cursor, mut output: [f32]) -> u64 fails { Error } {
     if decoder.failed { fail .InvalidPacket }
-    let channels = decoder.format().channels
+    let channels = config.id.format.channels
     if output.len() % channels != 0 { fail .PartialFrame }
     let requested = output.len() / channels
     let written = 0u64
     while written < requested && decoder.position < decoder.frames {
-        if decoder.available == 0 { refill(mut decoder)? }
+        if decoder.available == 0 { refill(data, config, mut decoder)? }
         let count = std.num.min(requested - written, decoder.available)
         let src = decoder.pending.view_of()[decoder.at * channels..(decoder.at + count) * channels]
         let _ = std.slice.copy_from(mut output[written * channels..(written + count) * channels], src)
@@ -150,7 +159,7 @@ pub fn Decoder.read_into(mut decoder: Decoder, mut output: [f32]) -> u64 fails {
     }
     // Even a completely trimmed last packet must decode successfully.
     if decoder.position == decoder.frames && !(decoder.stream.eos && decoder.stream.lace == decoder.stream.end) {
-        refill(mut decoder)?
+        refill(data, config, mut decoder)?
     }
     written
 }
@@ -160,10 +169,66 @@ pub fn Decoder.read_into(mut decoder: Decoder, mut output: [f32]) -> u64 fails {
 pub fn decode(data: [u8], max_bytes: u64) -> baudio.Clip fails { Error } {
     let decoder = Decoder.open(data)?
     let format = decoder.format()
-    if decoder.frames > max_bytes / 4 / format.channels { fail .TooLarge }
-    let samples = Vec.filled(decoder.frames * format.channels, 0.0f32)
+    if decoder.cursor.frames > max_bytes / 4 / format.channels { fail .TooLarge }
+    let samples = Vec.filled(decoder.cursor.frames * format.channels, 0.0f32)
     let dst = samples.view_of_mut()
     let _ = decoder.read_into(mut dst)?
     let .Ok(clip) = try baudio.Clip.new(format, move samples) else { fail .InvalidPacket }
     move clip
+}
+
+
+/// Owned compressed input with one or two independent readers. Both share
+/// setup tables and a constant-size bookmark for repeated reads.
+pub struct Readers {
+    priv data: Vec<u8>
+    priv config: Setup
+    priv cursors: Vec<Cursor>
+    priv restart: Mark
+}
+
+pub fn Readers.open(data: [u8], first: u64, restart: u64, second: bool) -> Readers fails { Error } {
+    let stream = Stream {}
+    let config = headers(data, mut stream)?
+    let packet = std.bytes.Bytes.new()
+    let marks = [Mark { stream }, Mark { stream }]
+    let frames = duration(data, config, stream, mut packet, [first, restart], mut marks)?
+    if first >= frames || restart >= frames { fail .InvalidGranule }
+    let id = config.id
+    let cursors: Vec<Cursor> = []
+    if second {
+        // The timing pass left packet sized for the largest compressed packet.
+        cursors.push(Cursor { stream, state: synthesis(id), frames, packet: std.bytes.Bytes.with_capacity(packet.cap()),
+            pending: Vec.filled(id.large / 2 * id.format.channels, 0.0f32) })
+    }
+    cursors.push(Cursor { stream, state: synthesis(id), frames, packet: move packet,
+        pending: Vec.filled(id.large / 2 * id.format.channels, 0.0f32) })
+    let readers = Readers { data: data.to_vec(), config: move config, cursors: move cursors, restart: std.mem.replace(mut marks[1], Mark { stream }) }
+    jump(readers.data, readers.config, mut readers.cursors[0], marks[0])?
+    move readers
+}
+
+priv fn jump(data: [u8], config: Setup, mut c: Cursor, mark: Mark) fails { Error } {
+    c.stream = mark.stream
+    c.position = mark.frame
+    c.state.previous = 0
+    c.available = 0
+    if mark.skip != 0 {
+        refill(data, config, mut c)?
+        refill(data, config, mut c)?
+        c.at = mark.skip
+        c.available -= mark.skip
+        c.position += mark.skip
+    }
+}
+
+pub fn Readers.restart(mut r: Readers, index: u64) fails { Error } {
+    if index >= r.cursors.len() { fail .InvalidPacket }
+    jump(r.data, r.config, mut r.cursors[index], r.restart)?
+}
+pub fn Readers.format(r: Readers) -> baudio.Format { r.config.id.format }
+pub fn Readers.frames(r: Readers) -> u64 { r.cursors[0].frames }
+pub fn Readers.read_into(mut r: Readers, index: u64, mut output: [f32]) -> u64 fails { Error } {
+    if index >= r.cursors.len() { fail .InvalidPacket }
+    read_frames(r.data, r.config, mut r.cursors[index], mut output)?
 }
