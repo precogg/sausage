@@ -1,12 +1,321 @@
-/// `runner_core.DesktopOps` and `GpuOps` over bgpu and its window, for `sausage dev`.
-/// The tables come with the rest of ADR 0114, slice 4: exports named `sausage_runner_bgpu_*`, and their addresses in the table.
+/// `runner_core.DesktopOps` over bgpu's own window, for `sausage dev` without a C archive (ADR 0114). gpu.blood has the GPU.
+///
+/// There are no pads, clipboard, displays, dropped files or cursors of a game's own here. What asks for one gets 0, and `last_error` tells of
+/// the first since it was last asked.
 namespace runner_bgpu
 
-test "a window without a screen and a GPU open and close here" {
-    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, std.Log.Null } {
-        let window = window_bgpu.Session.open("test", 8u32, 8u32, true)?
-        let gpu = try { gpu_bgpu.Session.headless(8u32, 8u32)? } catch { e => { window.close(); fail core.Diagnostic { code: "gpu.no_device", message: e.text() } } }
-        gpu.close()
-        window.close()
+/// `gpu` is the `Device` that draws on it, 0 for none.
+priv linear struct Open { window: window_bgpu.Session, mode: u32, gpu: u64 = 0u64, haptics: runner_core.HapticsStats = runner_core.HapticsStats {} }
+
+priv fn flag(on: bool) -> u32 { if on { 1u32 } else { 0u32 } }
+priv fn is_number(x: f32) -> bool { x - x == 0.0f32 }
+priv fn handle_of(window: u64) -> u64 { std.hot.with_box<Open, u64>(window) { o => o.window.handle } }
+/// In pixels.
+priv fn size_of(window: u64) -> (u32, u32) { std.hot.with_box<Open, (u32, u32)>(window) { o => { let s = o.window.window_state(); (s.pixel_w, s.pixel_h) } } }
+
+priv fn raw_event(e: platform.WindowEvent) -> runner_core.RawWindowEvent {
+    match e {
+        .Resized { pixel_w, pixel_h } => runner_core.RawWindowEvent { a: pixel_w, b: pixel_h },
+        .DisplayScaleChanged { pixel_density, content_scale } => runner_core.RawWindowEvent { kind: 1u32, x: pixel_density, y: content_scale },
+        .DisplayChanged { display_id } => runner_core.RawWindowEvent { kind: 2u32, a: display_id },
+        .FocusChanged { focused } => runner_core.RawWindowEvent { kind: 3u32, a: flag(focused) },
+        .Minimized { minimized } => runner_core.RawWindowEvent { kind: 4u32, a: flag(minimized) },
+        .Occluded { occluded } => runner_core.RawWindowEvent { kind: 5u32, a: flag(occluded) },
+        .CloseRequested | .FileDropped => runner_core.RawWindowEvent { kind: 6u32 },
+    }
+}
+priv fn event_from(e: runner_core.RawWindowEvent) -> platform.WindowEvent {
+    match e.kind {
+        0u32 => .Resized { pixel_w: e.a, pixel_h: e.b },
+        1u32 => .DisplayScaleChanged { pixel_density: e.x, content_scale: e.y },
+        2u32 => .DisplayChanged { display_id: e.a },
+        3u32 => .FocusChanged { focused: e.a != 0u32 },
+        4u32 => .Minimized { minimized: e.a != 0u32 },
+        5u32 => .Occluded { occluded: e.a != 0u32 },
+        _ => .CloseRequested,
+    }
+}
+
+priv const HOST_PRESET_ENV: str = "SAUSAGE_HOST_PRESET"
+/// None for nothing or spaces.
+priv fn read_preset(word: str) -> Option<platform.HostPreset> fails { core.Diagnostic } {
+    if word.trim().is_empty() { return .None }
+    try { .Some(platform.HostPreset.parse(word)?) } catch { d => fail core.Diagnostic { path: HOST_PRESET_ENV, fix: "set ${HOST_PRESET_ENV} to one of these names, or unset it", ..d } }
+}
+
+@export("sausage_runner_bgpu_desktop_open") pub fn desktop_open(title: [u8], how: runner_core.DesktopOpen, mut why: [u8]) -> u64 {
+    match try { provide { std.Unsafe } { provide { bgpu_window.System, std.sys.SystemEnv } { open_desktop(std.text.from_utf8_lossy(title), how)? } } } {
+        .Ok(window) => window,
+        .Err(d) => { let _ = runner_core.write_why(d, mut why); 0u64 }
+    }
+}
+priv fn open_desktop(title: str, how: runner_core.DesktopOpen) -> u64 needs { bgpu_window.System, std.sys.Env } fails { core.Diagnostic } {
+    if how.mode > runner_core.OPEN_NO_GPU { fail core.Diagnostic { code: "dev.bad_mode", path: "sausage dev", field: "mode", expected: "one of runner_core.OPEN_*", actual: "${how.mode}", fix: "this is a fault of the engine: report it" } }
+    if how.mode != runner_core.OPEN_NO_GPU && how.shaders != 0u32 && how.shaders & platform.ShaderFormat.Wgsl.bit() == 0u32 { fail core.Diagnostic {
+        code: "gpu.no_shaders", path: "sausage dev", field: "shaders", message: "the shaders have no code that bgpu can run", expected: "WGSL",
+        actual: "formats ${how.shaders}", fix: "cook the shaders with wgsl (`formats` under [shaders] in sausage.toml)",
     } }
+    let preset = read_preset(std.sys.Env.var(HOST_PRESET_ENV) ?? "")?
+    let session = window_bgpu.Session.open(title, how.width, how.height, how.mode != runner_core.OPEN_WINDOW)?
+    session.pretend_host(preset)
+    if how.resizable == 0u32 && how.mode == runner_core.OPEN_WINDOW { session.refuse("a fixed size") }
+    match std.hot.try_box_new<Open>(Open { window: move session, mode: how.mode }) {
+        .Ok(window) => window,
+        .Err(o) => {
+            let Open { window, .. } = move o
+            window.close()
+            fail no_room()
+        }
+    }
+}
+priv fn no_room() -> core.Diagnostic { core.Diagnostic { code: "window.no_room", path: "sausage dev", message: "no more windows fit", fix: "close unused ones" } }
+
+@export("sausage_runner_bgpu_desktop_close") pub fn desktop_close(window: u64) {
+    // A picture on a window that is gone would end the program.
+    let gpu = std.hot.with_box<Open, u64>(window) { o => o.gpu }
+    if gpu != 0u64 { provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { close_gpu(gpu) } } }
+    let Open { window: session, .. } = std.hot.box_into_inner<Open>(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { session.close() } }
+}
+@export("sausage_runner_bgpu_desktop_last_error") pub fn desktop_last_error(window: u64, mut why: [u8]) -> u32 {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    if o.window.last_error() is .Some(d) { runner_core.write_why(d, mut why) } else { 0u32 }
+}
+@export("sausage_runner_bgpu_desktop_poll_input_after") pub fn desktop_poll_input_after(window: u64, keys: u32, text: u32, mut out: platform.InputFrame) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    provide { std.Unsafe } { provide { bgpu_window.System } { out = o.window.poll_after(platform.InputFrame { key_count: std.num.min(keys, 8u32), text_len: std.num.min(text, 64u32) }) } }
+}
+@export("sausage_runner_bgpu_desktop_take_function_keys") pub fn desktop_take_function_keys(window: u64) -> u32 {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    o.window.take_function_keys()
+}
+@export("sausage_runner_bgpu_desktop_bind_keys") pub fn desktop_bind_keys(window: u64, bindings: [platform.KeyBinding]) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        try { platform.Input.bind_keys(bindings)?; 1u32 } catch { core.Diagnostic { .. } => 0u32 }
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_key_bindings") pub fn desktop_key_bindings(window: u64, mut out: [platform.KeyBinding]) -> u32 {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    let all = o.window.key_bindings()
+    for i in 0..std.num.min(all.len(), out.len()) { out[i] = all[i] }
+    all.len().to_u32()
+}
+@export("sausage_runner_bgpu_desktop_key_label") pub fn desktop_key_label(window: u64, scancode: u32, mut out: [u8]) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        if scancode > 65535u32 { 0u32 } else { platform.Input.key_label(scancode.to_u16(), mut out) }
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_unclicked_seat") pub fn desktop_unclicked_seat(window: u64, mut out: platform.SeatInput) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    out = o.window.unclicked_seat()
+}
+@export("sausage_runner_bgpu_desktop_keys_seat") pub fn desktop_keys_seat(window: u64, mut out: platform.SeatInput) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    out = o.window.keys_seat()
+}
+@export("sausage_runner_bgpu_desktop_raw_pads") pub fn desktop_raw_pads(window: u64, mut out: [platform.RawPadState]) -> u32 {
+    for i in 0..out.len() { out[i] = platform.RawPadState {} }
+    0u32
+}
+@export("sausage_runner_bgpu_desktop_seat_pads") pub fn desktop_seat_pads(window: u64, on: u32) {}
+@export("sausage_runner_bgpu_desktop_pad_attach") pub fn desktop_pad_attach(window: u64, fingerprint: u64, family: platform.DeviceFamily, mut why: [u8]) -> u32 {
+    let _ = runner_core.write_why(core.Diagnostic {
+        code: "window.unsupported", path: "sausage dev", field: "pads", message: "bgpu's window has no gamepads", expected: "a window that has them",
+        actual: "one of window_bgpu", fix: "play the target with sdl3's window",
+    }, mut why)
+    0u32
+}
+@export("sausage_runner_bgpu_desktop_pad_set") pub fn desktop_pad_set(window: u64, slot: u32, state: platform.SeatInput) {}
+@export("sausage_runner_bgpu_desktop_pad_felt") pub fn desktop_pad_felt(window: u64, slot: u32, mut out: platform.RumbleState) { out = platform.RumbleState {} }
+@export("sausage_runner_bgpu_desktop_pad_detach") pub fn desktop_pad_detach(window: u64, slot: u32) {}
+@export("sausage_runner_bgpu_desktop_set_rumble") pub fn desktop_set_rumble(window: u64, seats: [platform.RumbleState]) -> u32 {
+    if seats.len() != 4u64 { return 0u32 }
+    // There is nothing to shake, which is no fault of a game, as with sdl3 and no pads.
+    let ok = !seats.any({ r => !is_number(r.low) || !is_number(r.high) || !is_number(r.trig_l) || !is_number(r.trig_r) })
+    std.hot.with_box_mut<Open, ()>(window) { mut o => if ok { o.haptics.taken += 1u32 } else { o.haptics.refused += 1u32; o.window.refuse("a rumble that is not a number") } }
+    flag(ok)
+}
+@export("sausage_runner_bgpu_desktop_rumble_pads") pub fn desktop_rumble_pads(window: u64, device_ids: [u32]) {}
+@export("sausage_runner_bgpu_desktop_haptics_stats") pub fn desktop_haptics_stats(window: u64, mut out: runner_core.HapticsStats) { out = std.hot.with_box<Open, runner_core.HapticsStats>(window) { o => o.haptics } }
+@export("sausage_runner_bgpu_desktop_text_input") pub fn desktop_text_input(window: u64, on: u32, area: [core.Rect]) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.set_text_input(on != 0u32, if area.is_empty() { .None } else { .Some(area[0]) })
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_clipboard_get") pub fn desktop_clipboard_get(window: u64, mut out: [u8]) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.get_clipboard(mut out)
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_clipboard_set") pub fn desktop_clipboard_set(window: u64, text: [u8]) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        flag(platform.Window.set_clipboard(text))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_open_url") pub fn desktop_open_url(window: u64, url: [u8]) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        flag(platform.Window.open_url(std.text.from_utf8_lossy(url)))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_new_files") pub fn desktop_new_files(window: u64, most: u32) -> u32 { 0u32 }
+@export("sausage_runner_bgpu_desktop_take_file") pub fn desktop_take_file(window: u64, mut out: [u8]) -> u32 { 0u32 }
+@export("sausage_runner_bgpu_desktop_window_stats") pub fn desktop_window_stats(window: u64, mut out: runner_core.WindowStats) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    let w = o.window.waiting()
+    out = runner_core.WindowStats { text_input: flag(w.text_input), keys_waiting: w.keys, text_waiting: w.text, events_waiting: w.events }
+}
+@export("sausage_runner_bgpu_desktop_window_events") pub fn desktop_window_events(window: u64, mut out: [runner_core.RawWindowEvent]) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        let got = [platform.WindowEvent.CloseRequested; 7]
+        let n = platform.Window.poll_events(mut got[0..std.num.min(out.len(), 7u64)])
+        for i in 0..n.to_u64() { out[i] = raw_event(got[i]) }
+        n
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_displays") pub fn desktop_displays(window: u64, mut out: [runner_core.RawDisplay]) -> u32 { 0u32 }
+@export("sausage_runner_bgpu_desktop_window_state") pub fn desktop_window_state(window: u64, mut out: runner_core.RawWindowState) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    let w = o.window.window_state()
+    out = runner_core.RawWindowState {
+        pixel_w: w.pixel_w, pixel_h: w.pixel_h, logical_w: w.logical_w, logical_h: w.logical_h, pixel_density: w.pixel_density, content_scale: w.content_scale,
+        focused: flag(w.focused), minimized: flag(w.minimized), occluded: flag(w.occluded), active_display: w.active_display, keep_awake: flag(w.keep_awake),
+    }
+}
+@export("sausage_runner_bgpu_desktop_set_mode") pub fn desktop_set_mode(window: u64, mode: u32, width: u32, height: u32, display: u32) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        if mode > 2u32 { return 0u32 }
+        flag(platform.Window.set_mode(if mode == 0u32 { .Windowed } else if mode == 1u32 { .Borderless } else { .Exclusive }, width, height, display))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_rect") pub fn desktop_set_rect(window: u64, rect: core.Rect) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        flag(platform.Window.set_rect(rect))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_present_mode") pub fn desktop_set_present_mode(window: u64, mode: u32) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        if mode > 2u32 { return 0u32 }
+        flag(platform.Window.set_present_mode(if mode == 0u32 { .VSync } else if mode == 1u32 { .Mailbox } else { .Immediate }))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_cursor_mode") pub fn desktop_set_cursor_mode(window: u64, mode: runner_core.RawCursorMode) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.set_cursor_mode(match mode.kind { 1u32 => .Hidden, 2u32 => .Confined(.None), 3u32 => .Confined(.Some(mode.rect)), 4u32 => .LockedRelative, _ => .Normal })
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_hold_cursor") pub fn desktop_hold_cursor(window: u64, held: u32) {}
+@export("sausage_runner_bgpu_desktop_create_cursor") pub fn desktop_create_cursor(window: u64, rgba: [u8], width: u32, height: u32, hot_x: u32, hot_y: u32) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.create_cursor(rgba, width, height, hot_x, hot_y).raw
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_cursor_variant") pub fn desktop_cursor_variant(window: u64, id: u32, rgba: [u8], width: u32, height: u32) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        flag(platform.Window.add_cursor_variant(platform.CursorId { raw: id }, rgba, width, height))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_cursor") pub fn desktop_set_cursor(window: u64, id: u32) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.set_cursor(platform.CursorId { raw: id })
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_system_cursor") pub fn desktop_set_system_cursor(window: u64, kind: u32) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    if kind != 0u32 { o.window.refuse("system cursors") }
+}
+@export("sausage_runner_bgpu_desktop_intercept_close") pub fn desktop_intercept_close(window: u64, on: u32) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.set_intercept_close(on != 0u32)
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_confirm_close") pub fn desktop_confirm_close(window: u64) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.confirm_close()
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_flash") pub fn desktop_flash(window: u64, kind: u32) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    if kind < 2u32 { o.window.refuse("flash") }
+}
+@export("sausage_runner_bgpu_desktop_keep_awake") pub fn desktop_keep_awake(window: u64, on: u32) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.set_keep_awake(on != 0u32)
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_title") pub fn desktop_set_title(window: u64, title: [u8]) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        platform.Window.set_title(std.text.from_utf8_lossy(title))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_icon") pub fn desktop_set_icon(window: u64, rgba: [u8], width: u32, height: u32) -> u32 {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        flag(platform.Window.set_icon(rgba, width, height))
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_host_facts") pub fn desktop_host_facts(window: u64, mut out: platform.HostFacts) {
+    let h = handle_of(window)
+    provide { std.Unsafe } { provide { bgpu_window.System } { provide { window_bgpu.Input(h), window_bgpu.Window(h), window_bgpu.Host(h) } {
+        out = platform.Host.facts()
+    } } }
+}
+@export("sausage_runner_bgpu_desktop_set_host_preset") pub fn desktop_set_host_preset(window: u64, preset: u32) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    o.window.pretend_host(platform.HostPreset.from_code(preset))
+}
+@export("sausage_runner_bgpu_desktop_pretend_window") pub fn desktop_pretend_window(window: u64, events: [runner_core.RawWindowEvent]) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    for e in events { o.window.pretend(.Desktop { event: event_from(e) }) }
+}
+@export("sausage_runner_bgpu_desktop_pretend_keys") pub fn desktop_pretend_keys(window: u64, keys: [platform.KeyEvent]) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    for event in keys { o.window.pretend(.Key { event }) }
+}
+@export("sausage_runner_bgpu_desktop_pretend_text") pub fn desktop_pretend_text(window: u64, text: [u8]) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    o.window.pretend(.Type { text: std.text.from_utf8_lossy(text) })
+}
+@export("sausage_runner_bgpu_desktop_pretend_mouse") pub fn desktop_pretend_mouse(window: u64, button: u32, scroll_x: f32, scroll_y: f32) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    o.window.pretend(.Click { buttons: button })
+    o.window.pretend(.Scroll { x: scroll_x, y: scroll_y })
+}
+@export("sausage_runner_bgpu_desktop_pretend_motion") pub fn desktop_pretend_motion(window: u64, x: f32, y: f32) {}
+@export("sausage_runner_bgpu_desktop_pretend_file") pub fn desktop_pretend_file(window: u64, path: [u8]) {
+    let o = std.hot.box_take<Open>(window)
+    defer std.hot.box_put(window, move o)
+    o.window.refuse("dropped files")
 }
