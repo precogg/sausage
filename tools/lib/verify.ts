@@ -145,7 +145,7 @@ async function same(c: Clean, version: string): Promise<void> {
   const built = (f: string) => /^\.sausage\/packages\/[^/]+\/vendor\/lib\//.test(f);
   const differ = [...new Set([...a.keys(), ...b.keys()])].filter((f) => !other(f) && (!a.has(f) || !b.has(f) || (a.get(f) !== b.get(f) && f !== "sausage.toml" && !built(f)))).sort();
   expect(differ.length === 0, `these files differ from those of a checkout's game: ${differ.slice(0, 20).join(", ")}`);
-  expect([...a.keys()].some((f) => f.startsWith(".sausage/packages/runner/font/") && /licen[sc]e|ofl/i.test(f)), "the runner's font came without its licence");
+  expect([...a.keys()].some((f) => f.startsWith(".sausage/packages/runner_core/font/") && /licen[sc]e|ofl/i.test(f)), "the runner's font came without its licence");
   // The links to the native libraries lead into the release.
   const strays: string[] = [];
   const look = (dir: string) => {
