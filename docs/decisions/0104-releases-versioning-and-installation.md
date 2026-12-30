@@ -368,7 +368,7 @@ Before full verb parsing or `load_project`, `sausage` uses a small, stable pre-d
 - **`only_new` with another engine becomes a full sync.** To add packages of one engine to those of another would be a mixture. `sausage dev` never gets that far, as it checks first.
 - **The check goes by version, kind and folder.** Two states of one checkout are the same engine to it.
 - **A `sausage dev` compares the pin with the one that it began with,** also when `--engine` or `SAUSAGE_HOME` chose its engine. To put the old line back is enough to go on.
-- **`hot.other_engine` is proven in [other_blood_tests.blood](../../packages/runner/src/other_blood_tests.blood),** as `dev.other_engine` stops such a build before `sausage dev` could load it. `dev_proof -- --engines` has two sessions at once, `sync.dev_running`, `dev.other_engine` and `dev --stop`.
+- **`hot.other_engine` is proven in [other_blood_tests.blood](../../packages/runner_core/src/other_blood_tests.blood),** as `dev.other_engine` stops such a build before `sausage dev` could load it. `dev_proof -- --engines` has two sessions at once, `sync.dev_running`, `dev.other_engine` and `dev --stop`.
 - **`dev --stop` reads nothing of `sausage.toml`.** The proof ends sessions after the file has become one of another version. There is only one released version so far, so no two programs were tried against each other.
 - **Two sessions that build at the same moment:** Blood 0.0.24 stops the older build (`source was superseded by a newer owner`), and that session takes the edit only with the next one. It was so before.
 

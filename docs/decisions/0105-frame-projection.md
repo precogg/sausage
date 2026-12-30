@@ -14,7 +14,7 @@
 
 An agent checking why a figure has disappeared can often stop at “in the right pane, two pixels tall”. It needs the camera, draw list and HUD together. The state alone may have none of them.
 
-A headless window still uses a GPU. Only replay takes the `open_without_gpu` path with `gpu.Probe` in [runner/main.blood](../../packages/runner/src/main.blood). [Replay](../../packages/runner/src/replay.blood) loads the game and runs its ticks without calling `draw`. Meanwhile [Memory.render_frame](../../packages/runner/src/kept.blood) already copies the main submission and extras together before adding the runner's overlays. The game need supply nothing new.
+A headless window still uses a GPU. Only replay takes the `open_without_gpu` path with `gpu.Probe` in [runner/main.blood](../../packages/runner/src/main.blood). [Replay](../../packages/runner_core/src/replay.blood) loads the game and runs its ticks without calling `draw`. Meanwhile [Memory.render_frame](../../packages/runner_core/src/kept.blood) already copies the main submission and extras together before adding the runner's overlays. The game need supply nothing new.
 
 ## Decision
 
