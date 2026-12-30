@@ -196,3 +196,108 @@ test "memory reports last_error on stand-ins and bad patterns and matches wide r
         }
     }
 }
+
+priv fn store_packs(ids: [str]) -> Vec<PackBytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<PackBytes> = []
+    for id in ids { out.push(PackBytes { id: id.clone(), bytes: std.sys.Fs.read("store/${id}.patty")? }) }
+    out
+}
+priv fn mount_error(s: MemorySession, move packs: Vec<PackBytes>) -> core.Diagnostic { try { let _ = s.mount_optional(move packs)?; core.Diagnostic {} } catch { d => d } }
+priv const STARTS: [str; 3] = ["boot", "base", "fix_base"]
+/// That generation 1 is what the game reads, with none of the optional files.
+priv fn still_first(s: MemorySession) -> bool {
+    provide { Memory(s.handle) } {
+        s.view().generation == 1u64 && s.view().staged == 0u64 && !s.publish() && !s.has_pack("frost") && platform.Assets.try_read("hero.data.txt") == .Ok(b"a hero".to_vec())
+            && platform.Assets.try_read("rules/frost.data.txt") == .Err(.Unavailable) && platform.Assets.stat("fx/glow.data.txt").pack_id == "glow"
+    }
+}
+
+test "an optional pack mounts on demand, only when it is published" {
+    provide { std.sys.MemFs } {
+        let _ = ship_whole()?
+        let s = MemorySession.open(small_build(), preload(STARTS)?)?
+        defer s.close()
+        assert still_first(s) && s.later_packs().len() == 4
+        provide { Memory(s.handle) } {
+            let sim = platform.Assets.sim_digest()
+            let _ = platform.Assets.read("fx/glow.data.txt")
+            assert (s.last_error() ?? core.Diagnostic {}).code == "assets.unavailable"
+            assert s.stage_optional(store_packs(["glow"])?)? && s.view().staged == 2u64 && !platform.Assets.has("fx/glow.data.txt")
+            assert s.publish() && !s.publish() && s.has_pack("glow") && s.view().generation == 2u64 && s.view().staged == 0u64
+            assert platform.Assets.try_read("fx/glow.data.txt") == .Ok(b"light".to_vec()) && platform.Assets.read("hero.data.txt") == b"a hero".to_vec()
+            // What it has is cosmetic.
+            assert platform.Assets.sim_digest() == sim && s.last_error() is .None
+        }
+        assert !s.mount_optional(store_packs(["glow"])?)? && !s.mount_optional([])? && s.view().generation == 2u64
+    }
+}
+
+test "an optional pack needs its patch and what it depends on, in any order, and gives what a start with them gives" {
+    provide { std.sys.MemFs } {
+        let c = ship_whole()?
+        let s = MemorySession.open(small_build(), preload(STARTS)?)?
+        defer s.close()
+        let lone = mount_error(s, store_packs(["frost"])?)
+        assert lone.code == MISSING && lone.path.ends_with("/fix_frost.patty") && still_first(s) && s.pack_problems().len() == 1 && s.pack_problems()[0].pack_id == "frost"
+        let patch = mount_error(s, store_packs(["fix_frost"])?)
+        assert patch.code == MISSING && patch.path.ends_with("/frost.patty") && still_first(s)
+        let storm = mount_error(s, store_packs(["storm"])?)
+        assert storm.code == MISSING && storm.path.ends_with("/frost.patty") && still_first(s)
+        assert mount_error(s, store_packs(["storm", "frost"])?).path.ends_with("/fix_frost.patty") && still_first(s)
+
+        assert later_of(c, "frost").with == ["fix_frost"].to_vec()
+        assert s.mount_optional(store_packs(["fix_frost", "frost"])?)? && s.mount_optional(store_packs(["frost", "storm"])?)? && s.view().generation == 3u64
+        assert s.pack_problems().all({ p => p.pack_id != "frost" && p.pack_id != "fix_frost" && p.pack_id != "storm" })
+        put_right(["frost", "fix_frost", "storm"])?
+        let whole = MemorySession.open(small_build(), preload(["boot", "base", "fix_base", "frost", "fix_frost", "storm"])?)?
+        defer whole.close()
+        let digest = provide { Memory(whole.handle) } { platform.Assets.sim_digest() }
+        provide { Memory(s.handle) } {
+            assert platform.Assets.read("rules/frost.data.txt") == b"thin ice".to_vec() && platform.Assets.read("frost/hall.data.txt") == b"a cold hall".to_vec()
+            assert platform.Assets.read("storm/a.data.txt") == b"wind".to_vec() && platform.Assets.read("rules/speed.data.txt") == b"6".to_vec()
+            assert platform.Assets.sim_digest() == digest
+        }
+    }
+}
+
+test "a corrupt, stale or unfit optional pack is refused, and the mounted generation stays" {
+    provide { std.sys.MemFs } {
+        let _ = ship_whole()?
+        let s = MemorySession.open(small_build(), preload(STARTS)?)?
+        defer s.close()
+        let good = store_packs(["glow"])?
+        let p = Pack.decode(good[0].bytes)?
+        let i = p.find("fx/glow.data.txt") ?? 0u64
+
+        // A piece, the table, an end that is missing, and no pack at all.
+        let piece = good.clone()
+        piece[0].bytes[p.chunk(p.entry(i).chunk_first.to_u64()).at] ^= 1u8
+        let d = mount_error(s, move piece)
+        assert d.code == "content.damaged_pack" && d.message.contains("pack.damaged") && still_first(s) && s.pack_problems().len() == 1 && s.pack_problems()[0].what == d
+        let table = good.clone()
+        table[0].bytes[p.header.toc_offset] ^= 1u8
+        assert mount_error(s, move table).message.contains("pack.table_damaged") && still_first(s)
+        for n in [0u64, 10u64, good[0].bytes.len() - 1] {
+            assert mount_error(s, [PackBytes { id: "glow", bytes: good[0].bytes.view_of()[..n].to_vec() }]).code == "content.damaged_pack" && still_first(s)
+        }
+
+        // The pack of another build, one under a wrong name, one that nobody knows, and one that the game cannot do without.
+        let _ = write_pack("store/old.patty", PackMeta { id: "glow" }, [PackFile { name: "fx/glow.data.txt", source: .Bytes { bytes: b"old light".to_vec() } }])?
+        let old = mount_error(s, [PackBytes { id: "glow", bytes: std.sys.Fs.read("store/old.patty")? }])
+        assert old.code == OTHER_BUILD && old.field == "glow" && still_first(s) && s.pack_problems()[0].what.code == OTHER_BUILD
+        assert mount_error(s, [PackBytes { id: "frost", bytes: good[0].bytes.clone() }]).field == "id" && still_first(s)
+        assert mount_error(s, [PackBytes { id: "gleam", bytes: good[0].bytes.clone() }]).code == "content.damaged_pack" && still_first(s)
+        assert !mount_error(s, store_packs(["base"])?).code.is_empty() && still_first(s)
+        assert mount_error(s, store_packs(["glow", "glow"])?).code == "content.damaged_pack" && still_first(s)
+
+        // One bad pack keeps the good ones beside it out too.
+        let pair = store_packs(["glow", "frost", "fix_frost"])?
+        pair[2].bytes[HEADER_BYTES] ^= 1u8
+        assert !mount_error(s, move pair).code.is_empty() && still_first(s)
+
+        // A stage that fails drops the one that waited. The good pack still comes, and ends its problem.
+        assert s.stage_optional(good.clone())?
+        assert !mount_error(s, store_packs(["storm"])?).code.is_empty() && still_first(s)
+        assert s.mount_optional(move good)? && s.has_pack("glow") && s.pack_problems().all({ p => p.pack_id != "glow" })
+    }
+}
