@@ -17,6 +17,19 @@ priv struct MemoryFiles {
     pub now: VfsGeneration
     /// Mount numbers start at one and index this list, independent of stack order.
     pub packs: Vec<MemoryPack>
+    pub pack_problems: Vec<PackProblem> = []
+    pub problems: Vec<core.Diagnostic> = []
+    pub told: Vec<str> = []
+}
+
+priv fn MemoryFiles.tell(mut f: MemoryFiles, about: str, d: core.Diagnostic) {
+    if f.told.contains(about) { return }
+    f.told.push(about.clone())
+    f.problems.push(d.clone())
+}
+
+priv fn MemoryFiles.take_problem(mut f: MemoryFiles) -> Option<core.Diagnostic> {
+    try { .Some(f.problems.remove(0)?) } catch { std.NotFound { .. } => .None }
 }
 
 priv fn MemoryPack.chunk(p: MemoryPack, i: u64, trust: PackTrust, mut out: Vec<u8>) fails { std.Malformed } {
@@ -63,19 +76,27 @@ priv fn MemoryPack.catalog(p: MemoryPack, own: OwnBuild, path: str) -> Catalog f
     c
 }
 
-/// As on disk, leave out an optional pack without its patch, then reconsider
-/// everything that depended on it.
-priv fn Catalog.in_memory(c: Catalog, folder: str, packs: Vec<MemoryPack>) -> Vec<str> fails { core.Diagnostic } {
+/// As on disk, leave out an optional pack without its patch, record the problem,
+/// and reconsider everything that depended on it.
+priv fn Catalog.in_memory(c: Catalog, folder: str, packs: Vec<MemoryPack>, mut others: Vec<PackProblem>) -> Vec<str> fails { core.Diagnostic } {
     let spots = [if packs.any({ p => p.pack.meta.id == x.id }) { Spot.Beside } else { Spot.Nowhere } for x in c.packs]
     loop {
         let held = packs_there(c, folder, [], spots)?
         let .Some(k) = missing_patch(c, held) else { return held }
-        let .Some(i) = c.packs.find_index({ x => x.id == c.packs[k].patches }) else { fail missing_pack(c.packs[k].id, pack_path(folder, c.packs[k].id)) }
+        let patch = c.packs[k]
+        let .Some(i) = c.packs.find_index({ x => x.id == patch.patches }) else { fail missing_pack(patch.id, pack_path(folder, patch.id)) }
+        let x = c.packs[i]
+        if !others.any({ p => p.pack_id == patch.id }) {
+            others.push(PackProblem { pack_id: x.id.clone(), what: unpatched(c, x, patch, pack_path(folder, patch.id)) })
+        }
         spots[i] = .Nowhere
     }
 }
 
-/// Takes ownership of a complete build in any order. Optional packs may be absent.
+/// Takes ownership of a complete build in any order. Optional packs may be absent,
+/// stale, or missing their patch (left out with a `PackProblem`, matching disk).
+/// Unlike native `--single-file`, an empty `own.packs` uses `"memory"` for diagnostic
+/// paths and still mounts multi-pack browser builds.
 pub fn MemorySession.open(own: OwnBuild, move packs: Vec<PackBytes>) -> MemorySession fails { core.Diagnostic } {
     let folder = if own.packs.is_empty() { "memory" } else { own.packs.clone() }
     let boot = pack_path(folder, BOOT_PACK)
@@ -83,27 +104,47 @@ pub fn MemorySession.open(own: OwnBuild, move packs: Vec<PackBytes>) -> MemorySe
     let at = packs.find_index({ p => p.id == BOOT_PACK }) ?? fail missing_pack(BOOT_PACK, boot)
     let first = MemoryPack.decode(packs.remove(at) ?? fail missing_pack(BOOT_PACK, boot), boot)?
     let c = first.catalog(own, boot)?
+    let seen: Vec<str> = [BOOT_PACK]
     let opened: Vec<MemoryPack> = [move first]
+    let others: Vec<PackProblem> = []
     loop {
         let input = packs.pop() ?? break
         let path = pack_path(folder, input.id)
-        if opened.any({ p => p.pack.meta.id == input.id }) { fail damaged_pack(input.id, path, bad_catalog("id", "two packs have one name", "a name for each", input.id)) }
+        if seen.contains(input.id) { fail damaged_pack(input.id, path, bad_catalog("id", "two packs have one name", "a name for each", input.id)) }
+        seen.push(input.id.clone())
         let x = c.packs.find({ x => x.id == input.id }) ?? fail damaged_pack(input.id, path, bad_catalog("id", "the catalog names no such pack", "a pack of this build", shown(input.id)))
         let p = MemoryPack.decode(move input, path)?
-        check_pack(x, p.pack, path)?
-        opened.push(move p)
+        let stale = false
+        try { check_pack(x, p.pack, path)? } catch { d => {
+            if d.code != OTHER_BUILD || !c.may_come_later(x.id) { fail d }
+            others.push(PackProblem { pack_id: x.id.clone(), what: left_out(c, x, d.path, "the pack ${d.actual}") })
+            stale = true
+        } }
+        if !stale { opened.push(move p) }
     }
-    let held = c.in_memory(folder, opened)?
-    for p in opened {
-        try { p.verify()? } catch { d => fail damaged_pack(p.pack.meta.id, pack_path(folder, p.pack.meta.id), d) }
+    let held = c.in_memory(folder, opened, mut others)?
+    // Retain and verify only boot and mounted packs, freeing bytes of any left-out optional packs.
+    let kept: Vec<MemoryPack> = []
+    loop {
+        let p = opened.pop() ?? break
+        let id = p.pack.meta.id.clone()
+        if id == BOOT_PACK || held.contains(id) {
+            try { p.verify()? } catch { d => fail damaged_pack(id, pack_path(folder, id), d) }
+            kept.push(move p)
+        }
+    }
+    let pack_problems: Vec<PackProblem> = []
+    for x in c.packs {
+        if held.contains(x.id) || !c.may_come_later(x.id) { continue }
+        if others.find({ p => p.pack_id == x.id }) is .Some(p) { pack_problems.push(p) }
     }
     let now = stacked_catalog(c, 1u64, held, true) { id =>
-        if opened.find_index({ p => p.pack.meta.id == id }) is .Some(i) {
-            let p = opened[i].pack
+        if kept.find_index({ p => p.pack.meta.id == id }) is .Some(i) {
+            let p = kept[i].pack
             .Some((mount_of(p, i + 1, pack_path(folder, id), .Game), p.clone()))
         } else { .None }
     }
-    MemorySession { handle: std.hot.box_new<MemoryFiles>(MemoryFiles { now: move now, packs: move opened }) }
+    MemorySession { handle: std.hot.box_new<MemoryFiles>(MemoryFiles { now: move now, packs: move kept, pack_problems: move pack_problems }) }
 }
 
 pub fn MemorySession.close(move s: MemorySession) {
@@ -111,12 +152,49 @@ pub fn MemorySession.close(move s: MemorySession) {
     std.hot.box_drop<MemoryFiles>(handle)
 }
 
-pub fn MemorySession.view(s: MemorySession) -> VfsView { std.hot.with_box<MemoryFiles, VfsView>(s.handle) { f => f.now.view() } }
+pub fn MemorySession.view(s: MemorySession) -> VfsView {
+    std.hot.with_box<MemoryFiles, VfsView>(s.handle) { f => {
+        let v = f.now.view()
+        v.pack_problems = f.pack_problems.clone()
+        v
+    } }
+}
+
+pub fn MemorySession.pack_problems(s: MemorySession) -> Vec<PackProblem> {
+    std.hot.with_box<MemoryFiles, Vec<PackProblem>>(s.handle) { f => f.pack_problems.clone() }
+}
+
+pub fn MemorySession.last_error(s: MemorySession) -> Option<core.Diagnostic> {
+    std.hot.with_box_mut<MemoryFiles, Option<core.Diagnostic>>(s.handle) { mut f => f.take_problem() }
+}
 
 priv fn MemoryFiles.try_read(f: MemoryFiles, name: str) -> Result<Vec<u8>, platform.AssetError> {
     let i = f.now.find(name) ?? return .Err(f.now.why_not(name))
     let .Pack { mount, entry } = f.now.whereabouts(i) else { return .Err(.IoError) }
     .Ok(f.packs[mount - 1].read(entry, .Quick) ?? return .Err(.Corrupt))
+}
+
+priv fn MemoryFiles.read_or_stand_in(mut f: MemoryFiles, name: str) -> Vec<u8> {
+    try {
+        if f.now.find(name) is .Some(i) {
+            let file = f.now.files[i].clone()
+            match f.try_read(name) {
+                .Ok(bytes) => return bytes,
+                .Err(why) => {
+                    if why == .Unavailable { fail pack_away(file.name, f.now.stat(file.name).pack_id) }
+                    fail core.Diagnostic {
+                        code: "assets.damaged", path: file.name.clone(), message: "the cooked file is gone or damaged, so a stand-in takes its place",
+                        expected: "${file.content.bytes} bytes, as they were cooked", actual: if why == .IoError { "a file that cannot be read" } else { "others" },
+                        fix: "install the game again, or let the store check its files",
+                    }
+                },
+            }
+        }
+        let plain = plain_name(name)?
+        let d = if f.now.away_in(plain) is .Some(pack) { pack_away(plain, pack) } else { unknown_asset(f.now.files, plain) }
+        f.tell(name, d)
+    } catch { d => f.tell(name, d) }
+    if kind_of(name) is .Some(k) { stand_in(k) } else { [] }
 }
 
 priv fn MemoryFiles.range(f: MemoryFiles, name: str, offset: u64, mut out: [u8]) -> Result<u64, platform.AssetError> {
@@ -143,9 +221,7 @@ priv fn MemoryFiles.range(f: MemoryFiles, name: str, offset: u64, mut out: [u8])
 
 pub layer Memory(handle: u64): platform.Assets {
     fn read(name: str) -> Vec<u8> {
-        std.hot.with_box<MemoryFiles, Vec<u8>>(handle) { f =>
-            if f.try_read(name) is .Ok(bytes) { bytes } else if kind_of(name) is .Some(k) { stand_in(k) } else { [] }
-        }
+        std.hot.with_box_mut<MemoryFiles, Vec<u8>>(handle) { mut f => f.read_or_stand_in(name) }
     }
     fn has(name: str) -> bool { std.hot.with_box<MemoryFiles, bool>(handle) { f => f.now.find(name) is .Some(_) } }
     fn stat(name: str) -> platform.AssetStat { std.hot.with_box<MemoryFiles, platform.AssetStat>(handle) { f => f.now.stat(name) } }
@@ -155,7 +231,9 @@ pub layer Memory(handle: u64): platform.Assets {
         defer std.hot.box_put<MemoryFiles>(handle, move f)
         f.range(name, offset, mut out)
     }
-    fn list(pattern: str) -> Vec<str> { std.hot.with_box<MemoryFiles, Vec<str>>(handle) { f => f.now.list(pattern) ?? [] } }
+    fn list(pattern: str) -> Vec<str> {
+        std.hot.with_box_mut<MemoryFiles, Vec<str>>(handle) { mut f => try { f.now.list(pattern)? } catch { d => { f.tell(pattern, d); [] } } }
+    }
     fn sim_digest() -> [u8; 32] { std.hot.with_box<MemoryFiles, [u8; 32]>(handle) { f => f.now.sim } }
     fn sim_packs() -> Vec<platform.SimPack> { std.hot.with_box<MemoryFiles, Vec<platform.SimPack>>(handle) { f => [p.pack.clone() for p in f.now.sim_parts] } }
 }
