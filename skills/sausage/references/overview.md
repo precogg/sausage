@@ -3,7 +3,7 @@
 Sausage (precogg/sausage) is a Blood-native game engine built for the agentic era.
 
 Verbs (each takes --json; dev takes --jsonl):
-  sausage new <path> [--engine PATH]       Start a small whole game: title, round, pause, options, save
+  sausage new <path> [--preset blood|sdl-jolt] [--web] [--engine PATH]       Start a small whole game: title, round, pause, options, save
   sausage run [--release] [-- ARGS]        Build and play; the exit code is the game's
   sausage dev [--headless] [--timeline]    Play, and reload the code on every edit; F1 collapses the bar below
   sausage dev --size 1920x1080            The same in a window that opens this large; --fixed-window keeps it from being dragged
@@ -45,7 +45,7 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage check                            Check types and ownership, and that nothing for development ships
   sausage test [-k PAT] [--max-allocs N]   Run tests, and then hold each tick to N heap allocations
   sausage sync [PATH] [--engine PATH]      Copy the engine's packages into .sausage/; the verbs above do it themselves
-  sausage doctor                           Look for blood, clang, cmake, ninja, bun, ffmpeg, git, curl, tar and a Vulkan driver
+  sausage doctor                           Look for blood, clang, wasm-ld, cmake, ninja, bun, ffmpeg, git, curl, tar and a Vulkan driver
   sausage toolchain install <ver>          Get a release of the engine; also list, default, use and uninstall
   sausage update [--check]                 Get the latest release of the engine; no game changes
   sausage guide [topic]                    Explain a topic
