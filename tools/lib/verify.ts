@@ -132,7 +132,7 @@ async function same(c: Clean, version: string): Promise<void> {
   // The same program in a folder of its own is no release, and takes a checkout for its engine.
   const alone = join(c.base, "alone", program("sausage"));
   cpSync(join(home, program("sausage")), alone);
-  await Promise.all([c.sausage("", "new", "smoke"), c.must([alone, "new", "smoke", "--engine", ROOT], join(c.base, "alone"))]);
+  await Promise.all([c.sausage("", "new", "smoke", "--preset", "sdl-jolt"), c.must([alone, "new", "smoke", "--engine", ROOT], join(c.base, "alone"))]);
   const synced = JSON.parse(await c.sausage("smoke", "--json", "sync"));
   expect(isEngineRoot(synced.engine_root, home), `the game has the engine of ${synced.engine_root}`);
   const [a, b] = ["games/smoke", "alone/smoke"].map((g) => tree(join(c.base, g)));
@@ -159,19 +159,56 @@ async function same(c: Clean, version: string): Promise<void> {
   expect(strays.length === 0, `these lead out of the release: ${strays.slice(0, 5).join(", ")}`);
 }
 
-async function smoke(c: Clean, gpu: boolean): Promise<void> {
-  await c.sausage("smoke", "test");
-  expect(JSON.parse(await c.sausage("smoke", "pack", "plan", "--json")).licenses.includes("SDL3.txt"), "the plan of the packs names no licence of SDL3");
-  await c.sausage("smoke", "build", "--release");
-  const folder = join(c.base, "games/smoke/build");
-  const game = [join(folder, program("smoke")), "--smoke", "30"];
+async function smoke(c: Clean, gpu: boolean, name: "smoke" | "pure"): Promise<void> {
+  await c.sausage(name, "test");
+  const licenses: string[] = JSON.parse(await c.sausage(name, "pack", "plan", "--json")).licenses;
+  const required = name === "pure" ? ["bgpu-LICENSE", "bbox3d-LICENSE", "baudio-LICENSE"] : ["SDL3.txt", "Jolt.txt"];
+  expect(required.every((file) => licenses.includes(file)), `wrong licenses for ${name}: ${licenses}`);
+  await c.sausage(name, "build", "--release");
+  const folder = join(c.base, "games", name, "build");
+  const game = [join(folder, program(name)), "--smoke", "30"];
   if (!gpu) {
     // It starts, and gets as far as asking for a graphics card.
     const r = await c.run(game, folder);
     return expect(/"ok":\s*true/.test(r.out) || r.err.includes("gpu.no_d"), `the built game did not start: ${r.code} ${r.out}${r.err}`);
   }
-  const report = await c.must(game, folder);
-  expect(/"ok":\s*true/.test(report), `the built game says: ${report.slice(0, 1000)}`);
+  const report = JSON.parse(await c.must(game, folder));
+  expect(report.ok && report.restarted && report.frames === 30 && report.phase === "Play", "the game did not play, save, restart and quit");
+  expect(existsSync(join(folder, "smoke.png")), "no picture of the last frame");
+}
+
+async function bloodStarter(c: Clean, gpu: boolean): Promise<void> {
+  await c.sausage("", "new", "pure", "--preset", "blood", "--web");
+  const root = join(c.base, "games/pure");
+  const staged = readFileSync(join(root, ".sausage/staged"), "utf8").split(/\s+/);
+  for (const name of ["sdl3", "jolt", "audio", "runner_sdl", "runner_jolt", "runner_audio"]) {
+    expect(!staged.includes(name), "unexpected native dependency " + name);
+  }
+  await c.sausage("pure", "check");
+  await c.sausage("pure", "check", "--target", "web");
+  await smoke(c, gpu, "pure");
+  await c.sausage("pure", "build", "--web");
+  const web = join(root, "build/web");
+  for (const file of ["index.html", "sausage.js", "game.json", "packs/boot.patty", "licenses/bgpu-LICENSE"]) {
+    expect(readFileSync(join(web, file)).length > 0, "empty web output " + file);
+  }
+  const module = await WebAssembly.compile(readFileSync(join(web, "game.wasm")));
+  const exports = WebAssembly.Module.exports(module).map((e) => e.name);
+  for (const name of ["memory", "sausage_start", "sausage_frame", "sausage_tick", "sausage_stop"]) {
+    expect(exports.includes(name), "missing web export " + name);
+  }
+}
+
+/** Exercise the installed-release checks against a checkout with no native build products. */
+export async function verifyBareStarter(engine: string, cli: string): Promise<void> {
+  const c = new Clean();
+  try {
+    c.env.SAUSAGE_HOME = engine;
+    cpSync(cli, join(c.root, "bin", program("sausage")));
+    await bloodStarter(c, true);
+  } finally {
+    rmSync(c.base, { recursive: true, force: true });
+  }
 }
 
 /** Jolt, ENet and Opus, in a program that belongs to a game. */
@@ -251,9 +288,10 @@ export async function verifyRelease(archive: string, { anyGlibc = false, keep = 
     // Give the cold dev build the runner before starting the other compiler-heavy checks.
     if (gpu) await c.step("`sausage dev` reloads an edit, and a take plays again", () => live(c));
     await Promise.all([
-      c.step("it is tested, packed, built and played", () => smoke(c, gpu)),
+      c.step("sdl-jolt is tested, packed, built and played", () => smoke(c, gpu, "smoke")),
       c.step("Jolt, ENet and Opus link and work", () => natives(c)),
     ]);
+    await c.step("blood plays without native archives and also builds for the web", () => bloodStarter(c, gpu));
     if (!gpu) console.log("SKIPPED playing, which needs a graphics card or a software driver for Vulkan");
     if (process.platform !== "linux") return c.failed;
     if (anyGlibc) console.log(`SKIPPED whether glibc ${GLIBC} is enough`);

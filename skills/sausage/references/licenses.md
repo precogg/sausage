@@ -4,6 +4,8 @@ A game has the work of others in it, and most of them ask that their notice come
 
 This says what the files are and what they ask for, in short. It is not legal advice, and the texts themselves decide.
 
+Check each target separately. A game made with --preset sdl-jolt --web ships different notices in build/licenses/ and build/web/licenses/. Keep both sets beside their respective programs.
+
 ## What the engine brings
 
   blood.txt         Blood's standard library and packages, with code of others in them. MIT, and others like it: the notices come along

@@ -1,5 +1,7 @@
 # Optional Packs That Come Later
 
+For a web build, game.json lists startup packs and optional downloads separately. Publish both sets under packs/ with the manifest.
+
 A pack with install = "optional" (`sausage guide packs`) need not be there when the game is installed. The game can offer it, and get it while it runs. Until then its files say so: platform.Assets.stat(name).availability is .Unavailable, with the pack in pack_id.
 
 What a store or an installer puts beside the program is found there; Steam is at the end of this topic. For all else a player has a folder of their own, packs/ beside mods/, as nothing may be written beside a program that was installed. app/ of a new game names it, and each start takes what is there. A game made before has this line without its second argument:
