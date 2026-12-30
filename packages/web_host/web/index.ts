@@ -46,16 +46,26 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
   const traps = Object.fromEntries(
     ["adapter", "device", "read_buffer", "wait", "wait_for_idle", "next_frame"].map((x) => ["bgpu_web_" + x, 0]),
   );
-  function stop() {
+  function shutdown(trapped: boolean) {
     if (signal.aborted) return;
     controller.abort();
     cancelAnimationFrame(raf);
     clearInterval(timer);
     try {
-      if (handle) program.sausage_stop(handle);
+      if (!trapped && handle) program.sausage_stop(handle);
     } finally {
       host.close();
     }
+  }
+  const stop = () => shutdown(false);
+  function abort(error: unknown): never {
+    // A failed export may still own a leased Blood box. Never re-enter it.
+    try {
+      shutdown(true);
+    } catch (cleanup) {
+      console.error(cleanup);
+    }
+    throw error;
   }
   try {
     canvas.dataset.rawHandle = "1";
@@ -132,7 +142,7 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
         }
         let pending = 0;
         for (const t of host.tickets.values()) if (!t.state) pending++;
-        words(at, n).set([program.memory.buffer.byteLength, host.frame, completed, pending]);
+        words(at, n).set([program.memory.buffer.byteLength, host.frame, completed, pending, host.droppedErrors]);
         return encoder.encodeInto(adapter, host.bytes(name, room)).written;
       },
     });
@@ -150,8 +160,7 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
         try {
           program.sausage_frame(handle, now);
         } catch (error) {
-          stop();
-          throw error;
+          abort(error);
         }
       }
       if (!signal.aborted) raf = requestAnimationFrame(frame);
@@ -162,14 +171,12 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
         try {
           program.sausage_tick(handle, performance.now());
         } catch (error) {
-          stop();
-          throw error;
+          abort(error);
         }
       }
     }, 100);
-    return { ...api, host, program, handle };
+    return { ...api, host, program, handle, module };
   } catch (error) {
-    stop();
-    throw error;
+    abort(error);
   }
 }

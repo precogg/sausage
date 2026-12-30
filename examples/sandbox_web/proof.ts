@@ -1,5 +1,6 @@
 // Only loaded by the loopback acceptance page.
 import { start } from "/sausage.js";
+import { inputs } from "../../packages/web_host/web/input";
 
 const canvas = document.querySelector("canvas")!;
 const token = new URLSearchParams(location.search).get("proof")!;
@@ -9,7 +10,14 @@ const report = (data: object) => fetch("/" + token, { method: "POST", body: JSON
 let run,
   stage = "open";
 const fail = (error: Error) => report({ stage, error: String(error), stack: error.stack, stats: run?.stats() });
-window.addEventListener("error", (e) => fail(e.error ?? Error(e.message)));
+const trap = Error("first import failure");
+const caught = Promise.withResolvers<void>();
+window.addEventListener("error", (e) => {
+  if (e.error === trap) {
+    e.preventDefault();
+    caught.resolve();
+  } else fail(e.error ?? Error(e.message));
+});
 window.addEventListener("unhandledrejection", (e) => fail(e.reason));
 const check = (ok: boolean, message: string) => {
   if (!ok) throw Error(message);
@@ -82,8 +90,73 @@ async function reject(key: string) {
   check(refused && probe(2) === 2 && probe(3) === samples, "failed rollback " + [refused, probe(2), probe(3), samples]);
   return { samples, ...pixels() };
 }
-function live() {
-  return run.host.things.filter(Boolean).length;
+function testInput() {
+  const controller = new AbortController();
+  const words = new Uint32Array(1537);
+  const input = inputs(canvas, controller.signal, () => words);
+  try {
+    for (const [type, buttons] of [
+      ["pointerdown", 1],
+      ["pointermove", 3],
+      ["pointermove", 2],
+      ["pointermove", 6],
+      ["pointerup", 0],
+    ] as const)
+      canvas.dispatchEvent(new PointerEvent(type, { buttons, isPrimary: true, pointerType: "mouse" }));
+    check(!canvas.dispatchEvent(new Event("contextmenu", { cancelable: true })), "context menu");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "!", code: "Digit1", shiftKey: true }));
+    const n = input.sausage_web_input(0, words.length);
+    const changes = [];
+    let key = 0,
+      text = 0;
+    for (let i = 1; i <= 6 * n; i += 6) {
+      if (words[i] === 5) changes.push(words[i + 1] * (words[i + 2] ? 1 : -1));
+      if (words[i] === 2) key = words[i + 3];
+      if (words[i] === 3) text = words[i + 2];
+    }
+    check(changes.join() === "1,4,-1,2,-6", "mouse chord " + changes);
+    check(key === 49 && text === 33, "shifted digit");
+  } finally {
+    controller.abort();
+  }
+}
+function pipelines() {
+  return run.host.things.filter((x: unknown) => x instanceof GPURenderPipeline).length;
+}
+function teardown(pagehide: boolean) {
+  const { host } = run;
+  const close = host.close.bind(host);
+  let remaining: unknown[] = [];
+  let calls = 0;
+  host.close = () => {
+    calls++;
+    remaining = host.things.filter(Boolean);
+    close();
+  };
+  if (pagehide) window.dispatchEvent(new Event("pagehide"));
+  else run.stop();
+  check(calls === 1, "missing close");
+  run.stop();
+  const after = host.things.filter(Boolean).length;
+  check(
+    remaining.length === 2 && remaining.includes(host.adapter) && remaining.includes(host.device),
+    "handles after sausage_stop: " + remaining.map((x: any) => x.constructor.name),
+  );
+  check(calls === 1 && !after && !host.tickets.size, "host cleanup");
+  check(run.stats().traps.bgpu_web_read_buffer === 0, "readback during shutdown");
+  return { beforeClose: remaining.length, afterClose: after };
+}
+async function testTrap() {
+  stage = "frame trap";
+  run = await start();
+  // Throw from the stats import while the game box is leased. Re-entering
+  // sausage_stop in this state would trap and mask the original exception.
+  run.host.text = () => {
+    throw trap;
+  };
+  await caught.promise;
+  check(!run.host.epoch && !run.host.things.filter(Boolean).length, "trap cleanup");
+  await run.host.device.lost;
 }
 function verify() {
   const s = window.sausage.stats();
@@ -103,10 +176,15 @@ function verify() {
   return s;
 }
 async function proof() {
+  testInput();
   run = await start();
+  const names = WebAssembly.Module.imports(run.module).map((x) => x.name);
+  for (const name of ["adapter", "device", "wait", "wait_for_idle", "next_frame"])
+    check(!names.includes("bgpu_web_" + name), "suspending import " + name);
+  check(names.includes("bgpu_web_read_buffer"), "missing readback stub");
   await until("first draw", () => probe(0) > 4);
   const visible = pixels(),
-    handles = live();
+    handles = pipelines();
   const beforeTick = probe(0);
   run.program.sausage_tick(run.handle, performance.now());
   check(probe(0) === beforeTick, "tick drew");
@@ -144,10 +222,7 @@ async function proof() {
   await until("outstanding work", () => probe(1) === 2 && run.stats().pending > 0);
   const stats = verify();
   check(stats.submitted > stats.completed && stats.error_count === 1, "not stopping in flight");
-  window.dispatchEvent(new Event("pagehide"));
-  check(!live() && !run.host.tickets.size, "pagehide did not close");
-  run.stop();
-  check(!live() && !run.host.tickets.size, "leaked handles");
+  const firstClose = teardown(true);
   await run.host.submitted;
   await run.host.device.lost;
   check(!run.host.batches.size && !run.host.retired.length, "GPU retirement");
@@ -156,11 +231,12 @@ async function proof() {
   run = await start();
   await until("restart", () => probe(0) > 4);
   const restart = verify();
-  const after = live();
-  check(after === handles && !restart.error_count, "restart handles " + handles + " vs " + after);
+  const after = pipelines();
+  check(handles > 0 && after === handles && !restart.error_count, "restart pipelines " + handles + " vs " + after);
   pixels();
-  run.stop();
-  check(!live() && !run.host.tickets.size, "leak on restart");
+  const secondClose = teardown(false);
+  await run.host.device.lost;
+  await testTrap();
   await report({
     ok: true,
     gpu,
@@ -172,7 +248,9 @@ async function proof() {
     quality,
     random: true,
     cleanFailure: true,
-    handles: [handles, 0, after, 0],
+    pipelines: [handles, after],
+    handles: [firstClose, secondClose],
+    trapPreserved: true,
     stats,
     restart,
   });

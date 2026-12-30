@@ -27,6 +27,8 @@ const special = new Map([
   ["Delete", 127],
 ]);
 const encoder = new TextEncoder();
+const shifted = '!@#$%^&*()_+{}|:"~<>?';
+const plain = "1234567890-=[]\\;'\x60,./";
 
 export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (at: number, n: number) => Uint32Array) {
   const queue = new Uint32Array(256 * 6);
@@ -40,10 +42,13 @@ export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (a
     lost = 0,
     wantLock = false;
   const locked = () => document.pointerLockElement === canvas;
+  let buttons = 0;
+  const layout = new Map<string, string>();
   function push(type: number, a = 0, b = 0, c = 0, d = 0, e = 0) {
     if (count === 256) {
       // A lost key-up must never leave a key held indefinitely.
       lost += count;
+      buttons = 0;
       count = 0;
       push(1, 0);
       push(1, +document.hasFocus());
@@ -60,7 +65,11 @@ export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (a
     const scan = hid.get(e.code) ?? 0,
       down = e.type === "keydown";
     const printable = [...e.key].length === 1;
-    const code = special.get(e.code) ?? (printable ? e.key.toLowerCase().codePointAt(0)! : 0x40000000 | scan);
+    const altGraph = e.getModifierState("AltGraph");
+    if (printable && !e.shiftKey && !altGraph) layout.set(e.code, e.key.toLowerCase());
+    const index = e.shiftKey ? shifted.indexOf(e.key) : -1;
+    const base = layout.get(e.code) ?? (index >= 0 ? plain[index] : e.key.toLowerCase());
+    const code = special.get(e.code) ?? (printable ? base.codePointAt(0)! : 0x40000000 | scan);
     push(2, scan, +down, code, +e.repeat);
     if (
       down &&
@@ -75,7 +84,14 @@ export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (a
   window.addEventListener("keydown", key, { signal });
   window.addEventListener("keyup", key, { signal });
   window.addEventListener("compositionend", (e) => text(e.data), { signal });
-  window.addEventListener("blur", () => push(1, 0), { signal });
+  window.addEventListener(
+    "blur",
+    () => {
+      buttons = 0;
+      push(1, 0);
+    },
+    { signal },
+  );
   window.addEventListener("focus", () => push(1, 1), { signal });
   function pointer(e: PointerEvent) {
     if (!e.isPrimary) return;
@@ -89,14 +105,18 @@ export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (a
       number(locked() ? e.movementX * x : 0),
       number(locked() ? e.movementY * y : 0),
     );
-    if (e.type === "pointermove") return;
-    const down = e.type === "pointerdown";
-    push(5, e.type === "pointercancel" ? 31 : 1 << e.button, +down);
-    if (down) {
+    // Chord changes arrive as pointermove. DOM swaps middle and right.
+    const mask = e.type === "pointercancel" ? 0 : e.buttons;
+    const current = (mask & 25) | ((mask & 2) << 1) | ((mask & 4) >> 1);
+    if (buttons & ~current) push(5, buttons & ~current, 0);
+    if (current & ~buttons) push(5, current & ~buttons, 1);
+    buttons = current;
+    if (e.type === "pointerdown") {
       if (!locked() && e.isTrusted) canvas.setPointerCapture(e.pointerId);
       if (wantLock && !locked() && e.pointerType === "mouse") canvas.requestPointerLock?.()?.catch(console.warn);
     }
   }
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault(), { signal });
   for (const type of ["pointermove", "pointerdown", "pointerup", "pointercancel"] as const)
     canvas.addEventListener(type, pointer, { signal });
   canvas.addEventListener(
