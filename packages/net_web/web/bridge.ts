@@ -26,6 +26,10 @@ type Peer = {
   last: Uint32Array;
   signals: Promise<void>;
   pending: number;
+  queued: number;
+  bytes: number;
+  held: Arrival[];
+  heldBytes: number;
 };
 type Arrival = {
   kind: number;
@@ -62,9 +66,15 @@ function openSocket(
     closed = false;
   const peers = new Map<number, Peer>();
   const admitting = new Set<number>();
-  const inbox: Arrival[] = [],
-    held: Arrival[] = [];
-  let bytes = 0;
+  const inbox: Arrival[] = [];
+  // Keep accounting until the last packet drains, even after a remote FIN.
+  const holders = new Set<Peer>();
+  let bytes = 0,
+    packets = 0,
+    dialConnected = false,
+    dialFailed = false;
+  const peerLimit = host && max > 1 ? limit / 2 : limit;
+  const peerBytes = host && max > 1 ? maxBytes / 2 : maxBytes;
   const stats = {
     peers: 0,
     channels,
@@ -74,6 +84,8 @@ function openSocket(
     bytes_received: 0,
     dropped: 0,
     failed_sends: 0,
+    peer_failures: 0,
+    last_failed_peer: 0,
     relay_only: !!options.relay_only,
     room,
     state: "opening",
@@ -90,6 +102,7 @@ function openSocket(
   function close(state = "closed") {
     if (closed) return;
     closed = true;
+    dialFailed = !host && !dialConnected && state !== "closed";
     clearInterval(ping);
     for (const p of peers.values()) end(p);
     ws.close();
@@ -106,12 +119,58 @@ function openSocket(
       data: new Uint8Array(),
     });
   }
-  function purge(list: Arrival[], peer: Peer) {
-    for (let i = list.length - 1; i >= 0; i--)
-      if (list[i].peer === peer) {
-        bytes -= list[i].data.length;
-        list.splice(i, 1);
+  function release(p: Peer, n: number) {
+    bytes -= n;
+    packets--;
+    p.bytes -= n;
+    if (!--p.queued) holders.delete(p);
+  }
+  function clearHeld(p: Peer) {
+    for (const item of p.held) release(p, item.data.length);
+    stats.dropped += p.held.length;
+    p.held.length = p.heldBytes = 0;
+  }
+  function purge(p: Peer) {
+    clearHeld(p);
+    for (let i = inbox.length - 1; i >= 0; i--) {
+      const item = inbox[i];
+      if (item.peer !== p || item.kind !== 3) continue;
+      release(p, item.data.length);
+      stats.dropped++;
+      inbox.splice(i, 1);
+    }
+  }
+  function reserve(p: Peer, n: number, reliable: boolean) {
+    const slots = reliable ? 0 : 32,
+      spare = reliable ? 0 : maxFrame;
+    if (p.queued >= peerLimit - slots || p.bytes + n > peerBytes - spare) {
+      if (reliable) {
+        purge(p);
+        end(p);
       }
+      return false;
+    }
+    if (!reliable && (packets >= limit - slots || bytes + n > maxBytes - spare))
+      return false;
+    while (packets >= limit || bytes + n > maxBytes) {
+      const bySize = bytes + n > maxBytes;
+      let largest = p;
+      for (const owner of holders) {
+        if (
+          bySize ? owner.bytes > largest.bytes : owner.queued > largest.queued
+        )
+          largest = owner;
+      }
+      purge(largest);
+      end(largest);
+      if (largest === p) return false;
+    }
+    holders.add(p);
+    packets++;
+    bytes += n;
+    p.queued++;
+    p.bytes += n;
+    return true;
   }
   function disconnected(p: Peer) {
     if (!p.up) return;
@@ -124,22 +183,27 @@ function openSocket(
     if (!peers.delete(p.id)) return;
     clearTimeout(p.timeout);
     disconnected(p);
-    purge(held, p);
+    clearHeld(p);
     p.pc.close();
     if (!closed && host && kick)
       post({ type: "kick", room, host_token, peer: p.id });
   }
-  function fail(p?: Peer) {
+  function fail(p?: Peer, id = p?.id ?? 1) {
+    if (closed || (p && !peers.has(id))) return;
+    const established = p?.up || p?.closing;
+    stats.peer_failures++;
+    stats.last_failed_peer = id;
     if (p) end(p);
-    stats.state = "net.no_route";
-    if (!host) close(stats.state);
+    else if (host) post({ type: "kick", room, host_token, peer: id });
+    const state = established ? "disconnected" : "net.no_route";
+    if (!host) close(state);
+    else if (!stats.peers) stats.state = state;
   }
   function drop(id: number) {
     const p = peers.get(id);
     if (!p?.up) return;
     p.closing = true;
-    purge(inbox, p);
-    purge(held, p);
+    purge(p);
     disconnected(p);
     // An ordered FIN follows all prior reliable data. The reader closes
     // its connection on FIN, acknowledging receipt by closing the stream.
@@ -179,18 +243,11 @@ function openSocket(
       stats.dropped++;
       return;
     }
-    if (
-      // Reserve space for the reliable barriers that release held packets.
-      inbox.length + held.length >= (reliable ? limit : limit - 32) ||
-      bytes + raw.byteLength > (reliable ? maxBytes : maxBytes - maxFrame)
-    ) {
+    const data = new Uint8Array(raw, head);
+    if (!reserve(peer, data.length, reliable)) {
       stats.dropped++;
-      // A missing reliable barrier would corrupt all following sequence numbers.
-      if (reliable) end(peer);
       return;
     }
-    const data = new Uint8Array(raw, head);
-    bytes += data.length;
     inbox.push({
       kind: 3,
       peer,
@@ -202,14 +259,24 @@ function openSocket(
     });
   }
   function take(action: number, into: Uint8Array) {
+    if (dialFailed) {
+      dialFailed = false;
+      return;
+    }
     const item = inbox.shift()!;
     if (item.kind !== 3) return;
     const { peer: p, channel: c, mode, seq, data } = item;
-    if (action === 2 && p.up) {
-      held.push(item);
+    if (
+      action === 2 &&
+      p.up &&
+      p.held.length < 32 &&
+      p.heldBytes + data.length <= 1024 * 1024
+    ) {
+      p.held.push(item);
+      p.heldBytes += data.length;
       return;
     }
-    bytes -= data.length;
+    release(p, data.length);
     if (action !== 1) {
       stats.dropped++;
       return;
@@ -217,10 +284,12 @@ function openSocket(
     if (mode === 1) {
       p.rx[c]++;
       const ready: Arrival[] = [];
-      for (let i = held.length - 1; i >= 0; i--) {
-        const h = held[i];
-        if (h.peer === p && h.channel === c && h.after <= p.rx[c])
-          ready.push(...held.splice(i, 1));
+      for (let i = p.held.length - 1; i >= 0; i--) {
+        const h = p.held[i];
+        if (h.channel === c && h.after <= p.rx[c]) {
+          p.heldBytes -= h.data.length;
+          ready.push(...p.held.splice(i, 1));
+        }
       }
       inbox.unshift(...ready.sort((a, b) => a.seq - b.seq));
     } else if (mode === 0) p.last[c] = seq;
@@ -282,8 +351,7 @@ function openSocket(
       stats.relay_only &&
       !ice.ice_servers.some((s) => s.urls.some((u) => /^turns?:/i.test(u)))
     ) {
-      if (host) post({ type: "kick", room, host_token, peer: id });
-      fail();
+      fail(undefined, id);
       return;
     }
     const pc = new RTCPeerConnection({
@@ -301,6 +369,10 @@ function openSocket(
       rx: counters(),
       last: counters(),
       pending: 0,
+      queued: 0,
+      bytes: 0,
+      held: [],
+      heldBytes: 0,
       signals: Promise.resolve(),
       ordered: pc.createDataChannel("ordered", {
         negotiated: true,
@@ -320,6 +392,7 @@ function openSocket(
       dc.binaryType = "arraybuffer";
       dc.onopen = () => {
         if (
+          peers.has(id) &&
           !p.up &&
           !p.closing &&
           p.ordered.readyState === "open" &&
@@ -327,13 +400,14 @@ function openSocket(
         ) {
           clearTimeout(p.timeout);
           p.up = true;
+          if (!host) dialConnected = true;
           stats.peers++;
           stats.state = "connected";
           event(p, 1);
         }
       };
       dc.onmessage = (e) => incoming(p, dc === p.ordered, e.data);
-      dc.onclose = () => end(p);
+      dc.onclose = () => (p.up || p.closing ? end(p) : fail(p));
     }
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "failed" && peers.has(id)) fail(p);
@@ -396,7 +470,7 @@ function openSocket(
         try {
           accepted(msg.type === "peer_accepted" ? msg.peer : msg.host, msg.ice);
         } catch {
-          fail();
+          fail(undefined, msg.type === "peer_accepted" ? msg.peer : msg.host);
         }
         break;
       case "signal": {
@@ -410,11 +484,13 @@ function openSocket(
           .then(async () => {
             if (!peers.has(p.id)) return;
             if (msg.kind === "ice")
-              await p.pc.addIceCandidate({
-                candidate: msg.candidate,
-                sdpMid: msg.sdp_mid,
-                sdpMLineIndex: msg.sdp_m_line_index,
-              });
+              await p.pc
+                .addIceCandidate({
+                  candidate: msg.candidate,
+                  sdpMid: msg.sdp_mid,
+                  sdpMLineIndex: msg.sdp_m_line_index,
+                })
+                .catch(() => {}); // ICE can still succeed via another candidate.
             else {
               await p.pc.setRemoteDescription({ type: msg.kind, sdp: msg.sdp });
               if (msg.kind === "offer") await describe(p, "answer");
@@ -452,6 +528,11 @@ function openSocket(
     }
   };
   function peek(w: Uint32Array) {
+    if (dialFailed) {
+      w.fill(0);
+      w[0] = 1;
+      return 2;
+    }
     if (!inbox.length) return 0;
     const { kind, peer: p, channel: c, mode, after, seq, data } = inbox[0];
     w.set([
@@ -464,11 +545,22 @@ function openSocket(
       seq,
       p.rx[c],
       p.last[c],
-      held.length,
+      p.held.length,
     ]);
     return kind;
   }
-  return { stats, max, close, drop, peek, take, send };
+  return {
+    stats,
+    max,
+    get closed() {
+      return closed;
+    },
+    close,
+    drop,
+    peek,
+    take,
+    send,
+  };
 }
 
 export function createNetHost(options: Options) {
@@ -542,8 +634,8 @@ export function createNetHost(options: Options) {
       },
       sausage_net_info(id: number, at: number) {
         const l = links.get(id);
-        if (l)
-          words(at, 4).set([1, l.stats.peers, l.max, l.stats.failed_sends]);
+        if (!l || l.closed) words(at, 4).fill(0);
+        else words(at, 4).set([1, l.stats.peers, l.max, l.stats.failed_sends]);
       },
       sausage_net_inspect(id: number, at: number, n: number) {
         const l = links.get(id);

@@ -39,6 +39,12 @@ export function createHiddenTickDriver(
     );
     try {
       const w = (worker = new Worker(url));
+      w.onerror = (event) => {
+        if (worker !== w) return;
+        w.terminate();
+        worker = undefined;
+        console.error("Hidden tick worker failed", event.message || event);
+      };
       w.onmessage = () => {
         if (worker !== w || !document.hidden) return;
         w.postMessage(0);

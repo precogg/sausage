@@ -14,6 +14,12 @@ import { gzipSync } from "node:zlib";
 import { capture, ROOT, run } from "./lib/run";
 import { createRendezvousServer } from "./rendezvous";
 
+const executable = process.env.TURNSERVER ?? Bun.which("turnserver");
+const allowNoTurn = process.argv.includes("--allow-no-turn");
+if (!executable && !allowNoTurn)
+  throw Error(
+    "coturn required. Set TURNSERVER or pass --allow-no-turn to skip relay coverage.",
+  );
 const target = "examples/sandbox_net_web";
 const graphics = "examples/sandbox_web";
 const out = join(ROOT, "build/net_web");
@@ -132,7 +138,15 @@ for (const name of ["combined.wasm", "base.js", "audio.js", "net.js"]) {
 console.log({ raw, gzip });
 if (gzip > 3000000) throw Error("browser bundle exceeds 3 MB");
 for (const browser of ["Chrome", "Firefox"])
-  run(["xvfb-run", "-a", "bun", import.meta.path, "--browser", browser]);
+  run([
+    "xvfb-run",
+    "-a",
+    "bun",
+    import.meta.path,
+    "--browser",
+    browser,
+    ...(allowNoTurn ? ["--allow-no-turn"] : []),
+  ]);
 
 async function prove(browser: string) {
   const profile = mkdtempSync(join(tmpdir(), "sausage-net-"));
@@ -140,7 +154,6 @@ async function prove(browser: string) {
   const token = crypto.randomUUID();
   const direct = createRendezvousServer({ port: 0 });
   const blocked = createRendezvousServer({ port: 0, relay_only: true });
-  const executable = process.env.TURNSERVER ?? Bun.which("turnserver");
   const secret = crypto.randomUUID();
   const port = 40000 + Math.floor(Math.random() * 5000);
   const relay = executable

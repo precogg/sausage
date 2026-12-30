@@ -9,7 +9,7 @@ type Program = {
   sausage_start(game: number, guest: number): bigint;
   sausage_tick(handle: bigint, now: number): number;
   sausage_rejoin(handle: bigint): void;
-  sausage_terminal(): number;
+  sausage_terminal(dial: number): number;
   sausage_stop(handle: bigint): void;
 };
 async function start() {
@@ -44,7 +44,8 @@ async function start() {
     fault = "";
   const ticks: number[] = [];
   function tick(now: number, worker: boolean) {
-    if (stopped || frozen || fault || (!game && value)) return;
+    if (query.has("blocked") || stopped || frozen || fault || (!game && value))
+      return;
     try {
       value = wasm.sausage_tick(handle, now);
       if (worker && ticks.length < 40000) ticks.push(now);
@@ -65,7 +66,7 @@ async function start() {
       random,
     }),
     ticks,
-    terminal: () => wasm.sausage_terminal(),
+    terminal: () => wasm.sausage_terminal(+guest),
     freeze: (pause: boolean) => {
       frozen = pause;
     },
@@ -101,8 +102,9 @@ async function wait(label: string, test: () => boolean, ms = 18000) {
     await new Promise((r) => setTimeout(r, 30));
   }
 }
-async function tab(url: string, game: boolean, room = "") {
+async function tab(url: string, game: boolean, room = "", blocked = false) {
   const params = new URLSearchParams({ url });
+  if (blocked) params.set("blocked", "1");
   if (game) params.set("game", "1");
   if (room) params.set("room", room);
   const t = window.open("/tab?" + params, "_blank") as Tab;
@@ -138,16 +140,17 @@ async function prove() {
   await pair(direct, false);
   const listener = await tab(blocked, false);
   await wait("blocked room", () => !!listener.view().stats.room);
-  const dialer = await tab(blocked, false, listener.view().stats.room);
+  const dialer = await tab(blocked, false, listener.view().stats.room, true);
   await wait("no relay", () =>
     [listener, dialer].every(
       (p) =>
-        p.view().stats.relay_only &&
-        p.view().stats.state === "net.no_route" &&
-        p.terminal() === 1,
+        p.view().stats.relay_only && p.view().stats.state === "net.no_route",
     ),
   );
+  if (listener.terminal() !== 1 || dialer.terminal() !== 1)
+    throw Error("missing relay diagnostic");
   clear();
+
   if (turn) await pair(turn, true);
   const host = await tab(direct, true);
   await wait("game room", () => !!host.view().stats.room);
