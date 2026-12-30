@@ -46,7 +46,7 @@ priv fn constant_wav(sample: u16) -> Vec<u8> {
     b.into_vec()
 }
 
-test "a light checkpoint retains the old WAV across replacement, then releases it" {
+test "light rewind keeps live WAV edits while whole export retains the original" {
     let m = Mixer.open()?
     defer m.close()
     let first = constant_wav(8192u16)
@@ -60,14 +60,17 @@ test "a light checkpoint retains the old WAV across replacement, then releases i
         let out = [0.0f32;8]
         assert m.replace_sound(id,second,47)
         assert m.render_into(mut out) && out[0] == 0.5f32
-        let newer = m.save()
+        let fresh = Mixer.open()?
+        defer fresh.close()
         m.retain_sources(source_keys(saved))
         assert m.restore(saved)
-        assert m.render_into(mut out) && out[0] == 0.25f32
+        assert m.render_into(mut out) && out[0] == 0.5f32
+        assert fresh.restore(m.whole(saved))
+        assert fresh.render_into(mut out) && out[0] == 0.25f32
         platform.Audio.stop(voice,0.0f32)
         assert m.view().voices == 0u32
         m.retain_sources([])
-        assert !m.restore(newer) && m.whole(newer).is_empty()
+        assert m.whole(saved).is_empty()
         assert m.view().voices == 0u32 && m.view().frame == 4
     }
 }
@@ -85,7 +88,10 @@ test "more than eight distinct sources fit the runner retention footer" {
     }
     m.retain_sources(keys)
     assert m.restore(saved)
-    assert m.stats().sounds == 12u32
+    assert m.stats().sounds == 0u32
+    let fresh = Mixer.open()?
+    defer fresh.close()
+    assert fresh.restore(m.whole(saved)) && fresh.stats().sounds == 12u32
 }
 
 test "rewind cuts the newer voice but retains fractional playback and excludes the clock from tape equality" {
@@ -142,4 +148,97 @@ test "a refused loop reports the first diagnostic exactly once" {
         assert d.code == "audio.bad_loop" && !d.fix.is_empty() && !d.expected.is_empty()
         assert m.last_error() is .None
     }
+}
+
+test "sound IDs issued after a checkpoint stay live and are never reused" {
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        assert m.load_from(constant_wav(8192u16),1) == 1u32
+        let saved = m.save()
+        let b = m.load_from(constant_wav(16384u16),2)
+        assert b == 2u32
+        // Force the full restore path too.
+        platform.Audio.set_listeners([platform.Listener {}])
+        assert m.restore(saved)
+        assert m.load_from(constant_wav(4096u16),3) == 3u32
+        assert platform.Audio.play(platform.AudioCue { sound: b }).raw == 1u32
+        let out = [0.0f32;2]
+        assert m.render_into(mut out) && out[0] == 0.5f32
+    }
+}
+
+test "PCM rewind reopens the same empty stream with its gain and deadline" {
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        let id = platform.Audio.open_pcm_stream(1u32,48000u32,platform.StreamDesc { target_frames: 16u32 })
+        platform.Audio.set_stream_gain(id,0.5f32,0.0f32)
+        assert platform.Audio.push_pcm(id,[0.1f32;8]) == 8u32
+        platform.Audio.close_stream_at(id,0.0f32,4)
+        let saved = m.save()
+        assert source_keys(saved).is_empty()
+        m.skip(2u32)
+        assert m.restore(saved)
+        assert platform.Audio.stream_room(id) == 16u32
+        assert platform.Audio.push_pcm(id,[0.5f32;8]) == 8u32
+        let out = [0.0f32;12]
+        assert m.render_into(mut out) && out[0] == 0.25f32 && out[8] == 0.0f32
+        assert m.view().streams == 0u32
+    }
+}
+
+test "adjustments stay restorable and a playing Aux cannot be retired" {
+    let m = Mixer.open()?
+    defer m.close()
+    provide { Live(m.handle) } {
+        let rack = platform.BusRackDesc {}
+        rack.buses[5].binding = 77u32
+        platform.Audio.apply_bus_rack(rack)?
+        let sound = m.load_from(constant_wav(1024u16),1)
+        let v = platform.Audio.play(platform.AudioCue { sound, bus: .Aux0, looping: 1u32 })
+        assert try { platform.Audio.apply_bus_rack(platform.BusRackDesc {})? } is .Err
+        assert m.last_error() is .Some(d) && d.code == "audio.bus_busy"
+        platform.Audio.adjust([platform.VoiceChange { voice: v.raw, flags: platform.VOICE_GAIN | platform.VOICE_PITCH, gain: 5.0f32, pitch: 0.1f32 }])
+        for bits in [0x7fc00000u32,0x7f800000u32] {
+            platform.Audio.adjust([platform.VoiceChange { voice: v.raw, flags: platform.VOICE_PAN, pan: std.f32.from_bits(bits) }])
+            let saved = m.save()
+            platform.Audio.stop(v,0.0f32)
+            assert m.restore(saved)
+            let cue = std.hot.with_box<State,platform.AudioCue>(m.handle) { s => s.playing[0].cue }
+            assert cue.gain == 4.0f32 && cue.pitch == 0.125f32 && cue.pan == 0.0f32
+        }
+    }
+}
+
+test "valid cues issue the same IDs and hash whether the earlier voices finished or not" {
+    let hashes: Vec<u64> = []
+    for elapsed in [0u32,16u32] {
+        let m = Mixer.open()?
+        defer m.close()
+        provide { Live(m.handle) } {
+            let sound = m.load_from(constant_wav(1024u16),1)
+            for _ in 0..64 { assert platform.Audio.play(platform.AudioCue { sound, priority: 1i32 }).raw != 0u32 }
+            m.skip(elapsed)
+            assert platform.Audio.play(platform.AudioCue { sound }).raw == 65u32
+            assert platform.Audio.play(platform.AudioCue { sound, priority: 2i32 }).raw == 66u32
+            let saved = m.save()
+            hashes.push(replay_hash(saved,11))
+            platform.Audio.stop_all(0.0f32)
+            assert m.restore(saved) && m.view().voices == 0u32
+        }
+    }
+    assert hashes[0] == hashes[1] && hashes[0] != 11
+}
+
+test "origin-only replacement changes source retention but leaves tape equality alone" {
+    let m = Mixer.open()?
+    defer m.close()
+    let file = constant_wav(8192u16)
+    let id = m.load_from(file,101)
+    let before = m.save()
+    assert m.replace_sound(id,file,102)
+    let after = m.save()
+    assert source_keys(before) != source_keys(after)
+    assert replay_hash(before,33) == replay_hash(after,33)
 }
