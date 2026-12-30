@@ -7,6 +7,6 @@ import { ROOT, capture } from "./lib/run";
 test("nothing takes a hash of Blood's own that a new Blood may change", () => {
   const files = capture(["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.blood"], ROOT)!.split(/\r?\n/).filter(Boolean);
   expect(files.length).toBeGreaterThan(500);
-  const found = files.flatMap(f => readFileSync(join(ROOT, f), "utf8").split("\n").flatMap((line, i) => (/std\.hash\.(wyhash|WyHash|wymix)\b/.test(line.replace(/\/\/.*$/, "")) ? [`${f}:${i + 1}: take core.stable_hash`] : [])));
+  const found = files.flatMap(f => readFileSync(join(ROOT, f), "utf8").split(/\r?\n/).flatMap((line, i) => (/std\.hash\.(wyhash|WyHash|wymix)\b/.test(line.replace(/\/\/.*$/, "")) ? [`${f}:${i + 1}: take core.stable_hash`] : [])));
   expect(found).toEqual([]);
 });

@@ -8,8 +8,8 @@ Every release needs a section here. `bun tools/release.ts package` puts this fil
 
 ## 0.0.2
 
-Nothing in a game's code has to change. Build packs and mods again: the format is version 2 now, and older ones are refused with `pack.unsupported_version`.
-Takes that were recorded with an older version may be refused too. Record them again.
+Rebuild packs and mods for format version 2. The engine rejects older packs with `pack.unsupported_version`.
+Record older takes again if replay fails. Saved sound bank snapshots from earlier versions also need to be recreated.
 
 ## 0.0.1
 
