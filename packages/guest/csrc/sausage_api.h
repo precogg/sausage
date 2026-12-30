@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 40u
+#define SAUSAGE_API_VERSION 41u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -82,6 +82,7 @@ typedef struct SausageApi {
     uint32_t (*load_rgba)(uint64_t ctx, const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps);
     uint32_t (*replace_rgba)(uint64_t ctx, uint32_t id, const uint8_t *rgba, size_t len, uint32_t width, uint32_t mipmaps);
     uint32_t (*add_target)(uint64_t ctx, uint32_t width, uint32_t height);
+    uint32_t (*add_mipped_target)(uint64_t ctx, uint32_t width, uint32_t height);
     uint32_t (*add_surface)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*add_surface_pair)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t);
     uint32_t (*reload_surface_vertex)(uint64_t, uint32_t, const uint8_t *, size_t);

@@ -1529,6 +1529,11 @@ static SDL_GPULoadOp load_op(uint32_t op) {
     return op == SG_LOAD_CLEAR ? SDL_GPU_LOADOP_CLEAR : op == SG_LOAD_LOAD ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_DONT_CARE;
 }
 
+// The smaller copies of a target follow whatever was drawn into it.
+static void refresh_mipmaps(SDL_GPUCommandBuffer *cmd, const Texture *t) {
+    if (t && t->desc.mipmaps && t->desc.usage & SG_TEX_SAMPLED && (t->desc.width > 1 || t->desc.height > 1)) SDL_GenerateMipmapsForGPUTexture(cmd, t->gpu);
+}
+
 static bool run_pass(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f, size_t index) {
     const SgPassDesc *p = &f->passes[index];
     const char *fault = pass_fault(g, f, p);
@@ -1581,6 +1586,8 @@ static bool run_pass(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f, size
         ok = false;
     }
     SDL_EndGPURenderPass(pass);
+    if (p->keep_color) refresh_mipmaps(cmd, ct);
+    refresh_mipmaps(cmd, rt);
     g->stats.passes++;
     return ok;
 }
