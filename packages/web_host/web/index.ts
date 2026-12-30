@@ -1,10 +1,25 @@
 import { createStepHost } from "../../../third_party/bgpu/pkg/bgpu-hal/web/bgpu.js";
+import { createAudioHost } from "../../audio_baudio_web/web/bridge";
+import { createNetHost, createHiddenTickDriver } from "../../net_web/web/bridge";
 import { inputs } from "./input";
 import { optionalPacks, type Pack } from "./packs";
 import { openStorage } from "./storage";
 
 /** `optional` has packs that the game may ask for later. Without `game_id` nothing is saved. */
-type Game = { game_id?: string; wasm: string; packs: Pack[]; optional?: Pack[] };
+type Game = {
+  game_id?: string;
+  wasm: string;
+  packs: Pack[];
+  optional?: Pack[];
+  rendezvous?: string;
+  relay_only?: boolean;
+};
+export type StartOptions = {
+  rendezvousUrl?: string;
+  relay_only?: boolean;
+  tickHz?: number;
+  imports?: (memory: () => WebAssembly.Memory) => Record<string, WebAssembly.ImportValue>;
+};
 type Program = {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?(): void;
@@ -20,7 +35,11 @@ async function get(url: URL) {
   return response;
 }
 
-export async function start(canvas = document.querySelector("canvas")!, manifest = "game.json") {
+export async function start(
+  canvas = document.querySelector("canvas")!,
+  manifest = "game.json",
+  options: StartOptions = {},
+) {
   const base = new URL(manifest, location.href);
   const game: Game = await (await get(base)).json();
   const [module, packs] = await Promise.all([
@@ -37,12 +56,17 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
   while (!canvas.clientWidth || !canvas.clientHeight) await new Promise(requestAnimationFrame);
   const host = await createStepHost();
   const storage = await openStorage(game.game_id);
+  const audio = createAudioHost();
+  const net = createNetHost({
+    rendezvousUrl: options.rendezvousUrl ?? game.rendezvous ?? "",
+    relay_only: options.relay_only ?? game.relay_only ?? false,
+  });
   const controller = new AbortController();
   const { signal } = controller;
   let program: Program,
     handle = 0n,
     raf = 0,
-    timer = 0,
+    stopHidden: (() => void) | undefined,
     completed = 0;
   let stats = {},
     lastLog = "";
@@ -53,10 +77,13 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
     if (signal.aborted) return;
     controller.abort();
     cancelAnimationFrame(raf);
-    clearInterval(timer);
+    stopHidden?.();
+    stopHidden = undefined;
     try {
       if (!trapped && handle) program.sausage_stop(handle);
     } finally {
+      void audio.close();
+      net.close();
       storage.close();
       host.close();
     }
@@ -117,7 +144,16 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
     const info = host.adapter.info ?? {};
     const adapter =
       info.description || [info.vendor, info.architecture, info.device].filter(Boolean).join(" ") || "WebGPU";
-    Object.assign(env, inputs(canvas, signal, words), storage.imports(host), optionalPacks(base, game.optional ?? [], signal, host), {
+    const memory = () => program.memory;
+    Object.assign(
+      env,
+      inputs(canvas, signal, words),
+      storage.imports(host),
+      optionalPacks(base, game.optional ?? [], signal, host),
+      audio.imports(memory),
+      net.imports(memory),
+      options.imports ? options.imports(memory) : {},
+      {
       sausage_web_now_ms: () => performance.now(),
       sausage_web_canvas_size(at: number, n: number) {
         words(at, n).set(size());
@@ -155,7 +191,13 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
     program.__wasm_call_ctors?.();
     handle = program.sausage_start();
     if (!handle) throw Error(lastLog || "sausage_start failed");
-    const api = { stop, storage: storage.state, stats: () => structuredClone({ ...stats, traps, lastLog }) };
+    const api = {
+      stop,
+      storage: storage.state,
+      audio: audio.stats,
+      net: net.stats,
+      stats: () => structuredClone({ ...stats, traps, lastLog }),
+    };
     Object.assign(window, { sausage: api });
     window.addEventListener("pagehide", stop, { signal });
     function frame(now: number) {
@@ -170,15 +212,13 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
       if (!signal.aborted) raf = requestAnimationFrame(frame);
     }
     raf = requestAnimationFrame(frame);
-    timer = window.setInterval(() => {
-      if (document.hidden) {
-        try {
-          program.sausage_tick(handle, performance.now());
-        } catch (error) {
-          abort(error);
-        }
+    stopHidden = createHiddenTickDriver((now) => {
+      try {
+        program.sausage_tick(handle, now);
+      } catch (error) {
+        abort(error);
       }
-    }, 100);
+    }, options.tickHz ?? 60);
     return { ...api, host, program, handle, module };
   } catch (error) {
     abort(error);
