@@ -155,6 +155,7 @@ export async function start(
       options.imports ? options.imports(memory) : {},
       {
       sausage_web_now_ms: () => performance.now(),
+      sausage_web_wall_ms: () => Date.now(),
       sausage_web_canvas_size(at: number, n: number) {
         words(at, n).set(size());
       },
