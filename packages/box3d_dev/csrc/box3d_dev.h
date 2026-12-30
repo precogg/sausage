@@ -5,7 +5,7 @@
 #include "../../guest/csrc/sausage_api.h"
 
 /* Raise it on any change of SausageBox3d, or of a struct, a meaning or the JSON of `ask` in it. */
-#define SAUSAGE_BOX3D_ABI 1u
+#define SAUSAGE_BOX3D_ABI 2u
 
 /* The structs of raw.blood. */
 typedef struct SgV3 { float x, y, z; } SgV3;

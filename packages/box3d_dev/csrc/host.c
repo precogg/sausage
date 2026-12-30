@@ -70,6 +70,15 @@ void sausage_box3d_dev_layout(uint32_t *out, size_t out_len) {
     for (size_t i = 0; i < out_len && i < sizeof sizes / sizeof *sizes; ++i) out[i] = sizes[i];
 }
 
+/* The table as a runner of another version would give it. */
+uint64_t sausage_box3d_dev_test_table(uint32_t abi, uint32_t more) {
+    static SausageBox3d other;
+    other = g_table;
+    other.ext.abi = abi;
+    other.ext.size += more;
+    return (uint64_t)(uintptr_t)&other;
+}
+
 /* What the runner does with the table. */
 uint64_t sausage_box3d_dev_test_view(uint8_t *out, size_t out_len) { return g_table.ext.view(out, out_len); }
 uint64_t sausage_box3d_dev_test_problem(uint8_t *out, size_t out_len) { return g_table.ext.problem(out, out_len); }

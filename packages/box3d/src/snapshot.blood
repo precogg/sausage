@@ -6,11 +6,13 @@
 namespace box3d
 
 /// Raise it when `restore_world` can no longer read what it wrote before. `runner_core.BackendId.format` has it too.
-pub const SNAPSHOT_FORMAT: u32 = 1u32
+pub const SNAPSHOT_FORMAT: u32 = 2u32
 priv const MAGIC: u32 = 0x4433_5842u32
 priv const WHOLE: u32 = 0u32
 priv const LIGHT: u32 = 1u32
-priv const HEAD: u64 = 44u64
+/// The head without the checksum that ends it.
+priv const SUMMED: u64 = 44u64
+priv const HEAD: u64 = SUMMED + 8u64
 
 pub struct Snapshot {
     pub geometry: Vec<u8>
@@ -41,30 +43,36 @@ priv fn whole(solver: bbox3d.World, forms: [Form], move r: Registry) -> Snapshot
 pub fn World.save(world: World) -> Snapshot { snapshot_of(world.handle) }
 priv fn snapshot_of(handle: u64) -> Snapshot { std.hot.with_box<State, Snapshot>(handle) { s => whole(s.solver, s.forms, s.r.clone()) } }
 
-/// All decoders finish before the live solver changes. Game ids from the saved frame work again.
+/// All is read and checked before the live world changes. Game ids from the saved frame work again.
 pub fn World.restore(world: World, image: Snapshot) fails { core.Diagnostic } { restore_whole(world.handle, image.geometry, image.state, image.bridge)? }
 
 priv fn restore_whole(handle: u64, geometry: [u8], state: [u8], bridge: [u8]) fails { core.Diagnostic } {
     let (r, forms) = read_bridge(bridge)?
-    check_forms(r, forms.len())?
+    check_forms(forms)?
     let shapes = try { bbox3d.GeometryTable.from_bytes(geometry)? } catch {
         _ => fail problem("snapshot.geometry", "a complete box3d geometry table", "${geometry.len()} invalid bytes"),
     }
     let w = std.hot.box_take<State>(handle)
     defer std.hot.box_put(handle, move w)
-    try { w.solver.load_state(mut shapes, state)? } catch {
-        _ => fail problem("snapshot.state", "a solver image matching the geometry table", "${state.len()} invalid bytes"),
-    }
+    let solver = decoded(mut shapes, state, r, forms)?
     let to = [intern(mut w.forms, f.clone()) for f in forms]
     for c in mut r.colliders { c.form = to[c.form.to_u64()] }
-    settle(mut w, move r)
+    settle(mut w, move solver, move r)
 }
 
-priv fn check_forms(r: Registry, count: u64) fails { core.Diagnostic } {
-    if r.colliders.any({ c => c.form.to_u64() >= count }) { fail problem("snapshot.colliders", "colliders whose points are there", "one of more than ${count}") }
+/// The solver of a snapshot, apart from the world's own, and only if the registry goes with it.
+priv fn decoded(mut shapes: bbox3d.GeometryTable, state: [u8], r: Registry, forms: [Form]) -> bbox3d.World fails { core.Diagnostic } {
+    let solver = try {
+        let fresh = bbox3d.World.new(bbox3d.WorldDef {})?
+        fresh.load_state(mut shapes, state)?
+        fresh
+    } catch { _ => fail problem("snapshot.state", "a solver image matching the geometry table", "${state.len()} invalid bytes") }
+    check_registry(solver, r, forms)?
+    solver
 }
 
-priv fn settle(mut w: State, move r: Registry) {
+priv fn settle(mut w: State, move solver: bbox3d.World, move r: Registry) {
+    w.solver = move solver
     w.gravity = point(w.solver.gravity())
     w.r = move r
     w.error = .None
@@ -88,19 +96,18 @@ priv fn light_of(handle: u64) -> Light {
 
 pub fn World.restore_light(world: World, image: Light) fails { core.Diagnostic } { restore_light_in(world.handle, image.owner, image.state, image.bridge)? }
 
-priv fn read_light(w: State, handle: u64, owner: u64, bridge: [u8]) -> Registry fails { core.Diagnostic } {
+priv fn read_light(handle: u64, owner: u64, bridge: [u8]) -> Registry fails { core.Diagnostic } {
     if owner != handle { fail problem("snapshot.owner", "the originating world", "another world") }
     let (r, _) = read_bridge(bridge)?
-    check_forms(r, w.forms.len())?
     r
 }
 
 priv fn restore_light_in(handle: u64, owner: u64, state: [u8], bridge: [u8]) fails { core.Diagnostic } {
     let w = std.hot.box_take<State>(handle)
     defer std.hot.box_put(handle, move w)
-    let r = read_light(w, handle, owner, bridge)?
-    try { w.solver.load_state(mut w.geometry, state)? } catch { _ => fail problem("snapshot.state", "a solver image matching the retained geometry", "invalid state") }
-    settle(mut w, move r)
+    let r = read_light(handle, owner, bridge)?
+    let solver = decoded(mut w.geometry, state, r, w.forms)?
+    settle(mut w, move solver, move r)
 }
 
 // The same as one piece of bytes, for whoever has only the handle.
@@ -112,10 +119,20 @@ priv fn pack(kind: u32, owner: u64, bridge: [u8], state: [u8], geometry: [u8]) -
     let out = std.bytes.Bytes.with_capacity(HEAD + bridge.len() + state.len() + geometry.len())
     for v in [MAGIC, SNAPSHOT_FORMAT, kind] { out.push_u32_le(v) }
     for v in [owner, bridge.len(), state.len(), geometry.len()] { out.push_u64_le(v) }
+    out.push_u64_le(0)
     out.push_bytes(bridge)
     out.push_bytes(state)
     out.push_bytes(geometry)
-    out.into_vec()
+    let bytes = out.into_vec()
+    seal(mut bytes)
+    bytes
+}
+
+/// Of the head before it and all that follows it.
+priv fn checksum(bytes: [u8]) -> u64 { std.hash.wyhash(bytes[HEAD..bytes.len()], std.hash.wyhash(bytes[0..SUMMED], 0)) }
+priv fn seal(mut bytes: Vec<u8>) {
+    let sum = checksum(bytes)
+    for i in 0..8u64 { bytes[SUMMED + i] = (sum >> (i * 8) & 255u64).to_u8() }
 }
 
 priv fn damaged(why: str) -> core.Diagnostic {
@@ -138,6 +155,7 @@ priv fn read_head(bytes: [u8]) -> Head fails { core.Diagnostic } {
     let kind = r.u32_le() ?? 9u32
     let sizes = [0u64; 4]
     for i in 0..4 { sizes[i] = r.u64_le() ?? fail damaged("a head that ends too soon") }
+    let sum = r.u64_le() ?? fail damaged("a head that ends too soon")
     let left = r.remaining()
     // One by one, as a damaged size may be close to the largest number.
     for i in 1..4 {
@@ -145,6 +163,7 @@ priv fn read_head(bytes: [u8]) -> Head fails { core.Diagnostic } {
         left -= sizes[i]
     }
     if left != 0 || kind > LIGHT { fail damaged("${left} bytes too many, or an unknown kind") }
+    if checksum(bytes) != sum { fail damaged("bytes that do not match their checksum") }
     Head { kind, owner: sizes[0], bridge: sizes[1], state: sizes[2], geometry: sizes[3] }
 }
 
@@ -167,17 +186,13 @@ pub fn make_whole(handle: u64, bytes: [u8]) -> Vec<u8> fails { core.Diagnostic }
     let state = bytes[HEAD + h.bridge..HEAD + h.bridge + h.state]
     let w = std.hot.box_take<State>(handle)
     defer std.hot.box_put(handle, move w)
-    let r = read_light(w, handle, h.owner, bridge)?
-    let then = try {
-        let then = bbox3d.World.new(bbox3d.WorldDef {})?
-        then.load_state(mut w.geometry, state)?
-        then
-    } catch { _ => fail problem("snapshot.state", "a solver image matching the retained geometry", "invalid state") }
+    let r = read_light(handle, h.owner, bridge)?
+    let then = decoded(mut w.geometry, state, r, w.forms)?
     let s = whole(then, w.forms, move r)
     pack(WHOLE, 0, s.bridge, s.state, s.geometry)
 }
 
-/// Takes either kind. A failure changes nothing. It also works in a world that is held.
+/// Takes either kind, and only what was not changed since it was saved. A failure changes nothing. It also works in a world that is held.
 pub fn restore_world(handle: u64, bytes: [u8]) fails { core.Diagnostic } {
     let h = read_head(bytes)?
     let bridge = bytes[HEAD..HEAD + h.bridge]
