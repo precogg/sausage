@@ -2,7 +2,7 @@
 
 ## Browser builds
 
-  sausage new orchard --preset blood --web
+  sausage new orchard --web
   cd orchard
   sausage doctor
   sausage check --target web

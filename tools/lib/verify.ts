@@ -132,7 +132,12 @@ async function same(c: Clean, version: string): Promise<void> {
   // The same program in a folder of its own is no release, and takes a checkout for its engine.
   const alone = join(c.base, "alone", program("sausage"));
   cpSync(join(home, program("sausage")), alone);
-  await Promise.all([c.sausage("", "new", "smoke", "--preset", "sdl-jolt"), c.must([alone, "new", "smoke", "--engine", ROOT], join(c.base, "alone"))]);
+  await Promise.all([
+    c.sausage("", "new", "smoke", "--preset", "sdl-jolt"),
+    c.must([alone, "new", "smoke", "--preset", "sdl-jolt", "--engine", ROOT], join(c.base, "alone")),
+    c.sausage("", "new", "pure", "--web"),
+    c.must([alone, "new", "pure", "--web", "--engine", ROOT], join(c.base, "alone")),
+  ]);
   const synced = JSON.parse(await c.sausage("smoke", "--json", "sync"));
   expect(isEngineRoot(synced.engine_root, home), `the game has the engine of ${synced.engine_root}`);
   const [a, b] = ["games/smoke", "alone/smoke"].map((g) => tree(join(c.base, g)));
@@ -145,6 +150,9 @@ async function same(c: Clean, version: string): Promise<void> {
   const built = (f: string) => /^\.sausage\/packages\/[^/]+\/vendor\/lib\//.test(f);
   const differ = [...new Set([...a.keys(), ...b.keys()])].filter((f) => !other(f) && (!a.has(f) || !b.has(f) || (a.get(f) !== b.get(f) && f !== "sausage.toml" && !built(f)))).sort();
   expect(differ.length === 0, `these files differ from those of a checkout's game: ${differ.slice(0, 20).join(", ")}`);
+  const [pa, pb] = ["games/pure", "alone/pure"].map((g) => tree(join(c.base, g)));
+  const pureDiffer = [...new Set([...pa.keys(), ...pb.keys()])].filter((f) => !other(f) && (!pa.has(f) || !pb.has(f) || (pa.get(f) !== pb.get(f) && f !== "sausage.toml" && !built(f)))).sort();
+  expect(pureDiffer.length === 0, `these default pure-Blood files differ from those of a checkout's game: ${pureDiffer.slice(0, 20).join(", ")}`);
   expect([...a.keys()].some((f) => f.startsWith(".sausage/packages/runner_core/font/") && /licen[sc]e|ofl/i.test(f)), "the runner's font came without its licence");
   // The links to the native libraries lead into the release.
   const strays: string[] = [];
@@ -179,7 +187,7 @@ async function smoke(c: Clean, gpu: boolean, name: "smoke" | "pure"): Promise<vo
 
 async function bloodStarter(c: Clean, gpu: boolean): Promise<void> {
   const root = join(c.base, "games/pure");
-  if (!existsSync(root)) await c.sausage("", "new", "pure", "--preset", "blood", "--web");
+  if (!existsSync(root)) await c.sausage("", "new", "pure", "--web");
   const staged = readFileSync(join(root, ".sausage/staged"), "utf8").split(/\s+/);
   for (const name of ["sdl3", "jolt", "audio", "runner_sdl", "runner_jolt", "runner_audio"]) {
     expect(!staged.includes(name), "unexpected native dependency " + name);
@@ -213,7 +221,7 @@ export async function verifyBareStarter(engine: string, cli: string): Promise<vo
 
 /** Jolt, ENet and Opus, in a program that belongs to a game. */
 async function natives(c: Clean): Promise<void> {
-  await c.sausage("", "new", "natives");
+  await c.sausage("", "new", "natives", "--preset", "sdl-jolt");
   const game = join(c.base, "games/natives");
   cpSync(join(ROOT, "tools/fixtures/natives"), join(game, "probe"), { recursive: true });
   const workspace = readFileSync(join(game, "workspace.blood"), "utf8");
@@ -269,7 +277,7 @@ async function old(c: Clean, version: string): Promise<void> {
   const home = join(c.root, "toolchains", `v${version}`);
   const libs = join(home, "vendor/files/lib");
   const wrong: string[] = [];
-  for (const file of [join(home, "sausage"), join(c.base, "games/smoke/build/smoke")]) wrong.push(...tooNew(basename(file), await c.must(["nm", "-D", file], c.base)));
+  for (const file of [join(home, "sausage"), join(c.base, "games/pure/build/pure"), join(c.base, "games/smoke/build/smoke")]) wrong.push(...tooNew(basename(file), await c.must(["nm", "-D", file], c.base)));
   for (const lib of readdirSync(libs)) wrong.push(...tooNew(lib, await c.must(["nm", "-u", join(libs, lib)], c.base)));
   expect(wrong.length === 0, `${wrong.join("\n")}\nBuild it in the container for releases. For an archive to try out on this machine, pass --any-glibc`);
 }
@@ -285,7 +293,6 @@ export async function verifyRelease(archive: string, { anyGlibc = false, keep = 
     // The first command in a game gets what Blood needs from elsewhere, where the machine has none of it. From then on nothing may ask the network.
     if (!(await c.step("the first command in a new game works", async () => {
       await c.sausage("smoke", "check");
-      await c.sausage("", "new", "pure", "--preset", "blood", "--web");
       await c.sausage("pure", "check");
     }))) return c.failed;
     Object.assign(c.env, { SAUSAGE_OFFLINE: "1", SAUSAGE_TOOLCHAIN_AUTO: "0" });

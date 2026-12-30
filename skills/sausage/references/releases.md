@@ -1,6 +1,6 @@
 # Releases of the Engine
 
-Installed releases include the archives for --preset sdl-jolt. The --preset blood desktop game links none of them. For --web install wasm-ld separately as described in `sausage guide ship`.
+The default `sausage new` (`--preset blood`) desktop game links no C or C++ archives. Installed releases also include the native archives for `--preset sdl-jolt`, `net`, `steam` and `voice_native`. For `--web` install wasm-ld separately as described in `sausage guide ship`.
 
 A game names the release that it was made with, and every command in its folder runs with that one, whichever `sausage` is on PATH:
 
