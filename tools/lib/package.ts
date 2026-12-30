@@ -24,6 +24,7 @@ const BUILD_DEPS = "Run `bun tools/build_deps.ts --with voice`";
 
 /** Whether a file of the repository goes into a release: not what only tests the engine, but all that a new game starts with. */
 export function ships(path: string): boolean {
+  if (path === "tools/rendezvous.ts") return true;
   if (path.startsWith(TEMPLATE)) return true;
   return /^(packages|shaders|third_party)\//.test(path) && !path.endsWith("_tests.blood") && !/^packages\/[^/]+\/tests\//.test(path);
 }
@@ -85,6 +86,15 @@ function skill(root: string, version: string, cli: string): Entry[] {
   ];
 }
 
+/** The browser runtime is generated and ignored by git. Always rebuild it for a release. */
+export function releaseFiles(root: string): string[] {
+  const tracked = capture(["git", "ls-files", "-z", "packages", "shaders", "third_party", "tools/rendezvous.ts"], root)
+    ?.split("\0").filter((p) => p && ships(p) && existsSync(join(root, p)));
+  if (!tracked?.length) throw new Error("git lists no files of the engine");
+  run(["bun", "tools/build_web_runtime.ts"], { cwd: root });
+  return [...new Set([...tracked, "packages/web_host/dist/sausage.js"])];
+}
+
 export type Packed = { path: string; file: string; version: string; sha256: string; size: number; files: number };
 
 /** Builds the command and writes the archive into `out`, with SHA256SUMS.txt and the description of the release beside it. */
@@ -96,8 +106,7 @@ export function packageRelease(root: string, out: string, dirty: boolean): Packe
   const upgrade = readFileSync(join(root, "docs/UPGRADE.md"), "utf8");
   if (!upgrade.split(/\r?\n/).includes(`## ${version}`)) throw new Error(`docs/UPGRADE.md has no section "## ${version}". Say there what a game has to change`);
   const natives = vendor(root);
-  const tracked = capture(["git", "ls-files", "-z", "packages", "shaders", "third_party"], root)?.split("\0").filter((p) => p && ships(p) && existsSync(join(root, p)));
-  if (!tracked?.length) throw new Error("git lists no files of the engine");
+  const tracked = releaseFiles(root);
 
   const built = mkdtempSync(join(tmpdir(), "sausage-package-"));
   try {

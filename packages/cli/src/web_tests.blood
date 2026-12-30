@@ -1,0 +1,137 @@
+namespace cli
+
+priv const WEB_PROJECT: str = """
+[project]
+name = "demo"
+[targets.web]
+package = "page"
+platform = "wasm32"
+"""
+
+test "web linker versions and doctor output" {
+    for version in ["LLD 18.1.1", "Debian LLD 19.1.7", "LLD 21.1.8 (rust)"] { check_linker("wasm-ld", version)? }
+    for version in ["missing", "LLD 15.0.7", "Ubuntu LLD 17.0.1"] {
+        let d = try { check_linker("wasm-ld", version)?; core.Diagnostic {} } catch { e => e }
+        assert d.code == "build.wasm_linker" && d.actual == version && d.fix.contains("BLOOD_WASM_LD")
+    }
+    provide { std.sys.Host } {
+        for required in [true, false] {
+            let tool = doctor_linker(required)
+            let report = DoctorReport { tools: [tool.clone()] }
+            assert std.json.encode(report).contains("\"name\":\"wasm-ld\"")
+            assert tool.required == required && (tool.ok || tool.fix.contains("BLOOD_WASM_LD"))
+        }
+    }
+}
+
+test "web selectors work for build and run, reject conflicts and single file" {
+    let p = parse_project(WEB_PROJECT, ".")?
+    for verb in ["build", "run"] {
+        let a = parse_build_args(p, verb, ["--web"])?
+        assert a.web && a.out == "build/web" && a.target == "web"
+        assert parse_build_args(p, verb, ["--target", "web"])? == a
+        assert parse_build_args(p, verb, ["--target=web"])? == a
+        assert parse_build_args(p, verb, ["--target=web", "--web"])? == a
+        assert (try { let _ = parse_build_args(p, verb, ["--web", "--target", "desktop"])?; "" } catch { e => e.field }) == "--target"
+        assert (try { let _ = parse_build_args(p, verb, ["--single-file", "--web"])?; "" } catch { e => e.code }) == "build.web_single_file"
+        assert (verb_help(verb) ?? "").contains("--web")
+    }
+    assert parse_build_args(p, "run", ["--web", "--port", "8000", "--no-open"])?.port == 8000
+    assert target_formats(p, [], .Linux, true)?.names() == ["wgsl"]
+}
+
+test "web manifest leaves optional packs and their patches for later" {
+    let made = cook.ShipPacks {
+        catalog: assets.Catalog { packs: [
+            assets.CatalogPack { id: "extra", install: .Optional },
+            assets.CatalogPack { id: "extra2", install: .Patch, patches: "extra" },
+            assets.CatalogPack { id: "base", install: .Required },
+            assets.CatalogPack { id: "base2", install: .Patch, patches: "base" },
+        ] },
+        written: [assets.PackWritten { id: id.clone() } for id in ["boot", "extra", "extra2", "base", "base2"]],
+    }
+    let game = web_manifest(made)
+    assert [p.id.clone() for p in game.packs] == ["boot", "base", "base2"]
+    assert [p.id.clone() for p in game.optional] == ["extra", "extra2"]
+}
+
+priv fn web_get(root: str, url: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, "GET ${url} HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let fd = std.sys.Net.accept(listener)?
+    try { web_request(root, fd)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(client, mut buf, 4096u64)? > 0 {}
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "web loopback serves game MIME types and refuses traversal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sausage-web")?
+        defer tmp.close() ?? ()
+        let root = "${slashes(std.sys.Fs.resolve(tmp.path())?)}/web"
+        put("${root}/../outside", "private")?
+        for (path, mime) in [
+            ("index.html", "text/html; charset=utf-8"), ("game.wasm", "application/wasm"),
+            ("sausage.js", "application/javascript"), ("game.mjs", "application/javascript"),
+            ("game.json", "application/json"), ("packs/boot.patty", "application/octet-stream"),
+        ] {
+            put("${root}/${path}", "data")?
+            let response = web_get(root, if path == "index.html" { "/" } else { "/${path}?v=1" })?
+            assert response.contains("Content-Type: ${mime}\r\n") && response.ends_with("\r\n\r\ndata")
+        }
+        for path in ["/../outside", "/%2e%2e/outside", "/..\\outside", "/absent"] {
+            assert web_get(root, path)?.starts_with("HTTP/1.1 404")
+        }
+    }
+}
+
+test "web build emits a wasm module, runtime, preload manifest, cooked pack and notices" {
+    provide { std.sys.Host } {
+        if !doctor_linker(false).ok { return }
+        // Reuse the path for Blood's object cache.
+        std.sys.Fs.remove_tree("build/cli_web_test")?
+        std.sys.Fs.make_dir_all("build/cli_web_test/assets")?
+        let root = slashes(std.sys.Fs.resolve("build/cli_web_test")?)
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        put("${root}/sausage.toml", WEB_PROJECT)?
+        put("${root}/workspace.blood", "Workspace { members: [\"page\", \"app\"], toolchain: \"${pin_of(".").1}\" }")?
+        put("${root}/app/package.blood", "Package { name: \"app\", version: \"0.1.0\", src: \"src\", entry: \"app.main\" }")?
+        put("${root}/app/src/main.blood", "namespace app\npub fn main() -> u8 { 0u8 }\n")?
+        put("${root}/licenses/game.txt", "game notice")?
+        put("${root}/page/package.blood", """
+            Package {
+                name: "page", version: "0.1.0", src: "src"
+                ffi: Ffi { symbols: ["sausage_*"], common: Link { ld_flags: ["--export-memory", "--allow-undefined"] } }
+            }
+            """)?
+        put("${root}/page/src/game.blood", """
+            namespace page
+            @export("sausage_start")
+            pub fn start() -> u64 { 1u64 }
+            @export("sausage_frame")
+            pub fn frame(_handle: u64, _now: f64) {}
+            @export("sausage_tick")
+            pub fn tick(_handle: u64, _now: f64) {}
+            @export("sausage_stop")
+            pub fn stop(_handle: u64) {}
+            """)?
+        let p = load_project(root)?
+        let a = parse_build_args(p, "build", ["--web"])?
+        let built = build_ship(p, a, cook_setup(root, slashes(std.sys.Fs.resolve(".")?)))?
+        assert built.ok
+        assert ship_build(p).is_empty()
+        let out = "${root}/build/web"
+        assert std.sys.Fs.read_text("${out}/index.html")?.contains("data-raw-handle=\"1\"")
+        assert std.sys.Fs.read_text("${out}/sausage.js")?.contains("sausage_start")
+        assert std.sys.Fs.read("${out}/game.wasm")?[0..4] == [0u8, 97u8, 115u8, 109u8]
+        assert std.sys.Fs.read_text("${out}/licenses/game.txt")? == "game notice"
+        let game = std.json.decode<WebGame>(std.sys.Fs.read_text("${out}/game.json")?)?
+        assert game.game_id == "demo" && game.build_id.len() == 32 && game.wasm == "game.wasm"
+        assert game.packs[0].url == "packs/boot.patty" && game.packs[0].bytes == std.sys.Fs.stat("${out}/packs/boot.patty")?.len
+    }
+}
