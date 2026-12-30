@@ -4,8 +4,9 @@
 /// the first since it was last asked.
 namespace runner_bgpu
 
-/// `gpu` is the `Device` that draws on it, 0 for none.
-priv linear struct Open { window: window_bgpu.Session, mode: u32, gpu: u64 = 0u64, haptics: runner_core.HapticsStats = runner_core.HapticsStats {} }
+/// `gpu` is the `Device` that draws on it, 0 for none. `ending` hears SIGINT and SIGTERM, where there are such: each closes the window, as it
+/// does under SDL. Else a runner that somebody ends would die in the middle of a frame, and `sausage dev` would call that a fault.
+priv linear struct Open { window: window_bgpu.Session, ending: Option<std.sys.SignalWatcher>, mode: u32, gpu: u64 = 0u64, haptics: runner_core.HapticsStats = runner_core.HapticsStats {} }
 
 priv fn flag(on: bool) -> u32 { if on { 1u32 } else { 0u32 } }
 priv fn is_number(x: f32) -> bool { x - x == 0.0f32 }
@@ -44,29 +45,44 @@ priv fn read_preset(word: str) -> Option<platform.HostPreset> fails { core.Diagn
 }
 
 @export("sausage_runner_bgpu_desktop_open") pub fn desktop_open(title: [u8], how: runner_core.DesktopOpen, mut why: [u8]) -> u64 {
-    match try { provide { std.Unsafe } { provide { bgpu_window.System, std.sys.SystemEnv } { open_desktop(std.text.from_utf8_lossy(title), how)? } } } {
+    match try { provide { std.Unsafe } { provide { bgpu_window.System, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live } { open_desktop(std.text.from_utf8_lossy(title), how)? } } } {
         .Ok(window) => window,
         .Err(d) => { let _ = runner_core.write_why(d, mut why); 0u64 }
     }
 }
-priv fn open_desktop(title: str, how: runner_core.DesktopOpen) -> u64 needs { bgpu_window.System, std.sys.Env } fails { core.Diagnostic } {
+priv fn open_desktop(title: str, how: runner_core.DesktopOpen) -> u64 needs { bgpu_window.System, std.sys.Env, std.sys.Signals } fails { core.Diagnostic } {
     if how.mode > runner_core.OPEN_NO_GPU { fail core.Diagnostic { code: "dev.bad_mode", path: "sausage dev", field: "mode", expected: "one of runner_core.OPEN_*", actual: "${how.mode}", fix: "this is a fault of the engine: report it" } }
     if how.mode != runner_core.OPEN_NO_GPU && how.shaders != 0u32 && how.shaders & platform.ShaderFormat.Wgsl.bit() == 0u32 { fail core.Diagnostic {
         code: "gpu.no_shaders", path: "sausage dev", field: "shaders", message: "the shaders have no code that bgpu can run", expected: "WGSL",
         actual: "formats ${how.shaders}", fix: "cook the shaders with wgsl (`formats` under [shaders] in sausage.toml)",
     } }
     let preset = read_preset(std.sys.Env.var(HOST_PRESET_ENV) ?? "")?
-    let session = window_bgpu.Session.open(title, how.width, how.height, how.mode != runner_core.OPEN_WINDOW)?
+    // Before the window and the GPU, whose threads have to leave these signals to it too.
+    let ending = hear_ending()
+    let session = match try { window_bgpu.Session.open(title, how.width, how.height, how.mode != runner_core.OPEN_WINDOW)? } {
+        .Ok(session) => session,
+        .Err(d) => { hear_no_more(move ending); fail d }
+    }
     session.pretend_host(preset)
     if how.resizable == 0u32 && how.mode == runner_core.OPEN_WINDOW { session.refuse("a fixed size") }
-    match std.hot.try_box_new<Open>(Open { window: move session, mode: how.mode }) {
+    match std.hot.try_box_new<Open>(Open { window: move session, ending: move ending, mode: how.mode }) {
         .Ok(window) => window,
         .Err(o) => {
-            let Open { window, .. } = move o
+            let Open { window, ending, .. } = move o
             window.close()
+            hear_no_more(move ending)
             fail no_room()
         }
     }
+}
+priv fn hear_ending() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term].to_vec())?) } catch { std.sys.IoError { .. } => .None }
+}
+priv fn hear_no_more(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move w { .Some(open) => { std.sys.Signals.close(move open) ?? () }, .None => {} }
+}
+priv fn Open.is_ending(o: Open) -> bool needs { std.sys.Signals } {
+    match o.ending { .Some(w) => (std.sys.Signals.try_recv(w) ?? Option.None) is .Some, .None => false }
 }
 priv fn no_room() -> core.Diagnostic { core.Diagnostic { code: "window.no_room", path: "sausage dev", message: "no more windows fit", fix: "close unused ones" } }
 
@@ -74,8 +90,9 @@ priv fn no_room() -> core.Diagnostic { core.Diagnostic { code: "window.no_room",
     // A picture on a window that is gone would end the program.
     let gpu = std.hot.with_box<Open, u64>(window) { o => o.gpu }
     if gpu != 0u64 { provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { close_gpu(gpu) } } }
-    let Open { window: session, .. } = std.hot.box_into_inner<Open>(window)
+    let Open { window: session, ending, .. } = std.hot.box_into_inner<Open>(window)
     provide { std.Unsafe } { provide { bgpu_window.System } { session.close() } }
+    provide { std.sys.SystemProcess, std.sys.Signals.Live } { hear_no_more(move ending) }
 }
 @export("sausage_runner_bgpu_desktop_last_error") pub fn desktop_last_error(window: u64, mut why: [u8]) -> u32 {
     let o = std.hot.box_take<Open>(window)
@@ -86,6 +103,7 @@ priv fn no_room() -> core.Diagnostic { core.Diagnostic { code: "window.no_room",
     let o = std.hot.box_take<Open>(window)
     defer std.hot.box_put(window, move o)
     provide { std.Unsafe } { provide { bgpu_window.System } { out = o.window.poll_after(platform.InputFrame { key_count: std.num.min(keys, 8u32), text_len: std.num.min(text, 64u32) }) } }
+    if provide { std.sys.SystemProcess, std.sys.Signals.Live } { o.is_ending() } { out.quit = 1u32 }
 }
 @export("sausage_runner_bgpu_desktop_take_function_keys") pub fn desktop_take_function_keys(window: u64) -> u32 {
     let o = std.hot.box_take<Open>(window)
