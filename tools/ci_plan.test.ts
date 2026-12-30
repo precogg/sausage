@@ -72,6 +72,11 @@ test("ci.yml has each job that a plan can name, and ci-ok waits for all of them 
 
 test("the packages to test elsewhere are there, and have tests", () => {
   for (const path of NATIVE) expect(memberOf(`${path}/x`)).toBe(path);
+  for (const path of NATIVE) {
+    const change = planOf({ event: "pull", changed: [`${path}/src/a.blood`], reached: [path], tested: [path], newBlood: false });
+    expect(change.jobs).toEqual(expect.arrayContaining(["windows", "macos"]));
+    expect(change.native.packages.split(" ")).toContain(path);
+  }
   expect(withTests(NATIVE)).toEqual(NATIVE);
 });
 
