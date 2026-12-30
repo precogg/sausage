@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
 /**
- * Makes patty_broken_v1.txt: whole packs, and broken ones as changes to them, each with what a reader has to say of it (ADR 0099).
+ * Makes patty_broken_v2.txt: whole packs, and broken ones as changes to them, each with what a reader has to say of it (ADR 0099).
  * The test of the reader, patty_hostile_tests.blood, takes only that file. Nothing in it is written by hand: this makes it again, with the same bytes each time.
  *
  *     bun packages/assets/vectors/broken.ts [--check]        (--check writes nothing, and fails when the file is another)
  *
- * - The whole packs are in WHOLES, or come from patty_v1.txt. They are written here and not by the engine, so that a fault in its
+ * - The whole packs are in WHOLES, or come from patty_v2.txt. They are written here and not by the engine, so that a fault in its
  *   writer does not hide the same one in its reader.
  * - The changes are in broken.txt, by the names of the fields below. Those names are placed by the layout in here.
  *
@@ -20,9 +20,9 @@ import { parseArgs } from "node:util";
 import { inflateRawSync } from "node:zlib";
 import { fail } from "../../../tools/lib/run";
 
-const GOLDEN = join(import.meta.dir, "patty_v1.txt");
+const GOLDEN = join(import.meta.dir, "patty_v2.txt");
 const CHANGES = join(import.meta.dir, "broken.txt");
-const MADE = join(import.meta.dir, "patty_broken_v1.txt");
+const MADE = join(import.meta.dir, "patty_broken_v2.txt");
 
 // --- the layout ---
 
@@ -78,18 +78,8 @@ export function crc32c(b: Uint8Array): number {
   return ~crc >>> 0;
 }
 
-/** `std.hash.wyhash` with seed 0. */
-export function wyhash(b: Buffer): bigint {
-  const [p0, p1, p2, p3] = [0xa0761d6478bd642fn, 0xe7037ed1a0b428dbn, 0x8ebc6af09c88c6e3n, 0x589965cc75374cc3n];
-  const low = (1n << 64n) - 1n;
-  const mix = (x: bigint, y: bigint): bigint => ((x * y) & low) ^ ((x * y) >> 64n);
-  let sum = mix(p0, p1);
-  const whole = b.length & ~7;
-  for (let at = 0; at < whole; at += 8) sum = mix(b.readBigUInt64LE(at) ^ p1, sum);
-  let end = sum ^ ((BigInt(b.length) * p3) & low);
-  if (whole < b.length) end = mix(Buffer.concat([b.subarray(whole)], 8).readBigUInt64LE() ^ p2, end);
-  return mix(end ^ p0, p1);
-}
+/** XXH64 with seed 0, as `core.stable_hash`. Bun's, and so not ours: a fault in ours shows. */
+export const xxh64 = (b: Buffer): bigint => Bun.hash.xxHash64(b);
 
 /** One raw block of LZ4: the first match that a table of 4096 places finds, as liblz4 looks for them. */
 function lz4(src: Buffer): Buffer {
@@ -232,7 +222,7 @@ function deflate(src: Buffer): Buffer {
   return Buffer.from(out);
 }
 
-/** What `packed` holds. Of what is made here and in patty_v1.txt only, so that nothing broken gets here. */
+/** What `packed` holds. Of what is made here and in patty_v2.txt only, so that nothing broken gets here. */
 function unpack(codec: Codec, packed: Buffer): Buffer {
   if (codec === "plain") return packed;
   if (codec === "deflate") return inflateRawSync(packed);
@@ -301,7 +291,7 @@ function writePack({ meta, files, codec = "plain", toc = "plain" }: Whole): Buff
     parts.push(Buffer.alloc(start - at), stored);
     at = start + stored.length;
     chunks.push(record(CHUNK, { file_offset: start, stored_size: stored.length, uncomp_size: bytes.length, crc32c: crc32c(stored), codec: CODECS[small ? "lz4" : "plain"], sha256: sha256(stored) }));
-    return { name, hash: wyhash(Buffer.from(name)), fields: { path_hash: wyhash(Buffer.from(name)), uncomp_size: bytes.length, uncomp_hash: wyhash(bytes), uncomp_sha256: sha256(bytes), chunk_first: chunks.length - 1, chunk_count: 1, wire_kind: kind } };
+    return { name, hash: xxh64(Buffer.from(name)), fields: { path_hash: xxh64(Buffer.from(name)), uncomp_size: bytes.length, uncomp_hash: xxh64(bytes), uncomp_sha256: sha256(bytes), chunk_first: chunks.length - 1, chunk_count: 1, wire_kind: kind } };
   });
   entries.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : byBytes(a.name, b.name)));
   let named = 0;
@@ -309,7 +299,7 @@ function writePack({ meta, files, codec = "plain", toc = "plain" }: Whole): Buff
   const table = tableOf({ meta: Buffer.from(meta), entries: records, chunks, names: Buffer.from(entries.map(e => e.name).join("")) });
   const stored = { plain: (b: Buffer) => b, lz4, deflate }[toc](table), offset = upTo(at, PAGE);
   if (!unpack(toc, stored).equals(table)) throw new Error(`the table of ${toc} does not unpack to what it was`);
-  const header = record(HEADER, { magic: Buffer.from("PATY"), format_version: 1, header_flags: toc === "plain" ? 0 : 1, block_size: CHUNK_BYTES, toc_codec: CODECS[toc], toc_offset: offset, toc_stored_len: stored.length, toc_uncomp_len: table.length, toc_crc32c: crc32c(stored) });
+  const header = record(HEADER, { magic: Buffer.from("PATY"), format_version: 2, header_flags: toc === "plain" ? 0 : 1, block_size: CHUNK_BYTES, toc_codec: CODECS[toc], toc_offset: offset, toc_stored_len: stored.length, toc_uncomp_len: table.length, toc_crc32c: crc32c(stored) });
   return Buffer.concat([header, ...parts, Buffer.alloc(offset - at), stored]);
 }
 
@@ -350,13 +340,13 @@ export function hex(b: Buffer, pack: Buffer = Buffer.alloc(0), name: (at: number
   return out.join("+") || "-";
 }
 
-/** All whole packs by name, each with the one that it is written as a change to. Those of patty_v1.txt are only named, as they are there already. */
+/** All whole packs by name, each with the one that it is written as a change to. Those of patty_v2.txt are only named, as they are there already. */
 export function wholes(): Map<string, { bytes: Buffer; like?: string }> {
   const all = new Map<string, { bytes: Buffer; like?: string }>();
   for (const line of readFileSync(GOLDEN, "utf8").split("\n")) {
     const [what, name, , bytes] = line.split(" ");
     // That one has 2.5 MB, and no more in it than "dense".
-    if (what === "patty" && name !== "plain") all.set(name, { bytes: unhex(bytes), like: "v1" });
+    if (what === "patty" && name !== "plain") all.set(name, { bytes: unhex(bytes), like: "v2" });
   }
   for (const w of WHOLES) all.set(w.name, { bytes: writePack(w), like: w.like });
   return all;
@@ -453,7 +443,7 @@ const ABOUT = `# Made by broken.ts from broken.txt. Never change it by hand: \`b
 # One to a line, its words apart by a space.
 #
 #   whole NAME FROM ASSETS CHANGES
-#       FROM      \`v1\` for the pack that patty_v1.txt has under the same name, \`-\` for nothing, or as below
+#       FROM      \`v2\` for the pack that patty_v2.txt has under the same name, \`-\` for nothing, or as below
 #       ASSETS    the hash of each asset in the order of the table, \`-\` for one that only hides another, or \`none\`
 #   broken ID FROM VERDICT CHANGES ABOUT
 #       FROM      the pack, further up, that the changes are made to
@@ -462,15 +452,15 @@ const ABOUT = `# Made by broken.ts from broken.txt. Never change it by hand: \`b
 #       ABOUT     what is wrong with it, up to the end of the line
 #
 # CHANGES are apart by commas, or \`-\` for none: AT=BYTES puts bytes over others, AT-N+BYTES takes N away and puts others there. All
-# places count from FROM as it was. BYTES are as in patty_v1.txt, and N@AT is N bytes of FROM.
+# places count from FROM as it was. BYTES are as in patty_v2.txt, and N@AT is N bytes of FROM.
 `;
 
-/** What patty_broken_v1.txt has to be. */
+/** What patty_broken_v2.txt has to be. */
 export function make(): string {
   const packs = new Map([...wholes()].map(([name, w]) => [name, w.bytes]));
   const out = [...wholes()].map(([name, { bytes, like }]) => {
     const from = (like && packs.get(like)) ?? Buffer.alloc(0);
-    return `whole ${name} ${like ?? "-"} ${assetsOf(bytes)} ${like === "v1" ? "-" : told({ at: 0, cut: from.length, bytes }, from)}`;
+    return `whole ${name} ${like ?? "-"} ${assetsOf(bytes)} ${like === "v2" ? "-" : told({ at: 0, cut: from.length, bytes }, from)}`;
   });
   readFileSync(CHANGES, "utf8").split("\n").forEach((line, i) => {
     if (!line || line.startsWith("#")) return;

@@ -52,7 +52,7 @@ A `.patty` file is an immutable, little-endian, read-only binary archive. Writin
 | Offset | Size | Field | Rule |
 | --- | --- | --- | --- |
 | `0` | 4 | `magic` | `"PATY"` (`0x59544150` LE) |
-| `4` | 2 | `format_version` | `1` (readers reject any other value with `pack.unsupported_version`) |
+| `4` | 2 | `format_version` | ~~`1`~~ `2` (readers reject any other value with `pack.unsupported_version`). See [the hash of a pack](#the-hash-of-a-pack-2026-12-28). |
 | `6` | 2 | `header_flags` | bit 0: `TOC_COMPRESSED`. **All other bits MUST be 0** (unknown bits rejected with `pack.bad_header`). |
 | `8` | 4 | `block_size` | `65536` (64 KiB fixed in v1; any other value rejected) |
 | `12` | 1 | `toc_codec` | `0 = None`, `1 = Lz4`, `2 = Deflate` (raw RFC 1951). If `TOC_COMPRESSED == 0`, MUST be `0`. |
@@ -97,9 +97,9 @@ All four sections (`meta`, `entries`, `chunks`, `strings`) MUST be disjoint, ord
 
 | Offset | Size | Field | Rule |
 | --- | --- | --- | --- |
-| `0` | 8 | `path_hash` | `wyhash64(canonical_name_utf8, seed=0)` |
+| `0` | 8 | `path_hash` | ~~`wyhash64`~~ `XXH64(canonical_name_utf8, seed=0)` |
 | `8` | 8 | `uncomp_size` | Total uncompressed bytes (`0` for empty file or tombstone) |
-| `16` | 8 | `wyhash64` | `wyhash64(uncompressed_bytes, seed=0)` (`0` for tombstone) |
+| `16` | 8 | ~~`wyhash64`~~ `xxh64` | `XXH64(uncompressed_bytes, seed=0)` (`0` for tombstone) |
 | `24` | 32 | `uncomp_sha256` | `SHA-256(uncompressed_bytes)` (all zero for tombstone) |
 | `56` | 4 | `name_off` | Offset into String Pool |
 | `60` | 4 | `name_len` | Byte length (`1..=512`) |
@@ -441,7 +441,7 @@ First the format in `packages/assets`, and `sausage pack inspect` and `diff`. Th
 ### Where it is
 
 - `patty.blood` has the form and all checks of the table, `patty_write.blood` the writer (`write_pack`), `patty_read.blood` reading and `Pack.verify`, `patty_view.blood` what the command tells, and `pack_name.blood` the names.
-- `packages/assets/vectors/patty_v1.txt` has the golden bytes: checksums, LZ4 blocks to take and to refuse, and six whole packs. A script outside of the engine made them, with liblz4 1.9.4 and from the tables above. The C loader has to agree with the same file.
+- `packages/assets/vectors/patty_v2.txt` (~~`patty_v1.txt`~~) has the golden bytes: checksums, LZ4 blocks to take and to refuse, and six whole packs. A script outside of the engine made them, with liblz4 1.9.4 and from the tables above. The C loader has to agree with the same file.
 - `Pack.decode` looks at the whole table before anything uses it. At the most records that fit in one, that takes about a second.
 
 ### Where the text above was not enough
@@ -461,9 +461,19 @@ First the format in `packages/assets`, and `sausage pack inspect` and `diff`. Th
 
 - `std.hash.crc32c`, `std.crypto.sha256` and the package `lz4` agree with the vectors. Each reads what the other packed; on the simple files among the vectors even the packed bytes are equal, on a real table they are not.
 - **An LZ4 offset of 0 is refused** here, as the format of LZ4 says. liblz4 1.9.4 lets it pass. The decoder in C has to refuse it.
-- **`wyhash64` is `std.hash.wyhash`,** which is not the wyhash that others publish. `patty.c` has the same one.
+- ~~**`wyhash64` is `std.hash.wyhash`,** which is not the wyhash that others publish. `patty.c` has the same one.~~ It is XXH64 now, see below.
 - **`semver` does not read `>=1.0.0 <2.0.0`,** as section 4.1 has it. It wants a comma: `>=1.0.0, <2.0.0`. Slice 3 has to take both. Nothing in this slice uses the package.
 - What `lz4` writes is only the same for the same compiler. A compiler with another `lz4` makes other packs of the same files, unless `compression = "none"`.
+
+### The hash of a pack (2026-12-28)
+
+Version 2 of the format, before there were players with packs of version 1. Only the hash and the number differ.
+
+- **Why:** `std.hash.wyhash` is Blood's own function, and Blood 0.0.26 changes what it gives for all but empty input. With it, 0.0.26 refused every pack that 0.0.25 had made. The old one also had a fault: one certain word of 8 bytes made it forget all that came before, and all whole words after.
+- **XXH64 in its place,** as `core.stable_hash`. It has a public specification and test values, so nobody can change it under this name. `patty.c` and `broken.ts` have it too, and the vectors hold all of them together.
+- **The version says which hash.** Another hash is another `format_version`, and there is no field of its own for it. A reader that has to take both chooses by that number.
+- **For all that is kept or sent:** `core.stable_hash` also took the place of the old one in cooked files, takes, saved sound banks and scope names. `tools/stable_hash.test.ts` refuses Blood's own in new code.
+- **Still nothing against forgery.** Anybody can make two files with one XXH64, as the tests of mods and sounds do. SHA-256 stays for that.
 
 ### Not solved here
 

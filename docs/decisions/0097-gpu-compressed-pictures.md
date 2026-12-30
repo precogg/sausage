@@ -106,7 +106,7 @@ A head of 32 bytes, little-endian, then the levels from the largest to 1x1, each
 | 0, 4 | `"SGB1"`, and 1 for BC7 of sRGB colors |
 | 8, 12, 16 | width, height, number of levels |
 | 20 | version of the encoder |
-| 24 | `wyhash64` of the cooked PNG it was made from |
+| 24 | ~~`wyhash64`~~ `core.stable_hash` of the cooked PNG it was made from |
 
 ```blood
 /// Refused unless every number is exactly right. The levels follow the head.

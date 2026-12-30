@@ -49,23 +49,36 @@ static uint64_t u64_at(const uint8_t *p) { return u32_at(p) | (uint64_t)u32_at(p
 
 // --- hashes ---
 
-static uint64_t mix(uint64_t a, uint64_t b) {
-    const unsigned __int128 wide = (unsigned __int128)a * b;
-    return (uint64_t)wide ^ (uint64_t)(wide >> 64);
-}
+#define XX1 0x9e3779b185ebca87u
+#define XX2 0xc2b2ae3d27d4eb4fu
+#define XX3 0x165667b19e3779f9u
+#define XX4 0x85ebca77c2b2ae63u
+#define XX5 0x27d4eb2f165667c5u
 
-uint64_t sg_wyhash(const uint8_t *data, size_t len) {
-    const uint64_t p0 = 0xa0761d6478bd642fu, p1 = 0xe7037ed1a0b428dbu, p2 = 0x8ebc6af09c88c6e3u, p3 = 0x589965cc75374cc3u;
-    uint64_t acc = mix(p0, p1);
+static uint64_t turn(uint64_t x, int n) { return x << n | x >> (64 - n); }
+static uint64_t xx_round(uint64_t sum, uint64_t word) { return turn(sum + word * XX2, 31) * XX1; }
+
+uint64_t sg_xxh64(const uint8_t *data, size_t len) {
+    uint64_t sum = XX5;
     size_t at = 0;
-    for (; at + 8 <= len; at += 8) acc = mix(u64_at(data + at) ^ p1, acc);
-    uint64_t end = acc ^ (len * p3);
-    if (at < len) {
-        uint8_t last[8] = { 0 };
-        memcpy(last, data + at, len - at);
-        end = mix(u64_at(last) ^ p2, end);
+    if (len >= 32) {
+        uint64_t lanes[4] = { XX1 + XX2, XX2, 0, 0 - XX1 };
+        for (; len - at >= 32; at += 32) {
+            for (size_t i = 0; i < 4; ++i) lanes[i] = xx_round(lanes[i], u64_at(data + at + i * 8));
+        }
+        sum = turn(lanes[0], 1) + turn(lanes[1], 7) + turn(lanes[2], 12) + turn(lanes[3], 18);
+        for (int i = 0; i < 4; ++i) sum = (sum ^ xx_round(0, lanes[i])) * XX1 + XX4;
     }
-    return mix(end ^ p0, p1);
+    sum += len;
+    for (; len - at >= 8; at += 8) sum = turn(sum ^ xx_round(0, u64_at(data + at)), 27) * XX1 + XX4;
+    if (len - at >= 4) {
+        sum = turn(sum ^ u32_at(data + at) * XX1, 23) * XX2 + XX3;
+        at += 4;
+    }
+    for (; at < len; ++at) sum = turn(sum ^ data[at] * XX5, 11) * XX1;
+    sum = (sum ^ sum >> 33) * XX2;
+    sum = (sum ^ sum >> 29) * XX3;
+    return sum ^ sum >> 32;
 }
 
 // Four bits at a time. Only for a processor that has no instruction for it.
@@ -478,7 +491,7 @@ SgRead sg_asset_read(const SgPack *p, const SgAsset *a, uint8_t *out, size_t out
             to += u32_at(next + 8);
         }
     }
-    return sg_wyhash(out, out_len) == a->hash && (!p->strict || sha_of(p->fast_sha, out, out_len, a->sha256)) ? SG_READ : SG_PACK_FAULT;
+    return sg_xxh64(out, out_len) == a->hash && (!p->strict || sha_of(p->fast_sha, out, out_len, a->sha256)) ? SG_READ : SG_PACK_FAULT;
 }
 
 SgRead sg_asset_peek(const SgPack *p, const SgAsset *a, uint8_t *out, size_t *len, uint8_t scratch[SG_SCRATCH]) {

@@ -80,7 +80,7 @@ bool sa_decode(const uint8_t *file, size_t len, Sound *out, SoundFault *why);
 bool sa_take_samples(const float *samples, size_t count, uint32_t channels, uint32_t rate, Sound *out, SoundFault *why);
 
 /*
- * What tells files apart that somebody made to look the same. The hash that callers give is a wyhash, and anybody can make two files
+ * What tells files apart that somebody made to look the same. The hash that callers give is an XXH64, and anybody can make two files
  * that have the same one: a mod could so take the place of a sound of the game, or be given one (ADR 0089). This is a polynomial over
  * the file at a point that each run of the program draws anew, so that nobody can know ahead what collides. Not for a file on disk.
  */

@@ -438,7 +438,7 @@ static void golden(Bytes good) {
 }
 
 static void line(char *s) {
-    static const char *const words[] = { "crc32c", "wyhash", "sha256", "lz4", "lz4_bad", "patty" };
+    static const char *const words[] = { "crc32c", "xxh64", "sha256", "lz4", "lz4_bad", "patty" };
     if (*s == '#' || !*s) return;
     doing = s;
     char *word[4] = { strtok(s, " ") };
@@ -453,7 +453,7 @@ static void line(char *s) {
         CHECK(crc32c_slow(a.at, a.len) == sum);
         CHECK(crc32c(has_fast_crc(), a.at, a.len) == sum);
     }
-    if (what == 1) CHECK(sg_wyhash(a.at, a.len) == strtoull(word[2], NULL, 16));
+    if (what == 1) CHECK(sg_xxh64(a.at, a.len) == strtoull(word[2], NULL, 16));
     if (what == 2) {
         Bytes want = hex(word[2]);
         for (int fast = 0; fast <= has_fast_sha(); ++fast) {
