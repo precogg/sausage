@@ -7,6 +7,7 @@ export function createAudioHost(capture?: (pcm: Float32Array) => void) {
   let context: AudioContext | undefined;
   let node: AudioWorkletNode | undefined;
   let loading: Promise<void> | undefined;
+  let moduleLoaded = false;
   let closing: Promise<void> | undefined;
   let pending: Float32Array | undefined;
   let capacity = 0,
@@ -21,6 +22,7 @@ export function createAudioHost(capture?: (pcm: Float32Array) => void) {
     return {
       state: context?.state ?? (signal.aborted ? "closed" : "locked"),
       connected: !!node,
+      sampleRate: context?.sampleRate ?? 0,
       queued: sent - retired,
       underruns,
       overruns,
@@ -34,33 +36,46 @@ export function createAudioHost(capture?: (pcm: Float32Array) => void) {
   }
 
   async function attach(ctx: AudioContext) {
-    const url = URL.createObjectURL(
-      new Blob([`(${installSink.toString()})();`], { type: "text/javascript" }),
-    );
-    try {
-      await ctx.audioWorklet.addModule(url);
-    } finally {
-      URL.revokeObjectURL(url);
+    if (!moduleLoaded) {
+      const url = URL.createObjectURL(
+        new Blob([`(${installSink.toString()})();`], { type: "text/javascript" }),
+      );
+      try {
+        await ctx.audioWorklet.addModule(url);
+        moduleLoaded = true;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
     }
-    if (signal.aborted) return;
-    node = new AudioWorkletNode(ctx, "sausage-stereo", {
+    if (signal.aborted || ctx !== context) return;
+    const created = new AudioWorkletNode(ctx, "sausage-stereo", {
       numberOfInputs: 0,
       numberOfOutputs: 1,
       outputChannelCount: [2],
       processorOptions: { capacity, capture: !!capture },
     });
-    node.onprocessorerror = () => {
-      error = "AudioWorklet processor failed";
+    created.onprocessorerror = () => {
+      if (node === created) {
+        created.port.onmessage = null;
+        created.port.close();
+        created.disconnect();
+        node = undefined;
+        loading = undefined;
+        retired = sent;
+        error = "AudioWorklet processor failed";
+      }
     };
-    node.port.onmessage = ({ data }) => {
+    created.port.onmessage = ({ data }) => {
       if (data instanceof Float32Array) capture?.(data);
       else ({ retired, underruns, overruns } = data);
     };
+    node = created;
+    if (ctx.state === "running") error = "";
     if (pending) {
       send(pending);
       pending = undefined;
     }
-    node.connect(ctx.destination);
+    created.connect(ctx.destination);
   }
 
   async function resume() {
@@ -68,9 +83,16 @@ export function createAudioHost(capture?: (pcm: Float32Array) => void) {
     paused = false;
     if (!context) {
       // The browser resamples from this graph rate to the hardware rate.
-      context = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+      const created = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+      if (created.sampleRate !== 48000) {
+        error = `AudioContext sampleRate ${created.sampleRate} != 48000`;
+        await created.close().catch(() => {});
+        throw new Error(error);
+      }
+      context = created;
+      moduleLoaded = false;
       context.onstatechange = () => {
-        if (context?.state === "running") error = "";
+        if (context?.state === "running" && node) error = "";
         else if (!document.hidden && !paused && context?.state !== "closed") unlock();
       };
     }
@@ -81,6 +103,7 @@ export function createAudioHost(capture?: (pcm: Float32Array) => void) {
       throw e;
     });
     await Promise.all([running, loading]);
+    if (context?.state === "running" && node) error = "";
   }
 
   function unlock() {
@@ -91,6 +114,7 @@ export function createAudioHost(capture?: (pcm: Float32Array) => void) {
   }
 
   async function suspend() {
+    if (signal.aborted) return;
     paused = true;
     await context?.suspend();
   }
