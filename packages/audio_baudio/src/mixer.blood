@@ -8,6 +8,11 @@ pub struct MixerView {
     pub voices: u32 = 0
     pub streams: u32 = 0
     pub refused: u64 = 0
+    pub played: u32 = 0u32
+    pub stolen: u32 = 0u32
+    pub sounds: u32 = 0u32
+    pub sound_bytes: u64 = 0
+    pub stream_bytes: u64 = 0
     pub peaks: [f32; 16] = [0.0f32; 16]
 }
 pub fn MixerView.inspect(v: MixerView) -> str {
@@ -17,15 +22,26 @@ pub fn MixerView.inspect(v: MixerView) -> str {
 pub fn MixerView.text(v: MixerView) -> str { "frame ${v.frame}, ${v.voices} voices, ${v.streams} streams, ${v.refused} refused" }
 
 @derive(Copy)
-priv struct Sound { id: u32, clip: baudio.ClipId, duration: f32 }
+priv struct Sound { id: u32, clip: baudio.ClipId, duration: f32, key: u64, count: u64, rate: u32 }
 struct Playing {
     id: u32, voice: baudio.VoiceId, cue: platform.AudioCue
     stream: Option<baudio.StreamId> = .None
     ogg: Option<Ogg> = .None
+    key: u64 = 0
+    target: u32 = 0u32
+    playback: platform.StreamPlayback = platform.StreamPlayback {}
+    curve: baudio.Fade = baudio.Fade {}
+    since: u64 = 0
+    releasing: bool = false
     closing: bool = false
     stop: u64 = 0, fade: u32 = 0
 }
 struct State {
+    pinned: Set<u64> = Set.new()
+    files: Map<u64,Source> = Map.new()
+    groups: Map<u64,Vec<u64>> = Map.new()
+    damaged: bool = false
+    complaint: Option<core.Diagnostic> = .None
     engine: baudio.Mixer
     buses: Vec<baudio.BusId>
     sounds: Vec<Sound> = []
@@ -59,20 +75,30 @@ fn State.next(mut s: State) -> u32 {
     if s.serial == 0u32 { s.serial = 1u32 }
     s.serial
 }
-fn State.reject(mut s: State) -> u32 { s.stats.refused += 1; 0u32 }
+fn State.refuse(mut s: State, code: str, expected: str) -> u32 {
+    s.stats.refused += 1
+    if s.complaint is .None && !s.damaged {
+        s.complaint = .Some(core.Diagnostic { code: code.clone(), path: "audio", message: "mixer refused the request",
+            expected: expected.clone(), actual: "invalid audio input", did_you_mean: expected.clone(), fix: "check the source format and playback settings" })
+    }
+    0u32
+}
+fn State.reject(mut s: State) -> u32 { s.refuse("audio.refused","a valid source and available voice or stream slot") }
 fn decode(file: [u8]) -> Option<baudio.Clip> {
     if file.len() >= 4 && file[0] == 79u8 {
         return match try { baudio.vorbis.decode(file, 67108864)? } { .Ok(c) => .Some(move c), .Err(_) => .None }
     }
     match try { baudio.decode_wav(file)? } { .Ok(c) => .Some(move c), .Err(_) => .None }
 }
-fn State.load(mut s: State, move clip: Option<baudio.Clip>) -> u32 {
-    let .Some(c) = move clip else { return s.reject() }
+fn State.load(mut s: State, move clip: Option<baudio.Clip>, source: u64) -> u32 {
+    let .Some(c) = move clip else { return s.refuse("audio.bad_file","a complete WAV or Ogg Vorbis file") }
     if c.format().channels > 2 { return s.reject() }
-    let duration = c.frames().to_f32() / c.format().sample_rate.to_f32()
+    let count = c.frames()
+    let rate = c.format().sample_rate
+    let duration = count.to_f32() / rate.to_f32()
     let .Ok(key) = try { s.engine.add(move c)? } else { return s.reject() }
     let id = s.next()
-    s.sounds.push(Sound { id, clip: key, duration })
+    s.sounds.push(Sound { id, clip: key, duration, key: source, count, rate })
     id
 }
 
@@ -113,6 +139,7 @@ fn State.start(mut s: State, c: platform.AudioCue, clip: Option<baudio.ClipId>, 
             }
         }
         if victim == 0u32 { return s.reject() }
+        s.stats.stolen += 1u32
         s.stop(victim,0.0f32,0)
     }
     let result = if pcm is .Some(p) { try { s.engine.play_stream(p,opts)? } }
@@ -120,8 +147,8 @@ fn State.start(mut s: State, c: platform.AudioCue, clip: Option<baudio.ClipId>, 
         else { return s.reject() }
     let .Ok(voice) = result else { return s.reject() }
     let id = s.next()
-    s.playing.push(Playing { id, voice, cue: c, stream: pcm })
-    if pcm is .Some { s.stats.streams += 1u32 } else { s.stats.voices += 1u32 }
+    s.playing.push(Playing { id, voice, cue: c, stream: pcm, curve: opts.fade, since: std.num.max(s.stats.frame,c.start_frame) })
+    if pcm is .Some { s.stats.streams += 1u32 } else { s.stats.voices += 1u32; s.stats.played += 1u32 }
     id
 }
 fn State.reap(mut s: State) {
@@ -130,6 +157,7 @@ fn State.reap(mut s: State) {
         i -= 1
         if s.engine.is_active(s.playing[i].voice) { continue }
         let .Ok(p) = try { s.playing.swap_remove(i)? } else { s.stats.refused += 1; return }
+        if p.ogg is .Some { s.forget(p.key) }
         if p.stream is .Some(k) { if try { s.engine.remove_stream(k)? } is .Err { s.stats.refused += 1 } }
         if p.cue.sound == 0u32 { s.stats.streams -= 1u32 } else { s.stats.voices -= 1u32 }
     }
@@ -139,6 +167,7 @@ priv fn State.release(mut s: State, i: u64, fade: u32) {
     let duration = if stream && s.playing[i].cue.start_frame > s.stats.frame { 0u32 } else { fade }
     s.playing[i].stop = 0
     s.playing[i].closing = stream
+    s.playing[i].ramp(s.stats.frame,0.0f32,duration,true)
     if try { s.engine.fade_out(s.playing[i].voice,duration)? } is .Err { s.stats.refused += 1 }
     if s.playing[i].ogg is .None && s.playing[i].stream is .Some(k) {
         if try { s.engine.finish_stream(k)? } is .Err { s.stats.refused += 1 }
@@ -174,6 +203,8 @@ pub fn Mixer.render_into(m: Mixer, mut out: [f32]) -> bool {
         for i in 0..s.playing.len() {
             if s.playing[i].ogg is .Some && s.engine.is_active(s.playing[i].voice) && !refill(mut s.engine,mut s.playing[i]) {
                 s.stats.refused += 1
+                // Delay formatting the diagnostic until the host polls it.
+                if s.complaint is .None { s.damaged = true }
                 if s.playing[i].stream is .Some(k) {
                     if try { s.engine.finish_stream(k)? } is .Err { s.stats.refused += 1 }
                 }
@@ -192,7 +223,7 @@ pub fn Mixer.render_into(m: Mixer, mut out: [f32]) -> bool {
     true
 }
 
-priv fn State.play(mut s: State, cue: platform.AudioCue) -> u32 {
+fn State.play(mut s: State, cue: platform.AudioCue) -> u32 {
     for i in 0..s.sounds.len() {
         if s.sounds[i].id == cue.sound {
             let key = s.sounds[i].clip
@@ -207,8 +238,8 @@ priv fn State.change(mut s: State, change: platform.VoiceChange) {
         if s.playing[i].id != change.voice || s.playing[i].closing { continue }
         let v = s.playing[i].voice
         let c = s.playing[i].cue
-        if change.flags & platform.VOICE_GAIN != 0u32 { if try { s.engine.fade_to(v,change.gain,frames(change.seconds))? } is .Err { s.stats.refused += 1 } }
-        if change.flags & platform.VOICE_PITCH != 0u32 && s.playing[i].stream is .None { if try { s.engine.set_pitch(v,change.pitch)? } is .Err { s.stats.refused += 1 } }
+        if change.flags & platform.VOICE_GAIN != 0u32 { if try { s.engine.fade_to(v,change.gain,frames(change.seconds))? } is .Err { s.stats.refused += 1 } else { c.gain = change.gain; s.playing[i].ramp(s.stats.frame,c.gain,frames(change.seconds),false) } }
+        if change.flags & platform.VOICE_PITCH != 0u32 && s.playing[i].stream is .None { if try { s.engine.set_pitch(v,change.pitch)? } is .Err { s.stats.refused += 1 } else { c.pitch = change.pitch } }
         if change.flags & platform.VOICE_PAN != 0u32 { c.pan = change.pan }
         if change.flags & platform.VOICE_PLACE != 0u32 { c.x = change.x; c.y = change.y; c.z = change.z }
         s.playing[i].cue = c
@@ -225,7 +256,7 @@ priv fn State.unload(mut s: State, id: u32) {
         for p in s.playing { if p.cue.sound == id { if try { s.engine.stop(p.voice)? } is .Err { s.stats.refused += 1 } } }
         s.reap()
         if try { s.engine.remove(s.sounds[i].clip)? } is .Err { s.stats.refused += 1 }
-        if try { s.sounds.swap_remove(i)? } is .Err { s.stats.refused += 1 }
+        if try { s.sounds.swap_remove(i)? } is .Ok(sound) { s.forget(sound.key) } else { s.stats.refused += 1 }
         return
     }
 }
@@ -237,7 +268,8 @@ fn State.valid_stream(s: State, desc: platform.StreamDesc) -> bool {
 }
 
 priv fn State.pcm(mut s: State, channels: u32, rate: u32, desc: platform.StreamDesc) -> u32 {
-    if channels < 1u32 || channels > 2u32 || !s.valid_stream(desc) { return s.reject() }
+    if channels < 1u32 || channels > 2u32 || rate < 4000u32 || rate > 192000u32 { return s.refuse("audio.bad_format","mono or stereo at 4000 to 192000 Hz") }
+    if !s.valid_stream(desc) { return s.refuse("audio.bad_stream","a free slot, declared bus, gain 0 to 4 and target 1 to 16384 frames") }
     let format = baudio.Format { channels: channels.to_u64(), sample_rate: rate }
     let .Ok(k) = try { s.engine.add_stream(format,std.num.max(2u64,desc.target_frames.to_u64()))? } else { return s.reject() }
     let id = s.start(stream_cue(desc),.None,.Some(k))
@@ -256,12 +288,17 @@ priv fn State.write(mut s: State, id: u32, samples: [f32]) -> u32 {
 
 pub layer Live(handle: u64): platform.Audio {
     fn load_sound(file: [u8]) -> platform.SoundId {
-        platform.SoundId { raw: std.hot.with_box_mut<State,u32>(handle) { mut s => s.load(decode(file)) } }
+        platform.SoundId { raw: std.hot.with_box_mut<State,u32>(handle) { mut s => s.load_file(file,0) } }
     }
     fn load_samples(samples: [f32], channels: u32, rate: u32) -> platform.SoundId {
         let raw = std.hot.with_box_mut<State,u32>(handle) { mut s =>
             let format = baudio.Format { channels: channels.to_u64(), sample_rate: rate }
-            match try { baudio.Clip.new(format,samples.to_vec())? } { .Ok(c) => s.load(.Some(move c)), .Err(_) => s.reject() }
+            match try { baudio.Clip.new(format,samples.to_vec())? } { .Ok(c) => {
+                    let key = platform.hash_samples(samples,channels,rate)
+                    let id = s.load(.Some(move c),key)
+                    if id != 0u32 { s.files.insert(key,Source { channels, rate, samples: samples.to_vec() }) }
+                    id
+                }, .Err(_) => s.reject() }
         }
         platform.SoundId { raw }
     }
@@ -277,7 +314,7 @@ pub layer Live(handle: u64): platform.Audio {
     fn stop_all(fade: f32) { std.hot.with_box_mut<State,()>(handle) { mut s => s.stop(0u32,fade,0) } }
     fn adjust(changes: [platform.VoiceChange]) { std.hot.with_box_mut<State,()>(handle) { mut s => for c in changes { s.change(c) } } }
     fn apply_bus_rack(rack: platform.BusRackDesc) fails { core.Diagnostic } {
-        let ok = std.hot.with_box_mut<State,bool>(handle) { mut s => install(mut s.rack,rack) }
+        let ok = std.hot.with_box_mut<State,bool>(handle) { mut s => if install(mut s.rack,rack) { true } else { let _ = s.refuse("audio.bad_rack","acyclic bus routes and valid effects"); false } }
         if !ok { fail platform.rack_refused() }
     }
     fn apply_bus_mix(mix: platform.BusMixDesc) { std.hot.with_box_mut<State,()>(handle) { mut s => if valid_mix(mix) { s.rack.mix = mix } else { s.stats.refused += 1 } } }
@@ -287,7 +324,7 @@ pub layer Live(handle: u64): platform.Audio {
         platform.StreamId { raw: std.hot.with_box_mut<State,u32>(handle) { mut s => s.pcm(channels,rate,desc) } }
     }
     fn open_ogg_stream(file: [u8], desc: platform.StreamDesc, playback: platform.StreamPlayback) -> platform.StreamId {
-        platform.StreamId { raw: std.hot.with_box_mut<State,u32>(handle) { mut s => s.ogg(file,desc,playback) } }
+        platform.StreamId { raw: std.hot.with_box_mut<State,u32>(handle) { mut s => s.open_ogg(file,desc,playback) } }
     }
     fn push_pcm(stream: platform.StreamId, samples: [f32]) -> u32 { std.hot.with_box_mut<State,u32>(handle) { mut s => s.write(stream.raw,samples) } }
     fn stream_room(stream: platform.StreamId) -> u32 { std.hot.with_box_mut<State,u32>(handle) { mut s => s.write(stream.raw,[]) } }
