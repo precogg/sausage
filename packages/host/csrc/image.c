@@ -275,6 +275,8 @@ typedef struct Image {
     uint64_t (*inspect)(uint64_t inst, const uint8_t *body, size_t body_len);
     /* Optional: a game that names no `frame` in its [targets] has none (ADR 0100). */
     uint32_t (*frame)(uint64_t inst);
+    /* Optional: a game that names no `frame_limit` in its [targets] has none. One more than the limit, as 0 is a trap. */
+    uint32_t (*frame_limit)(uint64_t inst);
     int32_t (*trap_code)(void);
     const char *(*trap_msg)(void);
     void (*thread_leave)(void);
@@ -352,6 +354,7 @@ uint64_t sausage_host_open(const uint8_t *path, size_t path_len) {
     *(void **)&im->edit = symbol(lib, "sausage_game_edit");
     *(void **)&im->inspect = symbol(lib, "sausage_game_inspect");
     *(void **)&im->frame = symbol(lib, "sausage_game_frame");
+    *(void **)&im->frame_limit = symbol(lib, "sausage_game_frame_limit");
     *(void **)&im->trap_code = need(lib, "blood_last_trap_code", &missing);
     *(void **)&im->trap_msg = need(lib, "blood_last_trap_msg", &missing);
     *(void **)&im->thread_leave = need(lib, "blood_thread_leave", &missing);
@@ -491,6 +494,7 @@ uint32_t sausage_host_game_start(uint64_t h, uint64_t inst) { return IMAGE(h)->s
 uint32_t sausage_host_game_tick(uint64_t h, uint64_t inst) { return IMAGE(h)->tick(inst); }
 /* 1 when there is nothing to run. */
 uint32_t sausage_host_game_frame(uint64_t h, uint64_t inst) { return IMAGE(h)->frame ? IMAGE(h)->frame(inst) : 1; }
+uint32_t sausage_host_game_frame_limit(uint64_t h, uint64_t inst) { return IMAGE(h)->frame_limit ? IMAGE(h)->frame_limit(inst) : 1; }
 uint32_t sausage_host_game_draw(uint64_t h, uint64_t inst, float width, float height) {
     return IMAGE(h)->draw(inst, width, height);
 }
