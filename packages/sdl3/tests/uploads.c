@@ -1,5 +1,6 @@
 /*
  * What sg_gpu_buffer and sg_gpu_texture put on the GPU while it is busy, and what is left of an upload that fails (ADR 0100, row 3b-2).
+ * Also that frames without a window wait for the GPU, and that one without memory for its data runs no pass.
  * Run with bun packages/sdl3/tests/uploads.ts, which gives the size of the kept transfer buffer.
  */
 #include <SDL3/SDL.h>
@@ -217,6 +218,12 @@ static void frame(SgGpu *g) {
     CHECK(sg_gpu_submit(g, &f));
 }
 
+static int held_frames(const SgGpu *g) {
+    int n = 0;
+    for (uint32_t i = 0; i < HEADLESS_FRAMES; ++i) n += g->headless[i] != NULL;
+    return n;
+}
+
 // --- the tests ---
 
 #define MOST_SENT 512
@@ -333,7 +340,7 @@ static uint32_t failures(SgGpu *g, bool fresh, uint32_t bytes, bool picture, boo
         calls_left = calls_fail = 0;
         may_fail = false;
         wait_for(g, busy);
-        CHECK(!commands && transfers == (g->staging.buffer != NULL) && fences == (int)g->staging.count);
+        CHECK(!commands && transfers == (g->staging.buffer != NULL) && fences == (int)g->staging.count + held_frames(g));
         if (s.id) {
             CHECK(!last_code[0]);
             check_sent(g, &s);
@@ -368,6 +375,44 @@ static void failing(SgGpu *g) {
     printf("%u uploads were refused, with nothing left of them\n", refused);
 }
 
+// The GPU runs what it is sent in order. So once one frame more than may wait is sent, what came before the first is done.
+static void pacing(SgGpu *g) {
+    doing = "more frames than may wait";
+    for (int round = 0; round < 3; ++round) {
+        SDL_GPUFence *busy = copy_wide(g, copies);
+        for (uint32_t i = 0; i < HEADLESS_FRAMES + 1; ++i) frame(g);
+        CHECK(SDL_QueryGPUFence(g->dev, busy));
+        CHECK(held_frames(g) == (int)HEADLESS_FRAMES && fences == (int)g->staging.count + held_frames(g) + 1); // and `busy`
+        SDL_ReleaseGPUFence(g->dev, busy);
+    }
+}
+
+static void frame_without_memory(SgGpu *g) {
+    doing = "a frame without memory for its data";
+    const Sent s = send_buffer(g, 16, 1);
+    static const uint32_t data[4] = { 1, 2, 3, 4 };
+    const SgPassDesc pass = { .color = SG_SCREEN, .keep_color = 1 };
+    const SgBufferWrite write = { .buffer = s.id, .words = { .at = 0, .count = 4 } };
+    const SgFrame f = { .passes = &pass, .pass_count = 1, .writes = &write, .write_count = 1, .data = data, .data_count = 4 };
+    // The commands are begun, and then there is no transfer buffer, or it cannot be mapped.
+    for (int works = 1; works <= 2; ++works) {
+        failed = false;
+        calls_left = works;
+        calls_fail = 1;
+        may_fail = true;
+        last_code[0] = '\0';
+        const bool ok = sg_gpu_submit(g, &f);
+        calls_left = calls_fail = 0;
+        may_fail = false;
+        CHECK(failed && !ok && strcmp(last_code, "gpu.out_of_memory") == 0);
+        CHECK(!g->stats.passes && !commands);
+    }
+    CHECK(sg_gpu_submit(g, &f) && g->stats.passes == 1);
+    read_buffer(g, s.id, 16);
+    CHECK(memcmp(seen, data, 16) == 0);
+    sg_gpu_release(g, SG_BUFFER, s.id);
+}
+
 int main(void) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     CHECK(SDL_Init(SDL_INIT_VIDEO));
@@ -379,6 +424,8 @@ int main(void) {
     mixed(g);
     tiny(g);
     failing(g);
+    pacing(g);
+    frame_without_memory(g);
     // It is closed with uploads under way.
     doing = "closing while the GPU is busy";
     CHECK(SDL_SubmitGPUCommandBuffer(wide_commands(g, copies)));

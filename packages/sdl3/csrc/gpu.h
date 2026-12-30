@@ -144,5 +144,6 @@ void sg_gpu_release(SgGpu *g, uint32_t kind, uint32_t id);
 bool sg_gpu_replace_texture(SgGpu *g, uint32_t id, uint32_t with);
 
 SgScreenSize sg_gpu_begin_screen(SgGpu *g);
+// Without a window it waits while a few frames are unfinished. With `gpu.out_of_memory` no pass was run.
 bool sg_gpu_submit(SgGpu *g, const SgFrame *f);
 size_t sg_gpu_read(SgGpu *g, uint32_t texture, uint8_t *out, size_t len);
