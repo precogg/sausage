@@ -178,8 +178,8 @@ async function smoke(c: Clean, gpu: boolean, name: "smoke" | "pure"): Promise<vo
 }
 
 async function bloodStarter(c: Clean, gpu: boolean): Promise<void> {
-  await c.sausage("", "new", "pure", "--preset", "blood", "--web");
   const root = join(c.base, "games/pure");
+  if (!existsSync(root)) await c.sausage("", "new", "pure", "--preset", "blood", "--web");
   const staged = readFileSync(join(root, ".sausage/staged"), "utf8").split(/\s+/);
   for (const name of ["sdl3", "jolt", "audio", "runner_sdl", "runner_jolt", "runner_audio"]) {
     expect(!staged.includes(name), "unexpected native dependency " + name);
@@ -283,7 +283,11 @@ export async function verifyRelease(archive: string, { anyGlibc = false, keep = 
     if (!(await c.step("it installs into an empty folder", () => install(c, archive, version)))) return c.failed;
     if (!(await c.step("a new game is the same as from a checkout, and uses only the release", () => same(c, version)))) return c.failed;
     // The first command in a game gets what Blood needs from elsewhere, where the machine has none of it. From then on nothing may ask the network.
-    if (!(await c.step("the first command in a new game works", async () => void (await c.sausage("smoke", "check"))))) return c.failed;
+    if (!(await c.step("the first command in a new game works", async () => {
+      await c.sausage("smoke", "check");
+      await c.sausage("", "new", "pure", "--preset", "blood", "--web");
+      await c.sausage("pure", "check");
+    }))) return c.failed;
     Object.assign(c.env, { SAUSAGE_OFFLINE: "1", SAUSAGE_TOOLCHAIN_AUTO: "0" });
     // Give the cold dev build the runner before starting the other compiler-heavy checks.
     if (gpu) await c.step("`sausage dev` reloads an edit, and a take plays again", () => live(c));
