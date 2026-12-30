@@ -66,3 +66,9 @@ Offline reference cards for every `sausage guide <topic>` command. Run `sausage 
 | [`ship`](ship.md) | The Program That Ships |
 | [`releases`](releases.md) | Releases of the Engine |
 | [`licenses`](licenses.md) | Licences: What Has to Come With Your Game |
+
+## Other
+
+| Topic | Title |
+|---|---|
+| [`inspect`](inspect.md) | Look Around a Held Game: the Inspector |

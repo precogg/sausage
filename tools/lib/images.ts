@@ -11,7 +11,7 @@ const SHIM = "packages/jolt/csrc";
 
 /** What the native libraries are built from, but for the shim's own code. */
 const NATIVES = [
-  "tools/build_deps.ts", "tools/lib/dep_stamps.ts", "tools/lib/sources.ts", "tools/lib/licenses.ts", "tools/lib/run.ts", "tools/licenses/gcc-runtime.txt",
+  "tools/build_deps.ts", "tools/lib/dep_stamps.ts", "tools/lib/vulkan_clock.c", "tools/lib/vulkan_clock.cmake", "tools/lib/sources.ts", "tools/lib/licenses.ts", "tools/lib/run.ts", "tools/licenses/gcc-runtime.txt",
 ];
 
 export type Image = { name: string; dockerfile: string; stage: string; files: readonly string[]; folders: readonly string[]; pin: boolean };

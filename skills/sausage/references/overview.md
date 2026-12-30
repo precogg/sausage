@@ -21,6 +21,7 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage dvr export [--last SECONDS]      Save what was just played as a take; F8 in the game does it too
   sausage dvr state|diff [PATH|TICKS]      Its state by path, now or at a kept tick, and what two ticks differ in; F10 in the game
   sausage dvr timeline --actor 7 --at N    What an actor had chosen at a kept tick, and why
+  sausage dvr world|look|branch            What is in the world of a held game, a picture of it from any side, and play on from the shown tick
   sausage loop run TAKE                    Play a take without a window or GPU and compare it with the recording
   sausage tape timeline|perf|video DIR     Inspect a take, its costs, or render it to MP4/WebM/GIF
   sausage tape diff A B                    The first tick and field in which two takes differ
@@ -49,6 +50,6 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage guide [topic]                    Explain a topic
   sausage --version | -V                   Which release this is, its Blood, and what the game around you asks for
 
-Topics: overview, project, spine, play, api, traps, test, options, ship, releases, licenses, rings, world, hotreload, ask, say, request, observe, dvr, commands, json, input, audio, assets, packs, delivery, mods, scenes, edit, figures, looks, geo, jobs, ui, net, online, voice, steam
+Topics: overview, project, spine, play, api, traps, test, options, ship, releases, licenses, rings, world, hotreload, ask, say, request, observe, dvr, commands, json, input, audio, assets, packs, delivery, mods, scenes, edit, inspect, figures, looks, geo, jobs, ui, net, online, voice, steam
 
 Begin with spine, then play, api and traps.

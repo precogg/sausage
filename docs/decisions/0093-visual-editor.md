@@ -5,7 +5,7 @@
 - **Accepted:** 2026-12-25, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0001](0001-three-ring-workspace-and-dependencies.md), [ADR 0008](0008-build-run-dev.md), [ADR 0017](0017-asset-files.md), [ADR 0020](0020-live-timeline-and-rolling-dvr.md), [ADR 0032](0032-core-math-geometry-and-rng.md), [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0057](0057-dev-request-and-reply.md), [ADR 0059](0059-shared-focus-dialogs-and-headless-navigation.md), [ADR 0067](0067-text-entry-in-the-state-and-controls-the-game-draws.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0081](0081-blueprints-and-scenes.md), [ADR 0085](0085-state-inspector.md), [ADR 0086](0086-online-play-under-sausage-dev.md), [ADR 0088](0088-scene-physics.md)
 - **Settles:** Part 4 of [ARCHITECTURE.md §6.0](../ARCHITECTURE.md) and `packages/edit`
-- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`)
+- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`), [ADR 0115](0115-held-world-inspection.md) (`FlyOrbitCam`, `CamGrab`, `CamMove`, `CamSpec`, and fixed-direction framing move to `packages/inspect` and are shared via `edit → inspect`)
 
 ## Open questions (all answered as recommended)
 

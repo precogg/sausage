@@ -197,7 +197,7 @@ sausage editor                                       # in-game 3D scene editor (
 
 ## Batteries included
 
-All 54 engine packages live in [`packages/`](packages/), organized by Blood's compile-time capability rings:
+All 55 engine packages live in [`packages/`](packages/), organized by Blood's compile-time capability rings:
 
 | Ring / Area | Packages |
 |---|---|
@@ -206,7 +206,7 @@ All 54 engine packages live in [`packages/`](packages/), organized by Blood's co
 | **Ring 1 — UI, Input, Audio, FX & Saves** | [`ui`](packages/ui/) (0-alloc declarative UI & 4-seat focus), [`ui_kit`](packages/ui_kit/) (optional: sortable tables & rich text to read), [`text`](packages/text/) (rich text, prompts, i18n, MSDF fonts), [`input`](packages/input/) (multi-seat pads & bindings), [`input_ui`](packages/input_ui/) (binding widgets), [`options`](packages/options/) (typed option schemas), [`options_ui`](packages/options_ui/) (auto-built options menu), [`sfx`](packages/sfx/) (cues, buses, synth, snapshots), [`vfx`](packages/vfx/) (particles, trails, decals), [`fx`](packages/fx/) (unified effect bundles & haptics), [`save`](packages/save/) (checksummed slots & cloud sync), [`awards`](packages/awards/) (achievements & stats ledger) |
 | **Ring 1 — Assets, Netcode, Voice & CLI** | [`assets`](packages/assets/) (`.patty` packs & VFS), [`cook`](packages/cook/) (incremental asset/shader cooker), [`content`](packages/content/) (DLC & mod delivery), [`netcode`](packages/netcode/) (quantized snapshots, seats, prediction), [`voice`](packages/voice/) (spatial & radio voice routing), [`observe`](packages/observe/) (Game Tape, filmstrips, diffs, video), [`cli`](packages/cli/) (`sausage` CLI & guides) |
 | **Ring 2 — Native Backends** (`allow_ffi`) | [`sdl3`](packages/sdl3/) (window, input, `SDL_GPU`), [`jolt`](packages/jolt/) (batched JoltPhysics), [`audio`](packages/audio/) (48 kHz multi-bus SDL mixer), [`net`](packages/net/) (ENet UDP & libsodium), [`steam`](packages/steam/) (Steamworks lobbies, SDR, Cloud, Workshop), [`voice_native`](packages/voice_native/) (SDL mic & libopus) |
-| **Dev & Editor Only** (never ships in `app/`) | [`host`](packages/host/), [`runner`](packages/runner/), [`guest`](packages/guest/), [`deck`](packages/deck/), [`edit`](packages/edit/), [`netlab`](packages/netlab/), [`net_dev`](packages/net_dev/), [`voice_dev`](packages/voice_dev/), [`content_dev`](packages/content_dev/), [`ui_probe`](packages/ui_probe/) |
+| **Dev & Editor Only** (never ships in `app/`) | [`host`](packages/host/), [`runner`](packages/runner/), [`guest`](packages/guest/), [`deck`](packages/deck/), [`edit`](packages/edit/), [`inspect`](packages/inspect/), [`netlab`](packages/netlab/), [`net_dev`](packages/net_dev/), [`voice_dev`](packages/voice_dev/), [`content_dev`](packages/content_dev/), [`ui_probe`](packages/ui_probe/) |
 
 ## Explore further
 

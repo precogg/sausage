@@ -23,7 +23,7 @@ function copy(): string {
 }
 
 test("a build sees only what counts for its name", () => {
-  const seen = readFileSync(join(ROOT, ".dockerignore"), "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+  const seen = readFileSync(join(ROOT, ".dockerignore"), "utf8").split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
   expect(seen[0]).toBe("*");
   const wanted = new Set(KEYS.flatMap((k) => [...IMAGES[k].files, ...IMAGES[k].folders]));
   expect(seen.slice(1).sort()).toEqual([...wanted].map((p) => `!${p}`).sort());

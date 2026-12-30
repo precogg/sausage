@@ -12,6 +12,8 @@ import { join } from "node:path";
 
 export const RECIPE_FILES = [
   "tools/build_deps.ts",
+  "tools/lib/vulkan_clock.c",
+  "tools/lib/vulkan_clock.cmake",
   "tools/lib/sources.ts",
   "tools/lib/licenses.ts",
   "tools/lib/run.ts",

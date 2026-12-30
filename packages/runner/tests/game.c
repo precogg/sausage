@@ -26,6 +26,13 @@
  * files, and the function takes one in each of the first three ticks. Any other answer, or none, adds 500 as well.
  * A tick 720 to 735 wide binds E to button 1 << (width - 720), and then traps.
  * Built with REBUILD its on_reload removes its body and adds the same one again, under another id.
+ * Built with INSPECT it has an inspector (ADR 0115), told by requests that change nothing of the state: {"world":"3d"}, {"world":"split"} with
+ * two panes, {"world":"2d"} with a letterbox, {"world":"menu"}, {"menu_after":N} for a menu from the tick N on, {"blank":0|1} for a `draw`
+ * without a frame, {"breaks":"world"}, "track", "draw" or "" for the op that stops it, {"wet":0|1} for a draw of the game that changes its
+ * physics. {"seen":1} tells how often it drew and was asked, what the last op had, how much of the picture the host said was covered,
+ * whose lines it keeps ("cached", the cache_id of the last world that was published) and whether the last "draw" was for those.
+ * In 3D there is a ball around the middle of the game's picture that moves a little, and a box behind it at even ticks. In the right pane
+ * there is a post.
  * Built with TABLE it takes a table of that version only, as packages/guest did when the version was that.
  */
 #include <stdlib.h>
@@ -57,9 +64,16 @@ _Static_assert(sizeof(Key) == 20, "platform.KeyBinding");
 
 static const SausageApi *g_api;
 static State g_state;
-static char g_out[1024];
+static char g_out[8192];
 static float g_loads, g_ran;
 static int g_brittle, g_shows;
+#ifdef INSPECT
+static int g_kind = 3, g_blank, g_wet, g_draws, g_asked[3], g_matched;
+static uint64_t g_cached;
+static uint64_t g_menu_after = UINT64_MAX;
+static char g_breaks[16], g_last[64];
+static float g_covered;
+#endif
 #ifdef SHOW
 static uint64_t g_opened, g_started;
 #endif
@@ -310,11 +324,36 @@ static void render(float x, float y, float z, float w, float h, size_t lines) {
 }
 EXPORT uint32_t sausage_game_draw(uint64_t inst, float w, float h) {
     (void)inst;
+#ifdef INSPECT
+    float facts[32] = {0};
+    g_api->host_facts(g_api->ctx, facts, 1);
+    g_covered = facts[5], g_draws++;
+    if (g_wet) {
+        uint32_t body = (uint32_t)g_state.body;
+        g_api->step(g_api->ctx, 0.5f);
+        g_api->add_dynamic_box(g_api->ctx, 9, 9, 9, 1, 1, 1, 1, 0.5f, 0);
+        g_api->remove_bodies(g_api->ctx, &body, 1);
+    }
+    if (g_kind == 4) {
+        float two[28] = {0, 0, w / 2, h, 1, 2, 3, 0, 0, 0, 50, 0, 0.1f, 1000, w / 2, 0, w / 2, h, 21, 2, 3, 20, 0, 0, 50, 0, 0.1f, 1000};
+        g_api->render_frame(g_api->ctx, two, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        return 1;
+    }
+#endif
     if (g_shows) render(1, 2, 3, w, h, 0);
     return 1;
 }
 
 static uint64_t g_len;
+#if !defined(SEATS) && !defined(KEEPER)
+EXPORT uint64_t sausage_game_snapshot_json(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) {
+    State saved;
+    if (len != sizeof saved) return 0;
+    memcpy(&saved, bytes, len);
+    return (uint64_t)snprintf((char *)out, cap, "{\"x\":%llu,\"ticks\":%llu}",
+                              (unsigned long long)saved.x, (unsigned long long)saved.ticks);
+}
+#endif
 EXPORT uint64_t sausage_game_save(uint64_t inst, uint32_t what) {
     (void)inst;
     if (what == 0) memcpy(g_out, &g_state, g_len = sizeof g_state);
@@ -344,6 +383,21 @@ EXPORT uint64_t sausage_game_request(uint64_t inst, const uint8_t *body, size_t 
     if (strstr(text, "\"break\"")) g_brittle = 1;
     if (strstr(text, "\"mend\"")) g_brittle = 0;
     if (strstr(text, "\"shows\"")) g_shows = 1;
+#ifdef INSPECT
+    if (strstr(text, "\"world\":\"3d")) g_kind = 3;
+    if (strstr(text, "\"world\":\"split")) g_kind = 4;
+    if (strstr(text, "\"world\":\"2d")) g_kind = 2;
+    if (strstr(text, "\"world\":\"menu")) g_kind = 0;
+    const char *after = strstr(text, "\"menu_after\":"), *blank = strstr(text, "\"blank\":"), *wet = strstr(text, "\"wet\":"), *breaks = strstr(text, "\"breaks\":\"");
+    if (after) g_menu_after = strtoull(after + 13, NULL, 10);
+    if (blank) g_blank = atoi(blank + 8);
+    if (wet) g_wet = atoi(wet + 6);
+    if (breaks) { size_t n = 0; for (breaks += 10; breaks[n] && breaks[n] != '"' && n < sizeof g_breaks - 1; n++) g_breaks[n] = breaks[n]; g_breaks[n] = 0; }
+    if (strstr(text, "\"seen\"")) {
+        g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"ok\":true,\"reply\":\"{\\\"draws\\\":%d,\\\"asked\\\":[%d,%d,%d],\\\"last\\\":\\\"%s\\\",\\\"covered\\\":%d,\\\"cached\\\":%llu,\\\"matched\\\":%s}\"}", g_draws, g_asked[0], g_asked[1], g_asked[2], g_last, (int)g_covered, (unsigned long long)g_cached, g_matched ? "true" : "false");
+        return g_len + 1;
+    }
+#endif
     if (strstr(text, "\"brittle\"")) {
         g_state.x += 3;
         if (g_brittle) return 0;
@@ -389,6 +443,68 @@ EXPORT uint64_t sausage_game_edit(uint64_t inst, float w, float h, const uint8_t
     const char *eye = strstr(text, "\"eye_x\":"), *look = strstr(text, "\"look\":");
     g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"ok\":true,\"reply\":\"[%d,%d,%d,%d]\"}", eye ? atoi(eye + 8) : -1, (int)w, (int)h, look ? atoi(look + 7) : -1);
     return g_len + 1;
+}
+#endif
+
+#ifdef INSPECT
+static char g_json[4096];
+static size_t g_at;
+#define PUT(...) (g_at += (size_t)snprintf(g_json + g_at, sizeof g_json - g_at, __VA_ARGS__))
+static uint64_t say_json(void) {
+    size_t n = (size_t)snprintf(g_out, sizeof g_out, "{\"ok\":true,\"reply\":\"");
+    for (size_t i = 0; i < g_at && n < sizeof g_out - 8; i++) { if (g_json[i] == '"') g_out[n++] = '\\'; g_out[n++] = g_json[i]; }
+    memcpy(g_out + n, "\"}", 3);
+    return (g_len = n + 2) + 1;
+}
+static void put_ball(void) {
+    float x = (float)(g_state.ticks % 10) * 0.05f;
+    PUT("{\"id\":\"ball\",\"label\":\"Ball\",\"summary\":\"it moves\",\"actor\":7,\"state_path\":\"x\",\"anchor\":{\"x\":%g,\"y\":0,\"z\":0},\"bounds\":{\"Sphere\":{\"center\":{\"x\":%g,\"y\":0,\"z\":0},\"radius\":0.8}}}", x, x);
+}
+static void put_box(void) { PUT("{\"id\":\"box\",\"label\":\"Box\",\"anchor\":{\"x\":-1,\"y\":-2,\"z\":-3},\"bounds\":{\"Aabb\":{\"box\":{\"min\":{\"x\":-1.5,\"y\":-2.5,\"z\":-3.5},\"max\":{\"x\":-0.5,\"y\":-1.5,\"z\":-2.5}}}}}"); }
+static void put_coin(void) { PUT("{\"id\":\"coin\",\"label\":\"Coin\",\"anchor\":{\"x\":20,\"y\":20,\"z\":0},\"bounds\":{\"Rect2D\":{\"rect\":{\"x\":10,\"y\":10,\"w\":20,\"h\":20}}}}"); }
+EXPORT uint64_t sausage_game_inspect(uint64_t inst, const uint8_t *body, size_t len) {
+    char text[2048] = "", op[16], who[32];
+    (void)inst;
+    memcpy(text, body, len < sizeof text - 1 ? len : sizeof text - 1);
+    field(text, "\"op\":\"", op, sizeof op), field(text, "\"selected\":\"", who, sizeof who);
+    const int is_draw = !strcmp(op, "draw"), is_track = !strcmp(op, "track");
+    if (*g_breaks && !strcmp(op, g_breaks)) return g_state.x = 0;
+    g_asked[is_draw ? 2 : is_track]++;
+    const char *cache = strstr(text, "\"cache_id\":");
+    const uint64_t cache_id = cache ? strtoull(cache + 11, NULL, 10) : 0;
+    if (is_draw) {
+        g_matched = cache_id == g_cached;
+        const char *x = strstr(text, "\"eye_x\":"), *z = strstr(text, "\"zoom\":");
+        snprintf(g_last, sizeof g_last, "draw eye %.2f zoom %.2f%s", x ? atof(x + 8) : 0, z ? atof(z + 7) : 0, strstr(text, "\"highlight\":null") ? "" : " lit");
+        if (!g_blank) render(x ? (float)atof(x + 8) : 0, 50, 50, 100, 100, 2);
+        g_at = 0, PUT("{\"matched\":%s,\"lines\":2}", g_matched ? "true" : "false");
+        return say_json();
+    }
+    if (is_track || strstr(text, "\"publish\":true")) g_cached = cache_id;
+    const int kind = g_state.ticks >= g_menu_after ? 0 : g_kind;
+    snprintf(g_last, sizeof g_last, "%s %s %llu", op, who, (unsigned long long)g_state.ticks);
+    g_at = 0;
+    PUT("{\"kind\":\"%s\",\"banner\":\"yard\",", kind == 0 ? "Locked" : kind == 2 ? "TwoD" : "ThreeD");
+    if (kind == 2) PUT("\"panes\":[{\"rect\":{\"x\":100,\"y\":50,\"w\":400,\"h\":200},\"kind\":\"TwoD\",\"world_to_px\":{\"a\":2,\"b\":0,\"c\":0,\"d\":2,\"tx\":100,\"ty\":50}}],");
+    if (kind >= 3) PUT("\"lines\":[{\"a\":{\"x\":0,\"y\":0,\"z\":0},\"b\":{\"x\":1,\"y\":0,\"z\":0}}],");
+    const int even = g_state.ticks % 2 == 0;
+    if (is_track) {
+        PUT("\"subject\":");
+        if (kind >= 3 && !strcmp(who, "ball")) put_ball();
+        else if (kind >= 3 && even && !strcmp(who, "box")) put_box();
+        else if (kind == 2 && !strcmp(who, "coin")) put_coin();
+        else PUT("null");
+    } else {
+        PUT("\"subjects\":[");
+        if (kind >= 3) {
+            put_ball();
+            if (even) PUT(","), put_box();
+            PUT(",{\"id\":\"post\",\"label\":\"Post\",\"anchor\":{\"x\":20,\"y\":0,\"z\":0},\"bounds\":{\"Sphere\":{\"center\":{\"x\":20,\"y\":0,\"z\":0},\"radius\":0.8}}}");
+        } else if (kind == 2) put_coin();
+        PUT("]");
+    }
+    PUT("}");
+    return say_json();
 }
 #endif
 

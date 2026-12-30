@@ -4,6 +4,7 @@
 
 In the game, by key or by the buttons of the bar below:
 - F8 holds it and opens the tape: marks, cues, windows and areas, what each tick cost, and how fast the clocks ran. Click or drag on it, or use Left and Right (60 ticks with Shift), Home and End, to go to any tick; it is shown exactly as it was. - and = zoom. [ and ] mark a part, L runs that part again and again, Space runs from the shown tick on, Enter saves the part as a take, F5 goes on from the tick that is shown, F8 from where the game was.
+- While it is held, a game with an inspector can be flown through and its things clicked: `sausage guide inspect`.
 - F9 opens the tape while the game plays, and closes it. The bar tells of the tick under the mouse.
 - A click on `Frame cost` opens `This frame`: each part of the shown tick with what is usual for it, the gauges, the last lines of the log, and switches for what is measured. The costs are processor time. `render.gpu_submit` hands over the picture of the game and that of the deck together, and `render.ui_overlay` is what preparing the deck took.
 - After a crash the tape is open too. `Look 1 s before` goes back that far, and Space runs up to the tick before it.
@@ -15,6 +16,9 @@ From a terminal:
   sausage dvr state [PATH] [--at TICK]          The state, or one path such as actors[3].pos, now or after a kept tick. --find WORDS searches paths, --depth N unfolds, --most N rows; --json has the whole value
   sausage dvr diff [FROM [TO]] [--last SECONDS] [--find WORDS]   The fields that differ between two kept ticks, with both values; alone, what the last tick did. Exit code 0 also when they differ
   sausage dvr timeline --actor 7 --at 412       What was in force after that tick: what the actor chose, when, why and about whom. Or --tag decision --last 5 for all that was chosen; --kind, --from, --to, --most N
+  sausage dvr world [--select ID]               What a held game says is in its world, and all about one thing; needs an inspector (`sausage guide inspect`)
+  sausage dvr look [OUT.png] [--cam EX,EY,EZ,TX,TY,TZ] [--fov D] [--frame ID]   A picture of the held world from any side, while the window keeps its own camera
+  sausage dvr branch                            Play on from the tick that is shown, as F5 does
   sausage dvr export --last 5 --name fall       The last 5 seconds, or --from TICK --to TICK, in .sausage/dev/takes/fall
   sausage tape timeline DIR [--json]            Clocks, windows, cues, areas and marks, over the ticks
   sausage tape timeline DIR --diff DIR2         The first place where they differ, and exit code 1
