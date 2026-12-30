@@ -13,8 +13,17 @@ priv struct MemoryPack {
     pub bytes: Vec<u8>
 }
 
-priv struct MemoryFiles {
+/// A generation that waits for `publish`, with the packs that only it has.
+priv struct MemoryStage {
     pub now: VfsGeneration
+    pub packs: Vec<MemoryPack>
+}
+
+priv struct MemoryFiles {
+    pub catalog: Catalog
+    pub folder: str
+    pub now: VfsGeneration
+    pub staged: Option<MemoryStage> = .None
     /// Mount numbers start at one and index this list, independent of stack order.
     pub packs: Vec<MemoryPack>
     pub pack_problems: Vec<PackProblem> = []
@@ -78,8 +87,8 @@ priv fn MemoryPack.catalog(p: MemoryPack, own: OwnBuild, path: str) -> Catalog f
 
 /// As on disk, leave out an optional pack without its patch, record the problem,
 /// and reconsider everything that depended on it.
-priv fn Catalog.in_memory(c: Catalog, folder: str, packs: Vec<MemoryPack>, mut others: Vec<PackProblem>) -> Vec<str> fails { core.Diagnostic } {
-    let spots = [if packs.any({ p => p.pack.meta.id == x.id }) { Spot.Beside } else { Spot.Nowhere } for x in c.packs]
+priv fn Catalog.in_memory(c: Catalog, folder: str, ids: [str], mut others: Vec<PackProblem>) -> Vec<str> fails { core.Diagnostic } {
+    let spots = [if ids.any({ id => id == x.id }) { Spot.Beside } else { Spot.Nowhere } for x in c.packs]
     loop {
         let held = packs_there(c, folder, [], spots)?
         let .Some(k) = missing_patch(c, held) else { return held }
@@ -122,7 +131,7 @@ pub fn MemorySession.open(own: OwnBuild, move packs: Vec<PackBytes>) -> MemorySe
         } }
         if !stale { opened.push(move p) }
     }
-    let held = c.in_memory(folder, opened, mut others)?
+    let held = c.in_memory(folder, [p.pack.meta.id.clone() for p in opened], mut others)?
     // Retain and verify only boot and mounted packs, freeing bytes of any left-out optional packs.
     let kept: Vec<MemoryPack> = []
     loop {
@@ -138,13 +147,108 @@ pub fn MemorySession.open(own: OwnBuild, move packs: Vec<PackBytes>) -> MemorySe
         if held.contains(x.id) || !c.may_come_later(x.id) { continue }
         if others.find({ p => p.pack_id == x.id }) is .Some(p) { pack_problems.push(p) }
     }
-    let now = stacked_catalog(c, 1u64, held, true) { id =>
-        if kept.find_index({ p => p.pack.meta.id == id }) is .Some(i) {
-            let p = kept[i].pack
-            .Some((mount_of(p, i + 1, pack_path(folder, id), .Game), p.clone()))
+    let now = memory_stack(c, folder, 1u64, held, kept, [])
+    MemorySession { handle: std.hot.box_new<MemoryFiles>(MemoryFiles { catalog: move c, folder: move folder, now: move now, packs: move kept, pack_problems: move pack_problems }) }
+}
+
+/// Generation `id` of the packs in `held`. A mount number is the place in `packs`, and then in `fresh`, plus one.
+priv fn memory_stack(c: Catalog, folder: str, id: u64, held: Vec<str>, packs: [MemoryPack], fresh: [MemoryPack]) -> VfsGeneration {
+    stacked_catalog(c, id, held, true) { name =>
+        if packs.find_index({ p => p.pack.meta.id == name }) is .Some(i) {
+            .Some((mount_of(packs[i].pack, i + 1, pack_path(folder, name), .Game), packs[i].pack.clone()))
+        } else if fresh.find_index({ p => p.pack.meta.id == name }) is .Some(i) {
+            .Some((mount_of(fresh[i].pack, packs.len() + i + 1, pack_path(folder, name), .Later), fresh[i].pack.clone()))
         } else { .None }
     }
-    MemorySession { handle: std.hot.box_new<MemoryFiles>(MemoryFiles { now: move now, packs: move kept, pack_problems: move pack_problems }) }
+}
+
+/// The packs of this build that may come while the game runs. `with` names what has to come along with each.
+pub fn MemorySession.later_packs(s: MemorySession) -> Vec<LaterPack> { std.hot.with_box<MemoryFiles, Vec<LaterPack>>(s.handle) { f => f.catalog.later_packs() } }
+/// Whether the files of a pack can be read now.
+pub fn MemorySession.has_pack(s: MemorySession, id: str) -> bool { std.hot.with_box<MemoryFiles, bool>(s.handle) { f => f.now.mounts.any({ m => m.pack_id == id }) } }
+
+/// Takes optional packs that came while the game runs, and makes the next generation of them, which waits for `publish`. Bring a pack
+/// together with those in its `LaterPack.with` that are not mounted yet. Every byte is compared with the catalog's digests first.
+///
+/// It takes all of them or none. When it fails nothing waits, all that is mounted stays as it is, and `pack_problems` has the reason
+/// too, until the pack is mounted. False when all of them are mounted already.
+pub fn MemorySession.stage_optional(s: MemorySession, move packs: Vec<PackBytes>) -> bool fails { core.Diagnostic } {
+    let f = std.hot.box_take<MemoryFiles>(s.handle)
+    defer std.hot.box_put<MemoryFiles>(s.handle, move f)
+    f.staged = .None
+    let about = ""
+    try { f.stage(move packs, mut about)? } catch { d => {
+        f.pack_problems.retain { p => p.pack_id != about }
+        f.pack_problems.push(PackProblem { pack_id: about, what: d.clone() })
+        fail d
+    } }
+}
+
+priv fn MemoryFiles.stage(mut f: MemoryFiles, move packs: Vec<PackBytes>, mut about: str) -> bool fails { core.Diagnostic } {
+    let c = f.catalog.clone()
+    let fresh: Vec<MemoryPack> = []
+    let seen: Vec<str> = []
+    loop {
+        let input = packs.pop() ?? break
+        let id = input.id.clone()
+        about = id.clone()
+        let path = pack_path(f.folder, id)
+        if seen.contains(id) { fail damaged_pack(id, path, bad_catalog("id", "two packs have one name", "a name for each", id)) }
+        seen.push(id.clone())
+        let x = c.packs.find({ x => x.id == id }) ?? fail damaged_pack(id, path, bad_catalog("id", "the catalog names no such pack", "a pack of this build", shown(id)))
+        if !c.may_come_later(id) { fail bad_catalog("id", "the pack ${id} is no optional one, so it cannot come while the game runs", "an optional pack, or a patch of one", id) }
+        if f.packs.any({ p => p.pack.meta.id == id }) { continue }
+        let p = MemoryPack.decode(move input, path)?
+        try { check_pack(x, p.pack, path)? } catch { d => fail if d.code == OTHER_BUILD { left_out(c, x, d.path, "the pack ${d.actual}") } else { d } }
+        fresh.push(move p)
+    }
+    if fresh.is_empty() { return false }
+    let ids = [p.pack.meta.id.clone() for p in f.packs]
+    for p in fresh { ids.push(p.pack.meta.id.clone()) }
+    let others: Vec<PackProblem> = []
+    let held = c.in_memory(f.folder, ids, mut others)?
+    for p in fresh {
+        let id = p.pack.meta.id
+        if held.contains(id) { continue }
+        about = id.clone()
+        if others.find({ o => o.pack_id == id }) is .Some(o) { fail o.what }
+        // What it needs is not here, or is left out itself.
+        let x = c.packs.find({ x => x.id == id }) ?? CatalogPack {}
+        let needed = x.depends.clone()
+        if !x.patches.is_empty() { needed.push(x.patches.clone()) }
+        for n in needed {
+            if others.find({ o => o.pack_id == n }) is .Some(o) { fail o.what }
+            if n != BOOT_PACK && !held.contains(n) { fail core.Diagnostic { field: id.clone(), fix: "bring ${n} together with ${id}", ..missing_pack(n, pack_path(f.folder, n)) } }
+        }
+        fail missing_pack(id, pack_path(f.folder, id))
+    }
+    for p in fresh {
+        about = p.pack.meta.id.clone()
+        try { p.verify()? } catch { d => fail damaged_pack(about, pack_path(f.folder, about), d) }
+    }
+    f.staged = .Some(MemoryStage { now: memory_stack(c, f.folder, f.now.id + 1, held, f.packs, fresh), packs: move fresh })
+    true
+}
+
+/// Makes the staged generation the current one. Call it between two frames, never in a tick. False when none waits.
+pub fn MemorySession.publish(s: MemorySession) -> bool {
+    let f = std.hot.box_take<MemoryFiles>(s.handle)
+    defer std.hot.box_put<MemoryFiles>(s.handle, move f)
+    let .Some(next) = std.mem.replace(mut f.staged, .None) else { return false }
+    let MemoryStage { now, packs } = next
+    f.now = move now
+    for p in packs { f.pack_problems.retain { x => x.pack_id != p.pack.meta.id } }
+    // In this order, as the mount numbers count on it.
+    loop { f.packs.push(packs.remove(0) ?? break) }
+    // What was wrong may be right now.
+    f.told.clear()
+    true
+}
+
+/// `stage_optional` and `publish` in one, for a caller that is between two frames.
+pub fn MemorySession.mount_optional(s: MemorySession, move packs: Vec<PackBytes>) -> bool fails { core.Diagnostic } {
+    if !s.stage_optional(move packs)? { return false }
+    s.publish()
 }
 
 pub fn MemorySession.close(move s: MemorySession) {
@@ -156,6 +260,7 @@ pub fn MemorySession.view(s: MemorySession) -> VfsView {
     std.hot.with_box<MemoryFiles, VfsView>(s.handle) { f => {
         let v = f.now.view()
         v.pack_problems = f.pack_problems.clone()
+        v.staged = if f.staged is .Some(next) { next.now.id } else { 0u64 }
         v
     } }
 }

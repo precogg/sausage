@@ -1,8 +1,10 @@
 import { createStepHost } from "../../../third_party/bgpu/pkg/bgpu-hal/web/bgpu.js";
 import { inputs } from "./input";
+import { optionalPacks, type Pack } from "./packs";
+import { openStorage } from "./storage";
 
-type Pack = { id: string; url: string };
-type Game = { wasm: string; packs: Pack[] };
+/** `optional` has packs that the game may ask for later. Without `game_id` nothing is saved. */
+type Game = { game_id?: string; wasm: string; packs: Pack[]; optional?: Pack[] };
 type Program = {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?(): void;
@@ -34,6 +36,7 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
   // A canvas can begin hidden. A zero-sized surface cannot be configured.
   while (!canvas.clientWidth || !canvas.clientHeight) await new Promise(requestAnimationFrame);
   const host = await createStepHost();
+  const storage = await openStorage(game.game_id);
   const controller = new AbortController();
   const { signal } = controller;
   let program: Program,
@@ -54,6 +57,7 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
     try {
       if (!trapped && handle) program.sausage_stop(handle);
     } finally {
+      storage.close();
       host.close();
     }
   }
@@ -113,7 +117,7 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
     const info = host.adapter.info ?? {};
     const adapter =
       info.description || [info.vendor, info.architecture, info.device].filter(Boolean).join(" ") || "WebGPU";
-    Object.assign(env, inputs(canvas, signal, words), {
+    Object.assign(env, inputs(canvas, signal, words), storage.imports(host), optionalPacks(base, game.optional ?? [], signal, host), {
       sausage_web_now_ms: () => performance.now(),
       sausage_web_canvas_size(at: number, n: number) {
         words(at, n).set(size());
@@ -151,7 +155,7 @@ export async function start(canvas = document.querySelector("canvas")!, manifest
     program.__wasm_call_ctors?.();
     handle = program.sausage_start();
     if (!handle) throw Error(lastLog || "sausage_start failed");
-    const api = { stop, stats: () => structuredClone({ ...stats, traps, lastLog }) };
+    const api = { stop, storage: storage.state, stats: () => structuredClone({ ...stats, traps, lastLog }) };
     Object.assign(window, { sausage: api });
     window.addEventListener("pagehide", stop, { signal });
     function frame(now: number) {
