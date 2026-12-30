@@ -1,24 +1,101 @@
-// The other half of `bgpu_hal.web`: WebGPU for programs in Blood.
-//
-//     import { run } from './bgpu.js'
-//     await run('game.wasm', 'game_main')
-//
-// A program calls what is in `imports` below. What has to wait for a promise is wrapped in `WebAssembly.Suspending`, which stops the
-// program until it is there, so the export that starts it has to be called through `WebAssembly.promising`. `run` does both.
-
+// One host per WebAssembly instance. Bind instance.exports before calling constructors.
 const NONE = 0xffffffff
+let nextEpoch = 0
 
-/** Starts a program. `more` are functions of your own for it to call. Gives what the export gives, when it ends. */
-export async function run(url, start, more = {}) {
-  if (!('Suspending' in WebAssembly)) throw Error('This browser cannot stop WebAssembly to wait for WebGPU (JSPI). Chrome and Edge can from 137 on.')
-  const host = new Host()
-  const { instance } = await WebAssembly.instantiateStreaming(fetch(url), { env: { ...host.imports(), ...more } })
-  host.program = instance.exports
-  instance.exports.__wasm_call_ctors?.()
-  return WebAssembly.promising(instance.exports[start])()
+export async function createStepHost({ gpu = navigator.gpu, adapterOptions = { powerPreference: 'high-performance' }, deviceDescriptor = {} } = {}) {
+  const adapter = await gpu?.requestAdapter(adapterOptions)
+  if (!adapter) throw Error('WebGPU adapter unavailable')
+  const requiredLimits = {}
+  for (const name in adapter.limits) if (typeof adapter.limits[name] === 'number') requiredLimits[name] = adapter.limits[name]
+  const device = await adapter.requestDevice({ requiredLimits, ...deviceDescriptor })
+  return new Host(gpu, adapter, device)
 }
 
-export class Host {
+class Host {
+  epoch = ++nextEpoch
+  tickets = new Map()
+  errors = []
+  droppedErrors = 0
+  lost = false
+  frame = 0
+  retired = []
+  batches = new Set()
+  submitted = Promise.resolve()
+
+  constructor(gpu, adapter, device) {
+    this.gpu = gpu
+    this.adapter = adapter
+    this.device = device
+    const epoch = this.epoch
+    device.addEventListener('uncapturederror', event => {
+      if (epoch === this.epoch) this.report('uncaptured', 'gpu.uncaptured', event.error)
+    })
+    device.lost.then(info => {
+      for (const batch of this.batches) this.destroy(batch)
+      this.lost = true
+      if (epoch !== this.epoch) return
+      this.report('device', 'gpu.device_lost', info)
+    })
+  }
+
+  report(label, code, error, pipeline = 0, frame = this.frame) {
+    if (this.errors.length >= 64) { this.droppedErrors++; return }
+    this.errors.push({ label, code, message: error.message || String(error), pipeline, frame })
+  }
+
+  destroy(batch) {
+    if (!this.batches.delete(batch)) return
+    for (const x of batch) x.destroy()
+  }
+
+  // Batch objects, never handles. A later submission in this same step may still use them.
+  retire(object) {
+    if (!this.retired.length) queueMicrotask(() => {
+      const batch = this.retired
+      this.retired = []
+      this.batches.add(batch)
+      if (this.lost) this.destroy(batch)
+      else this.submitted.then(() => this.destroy(batch))
+    })
+    this.retired.push(object)
+  }
+
+  close() {
+    if (!this.epoch) return
+    this.epoch = 0
+    this.tickets.clear()
+    this.retire(this.device)
+    this.program = undefined
+    this.things.length = 1
+  }
+
+  endValidation(raw) {
+    const epoch = this.epoch, frame = this.frame
+    const ticket = { state: 0 }
+    if (raw) this.tickets.set(raw, ticket)
+    // Pop both before the next pipeline starts, then await both results off the WASM stack.
+    Promise.allSettled([this.device.popErrorScope(), this.device.popErrorScope()]).then(results => {
+      if (this.epoch !== epoch || !raw || this.tickets.get(raw) !== ticket) return
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          const error = result.reason ?? Error('WebGPU error scope failed')
+          this.report('popErrorScope', 'gpu.validation', error, raw, frame)
+          ticket.message = error.message || String(error)
+        } else if (result.value) ticket.message = result.value.message || String(result.value)
+      }
+      ticket.state = ticket.message ? 2 : 1
+    })
+  }
+
+  drop(id) {
+    const x = this.things[id]
+    if (!x) return
+    if (x.isFrame) x.isFrame.frame = 0
+    else if (x.context && x.frame) this.drop(x.frame)
+    else if (x.destroy && x !== this.device) this.retire(x)
+    this.things[id] = null
+    this.free.push(id)
+  }
   program
   /** What the program knows by a number. 0 is nothing. */
   things = [null]
@@ -34,7 +111,7 @@ export class Host {
   text(at, n) { return new TextDecoder().decode(this.bytes(at, n)) }
   json(at, n) { return JSON.parse(this.text(at, n), (_, v) => (v !== null && typeof v === 'object' && '$' in v ? this.things[v.$] : v)) }
 
-  imports(waits = f => new WebAssembly.Suspending(f)) {
+  imports() {
     const t = this.things
     return {
       bgpu_web_alloc: n => {
@@ -46,44 +123,52 @@ export class Host {
       bgpu_web_copy: (to, from, n) => { new Uint8Array(this.program.memory.buffer).copyWithin(to >>> 0, from >>> 0, (from >>> 0) + (n >>> 0)) },
       bgpu_web_fill: (at, value, n) => { this.bytes(at, n).fill(value) },
 
-      bgpu_web_adapter: waits(async (fast, limitNames, limitLength, limits, _limitCount, featureNames, featureLength, has, _hasCount, about, room) => {
-        const options = { powerPreference: fast ? 'high-performance' : undefined }
-        const adapter = await navigator.gpu?.requestAdapter(options)
-        if (!adapter) return 0
-        const numbers = new Float64Array(this.program.memory.buffer, limits >>> 0)
+      bgpu_web_ready_adapter: (_fast, limitNames, limitLength, limits, _limitCount, featureNames, featureLength, has, _hasCount, about, room) => {
+        const adapter = this.adapter
+        const numbers = new Float64Array(this.program.memory.buffer, limits >>> 0, _limitCount)
         this.text(limitNames, limitLength).split(',').forEach((name, i) => {
-          const missing = name === 'maxImmediateSize' && (!GPUComputePassEncoder.prototype.setImmediates || !GPURenderPassEncoder.prototype.setImmediates)
+          const missing = name === 'maxImmediateSize' && (!globalThis.GPUComputePassEncoder?.prototype.setImmediates || !globalThis.GPURenderPassEncoder?.prototype.setImmediates)
           numbers[i] = missing ? 0 : adapter.limits[name] ?? 0
         })
         this.text(featureNames, featureLength).split(',').forEach((name, i) => { this.bytes(has, i + 1)[i] = adapter.features.has(name) ? 1 : 0 })
-        const i = adapter.info
+        const i = adapter.info ?? {}
         const says = new TextEncoder().encode(i.description || [i.vendor, i.architecture, i.device].filter(Boolean).join(' ') || 'WebGPU').slice(0, room - 1)
         this.bytes(about, says.length).set(says)
-        return this.keep({ adapter, options })
-      }),
-      bgpu_web_device: waits(async (adapter, at, n) => {
-        // A GPUAdapter can only create one device. Get another with the same preference for subsequent requests.
-        const entry = t[adapter], limits = {}
-        const a = entry.adapter ?? await navigator.gpu.requestAdapter(entry.options)
-        entry.adapter = null
-        if (!a) return 0
-        for (const name in a.limits) if (typeof a.limits[name] === 'number') limits[name] = a.limits[name]
-        const device = await a.requestDevice({ ...this.json(at, n), requiredLimits: limits }).catch(e => { console.error('bgpu:', e.message) })
-        if (!device) return 0
-        device.addEventListener('uncapturederror', e => console.error('bgpu:', e.error.message))
-        return this.keep(device)
-      }),
+        return this.keep(adapter)
+      },
+      bgpu_web_ready_device: (adapter, at, n) => {
+        if (this.claimed || t[adapter] !== this.adapter || this.lost) return 0
+        if (this.json(at, n).requiredFeatures?.some(name => !this.device.features.has(name))) return 0
+        this.claimed = true
+        return this.keep(this.device)
+      },
+      bgpu_web_validation_begin: () => {
+        this.device.pushErrorScope('internal')
+        this.device.pushErrorScope('validation')
+      },
+      bgpu_web_validation_end: raw => this.endValidation(raw >>> 0),
+      bgpu_web_validation_cancel: raw => this.tickets.delete(raw >>> 0),
+      bgpu_web_validation_state: (raw, at, room) => {
+        const ticket = this.tickets.get(raw >>> 0)
+        if (!ticket) return 2
+        if (ticket.message) new TextEncoder().encodeInto(ticket.message, this.bytes(at, room))
+        return ticket.state
+      },
+      bgpu_web_lost: () => Number(this.lost),
+      bgpu_web_errors: (at, room) => {
+        if (!this.errors.length) return 0
+        const bytes = new TextEncoder().encode(JSON.stringify(this.errors))
+        if (room >= bytes.length) {
+          this.bytes(at, bytes.length).set(bytes)
+          this.errors.length = 0
+        }
+        return bytes.length
+      },
 
       bgpu_web_make: (device, kind, at, n) => this.keep(MAKE[kind](t[device], this.json(at, n))),
       bgpu_web_shader: (device, label, labelLength, code, codeLength) =>
         this.keep(t[device].createShaderModule({ label: this.text(label, labelLength), code: this.text(code, codeLength) })),
-      bgpu_web_drop: id => {
-        const x = t[id]
-        // Views and the like have nothing to destroy, and a texture of a canvas is the browser's.
-        if ((x instanceof GPUBuffer || x instanceof GPUTexture || x instanceof GPUQuerySet) && !x.isFrame) x.destroy()
-        t[id] = null
-        this.free.push(id)
-      },
+      bgpu_web_drop: id => this.drop(id),
 
       bgpu_web_write_buffer: (device, buffer, offset, from, size) => { t[device].queue.writeBuffer(t[buffer], offset, this.program.memory.buffer, from >>> 0, size) },
       bgpu_web_prepare_read: (buffer, offset, size) => {
@@ -96,75 +181,42 @@ export class Host {
         // Handle rejection now, even when a pending read is cancelled before the next poll.
         b.pendingRead = b.mapAsync(GPUMapMode.READ, offset, size >>> 0).then(() => null, e => e)
       },
-      bgpu_web_read_buffer: waits(async (buffer, offset, to, size) => {
-        const b = t[buffer]
-        // A mapping starts at a multiple of 8.
-        const start = offset - (offset % 8)
-        const pending = b.pendingRead
-        b.pendingRead = undefined
-        try {
-          if (pending) {
-            const error = await pending
-            if (error) throw error
-          } else await b.mapAsync(GPUMapMode.READ, start, offset - start + size)
-          this.bytes(to, size).set(new Uint8Array(b.getMappedRange(start, offset - start + size), offset - start))
-          return 1
-        } catch (e) { console.error('bgpu:', e.message); return 0 }
-        finally { if (b.mapState === 'mapped') b.unmap() }
-      }),
+      bgpu_web_read_buffer: () => { throw Error('Synchronous WebGPU readback is unavailable') },
       bgpu_web_record: (device, at, n) => this.keep(record(t[device], t, new Uint32Array(this.program.memory.buffer, at >>> 0, n >>> 0))),
       bgpu_web_submit: (device, at, n, fence, value) => {
         const ids = new Uint32Array(this.program.memory.buffer, at >>> 0, n >>> 0), queue = t[device].queue
         queue.submit(Array.from(ids, id => t[id]))
         for (const id of ids) { t[id] = null; this.free.push(id) }
-        const f = t[fence]
-        const done = queue.onSubmittedWorkDone().then(() => {
-          f.value = Math.max(f.value, value)
-          f.pending.delete(value)
+        const f = t[fence], epoch = this.epoch, frame = ++this.frame
+        this.submitted = queue.onSubmittedWorkDone().then(() => {
+          if (this.epoch === epoch) f.value = Math.max(f.value, value)
+        }, error => {
+          if (this.epoch === epoch) this.report('submit', 'gpu.submit', error, 0, frame)
         })
-        f.pending.set(value, done)
       },
-      bgpu_web_fence: () => this.keep({ value: 0, pending: new Map() }),
+      bgpu_web_fence: () => this.keep({ value: 0 }),
       bgpu_web_fence_value: fence => t[fence].value,
-      bgpu_web_wait: waits(async (fence, value, limit) => {
-        const f = t[fence]
-        if (f.value >= value) return 1
-        // A failed submission can leave a gap. Wait for the first successful one covering it,
-        // even if more work has been submitted in the meantime.
-        let done
-        for (const [index, promise] of f.pending) if (index >= value) { done = promise; break }
-        if (!done || limit === 0) return 0
-        // The largest Blood duration exceeds the signed 32-bit delay of setTimeout.
-        if (limit < 0 || limit > 0x7fffffff) await done
-        else {
-          let timer
-          try { await Promise.race([done, new Promise(r => { timer = setTimeout(r, limit) })]) }
-          finally { clearTimeout(timer) }
-        }
-        return f.value >= value ? 1 : 0
-      }),
-      bgpu_web_wait_for_idle: waits(device => t[device].queue.onSubmittedWorkDone()),
 
       bgpu_web_canvas: id => {
         const canvas = document.querySelector(`canvas[data-raw-handle="${id}"]`), context = canvas?.getContext('webgpu')
         return context ? this.keep({ canvas, context }) : 0
       },
-      bgpu_web_likes_bgra: () => (navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm' ? 1 : 0),
+      bgpu_web_likes_bgra: () => (this.gpu.getPreferredCanvasFormat() === 'bgra8unorm' ? 1 : 0),
       bgpu_web_configure: (surface, at, n) => {
         const { width, height, ...how } = this.json(at, n), { canvas, context } = t[surface]
         canvas.width = width
         canvas.height = height
         context.configure(how)
       },
-      bgpu_web_unconfigure: surface => { t[surface].context.unconfigure() },
+      bgpu_web_unconfigure: surface => { this.drop(t[surface].frame); t[surface].context.unconfigure() },
       bgpu_web_frame: surface => {
         try {
+          this.drop(t[surface].frame)
           const texture = t[surface].context.getCurrentTexture()
-          texture.isFrame = true
-          return this.keep(texture)
-        } catch (e) { console.error('bgpu:', e.message); return 0 }
+          texture.isFrame = t[surface]
+          return (t[surface].frame = this.keep(texture))
+        } catch (e) { this.report('canvas', 'gpu.surface', e); return 0 }
       },
-      bgpu_web_next_frame: waits(() => new Promise(r => requestAnimationFrame(() => r()))),
     }
   }
 }

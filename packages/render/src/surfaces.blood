@@ -164,22 +164,94 @@ priv fn Renderer.settle_coat(mut r: Renderer, surface: u64, flags: u32, wait: bo
     there
 }
 
-/// Waits for all that a new version of a surface has. When one is refused all of them go, and the shaders stay the caller's.
-priv fn coats_there(mut d: gpu.Device, mut s: Surface) needs { platform.Gpu } fails { core.Diagnostic } {
-    let fault = try {
-        for i in 0..COATS { let _ = d.settle(mut s.coats[i], true)? }
-        for i in 0..7 { let _ = d.settle(mut s.passes[i], true)? }
-        Option.None<core.Diagnostic>
-    } catch { e => .Some(e) }
-    if fault is .Some(e) {
-        drop_coats(mut d, s)
-        fail e
+/// Both shader stages share a set of pipelines. An absent source borrows the live shader.
+priv struct SurfaceChange {
+    made: Surface
+    vert: Option<Vec<u8>> = .None
+    frag: Option<Vec<u8>> = .None
+    /// The other caller still needs to observe the successful swap.
+    published: bool = false
+}
+
+priv fn drop_change(mut d: gpu.Device, made: Surface, change: SurfaceChange) needs { platform.Gpu } {
+    drop_coats(mut d, made)
+    if change.vert is .Some { d.release_shader(made.vertex) }
+    if change.frag is .Some { d.release_shader(made.shader) }
+}
+
+priv fn cancel_surface(mut r: Renderer, raw: u32) needs { platform.Gpu } {
+    if r.changes.find_index({ x => x.made.id == raw }) is .Some(i) {
+        if move try { r.changes.remove(i)? } is .Ok(x) {
+            if !x.published { drop_change(mut r.device, x.made, x) }
+        }
     }
+}
+
+priv fn build_change(mut d: gpu.Device, old: Surface, change: SurfaceChange, samples: u32) -> Surface needs { platform.Gpu } fails { core.Diagnostic } {
+    let base = if change.vert is .Some(v) { with_vertex(mut d, v, old)? } else { old }
+    errdefer { if change.vert is .Some { d.release_shader(base.vertex) } }
+    if change.frag is .Some(f) { build_surface(mut d, f, samples, base)? }
+    else { build_coats(mut d, old.shader, samples, base)? }
+}
+
+priv fn Renderer.change_surface(mut r: Renderer, raw: u32, source: [u8], vertex: bool) needs { platform.Gpu } fails { core.Diagnostic } {
+    let old = r.surface(raw)?
+    let change = SurfaceChange { made: Surface { id: raw } }
+    if r.changes.find_index({ x => x.made.id == raw }) is .Some(i) {
+        if move try { r.changes.remove(i)? } is .Ok(x) {
+            let same = if vertex { x.vert is .Some(v) && v.view_of() == source } else { x.frag is .Some(f) && f.view_of() == source }
+            if x.published {
+                if same { return }
+            } else {
+                if !same {
+                    drop_change(mut r.device, x.made, x)
+                    x.made = Surface { id: raw }
+                }
+                change = move x
+            }
+        }
+    }
+    if !change.made.shader.valid() {
+        if vertex { change.vert = .Some(source.to_vec()) } else { change.frag = .Some(source.to_vec()) }
+        change.made = build_change(mut r.device, old, change, r.samples)?
+    }
+    let made = change.made
+    let ready = true
+    try {
+        // A new material may have asked for another pass during validation.
+        made.needed = old.needed
+        for i in 0..COATS {
+            if old.coats[i].valid() && !made.coats[i].valid() { made.coats[i] = build_coat(mut r.device, raw, made.shader, made.vertex, i, r.samples)? }
+            ready = r.device.settle(mut made.coats[i], true)? && ready
+        }
+        prepare_passes(mut r.device, mut made, r.samples)?
+        for i in 0..7 { ready = r.device.settle(mut made.passes[i], true)? && ready }
+    } catch { e => { drop_change(mut r.device, made, change); fail e } }
+    if !ready {
+        change.made = made
+        r.changes.push(move change)
+        fail gpu.cannot_wait()
+    }
+    if change.vert is .Some { r.sun_shadows.forget(); r.lamp_shadows.forget() }
+    cancel_material(mut r, raw)
+    drop_change(mut r.device, old, change)
+    if change.vert is .Some && change.frag is .Some {
+        change.published = true
+        if vertex { change.vert = .None } else { change.frag = .None }
+        r.changes.push(move change)
+    }
+    r.forget_next(raw.to_u64())
+    r.surfaces[raw.to_u64()] = .Some(made)
 }
 
 /// Starts one of them. `flags` are `settled`.
 pub fn Renderer.prepare_coat(mut r: Renderer, surface: u64, flags: u32) -> platform.PrepareStep needs { platform.Gpu } fails { core.Diagnostic } {
     let .Some(s) = r.surfaces[surface] else { return .Done }
+    if r.variants.any({ x => x.raw == s.id && x.flags == flags }) {
+        return try { r.material_variants(s.id, flags)?; platform.PrepareStep.Done } catch {
+            e => if e.code == "gpu.cannot_wait" { .Pending } else { fail e }
+        }
+    }
     s.needed |= passes_for(flags)
     r.surfaces[surface] = .Some(s)
     let .Some(i) = s.lacks(flags) else { return done(r.settle_coat(surface, flags, r.at_once)?) }
@@ -209,17 +281,7 @@ pub fn Renderer.add_surface_pair(mut r: Renderer, vert: [u8], frag: [u8]) -> pla
 }
 
 pub fn Renderer.reload_surface_vertex(mut r: Renderer, surface: platform.SurfaceId, vert: [u8]) needs { platform.Gpu } fails { core.Diagnostic } {
-    let old = r.surface(surface.raw)?
-    let base = with_vertex(mut r.device, vert, old)?
-    errdefer r.device.release_shader(base.vertex)
-    let made = build_coats(mut r.device, old.shader, r.samples, base)?
-    coats_there(mut r.device, mut made)?
-    r.sun_shadows.forget()
-    r.lamp_shadows.forget()
-    drop_coats(mut r.device, old)
-    r.device.release_shader(old.vertex)
-    r.forget_next(surface.raw.to_u64())
-    r.surfaces[surface.raw.to_u64()] = .Some(made)
+    r.change_surface(surface.raw, vert, true)?
 }
 
 /// A surface of the game's own.
@@ -230,17 +292,12 @@ pub fn Renderer.surface(r: Renderer, raw: u32) -> Surface fails { core.Diagnosti
 }
 
 pub fn Renderer.reload_surface(mut r: Renderer, surface: platform.SurfaceId, cooked: [u8]) needs { platform.Gpu } fails { core.Diagnostic } {
-    let old = r.surface(surface.raw)?
-    let made = build_surface(mut r.device, cooked, r.samples, old)?
-    errdefer r.device.release_shader(made.shader)
-    coats_there(mut r.device, mut made)?
-    drop_coats(mut r.device, old)
-    r.device.release_shader(old.shader)
-    r.forget_next(surface.raw.to_u64())
-    r.surfaces[surface.raw.to_u64()] = .Some(made)
+    r.change_surface(surface.raw, cooked, false)?
 }
 
 pub fn Renderer.release_surface(mut r: Renderer, id: platform.SurfaceId) needs { platform.Gpu } fails { core.Diagnostic } {
+    cancel_material(mut r, id.raw)
+    cancel_surface(mut r, id.raw)
     drop_surface(mut r.device, r.surface(id.raw)?)
     r.forget_next(id.raw.to_u64())
     r.surfaces[id.raw.to_u64()] = .None
@@ -251,6 +308,57 @@ pub fn Renderer.sampler_of(r: Renderer, flags: u32, slot: u32) -> platform.Sampl
     let nearest = flags & (platform.MAT_TEX0_NEAREST << slot) != 0u32
     let repeats = flags & (platform.MAT_TEX0_REPEAT << slot) != 0u32
     if nearest { if repeats { r.nearest_repeat } else { r.nearest } } else if repeats { r.fine_repeat } else { r.fine }
+}
+
+/// Only newly requested variants belong to this candidate. Existing materials keep using the live table.
+priv struct MaterialChange { raw: u32, flags: u32, extra: Surface }
+
+priv fn cancel_material(mut r: Renderer, raw: u32) needs { platform.Gpu } {
+    loop {
+        let .Some(i) = r.variants.find_index({ x => x.raw == raw }) else { break }
+        if move try { r.variants.remove(i)? } is .Ok(x) { drop_coats(mut r.device, x.extra) }
+    }
+}
+
+priv fn Renderer.material_variants(mut r: Renderer, raw: u32, flags: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    let at = raw.to_u64()
+    let live = r.surfaces[at] ?? return
+    let extra = Surface {}
+    if r.variants.find_index({ x => x.raw == raw && x.flags == flags }) is .Some(i) {
+        if move try { r.variants.remove(i)? } is .Ok(x) { extra = x.extra }
+    }
+    let ready = true
+    try {
+        ready = r.settle_coat(at, flags, true)?
+        for i in 0..COATS {
+            if i != coat_of(flags) && !(i == GLASS_INSIDE && has_inside(flags)) { continue }
+            if !live.coats[i].valid() && !extra.coats[i].valid() { extra.coats[i] = build_coat(mut r.device, raw, live.shader, live.vertex, i, r.samples)? }
+            ready = r.device.settle(mut extra.coats[i], true)? && ready
+        }
+        if live.vertex.valid() {
+            for i in 0..7 {
+                if passes_for(flags) & (1u8 << i.to_u8()) == 0u8 { continue }
+                if !live.passes[i].valid() && !extra.passes[i].valid() { extra.passes[i] = build_mesh_pass(mut r.device, raw, live.vertex, i, r.samples)? }
+                ready = r.device.settle(mut extra.passes[i], true)? && ready
+            }
+        }
+    } catch { e => { drop_coats(mut r.device, extra); fail e } }
+    if !ready {
+        r.variants.push(MaterialChange { raw, flags, extra })
+        fail gpu.cannot_wait()
+    }
+    live.needed |= passes_for(flags)
+    for i in 0..COATS {
+        if !extra.coats[i].valid() { continue }
+        if live.coats[i].valid() { r.device.release_pipeline(extra.coats[i]) }
+        else { live.coats[i] = extra.coats[i] }
+    }
+    for i in 0..7 {
+        if !extra.passes[i].valid() { continue }
+        if live.passes[i].valid() { r.device.release_pipeline(extra.passes[i]) }
+        else { live.passes[i] = extra.passes[i] }
+    }
+    r.surfaces[at] = .Some(live)
 }
 
 pub fn Renderer.add_material(mut r: Renderer, m: platform.MaterialDesc) -> platform.MaterialId needs { platform.Gpu } fails { core.Diagnostic } {
@@ -283,8 +391,11 @@ pub fn Renderer.add_material(mut r: Renderer, m: platform.MaterialDesc) -> platf
     }
     check_flags(m.surface, m.flags)?
     let flags = settled(m.flags)
-    while r.prepare_coat(m.surface.to_u64(), flags)? == .More {}
-    let _ = r.settle_coat(m.surface.to_u64(), flags, true)?
+    if r.device.caps.driver == .WebGpu { r.material_variants(m.surface, flags)? }
+    else {
+        while r.prepare_coat(m.surface.to_u64(), flags)? == .More {}
+        if !r.settle_coat(m.surface.to_u64(), flags, true)? { fail gpu.cannot_wait() }
+    }
     r.materials.push(.Some(platform.MaterialDesc { flags, ..m }))
     platform.MaterialId { raw: r.materials.len().to_u32() }
 }

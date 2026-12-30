@@ -174,3 +174,181 @@ test "a refusal on the other thread reaches whoever needs the pipeline, leaks no
         }
     }
 }
+
+priv fn last_code(s: Session) -> str { if s.last_error() is .Some(d) { d.code.clone() } else { "" } }
+priv fn submitted(probe: u64) -> u32 { std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.submits } }
+
+test "nonblocking boot, repeated finish and a pending draw return control without submitting" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { web: true, slow: true })
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let b = Boot.new(BootLook {})
+            for _ in 0..3 {
+                assert !platform.Render.finish_pipelines() && last_code(s) == "gpu.cannot_wait"
+                assert b.frame(s, 640u32, 360u32) && show_scene() && submitted(probe) == 0u32
+            }
+            end_all(probe)
+            assert !b.frame(s, 640u32, 360u32) && show_scene() && submitted(probe) == 1u32
+            slow_down(probe, true)
+            let fx = platform.Render.add_ui_fx(UI_DRAW_FRAG)
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.ui(fx)) == .Pending
+            let draw = platform.DrawCall { pipeline: std.hot.with_box<Renderer, platform.PipelineId>(s.handle) { r => r.ui_pipeline(.Quads, fx.raw, 0, Layering {}) } }
+            let result = std.hot.with_box_mut<Renderer, str>(s.handle) { mut r =>
+                try { r.device.settle_draws([draw])?; "" } catch { e => e.code.clone() }
+            }
+            assert result == "gpu.cannot_wait" && submitted(probe) == 1u32
+            std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.screen.failed = 1u32; p.screen.ready = 0u32 }
+            assert !show_scene() && last_code(s) == "gpu.device_lost"
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.ui(fx)) == .Refused && last_code(s) == "gpu.device_lost"
+        }
+    }
+}
+
+test "nonblocking quality keeps the current samples across supersession and terminal refusal" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { web: true })
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let change = platform.QualityChange.new()
+            let low = platform.RenderQuality { anti_aliasing: .Off }
+            assert change.follow(platform.RenderQuality {}) == .Changed && show_scene()
+            let clean = alive_now(probe)[4]
+            slow_down(probe, true)
+            assert change.follow(low) == .Preparing && change.follow(platform.RenderQuality {}) == .Same && alive_now(probe)[4] == clean
+            for _ in 0..40 { assert change.follow(low) == .Preparing && s.stats().samples == 4u32 && show_scene() }
+            assert !platform.Render.set_quality(low) && last_code(s) == "gpu.cannot_wait" && s.stats().samples == 4u32
+            refuse(probe, true)
+            end_all(probe)
+            assert change.follow(low) == .Refused && change.follow(low) == .Same && s.stats().samples == 4u32
+            assert alive_now(probe)[4] == clean && show_scene()
+            refuse(probe, false)
+            assert change.follow(platform.RenderQuality {}) == .Same
+            slow_down(probe, true)
+            assert !platform.Render.set_quality(low) && show_scene()
+            end_all(probe)
+            assert change.follow(low) == .Changed && s.stats().samples == 1u32 && show_scene()
+        }
+    }
+}
+
+priv fn solid_id(s: Session, id: platform.SurfaceId) -> u32 {
+    std.hot.with_box<Renderer, u32>(s.handle) { r => (r.surfaces[id.raw.to_u64()] ?? Surface {}).coats[0].raw }
+}
+
+test "delayed shader and material replacements keep live variants, cancel superseded work and swap on success" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { web: true })
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let id = platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG)
+            let original = platform.Render.add_material(.{ surface: id.raw })
+            let fx = platform.Render.add_ui_fx(UI_DRAW_FRAG)
+            let title = platform.Render.add_text_fx(GLYPH_FRAG)
+            let meshes = [platform.DrawMesh { mesh: platform.Render.load_mesh(triangle().view_of()).raw, material: original.raw }]
+            assert original.valid() && platform.Render.render_frame([VIEW], [], meshes, [], [], [])
+            let old = solid_id(s, id)
+            let clean = alive_now(probe)
+            slow_down(probe, true)
+            assert !platform.Render.reload_surface_vertex(id, MESH_VERT)
+            assert !platform.Render.reload_surface(id, BATCH_FRAG)
+            assert !platform.Render.reload_ui_fx(fx, UI_DRAW_FRAG)
+            assert !platform.Render.reload_ui_fx(fx, UI_MISSING_FRAG)
+            assert !platform.Render.reload_text_fx(title, GLYPH_FRAG)
+            assert !platform.Render.add_material(.{ surface: id.raw, flags: platform.MAT_ADDITIVE }).valid()
+            let next = platform.MaterialDesc { surface: id.raw, flags: platform.MAT_TRANSPARENT }
+            assert !platform.Render.add_material(next).valid()
+            let pending = alive_now(probe)
+            for _ in 0..3 {
+                assert !platform.Render.reload_surface(id, BATCH_FRAG) && last_code(s) == "gpu.cannot_wait"
+                assert !platform.Render.add_material(next).valid() && platform.Render.render_frame([VIEW], [], meshes, [], [], [])
+                assert (std.hot.with_box<gpu.ProbeState, bool>(probe) { p => p.draws.any({ draw => draw.pipeline.raw == old }) })
+                assert material_desc(s.handle, original) is .Some && solid_id(s, id) == old && alive_now(probe) == pending
+            }
+            refuse(probe, true)
+            end_all(probe)
+            assert !platform.Render.reload_surface(id, BATCH_FRAG) && !platform.Render.add_material(next).valid()
+            assert !platform.Render.add_material(.{ surface: id.raw, flags: platform.MAT_ADDITIVE }).valid()
+            assert !platform.Render.reload_ui_fx(fx, UI_MISSING_FRAG) && !platform.Render.reload_text_fx(title, GLYPH_FRAG)
+            assert solid_id(s, id) == old && alive_now(probe) == clean && platform.Render.render_frame([VIEW], [], meshes, [], [], [])
+            assert (std.hot.with_box<gpu.ProbeState, bool>(probe) { p => p.draws.any({ draw => draw.pipeline.raw == old }) })
+            refuse(probe, false)
+            slow_down(probe, true)
+            assert !platform.Render.reload_surface(id, LIT_FRAG) && solid_id(s, id) == old
+            end_all(probe)
+            assert platform.Render.reload_surface(id, LIT_FRAG) && solid_id(s, id) != old && alive_now(probe) == clean
+            assert material_desc(s.handle, original) is .Some && show_scene()
+        }
+    }
+}
+
+priv fn creations(probe: u64) -> u32 { std.hot.with_box<gpu.ProbeState, u32>(probe) { p => p.made } }
+
+test "material variants on the same surface settle independently and share overlapping coats" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { web: true })
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let clean = alive_now(probe)
+            let id = platform.Render.add_surface(LIT_FRAG)
+            let base = alive_now(probe)[4]
+            let flags = [platform.MAT_TRANSPARENT, platform.MAT_ADDITIVE, platform.MAT_TRANSPARENT | platform.MAT_DOUBLE_SIDED]
+            slow_down(probe, true)
+            let started = 0u32
+            for frame in 0..4 {
+                for bits in flags {
+                    assert !platform.Render.add_material(.{ surface: id.raw, flags: bits }).valid() && last_code(s) == "gpu.cannot_wait"
+                }
+                assert platform.Render.prepare_pipeline(platform.PipelineUse.surface(id)) == .Done
+                assert platform.Render.prepare_pipeline(platform.PipelineUse.surface(id, flags[0])) == .Pending
+                if frame == 0 { started = creations(probe) }
+                assert creations(probe) == started && s.pipelines().pending == 4u32
+            }
+            end_all(probe)
+            for bits in flags { assert platform.Render.add_material(.{ surface: id.raw, flags: bits }).valid() }
+            assert creations(probe) == started && alive_now(probe)[4] == base + 3u32 && s.pipelines().pending == 0u32
+            platform.Render.release_surface(id)
+            assert alive_now(probe) == clean
+        }
+    }
+}
+
+test "vertex and fragment reloads on one surface validate together and both callers observe promotion" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { web: true })
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let clean = alive_now(probe)
+            let id = platform.Render.add_surface_pair(MESH_VERT, LIT_FRAG)
+            let live = alive_now(probe)
+            let before = solid_id(s, id)
+            slow_down(probe, true)
+            assert !platform.Render.reload_surface_vertex(id, MESH_VERT)
+            assert !platform.Render.reload_surface(id, LIT_FRAG)
+            assert !platform.Render.reload_surface(id, BATCH_FRAG)
+            let started = creations(probe)
+            for _ in 0..3 {
+                assert !platform.Render.reload_surface_vertex(id, MESH_VERT) && last_code(s) == "gpu.cannot_wait"
+                assert !platform.Render.reload_surface(id, BATCH_FRAG) && last_code(s) == "gpu.cannot_wait"
+                assert solid_id(s, id) == before && creations(probe) == started
+            }
+            end_all(probe)
+            assert platform.Render.reload_surface_vertex(id, MESH_VERT)
+            let after = solid_id(s, id)
+            assert after != before && platform.Render.reload_surface(id, BATCH_FRAG)
+            assert solid_id(s, id) == after && creations(probe) == started && alive_now(probe) == live
+            platform.Render.release_surface(id)
+            assert alive_now(probe) == clean
+        }
+    }
+}
