@@ -15,6 +15,7 @@ class Host {
   epoch = ++nextEpoch
   tickets = new Map()
   errors = []
+  droppedErrors = 0
   lost = false
   frame = 0
   retired = []
@@ -38,6 +39,7 @@ class Host {
   }
 
   report(label, code, error, pipeline = 0, frame = this.frame) {
+    if (this.errors.length >= 64) { this.droppedErrors++; return }
     this.errors.push({ label, code, message: error.message || String(error), pipeline, frame })
   }
 
@@ -71,15 +73,17 @@ class Host {
     const epoch = this.epoch, frame = this.frame
     const ticket = { state: 0 }
     if (raw) this.tickets.set(raw, ticket)
-    const finish = error => {
+    // Pop both before the next pipeline starts, then await both results off the WASM stack.
+    Promise.allSettled([this.device.popErrorScope(), this.device.popErrorScope()]).then(results => {
       if (this.epoch !== epoch || !raw || this.tickets.get(raw) !== ticket) return
-      ticket.state = error ? 2 : 1
-      if (error) ticket.message = error.message || String(error)
-    }
-    this.device.popErrorScope().then(finish, error => {
-      if (epoch === this.epoch && this.tickets.get(raw) === ticket)
-        this.report('popErrorScope', 'gpu.validation', error, raw, frame)
-      finish(error)
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          const error = result.reason ?? Error('WebGPU error scope failed')
+          this.report('popErrorScope', 'gpu.validation', error, raw, frame)
+          ticket.message = error.message || String(error)
+        } else if (result.value) ticket.message = result.value.message || String(result.value)
+      }
+      ticket.state = ticket.message ? 2 : 1
     })
   }
 
@@ -138,7 +142,10 @@ class Host {
         this.claimed = true
         return this.keep(this.device)
       },
-      bgpu_web_validation_begin: () => this.device.pushErrorScope('validation'),
+      bgpu_web_validation_begin: () => {
+        this.device.pushErrorScope('internal')
+        this.device.pushErrorScope('validation')
+      },
       bgpu_web_validation_end: raw => this.endValidation(raw >>> 0),
       bgpu_web_validation_cancel: raw => this.tickets.delete(raw >>> 0),
       bgpu_web_validation_state: (raw, at, room) => {

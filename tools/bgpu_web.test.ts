@@ -8,6 +8,7 @@ async function hostFixture() {
   const scopes: ReturnType<typeof Promise.withResolvers<Error | null>>[] = [];
   const destroyed: string[] = [];
   let uncaptured: (event: { error: Error }) => void;
+  const stack: string[] = [];
   const device = {
     lost: lost.promise,
     queue: { submit() {}, onSubmittedWorkDone: () => work.promise },
@@ -16,8 +17,9 @@ async function hostFixture() {
       expect(name).toBe("uncapturederror");
       uncaptured = listener;
     },
-    pushErrorScope(kind: string) { expect(kind).toBe("validation"); },
+    pushErrorScope(kind: string) { expect(kind).toBe(stack.length ? "validation" : "internal"); stack.push(kind); },
     popErrorScope() {
+      expect(stack.pop()).toBe(scopes.length % 2 ? "internal" : "validation");
       const scope = Promise.withResolvers<Error | null>();
       scopes.push(scope);
       return scope.promise;
@@ -48,13 +50,19 @@ test("generation-tagged scopes cannot settle a reused slot or a closed instance"
   env.bgpu_web_validation_cancel(1);
   begin(65537);
   scopes[0].resolve(Error("stale"));
+  scopes[1].resolve(null);
+  await Promise.resolve();
   await Promise.resolve();
   expect(status(65537)).toBe(0);
-  scopes[1].resolve(null);
+  scopes[2].resolve(null);
+  scopes[3].resolve(null);
+  await Promise.resolve();
   await Promise.resolve();
   expect(status(65537)).toBe(1);
   begin(2);
-  scopes[2].resolve(Error("bad layout"));
+  scopes[4].resolve(Error("bad layout"));
+  scopes[5].resolve(null);
+  await Promise.resolve();
   await Promise.resolve();
   emit(Error("late"));
   expect(status(2)).toBe(2);
@@ -69,7 +77,9 @@ test("generation-tagged scopes cannot settle a reused slot or a closed instance"
   expect(status(2)).toBe(2);
   begin(3);
   host.close();
-  scopes[3].reject(Error("obsolete"));
+  scopes[6].reject(Error("obsolete"));
+  scopes[7].resolve(null);
+  await Promise.resolve();
   emit(Error("obsolete"));
   await Promise.resolve();
   expect(host.tickets.size).toBe(0);
@@ -115,3 +125,31 @@ for (const reason of ["completion", "loss"]) {
     expect(destroyed).toHaveLength(2);
   });
 }
+
+test("a clean validation result cannot hide an internal pipeline error", async () => {
+  const { host, env, scopes } = await hostFixture();
+  env.bgpu_web_validation_begin();
+  env.bgpu_web_validation_end(7);
+  expect(scopes).toHaveLength(2);
+  scopes[0].resolve(null);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(env.bgpu_web_validation_state(7, 256, 128)).toBe(0);
+  scopes[1].resolve(Error("compiler failure"));
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(env.bgpu_web_validation_state(7, 256, 128)).toBe(2);
+  expect(host.text(256, 16)).toBe("compiler failure");
+  host.close();
+});
+
+test("undrained late errors are bounded and count overflow", async () => {
+  const { host, env, emit } = await hostFixture();
+  for (let i = 0; i < 80; i++) emit(Error("late"));
+  expect(host.droppedErrors).toBe(16);
+  const length = env.bgpu_web_errors(0, 32768);
+  expect(JSON.parse(host.text(0, length))).toHaveLength(64);
+  emit(Error("next"));
+  expect(host.errors).toHaveLength(1);
+  host.close();
+});
