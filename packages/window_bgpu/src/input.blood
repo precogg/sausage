@@ -1,7 +1,7 @@
 namespace window_bgpu
 
 @derive(Copy)
-priv struct Stroke { key: platform.KeyEvent = platform.KeyEvent {}, bytes: [u8; 4] = [0u8; 4], n: u64 = 0 }
+priv struct Stroke { key: platform.KeyEvent = platform.KeyEvent {}, bytes: [u8; 16] = [0u8; 16], n: u64 = 0, only_text: bool = false }
 
 priv struct State {
     window: platform.WindowState
@@ -23,13 +23,25 @@ priv struct State {
     x: f32 = -1000.0f32
     y: f32 = -1000.0f32
     wheel: f32 = 0.0f32
+    wheel_x: f32 = 0.0f32
+    /// The first seat of the last poll, and the same with no mouse button down.
+    seat: platform.SeatInput = platform.SeatInput { active: 1u32, family: .KeyboardMouse }
+    unclicked: platform.SeatInput = platform.SeatInput {}
+    preset: Option<platform.HostPreset> = .None
     functions: u32 = 0u32
     error: Option<core.Diagnostic> = .None
     stats: Stats = Stats {}
 }
 
+priv fn kind_of(e: platform.WindowEvent) -> u32 {
+    match e { .FileDropped => 0u32, .Resized { .. } => 1u32, .DisplayScaleChanged { .. } => 2u32, .DisplayChanged { .. } => 3u32, .FocusChanged { .. } => 4u32, .Minimized { .. } => 5u32, .Occluded { .. } => 6u32, .CloseRequested => 7u32 }
+}
+
+/// A newer event takes the place of one of its kind that nobody has asked for, as in sdl3.
 priv fn notify(mut s: State, event: platform.WindowEvent) {
-    if s.n == 32 { s.stats.dropped += 1; return }
+    let kept = 0u64
+    for i in 0..s.n { if kind_of(s.events[i]) != kind_of(event) { s.events[kept] = s.events[i]; kept += 1 } }
+    s.n = kept
     s.events[s.n] = event
     s.n += 1
 }
@@ -73,9 +85,54 @@ priv fn stroke(mut s: State, key: bgpu_window.Key, scan: u16, pressed: bool, tex
         let c = if text != 0u32 { text } else if code >= 97u32 && code <= 122u32 && mods != 0u16 { code - 32u32 } else { code }
         k.n = encode(mut k.bytes, c)
     }
-    if s.count == 64 { s.lost += 1u32 + k.n.to_u32(); s.stats.dropped += 1; return }
+    enqueue(mut s, k)
+}
+
+priv fn enqueue(mut s: State, k: Stroke) {
+    if s.count == 64 { s.lost += k.n.to_u32() + (if k.only_text { 0u32 } else { 1u32 }); s.stats.dropped += 1; return }
     s.queue[(s.head+s.count)%64] = k
     s.count += 1
+}
+
+/// A key as somebody who holds the session says it is, on the way of the real ones.
+priv fn take_key(mut s: State, key: platform.KeyEvent) {
+    let i = key.scancode.to_u64()
+    if i < 256 {
+        s.held[i] = if key.pressed { key.scancode } else { 0u16 }
+        if !key.repeat { s.playing[i] = if key.pressed && !s.text { key.scancode } else { 0u16 } }
+    }
+    if key.pressed && !key.repeat && key.scancode >= 58u16 && key.scancode <= 69u16 { s.functions |= 1u32 << (key.scancode.to_u32() - 58u32) }
+    enqueue(mut s, Stroke { key })
+}
+
+/// Typed text without its keys. Nothing comes while text input is off.
+priv fn take_text(mut s: State, text: [u8]) {
+    if !s.text { return }
+    let k = Stroke { only_text: true }
+    let at = 0u64
+    while at < text.len() {
+        let b = text[at]
+        let size = std.num.min(text.len() - at, if b < 192u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 })
+        if k.n + size > 16 { enqueue(mut s, k); k = Stroke { only_text: true } }
+        for j in 0..size { k.bytes[k.n + j] = text[at + j] }
+        k.n += size
+        at += size
+    }
+    if k.n > 0 { enqueue(mut s, k) }
+}
+
+priv fn take_window(mut s: State, native: bool, e: platform.WindowEvent) {
+    match e {
+        // A real window has the size that it has.
+        .Resized { pixel_w, pixel_h } => if native { notify(mut s, e) } else { accept(mut s, .Resized { width: pixel_w, height: pixel_h }) },
+        .FocusChanged { focused } => if s.window.focused != focused { accept(mut s, .Focus(focused)) },
+        .Minimized { minimized } => if s.window.minimized != minimized { s.window.minimized = minimized; notify(mut s, e) },
+        .Occluded { occluded } => if s.window.occluded != occluded { s.window.occluded = occluded; notify(mut s, e) },
+        .DisplayScaleChanged { pixel_density, content_scale } => { s.window.pixel_density = pixel_density; s.window.content_scale = content_scale; notify(mut s, e) },
+        .DisplayChanged { display_id } => { s.window.active_display = display_id; notify(mut s, e) },
+        .CloseRequested => accept(mut s, .CloseRequested),
+        .FileDropped => (),
+    }
 }
 
 priv fn accept(mut s: State, e: bgpu_window.Event) {
@@ -111,14 +168,18 @@ priv fn accept(mut s: State, e: bgpu_window.Event) {
 priv fn drain(mut s: State, waiting: platform.InputFrame) -> platform.InputFrame {
     s.stats.polls += 1
     let f = platform.InputFrame { view_w: s.window.pixel_w, view_h: s.window.pixel_h, dropped: s.lost, quit: if s.quit { 1u32 } else { 0u32 } }
-    f.seats[0] = platform.SeatInput { mouse_x: s.x, mouse_y: s.y, scroll_y: s.wheel, ..platform.press_keys(s.bindings, s.playing, s.mouse | s.tap) }
+    f.seats[0] = platform.SeatInput { mouse_x: s.x, mouse_y: s.y, scroll_x: s.wheel_x, scroll_y: s.wheel, ..platform.press_keys(s.bindings, s.playing, s.mouse | s.tap) }
+    s.seat = f.seats[0]
+    let bare = platform.press_keys(s.bindings, s.playing, 0u32)
+    s.unclicked = platform.SeatInput { buttons: bare.buttons, ui_buttons: bare.ui_buttons, move_x: bare.move_x, move_y: bare.move_y, look_x: bare.look_x, look_y: bare.look_y }
     s.lost = 0u32
     s.tap = 0u32
     s.wheel = 0.0f32
+    s.wheel_x = 0.0f32
     while s.count > 0 && waiting.key_events().len() + f.key_events().len() < 8 {
         let k = s.queue[s.head]
         if waiting.text().len() + f.text().len() + k.n > 64 { break }
-        let _ = f.push_key(k.key)
+        if !k.only_text { let _ = f.push_key(k.key) }
         let _ = f.push_text(k.bytes[0..k.n])
         for i in 0..f.key_events().len() { f.keys[i].text_after += k.n.to_u8() }
         s.head = (s.head + 1)%64
@@ -149,6 +210,41 @@ priv fn poll_frame(handle: u64, waiting: platform.InputFrame) -> platform.InputF
 
 pub fn Session.poll_after(s: Session, waiting: platform.InputFrame) -> platform.InputFrame needs { bgpu_window.System } { poll_frame(s.handle, waiting) }
 pub fn Session.take_function_keys(s: Session) -> u32 { std.hot.with_box_mut<Owner, u32>(s.handle) { mut o => std.mem.take(mut o.state.functions) } }
+
+
+/// The first seat of the last poll with the keyboard and the mouse alone. There are no pads here, so it is that of the frame.
+pub fn Session.keys_seat(s: Session) -> platform.SeatInput { std.hot.with_box<Owner, platform.SeatInput>(s.handle) { o => o.state.seat } }
+
+/// The buttons, UI buttons and sticks of the first seat in the last poll as the keys held them with no mouse button down: what a tool that
+/// takes the mouse from the game leaves it. A button that a key holds as well stays.
+pub fn Session.unclicked_seat(s: Session) -> platform.SeatInput { std.hot.with_box<Owner, platform.SeatInput>(s.handle) { o => o.state.unclicked } }
+
+/// What the keys and mouse buttons of the first seat are bound to now, as `platform.Input.bind_keys` left them.
+pub fn Session.key_bindings(s: Session) -> Vec<platform.KeyBinding> { std.hot.with_box<Owner, Vec<platform.KeyBinding>>(s.handle) { o => o.state.bindings.clone() } }
+
+/// What a person could do at the desk, for tests and tools, as `sdl3.Deed` has it. Focus does not count.
+pub enum Deed {
+    Key { event: platform.KeyEvent }
+    /// Comes only while text input is on.
+    Type { text: str }
+    /// `MOUSE_*`, down and up at once.
+    Click { buttons: u32 }
+    Scroll { x: f32, y: f32 }
+    /// What the desktop does to the window. A real one keeps its size.
+    Desktop { event: platform.WindowEvent }
+}
+
+pub fn Session.pretend(s: Session, deed: Deed) {
+    let o = std.hot.box_take<Owner>(s.handle)
+    defer std.hot.box_put(s.handle, move o)
+    match deed {
+        .Key { event } => take_key(mut o.state, event),
+        .Type { text } => take_text(mut o.state, std.bytes.of_str(text)),
+        .Click { buttons } => o.state.tap |= buttons,
+        .Scroll { x, y } => { o.state.wheel_x += x; o.state.wheel += y },
+        .Desktop { event } => take_window(mut o.state, o.native is .Some, event),
+    }
+}
 
 pub layer Input(handle: u64): platform.Input needs { bgpu_window.System } {
     fn poll() -> platform.InputFrame { poll_frame(handle, platform.InputFrame {}) }
