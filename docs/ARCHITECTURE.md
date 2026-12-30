@@ -200,10 +200,12 @@ sausage/
 │   ├── options/                  # Ring 1: Typed `@options.Schema` settings, layers, persistence and profiles (ADR 0014)
 │   ├── options_ui/               # Ring 1: Schema-driven options menu built on `ui` (ADR 0014)
 │   ├── ui/                       # Ring 1: Declarative 0-alloc UI DSL, 4-seat focus, stages, transforms, canvases, masks, controls, themes, tree dump
+│   ├── ui_kit/                   # Ring 1 (optional): Tables with columns to sort and drag, and rich text to read, select and follow links in, built on `ui` (ADR 0116)
 │   ├── text/                     # Ring 1: Rich-text markup, locales, seat prompts, line breaking, typewriter and glyph motion (ADR 0015)
 │   ├── deck/                     # Ring 1 (dev only): The deck that `sausage dev` lays over the lower edge of a game: its bar, and the tape with events, costs and clocks (ADR 0107)
 │   ├── edit/                     # Ring 1 (dev/editor only): Scene inspection, picking, gizmos, `sausage edit` commands and in-game editor panels (ADR 0093)
 │   ├── inspect/                  # Ring 1 (dev only): What a game tells of its world while `sausage dev` holds it, the fly/orbit and 2D cameras, picking and follow (ADR 0115)
+│   ├── ui_probe/                 # Ring 1 (dev only): Finds widgets of a finished `ui` frame by what they are, and gives the clicks and pad steps that use them, for tests and agents (ADR 0116)
 │   ├── observe/                  # Ring 1: Game Tape, PNG/filmstrip compositor, visual/semantic diff, decision traces, video writer
 │   ├── look/                     # Ring 1: Sky, fog and camera effects as `.look.toml` files, presets, and going from one look to another (ADR 0045)
 │   ├── save/                     # Ring 1: Save slots (checked container, backup recovery, migrations, write queue), OS storage paths, and slots in step with a store's cloud (ADR 0094)
@@ -215,7 +217,7 @@ sausage/
 ├── vendor/                       # Pinned native sources/build scripts (SDL3, JoltPhysics, ENet, libsodium, libopus)
 ├── games/
 │   └── ragball/                  # Full showcase game built with `sausage new` (ADR 0031)
-└── examples/                     # See examples/README.md for all 19 labs, sandboxes, and proofs
+└── examples/                     # See examples/README.md for all 20 labs, sandboxes, and proofs
 ```
 
 ### 4.2 A Consumer Game Repo (e.g., `precogg/my-game`)

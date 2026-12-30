@@ -3,7 +3,7 @@
 - **Date:** 2026-12-24
 - **Status:** Accepted
 - **Refines:** [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md), [ADR 0026](0026-controller-disconnect-ux.md)
-- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`)
+- **Amended by:** [ADR 0101](0101-hot-state-save-and-load.md) (the engine's types save with `core.HotState` and no longer derive `bind.Pack`), [ADR 0116](0116-ui-primitives-controls-and-headless-probes.md) (distinguishes `pointer_only` capture entries from focusable entries, adds `Sent.by_pointer`, gives caller `focus_override` precedence over list links, and resolves per-list/dialog-suspended focus in `settle`)
 
 ## Context
 `packages/ui` gave each of four seats its own focus, and a pane could belong to one seat. The first full game needed more, and made it itself:

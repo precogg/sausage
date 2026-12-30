@@ -122,3 +122,4 @@ How to write one is in [ADR 0092](0092-how-we-write-adrs.md); begin with [TEMPLA
 | [0113](0113-bounded-smooth-voxels.md) | Bounded Smooth Voxel Volumes, Surface Nets Extraction, and Volumetric Spatial Queries (`packages/voxel`) | Accepted | 0/5, 1 deferred |
 | [0114](0114-web-stack.md) | Composable Backend Ingredients, Pure-Blood Default Preset, and Browser Targets | Accepted | 0/11, 1 undecided |
 | [0115](0115-held-world-inspection.md) | Held World Inspection, Free Camera, and Subject Picking (`packages/inspect`) | Accepted | 1/5 |
+| [0116](0116-ui-primitives-controls-and-headless-probes.md) | UI Primitives, Optional Composite Controls, and Headless UI Probes | Accepted | 6/7, 1 deferred |
