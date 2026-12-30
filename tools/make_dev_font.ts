@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Make the fonts of `sausage dev` in packages/runner/font, and put their licenses beside them.
+ * Make the fonts of `sausage dev` in packages/runner_core/font, and put their licenses beside them.
  *
  *     blood build packages/cli -o build/sausage && bun tools/make_dev_font.ts       (build/sausage.exe on Windows)
  *
@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT, fail, program, run } from "./lib/run";
 
-const OUT = join(ROOT, "packages/runner/font");
+const OUT = join(ROOT, "packages/runner_core/font");
 // Commits, not tags: a tag can be moved.
 const OPENMONO = "https://raw.githubusercontent.com/anomalyco/openmono/6a91729ee0fcdd22894bac658db77145cf128401";
 const BARLOW = "https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/barlowsemicondensed";
