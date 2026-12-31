@@ -130,7 +130,7 @@ struct SgGpu {
     SDL_GPUTextureFormat screen_format;
     SDL_GPUTextureFormat stencil_format; // INVALID when the device has none
     uint32_t samples, sample_mask;
-    uint32_t driver; // SG_DRIVER_*
+    uint32_t driver, shader_format; // SG_DRIVER_* and SG_SHADER_*
     char passed[384]; // why the drivers tried before it are not there; empty when the first one opened
     uint32_t present_mode;
     bool present_mode_waits; // until the pending frame ends
@@ -494,7 +494,7 @@ bool sg_gpu_resize_headless(SgGpu *g, uint32_t width, uint32_t height) {
 
 // --- device ---
 
-SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask, g->driver }; }
+SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask, g->driver, g->shader_format }; }
 
 uint64_t sg_gpu_passed(const SgGpu *g, uint8_t *out, size_t len) {
     const size_t n = SDL_min(SDL_strlen(g->passed), len);
@@ -568,7 +568,7 @@ SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height, uint32
     for (size_t i = 0; i < SDL_arraysize(DRIVERS) && !g->dev; ++i) {
         if (is_forced ? (int)i != forced : i != 0 && told && !(shaders & (1u << DRIVERS[i].format))) continue;
         g->dev = open_driver(i, debug);
-        if (g->dev) { g->driver = DRIVERS[i].driver; break; }
+        if (g->dev) { g->driver = DRIVERS[i].driver; g->shader_format = DRIVERS[i].format; break; }
         char why[256];
         SDL_strlcpy(why, SDL_GetError(), sizeof(why));
         // Only a driver that is not on this machine is passed over. One that is there and fails, as when memory runs out

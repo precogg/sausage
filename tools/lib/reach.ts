@@ -21,13 +21,25 @@ export const members = [...read("workspace.blood").matchAll(/^\s*"([^"]+)"/gm)].
  * and templates of packages that they do not depend on, and C files include each other's headers. Lines of comments do not count.
  */
 function usesOf(): Map<string, Set<string>> {
+  // Vendored workspace members depend on one another by package name.
+  const byName = new Map<string, string>();
+  for (const member of members) {
+    const name = read(`${member}/package.blood`).match(/\bPackage\s*\{\s*name:\s*"([^"]+)"/)?.[1];
+    if (name) byName.set(name, member);
+  }
   const uses = new Map(members.map((m) => [m, new Set<string>()]));
   for (const file of lines(git("ls-files", "--cached", "--others", "--exclude-standard", "--", ...members))) {
     const owner = memberOf(file);
     if (!owner || !SOURCE.test(file) || !existsSync(join(ROOT, file))) continue;
     // A line that is only a comment names a file for people.
     const text = read(file).replace(/^\s*\/\/.*$/gm, "");
-    if (file === `${owner}/package.blood`) for (const [, path] of text.matchAll(/path:\s*"([^"]+)"/g)) uses.get(owner)!.add(posix.join(owner, path));
+    if (file === `${owner}/package.blood`) {
+      for (const [, path] of text.matchAll(/path:\s*"([^"]+)"/g)) uses.get(owner)!.add(posix.join(owner, path));
+      for (const [, name] of text.matchAll(/\bDep\s*\{\s*name:\s*"([^"]+)"/g)) {
+        const member = byName.get(name);
+        if (member) uses.get(owner)!.add(member);
+      }
+    }
     for (const m of members) if (m !== owner && (text.includes(`${m}/`) || text.includes(`../${posix.basename(m)}/`))) uses.get(owner)!.add(m);
   }
   return uses;

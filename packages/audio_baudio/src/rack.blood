@@ -1,0 +1,268 @@
+namespace audio_baudio
+
+struct Rack {
+    controls: [Audition;16] = [Audition {};16]
+    energy: [f64;16] = [0.0;16]
+    measured: [u64;16] = [0u64;16]
+    clips: [u32;16] = [0u32;16]
+    routes: platform.BusRackDesc = platform.BusRackDesc {}
+    mix: platform.BusMixDesc = platform.BusMixDesc {}
+    order: Vec<u64> = []
+    fx: Vec<Effects> = []
+    gain: [f32;16] = [1.0f32;16]
+    target: [f32;16] = [20000.0f32;16]
+    remaining: [u32;16] = [0u32;16]
+    cutoff: [f32;16] = [20000.0f32;16]
+}
+priv struct Effects {
+    z: [[f32; 24]; 2] = [[0.0f32;24];2]
+    echo: Vec<f32> = []
+    room: Vec<f32> = []
+    frame: u64 = 0
+    comp: f32 = 1.0f32
+    limit: f32 = 1.0f32
+}
+priv fn new_rack() -> Rack {
+    let r = Rack {}
+    for i in 0..16u64 { r.fx.push(Effects {}); r.order.push((i+1)%16) }
+    move r
+}
+priv fn install(mut r: Rack, desc: platform.BusRackDesc) -> bool {
+    let deps = [0u32;16]
+    for b in 0..16u64 {
+        let route = desc.buses[b]
+        let e = route.effects
+        if !declared(desc,route.parent) || route.send_count > 2u32 || e.mask > 255u32 || !level(route.trim) || !valid(e) { return false }
+        if b == 0 && (route.parent != 0u32 || route.send_count != 0u32) { return false }
+        if b >= 5 && route.binding != 0u32 { for j in 5..b { if desc.buses[j].binding == route.binding { return false } } }
+        if b != 0 { deps[route.parent.to_u64()] |= 1u32 << b.to_u32() }
+        for j in 0..route.send_count.to_u64() {
+            let send = route.sends[j]
+            if !declared(desc,send.to) || send.to < 5u32 || send.to == route.parent || (j > 0 && send.to == route.sends[0].to) || !level(send.gain) { return false }
+            deps[send.to.to_u64()] |= 1u32 << b.to_u32()
+        }
+        if e.mask & platform.BUS_COMPRESSOR != 0u32 {
+            let by = e.compressor.by
+            if !declared(desc,by) { return false }
+            if by.to_u64() != b { deps[b] |= 1u32 << by }
+        }
+    }
+    let order: Vec<u64> = []
+    let left = 65535u32
+    while left != 0u32 {
+        let before = left
+        for b in 0..16u64 {
+            let bit = 1u32 << b.to_u32()
+            if left & bit != 0u32 && left & deps[b] == 0u32 { order.push(b); left &= ~bit }
+        }
+        if left == before { return false }
+    }
+    for b in 0..16u64 {
+        let e = desc.buses[b].effects
+        if e == r.routes.buses[b].effects { continue }
+        let fx = Effects {}
+        if e.mask & platform.BUS_DELAY != 0u32 { fx.echo = Vec.filled<f32>(192002,0.0f32) }
+        if e.mask & platform.BUS_REVERB != 0u32 { fx.room = Vec.filled<f32>(96000,0.0f32) }
+        r.fx[b] = move fx
+    }
+    r.order = move order
+    r.routes = desc
+    true
+}
+priv fn db(v: f32) -> f32 { std.f32.pow(10.0f32,v*0.05f32) }
+priv fn pole(hz: f32) -> f32 { 1.0f32-std.f32.exp(-0.000130899694f32*hz) }
+priv fn filter(mut z: [f32], x: f32, hz: f32, high: bool) -> f32 {
+    let g = std.f32.tan(hz.clamp(20.0f32,20000.0f32)*0.000065449847f32)
+    let a = 1.0f32/(1.0f32+g*(g+1.41421356f32))
+    let band = a*(z[0]+g*(x-z[1]))
+    let low = z[1]+g*band
+    z[0] = 2.0f32*band-z[0]
+    z[1] = 2.0f32*low-z[1]
+    if high { x-low-1.41421356f32*band } else { low }
+}
+priv fn channel(mut f: Effects, e: platform.BusEffects, c: u64, input: f32, hz: f32) -> f32 {
+    let v = input
+    if e.mask & platform.BUS_HIGHPASS != 0u32 { v = filter(mut f.z[c][0..2],v,e.highpass_hz,true) }
+    if hz < 20000.0f32 { v = filter(mut f.z[c][2..4],v,hz,false) }
+    if e.mask & platform.BUS_EQ != 0u32 {
+        for j in 0..e.eq_count.to_u64() {
+            let band = e.eq[j]
+            let w = band.hz*0.000130899694f32
+            let a = db(band.db*0.5f32)
+            let alpha = std.f32.sin(w)*0.5f32
+            let scale = 1.0f32/(1.0f32+alpha/a)
+            let k = 4+j*2
+            let y = (1.0f32+alpha*a)*scale*v+f.z[c][k]
+            f.z[c][k] = f.z[c][k+1]-2.0f32*std.f32.cos(w)*scale*(v-y)
+            f.z[c][k+1] = scale*((1.0f32-alpha*a)*v-(1.0f32-alpha/a)*y)
+            v = y
+        }
+    }
+    if e.mask & platform.BUS_DRIVE != 0u32 {
+        let d = e.drive
+        v *= db(d.pre_db)
+        f.z[c][10] += 0.45f32*(v-f.z[c][10])
+        let t = (v*(1.0f32+8.0f32*d.amount)).clamp(-3.0f32,3.0f32)
+        let y = t*(27.0f32+t*t)/(27.0f32+9.0f32*t*t)
+        v = (v+d.amount*(y+d.hf_keep*(v-f.z[c][10])-v))*db(d.post_db)
+    }
+    if e.mask & platform.BUS_DELAY != 0u32 {
+        let d = e.delay
+        let at = f.frame%96001
+        let gap = (d.feedback_ms.clamp(0.0f32,2000.0f32)*48.0f32).round().to_u64()
+        if gap > 0 { f.z[c][11] += pole(d.lowpass_hz)*(f.echo[((at+96001-gap)%96001)*2+c]-f.z[c][11]) }
+        f.echo[at*2+c] = v+f.z[c][11]*db(d.feedback_db)
+        v *= d.dry
+        for j in 0..d.tap_count.to_u64() {
+            let t = d.taps[j]
+            let n = (t.ms.clamp(0.0f32,2000.0f32)*48.0f32).round().to_u64()
+            let pan = if c == 0 { -t.pan } else { t.pan }
+            v += f.echo[((at+96001-n)%96001)*2+c]*db(t.db)*std.num.min(1.0f32,1.0f32+pan)
+        }
+    }
+    v
+}
+priv fn room(mut f: Effects, r: platform.BusReverb, c: u64, v: f32) -> f32 {
+    let base = c*48000
+    let n = (r.predelay_ms.clamp(0.0f32,500.0f32)*48.0f32).round().to_u64()
+    f.room[base+f.frame%24001] = v
+    let pre = f.room[base+(f.frame+24001-n)%24001]
+    f.z[c][12] += pole(r.hipass_hz)*(pre-f.z[c][12])
+    let x = (pre-f.z[c][12])*0.03f32
+    let sum = 0.0f32
+    for j in 0..12u64 {
+        let length = [1215u64,1293,1390,1476,1548,1623,1695,1760,606,480,371,245][j]+25*c
+        let k = base+24001+j*1800+f.frame%length
+        let prior = f.room[k]
+        if j < 8 {
+            sum += prior
+            let damp = prior+(f.z[c][13+j]-prior)*r.damping*0.9f32
+            f.z[c][13+j] = damp
+            f.room[k] = x+(0.7f32+0.27f32*r.room)*damp
+        } else {
+            f.room[k] = sum+0.5f32*prior
+            sum = prior-sum
+        }
+    }
+    sum
+}
+priv fn peak(x: f32,y: f32) -> f32 { std.num.max(x.abs(),y.abs()) }
+priv fn process(mut r: Rack, mut data: [f32], mut out: [f32], mut peaks: [f32]) {
+    let stride = out.len()
+    let inputs = r.inputs()
+    for b in 0..16u64 {
+        if !inputs[b] { for j in 0..stride { data[b*stride+j] = 0.0f32 } }
+    }
+    for b in r.order {
+        let route = r.routes.buses[b]
+        let e = route.effects
+        e.mask &= ~r.controls[b].bypass
+        let mix = r.mix.buses[b]
+        let hz = mix.lowpass_hz
+        if e.mask & platform.BUS_LOWPASS != 0u32 { hz = std.num.min(hz,e.lowpass_hz) }
+        for i in 0..stride/2 {
+            let k = b*stride+i*2
+            if r.remaining[b] > 0u32 {
+                r.cutoff[b] += (r.target[b]-r.cutoff[b])/r.remaining[b].to_f32()
+                r.remaining[b] -= 1u32
+            }
+            let cutoff = std.num.min(hz,r.cutoff[b])
+            let x = channel(mut r.fx[b],e,0,data[k],cutoff)
+            let y = channel(mut r.fx[b],e,1,data[k+1],cutoff)
+            if e.mask & platform.BUS_REVERB != 0u32 {
+                let a = room(mut r.fx[b],e.reverb,0,x)
+                let d = room(mut r.fx[b],e.reverb,1,y)
+                let mid = (a+d)*0.5f32
+                let wet = e.reverb.wet*mix.reverb_wet_scale
+                x = x*e.reverb.dry+wet*(mid+(a-mid)*e.reverb.spread)
+                y = y*e.reverb.dry+wet*(mid+(d-mid)*e.reverb.spread)
+            }
+            r.fx[b].frame += 1
+            let gain = r.gain[b]*route.trim*mix.gain
+            if e.mask & platform.BUS_COMPRESSOR != 0u32 {
+                let d = e.compressor
+                let j = d.by.to_u64()*stride+i*2
+                let p = if j == k { peak(x,y) } else { peak(data[j],data[j+1]) }
+                let threshold = db(d.threshold_db)
+                let want = if p > threshold { std.f32.pow(p/threshold,1.0f32/d.ratio-1.0f32) } else { 1.0f32 }
+                let ms = if want < r.fx[b].comp { d.attack_ms } else { d.release_ms }
+                let speed = if ms > 0.0f32 { 1.0f32-std.f32.exp(-1.0f32/(48.0f32*ms)) } else { 1.0f32 }
+                r.fx[b].comp += (want-r.fx[b].comp)*speed
+                gain *= r.fx[b].comp*db(d.makeup_db)
+            }
+            if e.mask & platform.BUS_LIMITER != 0u32 {
+                let p = peak(x,y)*gain
+                let max = db(e.ceiling_db)
+                if p*r.fx[b].limit > max { r.fx[b].limit = max/p }
+                gain *= r.fx[b].limit
+                r.fx[b].limit += (1.0f32-r.fx[b].limit)*0.00010416f32
+            }
+            if r.controls[b].mute != 0u32 { gain = 0.0f32 }
+            x *= gain
+            y *= gain
+            data[k] = x
+            data[k+1] = y
+            r.energy[b] += x.to_f64()*x.to_f64()+y.to_f64()*y.to_f64()
+            r.measured[b] += 2
+            if peak(x,y) > 1.0f32 { r.clips[b] = r.clips[b].saturating_add(1u32) }
+            peaks[b] = std.num.max(peaks[b],peak(x,y))
+            if b != 0 {
+                let dest = route.parent.to_u64()*stride+i*2
+                data[dest] += x
+                data[dest+1] += y
+                for j in 0..route.send_count.to_u64() {
+                    let to = route.sends[j].to.to_u64()*stride+i*2
+                    let level = route.sends[j].gain*mix.sends[j]
+                    data[to] += x*level
+                    data[to+1] += y*level
+                }
+            }
+        }
+    }
+    for i in 0..stride { out[i] = data[i].clamp(-1.0f32,1.0f32) }
+}
+
+priv fn between(x: f32, lo: f32, hi: f32) -> bool { x >= lo && x <= hi }
+priv fn level(x: f32) -> bool { between(x,0.0f32,4.0f32) }
+priv fn freq(x: f32) -> bool { between(x,20.0f32,20000.0f32) }
+priv fn unit(x: f32) -> bool { between(x,0.0f32,1.0f32) }
+priv fn decibels(x: f32) -> bool { between(x,-120.0f32,24.0f32) }
+priv fn declared(d: platform.BusRackDesc, b: u32) -> bool {
+    b < 5u32 || (b < 16u32 && d.buses[b.to_u64()].binding != 0u32)
+}
+priv fn valid(e: platform.BusEffects) -> bool {
+    if e.mask & platform.BUS_HIGHPASS != 0u32 && !freq(e.highpass_hz) { return false }
+    if e.mask & platform.BUS_LOWPASS != 0u32 && !freq(e.lowpass_hz) { return false }
+    if e.mask & platform.BUS_EQ != 0u32 {
+        if e.eq_count == 0u32 || e.eq_count > 3u32 { return false }
+        for j in 0..e.eq_count.to_u64() { if !freq(e.eq[j].hz) || !decibels(e.eq[j].db) { return false } }
+    }
+    if e.mask & platform.BUS_DRIVE != 0u32 {
+        let d = e.drive
+        if !unit(d.amount) || !unit(d.hf_keep) || !decibels(d.pre_db) || !decibels(d.post_db) { return false }
+    }
+    if e.mask & platform.BUS_DELAY != 0u32 {
+        let d = e.delay
+        if !level(d.dry) || d.tap_count < 1u32 || d.tap_count > 2u32 || !between(d.feedback_ms,0.0f32,2000.0f32) { return false }
+        if d.feedback_ms > 0.0f32 && (!freq(d.lowpass_hz) || !decibels(d.feedback_db) || d.feedback_db >= -0.5f32) { return false }
+        for j in 0..d.tap_count.to_u64() {
+            let t = d.taps[j]
+            if !between(t.ms,0.0f32,2000.0f32) || !decibels(t.db) || !unit(t.pan.abs()) { return false }
+        }
+    }
+    if e.mask & platform.BUS_REVERB != 0u32 {
+        let r = e.reverb
+        if !unit(r.room) || !unit(r.damping) || !unit(r.spread) || !level(r.dry) || !level(r.wet) || !between(r.predelay_ms,0.0f32,250.0f32) || (r.hipass_hz != 0.0f32 && !freq(r.hipass_hz)) { return false }
+    }
+    if e.mask & platform.BUS_COMPRESSOR != 0u32 {
+        let d = e.compressor
+        if !decibels(d.threshold_db) || !decibels(d.makeup_db) || !between(d.ratio,1.0f32,1000.0f32) || !between(d.attack_ms,0.0f32,600000.0f32) || !between(d.release_ms,0.0f32,600000.0f32) { return false }
+    }
+    e.mask & platform.BUS_LIMITER == 0u32 || between(e.ceiling_db,-120.0f32,0.0f32)
+}
+priv fn valid_mix(m: platform.BusMixDesc) -> bool {
+    for t in m.buses {
+        if !level(t.gain) || !level(t.reverb_wet_scale) || !freq(t.lowpass_hz) || !level(t.sends[0]) || !level(t.sends[1]) { return false }
+    }
+    true
+}

@@ -38,7 +38,7 @@ if (!existsSync(cli)) {
 const guide = (topic: string): string => {
   const raw = capture([cli, "--json", "guide", topic], ROOT);
   if (!raw) fail(`\`${cli} --json guide ${topic}\` failed`);
-  return `${JSON.parse(raw).content.trimEnd()}\n`;
+  return `${JSON.parse(raw).content.replaceAll("\r\n", "\n").trimEnd()}\n`;
 };
 
 const overview = guide("overview");

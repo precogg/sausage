@@ -22,7 +22,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { inContainer } from "./lib/container";
-import { TARGET, archiveName, packageRelease } from "./lib/package";
+import { TARGET, archiveName, packageRelease, verifyThirdParty } from "./lib/package";
 import { publishRelease, realPublishDeps } from "./lib/publish";
 import { ROOT, capture, fail } from "./lib/run";
 import { candidate, realShipDeps, ship } from "./lib/ship";
@@ -119,6 +119,7 @@ const USAGE = `usage: bun tools/release.ts check | bump X.Y.Z
        bun tools/release.ts publish --run RUN_ID --version X.Y.Z [--repo OWNER/REPO]`;
 
 function versions(): void {
+  verifyThirdParty(ROOT);
   const errors = check(ROOT);
   for (const e of errors) console.error(`error: ${e}`);
   if (errors.length) fail(`${errors.length} error${errors.length > 1 ? "s" : ""} in the versions`);

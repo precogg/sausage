@@ -3,7 +3,7 @@
 Sausage (precogg/sausage) is a Blood-native game engine built for the agentic era.
 
 Verbs (each takes --json; dev takes --jsonl):
-  sausage new <path> [--engine PATH]       Start a small whole game: title, round, pause, options, save
+  sausage new <path> [--preset blood|sdl-jolt] [--web] [--engine PATH]       Start a small whole game: title, round, pause, options, save
   sausage run [--release] [-- ARGS]        Build and play; the exit code is the game's
   sausage dev [--headless] [--timeline]    Play, and reload the code on every edit; F1 collapses the bar below
   sausage dev --size 1920x1080            The same in a window that opens this large; --fixed-window keeps it from being dragged
@@ -29,6 +29,7 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage audio BUS ACTION [STAGE]         Audition a bus in the running game
   sausage perf enable|disable CHANNELS     Choose what the running game measures; so do the switches of `This frame`
   sausage build [--release] [-o PATH]      Build the program that ships, build/<name>, and its assets beside it, build/<name>.packs/
+  sausage build --target NAME [-o PATH]    Build the package in [targets.NAME] for this machine
   sausage build --single-file              The same, with the assets in the program
   sausage cook                             Cook what changed in assets/ and list it; run, dev, test and build do it themselves
   sausage cook --fix | --show NAME         Write new names (assets/redirects.toml) into scenes; tell what is in one
@@ -44,7 +45,7 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage check                            Check types and ownership, and that nothing for development ships
   sausage test [-k PAT] [--max-allocs N]   Run tests, and then hold each tick to N heap allocations
   sausage sync [PATH] [--engine PATH]      Copy the engine's packages into .sausage/; the verbs above do it themselves
-  sausage doctor                           Look for blood, clang, cmake, ninja, bun, ffmpeg, git, curl, tar and a Vulkan driver
+  sausage doctor                           Look for blood, clang, wasm-ld, cmake, ninja, bun, ffmpeg, git, curl, tar and a Vulkan driver
   sausage toolchain install <ver>          Get a release of the engine; also list, default, use and uninstall
   sausage update [--check]                 Get the latest release of the engine; no game changes
   sausage guide [topic]                    Explain a topic

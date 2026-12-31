@@ -17,6 +17,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { NATIVE } from "./lib/ci_plan";
 import { ROOT, capture, fail, run } from "./lib/run";
 
 // `bun tools/release.ts check` compares it with workspace.blood.
@@ -95,16 +96,13 @@ const METAL = { SAUSAGE_GPU_DRIVER: "metal" };
 type Step = { cmd: string[]; cwd?: string; env?: Record<string, string>; expect?: string };
 type Part = { name: string; about: string; minutes: number; steps: Step[]; needs?: string[]; asked?: boolean; all?: boolean };
 
-/** The packages with code for each system. What the others do is the same on all of them, and `test` looks at it now and then. */
-const NATIVE = ["sdl3", "audio", "jolt", "net", "net_dev", "runner", "steam"];
-
 const proof = (...args: string[]): Step => ({ cmd: ["blood", "run", "examples/render_proof", ...(args.length ? ["--", ...args] : [])], env: METAL });
 const PARTS: Part[] = [
   { name: "gpu", about: "What the Mac says about its GPU", minutes: 2, steps: [{ cmd: ["system_profiler", "SPDisplaysDataType"] }] },
   { name: "deps", about: "The native libraries build, and Blood's packages are there", minutes: 25, all: true, steps: [{ cmd: ["bun", "tools/build_deps.ts", "--with", "voice"] }, { cmd: ["blood", "pkg", "fetch"] }] },
   { name: "check", about: "`blood check`", minutes: 10, steps: [{ cmd: ["blood", "check"] }] },
   { name: "cli", about: "The `sausage` command builds", minutes: 10, needs: ["deps"], steps: [{ cmd: ["blood", "build", "packages/cli", "-o", "build/sausage"] }] },
-  { name: "native", about: `Tests of ${NATIVE.join(", ")}`, minutes: 25, needs: ["deps"], steps: [{ cmd: ["blood", "test", ...NATIVE.map((name) => `packages/${name}`)] }] },
+  { name: "native", about: `Tests of ${NATIVE.join(", ")}`, minutes: 25, needs: ["deps"], steps: [{ cmd: ["blood", "test", ...NATIVE] }] },
   { name: "test", about: "All of `blood test`", minutes: 40, needs: ["deps"], asked: true, steps: [{ cmd: ["blood", "test"] }] },
   { name: "ragball", about: "Ragball's own tests", minutes: 15, needs: ["cli"], steps: [{ cmd: [join(ROOT, "build/sausage"), "test"], cwd: "games/ragball" }] },
   {

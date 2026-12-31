@@ -1,0 +1,127 @@
+namespace net_web
+
+pub extern service Port {
+    @target(os: "wasm") fn open(room: [u8], peers: u32, channels: u32, limit: u32, loose: u32) -> u32 = "sausage_net_open"
+    @target(os: "wasm") fn leave(room: [u8]) = "sausage_net_leave"
+    @target(os: "wasm") fn close(link: u32) = "sausage_net_close"
+    @target(os: "wasm") fn links(mut ids: [u32]) -> u32 = "sausage_net_links"
+    @target(os: "wasm") fn info(link: u32, mut words: [u32]) = "sausage_net_info"
+    @target(os: "wasm") fn inspect(link: u32, mut json: [u8]) -> u32 = "sausage_net_inspect"
+    @target(os: "wasm") fn online(mut json: [u8]) -> u32 = "sausage_net_online"
+    @target(os: "wasm") fn peek(link: u32, mut words: [u32]) -> u32 = "sausage_net_peek"
+    @target(os: "wasm") fn take(link: u32, action: u32, mut into: [u8]) = "sausage_net_take"
+    @target(os: "wasm") fn send(link: u32, peer: u32, channel: u32, mode: u32, data: [u8]) = "sausage_net_send"
+    @target(os: "wasm") fn drop(link: u32, peer: u32) = "sausage_net_drop"
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub peers: u32 = 0u32
+    pub channels: u32 = 0u32
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub bytes_sent: u64 = 0
+    pub bytes_received: u64 = 0
+    pub dropped: u64 = 0
+    pub failed_sends: u64 = 0
+    pub peer_failures: u64 = 0
+    pub last_failed_peer: u32 = 0u32
+    pub relay_only: bool = false
+    pub room: str = ""
+    pub state: str = "closed"
+}
+
+pub fn Stats.text(s: Stats) -> str {
+    "${s.room} ${s.state} relay=${s.relay_only} ${s.peers} peers ${s.channels} channels, sent ${s.sent} (${s.bytes_sent} bytes), received ${s.received} (${s.bytes_received} bytes), ${s.dropped} dropped, ${s.failed_sends} failed sends, ${s.peer_failures} peer failures (last ${s.last_failed_peer})"
+}
+
+pub fn stats(link: platform.LinkId) -> Stats needs { Port } {
+    let buf = [0u8; 1024]
+    let n = Port.inspect(link.raw, mut buf)
+    if n == 0u32 { return Stats {} }
+    std.json.decode<Stats>(std.text.from_utf8_slice(buf[..n.to_u64()]) ?? "") ?? Stats { state: "net.bad_stats" }
+}
+
+pub fn Stats.problem(s: Stats) -> Option<core.Diagnostic> {
+    if s.state == "net.no_route" {
+        return .Some(core.Diagnostic { code: "net.no_route", path: "ice_servers", expected: "a reachable route", actual: if s.relay_only { "no reachable TURN relay" } else { "ICE failed" }, fix: "check the rendezvous TURN configuration" })
+    }
+    if s.state.starts_with("net.") || s.state == "join_rejected" || s.state == "kicked" {
+        let code = if s.state.starts_with("net.") { s.state.clone() } else { "net.${s.state}" }
+        return .Some(core.Diagnostic { code: move code, path: "room", expected: "an available room and connection", actual: s.state.clone(), fix: "check the room code and rendezvous connection before retrying" })
+    }
+    .None
+}
+
+// steam.Relay modes 0 sequenced, 1 reliable, 2 unordered. The bridge supplies
+// the two little-endian counters and the receiver's cursor for this peer/channel.
+priv const DELIVER: u32 = 1u32
+priv const HOLD: u32 = 2u32
+priv const DISCARD: u32 = 3u32
+priv const LIMIT: u32 = 512u32
+
+priv fn classify(channel: u32, channels: u32, mode: u32, after: u32, seq: u32, reliable: u32, last: u32, held: u32) -> u32 {
+    if channel >= channels || mode > 2u32 { return DISCARD }
+    if mode != 0u32 { return DELIVER }
+    if seq <= last || after < reliable { return DISCARD }
+    if after == reliable { return DELIVER }
+    if held < 32u32 { HOLD } else { DISCARD }
+}
+
+priv fn front(id: u32) -> platform.NetArrival needs { Port } {
+    let w = [0u32; 10]
+    loop {
+        let k = Port.peek(id, mut w)
+        if k == 0u32 { return platform.NetArrival {} }
+        let action = if k == 3u32 { classify(w[1],w[3],w[4],w[5],w[6],w[7],w[8],w[9]) } else { DELIVER }
+        if action == DELIVER {
+            return platform.NetArrival { kind: match k { 1u32 => .Connected, 2u32 => .Disconnected, _ => .Packet }, peer_id: w[0], channel: w[1].to_u8(), length: w[2] }
+        }
+        let empty = [0u8; 1]
+        Port.take(id,action,mut empty)
+    }
+}
+
+priv fn open_link(room: str, peers: u32, channels: u32) -> platform.LinkId needs { Port } fails { core.Diagnostic } {
+    let id = Port.open(std.bytes.of_str(room).view_of(), peers, channels, LIMIT, platform.MAX_UNORDERED.to_u32())
+    if id == 0u32 { fail core.Diagnostic { code: "net.bad_link", path: "sockets", expected: "free link, 1..256 channels, 1..249 peers and a valid room", actual: "${room} (${peers} peers, ${channels} channels)", fix: "check room code, limits and rendezvous URL" } }
+    platform.LinkId { raw: id }
+}
+
+/// Provide platform.NetOver(link) above this layer for platform.Net.
+pub layer Sockets: platform.Sockets needs { Port } {
+    fn host(port: u16, max_peers: u32, channels: u32) -> platform.LinkId fails { core.Diagnostic } { open_link("",max_peers,channels)? }
+    fn connect(address: str, port: u16, channels: u32) -> platform.LinkId fails { core.Diagnostic } {
+        if !address.starts_with("room:") || address.len() <= 5 {
+            fail core.Diagnostic { code: "net.bad_room", path: "address", expected: "room:K7QF2M", actual: address.clone(), fix: "use the host's room code" }
+        }
+        open_link(address[5..],1u32,channels)?
+    }
+    fn close(link: platform.LinkId) { Port.close(link.raw) }
+    fn links() -> Vec<platform.LinkId> {
+        let ids = [0u32; 16]
+        let n = Port.links(mut ids)
+        [platform.LinkId { raw: id } for id in ids[..n.to_u64()]]
+    }
+    fn info(link: platform.LinkId) -> platform.LinkInfo {
+        let w = [0u32; 4]
+        Port.info(link.raw,mut w)
+        platform.LinkInfo { open: w[0], peers: w[1], max_peers: w[2], failed_sends: w[3] }
+    }
+    fn poll(link: platform.LinkId) -> platform.NetEvent {
+        let a = front(link.raw)
+        let data = Vec.filled<u8>(a.length.to_u64(),0u8)
+        if a.kind != .None { Port.take(link.raw,DELIVER,mut data.slice_mut(0,a.length.to_u64())) }
+        platform.NetEvent { kind: a.kind, peer_id: a.peer_id, channel: a.channel, data: move data }
+    }
+    fn receive(link: platform.LinkId, mut into: [u8]) -> platform.NetArrival {
+        let a = front(link.raw)
+        if a.kind != .None { Port.take(link.raw,DELIVER,mut into) }
+        a
+    }
+    fn send(link: platform.LinkId, peer_id: u32, channel: u8, data: [u8], reliable: bool) {
+        Port.send(link.raw,peer_id,channel.to_u32(),if reliable { 1u32 } else { 0u32 },data)
+    }
+    fn send_unordered(link: platform.LinkId, peer_id: u32, channel: u8, data: [u8]) { Port.send(link.raw,peer_id,channel.to_u32(),2u32,data) }
+    fn drop_peer(link: platform.LinkId, peer_id: u32) { Port.drop(link.raw,peer_id) }
+}

@@ -27,8 +27,8 @@ Decided by the user on the same day, after the reviews:
 
 | Today | Where | What is wrong |
 | --- | --- | --- |
-| A yellow or red bar over the top 1/40 of the picture, a red dot, a blue line | `present` in [kept.blood](../../packages/runner/src/kept.blood) | Covers the game, says nothing in words |
-| The card of `ask` | [ask.blood](../../packages/runner/src/ask.blood) | Covers the lower middle of the game |
+| A yellow or red bar over the top 1/40 of the picture, a red dot, a blue line | `present` in [kept.blood](../../packages/runner_core/src/kept.blood) | Covers the game, says nothing in words |
+| The card of `ask` | [ask.blood](../../packages/runner_core/src/ask.blood) | Covers the lower middle of the game |
 | The strip, F8 | `timeline_hud.blood`, gone since slice 2a | Covers the lower part of the very picture one stopped to look at |
 | The perf HUD, F9 | `perf_hud.blood`, gone since slice 2a | A second view of the same ticks |
 | The state tree, F10 | `state_panel.blood`, gone since slice 2b | Covers the right side |
@@ -37,9 +37,9 @@ Nothing in the window names F8, F9 or F10, so whoever has not read `sausage guid
 
 What the design can rest on, all checked in the code:
 
-- **The parts exist.** The runner keeps 30 seconds with a checkpoint every 60 ticks ([dvr.blood](../../packages/runner/src/dvr.blood)), and the spans, counters and log lines of the same ticks. It reads any path of the state at any kept tick ([ADR 0085](0085-state-inspector.md)).
-- **Everything is placed in window pixels from the top left.** The size a game is told is `view_w` and `view_h` of the polled input, which `sausage_sdl_poll_input_after` ([sdl3_shim.c](../../packages/sdl3/csrc/sdl3_shim.c)) fills from the size of the screen image. The runner passes them to the game's `draw` ([frame.blood](../../packages/runner/src/frame.blood)), and pictures and videos take theirs from there too ([pictures.blood](../../packages/runner/src/pictures.blood), [video.blood](../../packages/runner/src/video.blood)). `render.add_overlay` ([session.blood](../../packages/render/src/session.blood)) draws over all that the game drew, wherever it is. It takes only upright rectangles and glyphs, so it cannot draw a slash, a stroke or a clipped list. The ordered list of [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md) (`ui.DrawList`) can.
-- **The size is input.** A tape keeps `view_w` and `view_h` for each run of ticks ([tape.blood](../../packages/runner/src/tape.blood)), so a tick that runs again has the size it had.
+- **The parts exist.** The runner keeps 30 seconds with a checkpoint every 60 ticks ([dvr.blood](../../packages/runner_core/src/dvr.blood)), and the spans, counters and log lines of the same ticks. It reads any path of the state at any kept tick ([ADR 0085](0085-state-inspector.md)).
+- **Everything is placed in window pixels from the top left.** The size a game is told is `view_w` and `view_h` of the polled input, which `sausage_sdl_poll_input_after` ([sdl3_shim.c](../../packages/sdl3/csrc/sdl3_shim.c)) fills from the size of the screen image. The runner passes them to the game's `draw` ([frame.blood](../../packages/runner_core/src/frame.blood)), and pictures and videos take theirs from there too ([pictures.blood](../../packages/runner_core/src/pictures.blood), [video.blood](../../packages/runner_core/src/video.blood)). `render.add_overlay` ([session.blood](../../packages/render/src/session.blood)) draws over all that the game drew, wherever it is. It takes only upright rectangles and glyphs, so it cannot draw a slash, a stroke or a clipped list. The ordered list of [ADR 0036](0036-ui-stage-transforms-canvas-and-fx.md) (`ui.DrawList`) can.
+- **The size is input.** A tape keeps `view_w` and `view_h` for each run of ticks ([tape.blood](../../packages/runner_core/src/tape.blood)), so a tick that runs again has the size it had.
 - **The panels are written in OpenMono already,** cooked by [make_dev_font.ts](../../tools/make_dev_font.ts).
 
 ### What others do
@@ -92,7 +92,7 @@ F1, a click on the slashes, or the arrow at the right end goes between collapsed
 
 **The deck leaves at least 240 units of the picture free,** and shows less of itself when there is no room for that.
 
-**Clicks and keys on the deck are not the game's.** The pointer has one owner. The first button that goes down decides, and buttons, motion and the wheel are the owner's until every button is up. With none down, it is whoever it is over. While the deck has it, the game sees no buttons, wheel or motion, as over the runner's panels today (`take_mouse` in [controls.blood](../../packages/runner/src/controls.blood)). A click on the deck does not lock a cursor for the game again.
+**Clicks and keys on the deck are not the game's.** The pointer has one owner. The first button that goes down decides, and buttons, motion and the wheel are the owner's until every button is up. With none down, it is whoever it is over. While the deck has it, the game sees no buttons, wheel or motion, as over the runner's panels today (`take_mouse` in [controls.blood](../../packages/runner_core/src/controls.blood)). A click on the deck does not lock a cursor for the game again.
 
 `look`, pictures and videos are drawn again without the deck. The game's UI is where the inset had it, so `sausage look` says `covered` when that was not 0. `sausage look --window` is new and has the deck in the picture, for tests and for agents who help with it.
 
@@ -162,7 +162,7 @@ One set of lanes over one playhead takes the place of the F8 strip and the F9 HU
 
 **Lanes of watched values do not pretend.** The state of every tick is not kept ([ADR 0085](0085-state-inspector.md) says why). While the game plays, watched paths are read together, as often as the F10 panel looks now: ten times a second at most, and a twentieth of the time at most. For the past before that there are the checkpoints, whose state is there as text, one a second unless the project says otherwise. A lane draws a dot for each value it has and a step between them, never a slope. The value at the playhead is always the true one, as the game is at that tick.
 
-**Filling in** runs one stretch between two checkpoints again, and only while held. It is a function beside `state_after` ([state_read.blood](../../packages/runner/src/state_read.blood)) with the same refusals: another build, loads since, an open connection, bytes that were not kept, a stopped game. It puts the game back as `state_after` does, without running `on_reload`. The one exception is a tick that traps on the way, which ends that instance: then the game goes back as after any trap, with `on_reload`, and the lane says so. A tick that played well once does this only when it does not repeat. It never starts by itself: a click on `Fill in` runs the stretch in sight, one a frame, and any key stops it. What was filled in belongs to its build and past (`Past { build, turns }`) and goes with them. Where a tick cannot run again, the lane has a gap that says why. A game that wants every tick live has `Telemetry.counter`.
+**Filling in** runs one stretch between two checkpoints again, and only while held. It is a function beside `state_after` ([state_read.blood](../../packages/runner_core/src/state_read.blood)) with the same refusals: another build, loads since, an open connection, bytes that were not kept, a stopped game. It puts the game back as `state_after` does, without running `on_reload`. The one exception is a tick that traps on the way, which ends that instance: then the game goes back as after any trap, with `on_reload`, and the lane says so. A tick that played well once does this only when it does not repeat. It never starts by itself: a click on `Fill in` runs the stretch in sight, one a frame, and any key stops it. What was filled in belongs to its build and past (`Past { build, turns }`) and goes with them. Where a tick cannot run again, the lane has a gap that says why. A game that wants every tick live has `Telemetry.counter`.
 
 **Trail** draws where a watched position was in the ticks around the playhead. It works for a value with numbers `x`, `y` and `z`, through the camera of each viewport, and only while held.
 

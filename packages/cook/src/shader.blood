@@ -207,7 +207,7 @@ priv fn cook_shader(sources: [Source], surface: bool = false, formats: Formats =
 }
 
 /// All its codes, HLSL in place of DXIL, as tests and tools look at them.
-pub fn shader_texts(sources: [Source], surface: bool = false) -> ShaderCode fails { core.Diagnostic } { translate(sources, surface, Formats { msl: true, dxil: true })? }
+pub fn shader_texts(sources: [Source], surface: bool = false, formats: Formats = Formats { msl: true, dxil: true }) -> ShaderCode fails { core.Diagnostic } { translate(sources, surface, formats)? }
 
 /// One shader in each language it was asked for, before they go into one file.
 pub struct ShaderCode {
@@ -216,35 +216,43 @@ pub struct ShaderCode {
     pub buffers: u32 = 0u32
     pub uniforms: u32 = 0u32
     pub spirv: Vec<u32> = []
+    pub emit_spirv: bool = true
+    pub wgsl: str = ""
     /// Empty unless asked for. HLSL is what DXC makes DXIL of.
     pub hlsl: str = ""
     pub msl: str = ""
 }
 
-/// SPIR-V alone is the file `gpu.shader_desc` has always read. Otherwise "SGS2", and a table of the codes.
+/// SPIR-V alone is the file `gpu.shader_desc` has always read. Otherwise "SGS3", and a table of the codes.
 pub fn ShaderCode.encode(c: ShaderCode, dxil: [u8]) -> Vec<u8> {
     let spirv = std.bytes.Bytes.new()
     for w in c.spirv { spirv.push_u32_le(w) }
-    let codes: Vec<(platform.ShaderFormat, Vec<u8>)> = [(platform.ShaderFormat.Spirv, spirv.into_vec())]
+    let codes: Vec<(platform.ShaderFormat, Vec<u8>)> = []
+    let words = spirv.into_vec()
+    let discards = gpu.spirv_discards(words.view_of())
+    if c.emit_spirv { codes.push((.Spirv, words)) }
+    if !c.wgsl.is_empty() { codes.push((.Wgsl, std.bytes.of_str(c.wgsl))) }
     if !c.msl.is_empty() { codes.push((.Msl, std.bytes.of_str(c.msl))) }
     if !dxil.is_empty() { codes.push((.Dxil, dxil.to_vec())) }
-    encode_codes([c.stage, c.samplers, c.buffers, c.uniforms], codes.view_of())
+    encode_codes([c.stage, c.samplers, c.buffers, c.uniforms], codes.view_of(), discards)
 }
 
 /// A cooked file of `codes`, SPIR-V first. `about` is its stage and how many samplers, storage buffers and uniform buffers it has.
-priv fn encode_codes(about: [u32; 4], codes: [(platform.ShaderFormat, Vec<u8>)]) -> Vec<u8> {
+priv fn encode_codes(about: [u32; 4], codes: [(platform.ShaderFormat, Vec<u8>)], discards: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    out.push_u32_le(if codes.len() == 1 { gpu.SHADER_MAGIC } else { gpu.SHADER_MAGIC_MORE })
+    let legacy = codes.len() == 1 && codes[0].0 == .Spirv
+    out.push_u32_le(if legacy { gpu.SHADER_MAGIC } else { gpu.SHADER_MAGIC_FLAGS })
     for x in about { out.push_u32_le(x) }
-    if codes.len() == 1 {
+    if legacy {
         out.push_bytes(codes[0].1.view_of())
         return out.into_vec()
     }
     out.push_u32_le(codes.len().to_u32())
     // Each code starts at a multiple of 4, as Vulkan reads words.
-    let at = 24u64 + 12u64 * codes.len()
+    out.push_u32_le(if discards { 1u32 } else { 0u32 })
+    let at = 28u64 + 12u64 * codes.len()
     for (format, bytes) in codes {
-        for x in [match format { .Spirv => 0u32, .Dxil => 1u32, .Msl => 2u32 }, at.to_u32(), bytes.len().to_u32()] { out.push_u32_le(x) }
+        for x in [match format { .Spirv => 0u32, .Dxil => 1u32, .Msl => 2u32, .Wgsl => 3u32 }, at.to_u32(), bytes.len().to_u32()] { out.push_u32_le(x) }
         at += (bytes.len() + 3u64) / 4u64 * 4u64
     }
     for (_, bytes) in codes {
@@ -260,11 +268,11 @@ pub fn keep_codes(cooked: [u8], keep: Formats) -> Option<Vec<u8>> {
     let all = gpu.shader_codes(cooked)
     let codes: Vec<(platform.ShaderFormat, Vec<u8>)> = []
     for (format, from, len) in all {
-        if match format { .Spirv => true, .Msl => keep.msl, .Dxil => keep.dxil } { codes.push((format, cooked[from..from + len].to_vec())) }
+        if match format { .Spirv => keep.spirv, .Wgsl => keep.wgsl, .Msl => keep.msl, .Dxil => keep.dxil } { codes.push((format, cooked[from..from + len].to_vec())) }
     }
-    if codes.len() == all.len() { return .None }
+    if codes.is_empty() || codes.len() == all.len() { return .None }
     let about = [std.bytes.load_u32_le(cooked, 4), std.bytes.load_u32_le(cooked, 8), std.bytes.load_u32_le(cooked, 12), std.bytes.load_u32_le(cooked, 16)]
-    .Some(encode_codes(about, codes.view_of()))
+    .Some(encode_codes(about, codes.view_of(), gpu.shader_discards(cooked)))
 }
 
 /// The resources of one shader: what WGSL calls each, its kind and its slot.
@@ -353,10 +361,29 @@ priv fn translate(sources: [Source], surface: bool, formats: Formats) -> ShaderC
     let words = try { bnaga.spv.write(m, info, move options, .Some(entry))? } catch {
         e => fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: "SPIR-V cannot say this: ${e.text()}", fix: "write it another way" }
     }
-    let code = ShaderCode { stage: if is_vertex { 0u32 } else { 1u32 }, samplers, buffers, uniforms, spirv: words }
+    let code = ShaderCode { stage: if is_vertex { 0u32 } else { 1u32 }, samplers, buffers, uniforms, spirv: words, emit_spirv: formats.spirv }
     if !formats.only_spirv() { within_limits(code, path)? }
     if formats.dxil { code.hlsl = hlsl_of(m, info, used.view_of(), code, path)? }
     if formats.msl { code.msl = msl_of(m, info, used.view_of(), code, path)? }
+    if formats.wgsl {
+        // Vertex and fragment resources have separate groups. Each sampled slot
+        // takes two bindings. Storage follows the full sampled range.
+        for i in 0..m.globals.len() {
+            let .Some(from) = m.globals[i].binding else { continue }
+            let slot = u.slots[from.binding.to_u64()]
+            let base = if is_vertex { 0u32 } else { 2u32 }
+            let (group, binding) = match resource_of(m, m.globals[i]) {
+                .Some(.Uniform) => (base + 1u32, slot),
+                .Some(.Texture) => (base, slot * 2u32),
+                .Some(.Sampler) => (base, slot * 2u32 + 1u32),
+                _ => (base, samplers * 2u32 + slot),
+            }
+            m.globals[i].binding = .Some(bnaga.ResourceBinding { group, binding })
+        }
+        code.wgsl = try { bnaga.wgsl_out.write(m, info, 0u32)? } catch {
+            _ => fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: "cannot emit WGSL", expected: "WebGPU shader", actual: "writer failure", fix: "simplify the shader and report it" }
+        }
+    }
     code
 }
 

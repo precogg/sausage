@@ -52,9 +52,13 @@ export function shardsOf(tested: string[]): Shard[] {
   return tested.includes(ALONE) ? [{ name: "render_proof", packages: ALONE }, ...shards] : shards;
 }
 
-/** Those with code for each system that Blood can test. `tools/mac.ts` has the same. */
-export const NATIVE = ["jolt", "sdl3", "audio", "net", "net_dev", "steam", "runner"].map((name) => `packages/${name}`);
-const RING2 = /^packages\/(jolt|sdl3|audio|net|steam|voice_native|host|guest|runner|net_dev|voice_dev)\//;
+/** Packages with native tests on Windows and macOS. */
+const nativeNames = [
+  "jolt", "sdl3", "audio", "net", "net_dev", "steam", "runner", "runner_core", "runner_sdl", "runner_bgpu",
+  "runner_sdl_bgpu", "runner_jolt", "runner_box3d", "runner_audio", "runner_baudio", "runner_blood", "box3d_dev",
+];
+export const NATIVE = nativeNames.map((name) => `packages/${name}`);
+const RING2 = new RegExp(`^packages/(${nativeNames.join("|")}|voice_native|host|guest|voice_dev)/`);
 /** What every platform is built, packed or installed with. */
 const SHARED = /^(workspace\.blood|package\.lock|tools\/(build_deps|mac|release)\.ts|tools\/lib\/.*|tools\/licenses\/gcc-runtime\.txt|\.github\/actions\/(windows|mac)-setup\/.*|\.github\/workflows\/ci\.yml)$/;
 const INSTALL = /^tools\/install\//;

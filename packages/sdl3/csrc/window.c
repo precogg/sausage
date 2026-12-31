@@ -323,7 +323,7 @@ uint32_t sausage_sdl_set_mode(uint64_t ctx, uint32_t mode, uint32_t width, uint3
 
 uint32_t sausage_sdl_set_present_mode(uint64_t ctx, uint32_t mode) {
     const SgWin *w = sg_win_of(ctx);
-    return w->window && sg_gpu_set_present_mode(w->gpu, mode);
+    return w->window && (w->gpu ? sg_gpu_set_present_mode(w->gpu, mode) : mode == 0);
 }
 
 // --- images ---

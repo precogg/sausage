@@ -1,0 +1,169 @@
+/// In-memory Vorbis I. The decoder borrows its compressed input.
+namespace baudio.vorbis
+
+priv struct Synthesis {
+    priv small: Plan
+    priv large: Plan
+    priv gains: Vec<f32>
+    priv posts: Vec<Post>
+    priv classes: Vec<u8>
+    priv floors: Vec<f32>
+    priv spectrum: Vec<f32>
+    priv work: Vec<Complex>
+    priv block: Vec<f32>
+    priv history: Vec<f32>
+    priv previous: u64 = 0
+}
+
+priv fn synthesis(id: Identification) -> Synthesis {
+    let n = id.large
+    let size = n / 2 * id.format.channels
+    let gains = Vec.with_capacity<f32>(256)
+    for i in 0..256 {
+        let db = (i.to_f64() - 255.0) * (140.0 / 256.0)
+        gains.push((db * 0.11512925).exp().to_f32())
+    }
+    Synthesis {
+        small: plan(id.small), large: plan(n), gains: move gains,
+        posts: Vec.filled(65, Post {}), classes: Vec.filled(size, 0u8),
+        floors: Vec.filled(size, 0.0f32), spectrum: Vec.filled(size, 0.0f32),
+        work: Vec.filled(n / 4, Complex {}), block: Vec.filled(n, 0.0f32),
+        history: Vec.filled(size, 0.0f32)
+    }
+}
+
+priv fn frequency(config: Setup, mut bits: Bits, block: Block, mut state: Synthesis) fails { Error } {
+    let map = config.maps[block.map]
+    let channels = config.id.format.channels
+    let bins = block.size / 2
+    let active: [bool; 2] = [false, false]
+    let spectrum = state.spectrum.slice_mut(0, bins * channels)
+    for x in mut spectrum { x = 0.0 }
+    for c in 0..channels {
+        let floor = state.floors.slice_mut(c * bins, (c + 1) * bins)
+        let posts = state.posts.view_of_mut()
+        active[c] = decode_floor(config.floors[map.floor], config.books, mut bits, mut posts,
+                                 state.gains, mut floor)?
+    }
+    if !active[0] && !active[1] { return }
+    if map.coupled { active = [true, true] }
+    let classes = state.classes.view_of_mut()
+    decode_residue(config.residues[map.residue], config.books, mut bits, active[..channels],
+                   mut classes, mut spectrum)?
+    if map.coupled { uncouple(mut spectrum, map.magnitude) }
+    for c in 0..channels {
+        for i in 0..bins { spectrum[i * channels + c] *= state.floors[c * bins + i] }
+    }
+}
+
+priv fn synthesize(config: Setup, packet: std.bytes.Bytes, mut state: Synthesis,
+                   mut pending: Vec<f32>) -> u64 fails { Error } {
+    let output = pending.view_of_mut()
+    let bits = Bits { bytes: packet.view_of() }
+    let block = audio_header(config, mut bits)?
+    frequency(config, mut bits, block, mut state)?
+    let n = block.size
+    let channels = config.id.format.channels
+    let spectrum = state.spectrum.view_of()[..n / 2 * channels]
+    let previous = state.previous
+    for c in 0..channels {
+        let samples = state.block.slice_mut(0, n)
+        let work = state.work.view_of_mut()
+        if block.large { inverse(state.large, spectrum, c, mut work, mut samples) }
+        else { inverse(state.small, spectrum, c, mut work, mut samples) }
+        let start = c * config.id.large / 2
+        if previous != 0 {
+            let tail = state.history.view_of()[start..start + previous / 2]
+            if std.num.min(previous, n) == config.id.small {
+                overlap(tail, samples[..n / 2], state.small.window, mut output, c, channels)
+            } else {
+                overlap(tail, samples[..n / 2], state.large.window, mut output, c, channels)
+            }
+        }
+        let history = state.history.slice_mut(start, start + n / 2)
+        let _ = std.slice.copy_from(mut history, samples[n / 2..])
+    }
+    state.previous = n
+    if previous == 0 { 0u64 } else { (previous + n) / 4 }
+}
+
+/// Sequential reader. Keep the compressed data alive until the last read.
+pub struct Decoder {
+    priv data: [u8]
+    priv stream: Stream
+    priv config: Setup
+    priv state: Synthesis
+    priv packet: std.bytes.Bytes
+    priv pending: Vec<f32>
+    priv frames: u64
+    priv position: u64 = 0
+    priv at: u64 = 0
+    priv available: u64 = 0
+    priv failed: bool = false
+}
+
+/// Check the complete Ogg stream, setup and block timing. Floor and residue
+/// payloads are decoded on demand and can still fail during a read.
+pub fn Decoder.open(data: [u8]) -> Decoder fails { Error } {
+    let stream = Stream {}
+    let config = headers(data, mut stream)?
+    // Reuse the largest packet capacity seen during the timing pass.
+    let packet = std.bytes.Bytes.new()
+    let frames = duration(data, config, stream, mut packet)?
+    let id = config.id
+    Decoder {
+        data, stream, config: move config, state: synthesis(id), frames,
+        packet: move packet, pending: Vec.filled(id.large / 2 * id.format.channels, 0.0f32)
+    }
+}
+
+pub fn Decoder.format(decoder: Decoder) -> baudio.Format { decoder.config.id.format }
+
+pub fn Decoder.frames(decoder: Decoder) -> u64 { decoder.frames }
+
+priv fn refill(mut d: Decoder) fails { Error } {
+    d.failed = true
+    read_packet(d.data, mut d.stream, mut d.packet)?
+    let count = synthesize(d.config, d.packet, mut d.state, mut d.pending)?
+    d.at = 0
+    d.available = std.num.min(d.frames - d.position, count)
+    d.failed = false
+}
+
+/// Return frames written. Leave the unwritten tail alone. A partial frame
+/// consumes nothing. Discard the decoder and output on a packet error.
+pub fn Decoder.read_into(mut decoder: Decoder, mut output: [f32]) -> u64 fails { Error } {
+    if decoder.failed { fail .InvalidPacket }
+    let channels = decoder.format().channels
+    if output.len() % channels != 0 { fail .PartialFrame }
+    let requested = output.len() / channels
+    let written = 0u64
+    while written < requested && decoder.position < decoder.frames {
+        if decoder.available == 0 { refill(mut decoder)? }
+        let count = std.num.min(requested - written, decoder.available)
+        let src = decoder.pending.view_of()[decoder.at * channels..(decoder.at + count) * channels]
+        let _ = std.slice.copy_from(mut output[written * channels..(written + count) * channels], src)
+        written += count
+        decoder.at += count
+        decoder.position += count
+        decoder.available -= count
+    }
+    // Even a completely trimmed last packet must decode successfully.
+    if decoder.position == decoder.frames && !(decoder.stream.eos && decoder.stream.lace == decoder.stream.end) {
+        refill(mut decoder)?
+    }
+    written
+}
+
+/// Decode one Ogg Vorbis I stream into interleaved PCM. The budget counts
+/// the sample buffer only, in bytes. No file or device access is required.
+pub fn decode(data: [u8], max_bytes: u64) -> baudio.Clip fails { Error } {
+    let decoder = Decoder.open(data)?
+    let format = decoder.format()
+    if decoder.frames > max_bytes / 4 / format.channels { fail .TooLarge }
+    let samples = Vec.filled(decoder.frames * format.channels, 0.0f32)
+    let dst = samples.view_of_mut()
+    let _ = decoder.read_into(mut dst)?
+    let .Ok(clip) = try baudio.Clip.new(format, move samples) else { fail .InvalidPacket }
+    move clip
+}

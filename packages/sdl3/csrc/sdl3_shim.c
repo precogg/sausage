@@ -13,6 +13,11 @@
 #define SUBSYSTEMS (SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)
 // `headless` of a session that opens no GPU device.
 #define NO_GPU 2
+#define WINDOW_ONLY 4
+#ifdef __APPLE__
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 // And of one with the window that SDL_VIDEO_DRIVER=offscreen gives, for tests.
 #define UNSEEN_WINDOW 3
 // What waits for the next polls when one frame cannot hold it.
@@ -113,6 +118,8 @@ static bool own_video_when_headless(uint32_t shaders) {
 }
 
 uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height, uint32_t headless, uint32_t shaders, uint32_t resizable) {
+    const bool window_only = headless == WINDOW_ONLY;
+    if (window_only) headless = 0;
     const bool unseen = headless == UNSEEN_WINDOW, own_video = headless && !unseen && own_video_when_headless(shaders);
     if (headless && !own_video) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     else SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
@@ -152,7 +159,7 @@ uint64_t sausage_sdl_create(const uint8_t *title, size_t title_len, uint32_t wid
         }
     }
     // Without a GPU everything else is there: the pads, the keys and what the window is asked.
-    if (headless != NO_GPU) {
+    if (!window_only && headless != NO_GPU) {
         s->gpu = sg_gpu_create(s->window, width, height, shaders);
         if (!s->gpu) {
             sausage_sdl_destroy(ctx);
@@ -733,3 +740,33 @@ uint32_t sausage_sdl_preferred_locales(uint8_t *out, size_t out_len) {
 
 void sausage_sdl_delay_ms(uint32_t ms) { SDL_Delay(ms); }
 uint64_t sausage_sdl_ticks_ns(void) { return SDL_GetTicksNS(); }
+// Four machine words: kind, display, window, instance or screen. Borrowed until SDL destroys the window.
+uint32_t sausage_sdl_native_window(uint64_t ctx, uint64_t *out, size_t count) {
+    SDL_Window *window = sdl_of(ctx)->window;
+    if (!window || count < 4) return sg_fail("window.no_handle", "a native window is required");
+    SDL_PropertiesID p = SDL_GetWindowProperties(window);
+#define PROP(key) ((uint64_t)(uintptr_t)SDL_GetPointerProperty(p, key, NULL))
+    memset(out, 0, 4 * sizeof(*out));
+#if defined(_WIN32)
+    out[0] = 1;
+    out[2] = PROP(SDL_PROP_WINDOW_WIN32_HWND_POINTER);
+    out[3] = PROP(SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER);
+#elif defined(__APPLE__)
+    void *ns = (void *)(uintptr_t)PROP(SDL_PROP_WINDOW_COCOA_WINDOW_POINTER);
+    out[0] = 2;
+    if (ns) out[2] = (uintptr_t)((void *(*)(void *, SEL))objc_msgSend)(ns, sel_registerName("contentView"));
+#else
+    if (PROP(SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER)) {
+        out[0] = 3;
+        out[1] = PROP(SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER);
+        out[2] = PROP(SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER);
+    } else {
+        out[0] = 4;
+        out[1] = PROP(SDL_PROP_WINDOW_X11_DISPLAY_POINTER);
+        out[2] = SDL_GetNumberProperty(p, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+        out[3] = SDL_GetNumberProperty(p, SDL_PROP_WINDOW_X11_SCREEN_NUMBER, 0);
+    }
+#endif
+#undef PROP
+    return out[2] && (out[0] < 3 || out[1]) ? 1 : sg_fail("window.no_handle", "unsupported SDL video driver");
+}

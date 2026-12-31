@@ -90,10 +90,10 @@ priv fn stage_dir(src: str, dst: str, mut r: SyncReport) needs { std.sys.Fs } fa
         let to = "${dst}/${e.name}"
         if e.kind is .Dir {
             stage_dir(from, to, mut r)?
-        } else if write_changed(to, std.sys.Fs.read(from)?)? {
-            r.copied += 1u64
         } else {
-            r.unchanged += 1u64
+            let bytes = std.sys.Fs.read(from)?
+            if e.name == "package.blood" { bytes = std.bytes.of_str(staged_manifest(std.text.from_utf8_lossy(bytes.view_of()))) }
+            if write_changed(to, bytes)? { r.copied += 1u64 } else { r.unchanged += 1u64 }
         }
     }
 }
@@ -111,9 +111,34 @@ priv fn locked_packages(lock: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// The engine's packages use some of Blood's own, and Blood wants those pinned in the workspace it builds. A game without a
 /// `package.lock` gets the engine's; one that has its own keeps it, and `blood pkg lock` brings that up to date.
-priv fn seed_package_lock(project_dir: str, engine_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn seed_package_lock(project_dir: str, engine_root: str, staged: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let (from, to) = (join_path(engine_root, "package.lock"), join_path(project_dir, "package.lock"))
-    if file_exists(from) && !file_exists(to) { std.sys.Fs.write(to, std.sys.Fs.read(from)?)? }
+    if !file_exists(from) || file_exists(to) { return }
+    let lock = std.sys.Fs.read_text(from) ?? ""
+    let needed: Vec<str> = []
+    for name in staged {
+        let text = std.sys.Fs.read_text(join_path(project_dir, "${STAGED}/${name}/package.blood")) ?? ""
+        // A Git dependency may have a path inside its repository (e.g. bbox3d).
+        for d in read_manifest(text).deps { if !staged.any({ n => n == d.name }) { needed.push(d.name.clone()) } }
+    }
+    std.sys.Fs.write(to, std.bytes.of_str(seed_for(lock, needed)))?
+}
+
+/// Blood checks capability grants even on unused lock entries. Keep the engine's
+/// pinned standard packages, and privileged Git pins only for staged dependencies.
+priv fn seed_for(lock: str, needed: [str]) -> str {
+    let parts = lock.split("    LockedDep {")
+    let text = parts[0].clone()
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let end = part.find("\n    }") ?? return lock.clone()
+        let entry = part[0..end]
+        let names = locked_names(entry)
+        if names.len() == 1 && !needed.any({ name => name == names[0] }) && (entry.contains("caps: [.") || entry.contains("allow_ffi: true")) {
+            text.push(part[end + 6..])
+        } else { text.push("    LockedDep {"); text.push(part) }
+    }
+    text
 }
 
 pub const OTHER_TOOLCHAIN: str = "sync.other_toolchain"
@@ -156,6 +181,12 @@ priv fn write_staged(project_dir: str, names: Vec<str>) needs { std.sys.Fs } fai
 /// One sync at a time: another waits. None brings another engine while a `sausage dev` runs (staging.blood).
 pub fn sync_project(project_dir: str, engine_root: str, only_new: bool = false) -> SyncReport needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
     let all = engine_packages(engine_root)?
+    let extra = third_party(engine_root)?
+    for (name, _) in extra {
+        if all.contains(name) { fail bad_tree(engine_root, "a unique package name", name) }
+        all.push(name.clone())
+    }
+    all.sort()
     let root = std.sys.Fs.resolve(engine_root)?
     let held = hold_sync(project_dir)?
     defer free_requests(held)
@@ -164,7 +195,7 @@ pub fn sync_project(project_dir: str, engine_root: str, only_new: bool = false) 
     let adding = only_new && same
     let staged = join_path(project_dir, STAGED)
     let before = staged_before(project_dir)
-    let needed = needed_packages(project_dir, root, all, before)?
+    let needed = needed_packages(project_dir, root, all, before, extra)?
     let natives = natives_of(root, needed.packages.view_of())?
     // From here on the project changes.
     if !same {
@@ -188,12 +219,14 @@ pub fn sync_project(project_dir: str, engine_root: str, only_new: bool = false) 
     }
     for name in needed.packages {
         if adding && file_exists("${staged}/${name}/package.blood") { continue }
-        stage_dir("${root}/packages/${name}", "${staged}/${name}", mut r)?
+        stage_dir(package_folder(root, name, extra), "${staged}/${name}", mut r)?
         let mapped: Vec<VendorFile> = if natives.find_index({ p => p.name == name }) is .Some(i) { natives[i].files.clone() } else { [] }
-        link_vendor("${root}/packages/${name}", "${staged}/${name}", mapped.view_of(), mut r)?
+        link_vendor(package_folder(root, name, extra), "${staged}/${name}", mapped.view_of(), mut r)?
     }
+    let origins = [Origin { name: name.clone(), path: source[engine_root.len() + 1..].clone() } for (name, source) in extra]
+    let _ = write_changed(join_path(project_dir, ".sausage/third_party.json"), std.bytes.of_str(std.json.encode(origins)))?
     write_staged_engine(project_dir, id)?
-    seed_package_lock(project_dir, root)?
+    seed_package_lock(project_dir, root, needed.packages)?
     let text = "# Written by `sausage sync`.\npackages = ${std.json.encode(needed.packages)}\n"
     let _ = write_changed(join_path(project_dir, "sausage.lock"), std.bytes.of_str(text))?
     for name in needed.used { if missing_archive(project_dir, name, "${STAGED}/${name}") is .Some(d) { r.warnings.push(core.Diagnostic { severity: "warning", ..d }) } }

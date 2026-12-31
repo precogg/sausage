@@ -1,8 +1,13 @@
 /// What every `platform.Net` must do on a perfect link. `net.Live` over ENet's loopback and `Chaos` with no faults both pass
 /// the same `check_transport`, so a test that passes over `Chaos` tells something about the real thing.
+///
+/// The promises are checked by `ContractDriver`, which never waits: each `step` hears at most one event of a side and returns.
+/// `check_transport` steps it in a loop. Where nothing may block, as in a browser, the caller steps it once in a while; with
+/// `ContractDriver.side` each end of the connection is even in a program of its own (ADR 0114).
 namespace netlab
 
-/// Two ends of one connection: side 0 listened, side 1 dialed.
+/// Two ends of one connection: side 0 listened, side 1 dialed. A layer for `ContractDriver.side` has just one of them: it is
+/// never asked about the other, and `hang_up` and `dial` are asked of side 1 only.
 pub service Pair {
     fn poll(side: u32) -> platform.NetEvent
     fn receive(side: u32, mut into: [u8]) -> platform.NetArrival
@@ -11,7 +16,7 @@ pub service Pair {
     fn drop_peer(side: u32, peer_id: u32)
     fn peer_count(side: u32) -> u32
     fn failed_sends(side: u32) -> u64
-    /// Lets a little time pass.
+    /// Lets a little time pass. Only `check_transport` calls it.
     fn wait()
     /// Side 1 goes away. It is not polled again until it dials.
     fn hang_up()
@@ -45,20 +50,270 @@ pub layer ChaosPair(box_id: u64): Pair {
     }
 }
 
-/// Polls both sides until each has heard what was wanted of it, or long enough that it will not. Side 1 only when something
-/// is wanted of it.
-priv fn hear(want_0: u64, want_1: u64, rounds: u64 = 200000u64) -> (Vec<platform.NetEvent>, Vec<platform.NetEvent>) needs { Pair } {
-    let heard = (Vec.new<platform.NetEvent>(), Vec.new<platform.NetEvent>())
-    for _ in 0..rounds {
-        if heard.0.len() >= want_0 && heard.1.len() >= want_1 { break }
-        let a = Pair.poll(0u32)
-        let b = if want_1 > 0u64 { Pair.poll(1u32) } else { platform.NetEvent {} }
-        let quiet = a.kind == .None && b.kind == .None
-        if a.kind != .None { heard.0.push(a) }
-        if b.kind != .None { heard.1.push(b) }
-        if quiet { Pair.wait() }
+/// How long a `ContractDriver` waits, in the unit of the `now_ms` that it is given.
+@derive(Copy, Eq, std.Json)
+pub struct ContractLimits {
+    /// For what a phase wants to hear.
+    pub patience_ms: u64 = 10_000u64
+    /// For the first `Connected`.
+    pub meet_ms: u64 = 60_000u64
+    /// How long it must stay quiet before "nothing more came" is true. More than a round trip.
+    pub settle_ms: u64 = 500u64
+}
+
+/// What the driver checks now, in this order.
+@derive(Copy, Eq, std.Json)
+pub enum ContractPhase {
+    Meet
+    Exchange
+    Order
+    Nowhere
+    Receive
+    Unordered
+    Unsendable
+    HangUp
+    MeetAgain
+    ListenerDrops
+    AfterListener
+    MeetLast
+    DialerDrops
+    AfterDialer
+    Done
+}
+
+@derive(Copy, Eq)
+pub enum ContractStep {
+    /// Something was heard: there may be more, so step again at once.
+    Busy
+    /// Nothing to hear: let time pass before the next step.
+    Waiting
+    Done
+}
+
+/// How far a driver is, for a log or a page.
+@derive(Eq, std.Json)
+pub struct ContractView {
+    /// 0 or 1; 2 when it drives both.
+    pub side: u32 = 0u32
+    pub phase: ContractPhase = .Meet
+    /// How long this phase has lasted.
+    pub waited_ms: u64 = 0u64
+    /// What each side it drives has heard in this phase.
+    pub heard: Vec<u64> = []
+    pub done: bool = false
+    pub broken: Vec<str> = []
+}
+
+/// One side, as the driver knows it.
+priv struct End {
+    side: u32 = 0u32
+    /// Its name for the other side, and in the connection before.
+    peer: u32 = 0u32
+    last: u32 = 0u32
+    heard: Vec<platform.NetEvent> = []
+    /// Came after it had all that it wanted, while the other side was not known to be ready: for the next phase.
+    early: Vec<platform.NetEvent> = []
+    heard_at: u64 = 0u64
+    /// Packets that `receive` gave, whether one was wrong, and whether it had nothing more after them.
+    received: u64 = 0u64
+    spoiled: bool = false
+    drained: bool = false
+    /// It hung up, and has nothing to be polled until it dials.
+    away: bool = false
+    over: bool = false
+    /// When it hung up.
+    left_at: u64 = 0u64
+    /// The markers that came from the other side: bit `place_of(phase)` for each.
+    marks: u32 = 0u32
+}
+
+/// Checks the promises of a `Pair` a step at a time. It never waits, sleeps or loops until something comes.
+pub struct ContractDriver {
+    priv ends: Vec<End>
+    priv limits: ContractLimits
+    priv phase: ContractPhase = .Meet
+    priv begun: bool = false
+    /// The driver's own clock: a caller that was frozen for a minute did not wait for a minute.
+    priv at: u64 = 0u64
+    priv since: u64 = 0u64
+    priv now_ms: u64 = 0u64
+    priv started: bool = false
+    priv into: Vec<u8> = []
+    priv broken: Vec<str> = []
+}
+
+/// The most that one step adds to the driver's clock.
+priv const MAX_STEP_MS: u64 = 250u64
+/// The most events that one `tick` hears.
+priv const MAX_TICK_STEPS: u32 = 1024u32
+priv const BUFFER: u64 = 1500u64
+
+/// Drives both sides, for a transport with both ends in this program.
+pub fn ContractDriver.both(limits: ContractLimits) -> ContractDriver {
+    ContractDriver { ends: [End { side: 0u32 }, End { side: 1u32 }], limits, into: Vec.filled<u8>(BUFFER, 255u8) }
+}
+
+/// Drives one side: 0, which listened, or 1, which dialed. The other side runs a driver of its own, in another tab or on another
+/// machine. The two keep in step with small reliable packets on channel 0. Each finds what its own side can see, so the
+/// transport keeps the promises when `result` is empty on both.
+pub fn ContractDriver.side(side: u32, limits: ContractLimits) -> ContractDriver {
+    ContractDriver { ends: [End { side: if side == 0u32 { 0u32 } else { 1u32 } }], limits, into: Vec.filled<u8>(BUFFER, 255u8) }
+}
+
+pub fn ContractDriver.done(d: ContractDriver) -> bool { d.phase == .Done }
+pub fn ContractDriver.phase(d: ContractDriver) -> ContractPhase { d.phase }
+
+/// Each promise that was broken so far, in words. The verdict once it is `done`: empty when the transport keeps them all.
+pub fn ContractDriver.result(d: ContractDriver) -> Vec<str> { d.broken.clone() }
+
+pub fn ContractDriver.view(d: ContractDriver) -> ContractView {
+    ContractView {
+        side: if d.ends.len() == 2 { 2u32 } else { d.ends[0].side }
+        phase: d.phase
+        waited_ms: d.at - d.since
+        heard: [e.heard.len() + e.received for e in d.ends]
+        done: d.phase == .Done
+        broken: d.broken.clone()
     }
-    heard
+}
+
+/// One line for people.
+pub fn ContractView.text(v: ContractView) -> str {
+    let who = match v.side { 0u32 => "the listener", 1u32 => "the dialer", _ => "both sides" }
+    if v.done { return if v.broken.is_empty() { "${who}: every promise kept" } else { "${who}: ${v.broken.len()} promises broken" } }
+    "${who}: ${std.json.encode(v.phase)} for ${v.waited_ms} ms, ${v.broken.len()} promises broken so far"
+}
+
+/// Steps until nothing more is there to hear, but never for long. True when it is done.
+pub fn ContractDriver.tick(mut d: ContractDriver, now_ms: u64) -> bool needs { Pair } {
+    for _ in 0u32..MAX_TICK_STEPS { if d.step(now_ms) != .Busy { break } }
+    d.phase == .Done
+}
+
+/// Hears at most one event of each side it drives, and goes on to the next phase when this one is over.
+pub fn ContractDriver.step(mut d: ContractDriver, now_ms: u64) -> ContractStep needs { Pair } {
+    if d.phase == .Done { return .Done }
+    if d.started && now_ms > d.now_ms { d.at += std.num.min(now_ms - d.now_ms, MAX_STEP_MS) }
+    if !d.started || now_ms > d.now_ms { d.now_ms = now_ms }
+    d.started = true
+    let alone = d.ends.len() == 1
+    if !d.begun { begin_all(mut d); d.begun = true }
+
+    let busy = false
+    for i in 0..d.ends.len() { if listen(mut d, i, alone) { busy = true } }
+
+    let waited = d.at - d.since
+    let patience = if d.phase == .Meet { d.limits.meet_ms } else { d.limits.patience_ms }
+    // Each driver hangs up only when the other has said that it heard everything before.
+    if alone && d.phase == .HangUp && d.ends[0].side == 1u32 && !d.ends[0].away && has_mark(d.ends[0], .HangUp) {
+        Pair.hang_up()
+        d.ends[0].away = true
+        d.ends[0].left_at = d.at
+    }
+    for i in 0..d.ends.len() {
+        // A copy that comes to either side starts the quiet again for both.
+        if !alone && d.phase == .Unordered { d.ends[i].over = false }
+        if d.ends[i].over || !(enough(d, i, alone) || waited >= patience) { continue }
+        d.ends[i].over = true
+        if alone {
+            judge(mut d, i)
+            if d.phase != .Done && meets_after(d.phase) { Pair.send(d.ends[i].side, d.ends[i].peer, 0u8, marker(place_of(d.phase)).view_of(), true) }
+        }
+    }
+    if d.phase == .Done { return .Done }
+    if !d.ends.all({ e => e.over }) { return if busy { .Busy } else { .Waiting } }
+    if alone {
+        if meets_after(d.phase) && !has_mark(d.ends[0], d.phase) {
+            // What the other side sent reliably comes before its going, so after that there is nothing to wait for.
+            let gone = d.ends[0].early.any({ e => e.kind == .Disconnected })
+            // The other side gets its own patience, and then some.
+            if !gone && waited < patience * 2u64 + d.limits.settle_ms { return if busy { .Busy } else { .Waiting } }
+            d.broken.push("the other side was not heard to be over with ${std.json.encode(d.phase)}${if gone { ", and then it was gone" } else { "" }}")
+            d.phase = .Done
+            return .Done
+        }
+    } else {
+        for i in 0..d.ends.len() { judge(mut d, i) }
+        if d.phase == .Done { return .Done }
+    }
+    d.phase = next(d.phase)
+    d.begun = false
+    if d.phase == .Done { .Done } else { .Busy }
+}
+
+/// Each promise that was broken, in words; none when the transport keeps them all. It returns when all is checked: `rounds` is
+/// how often it looks for what should come. Where nothing may block, step a `ContractDriver` instead.
+pub fn check_transport(rounds: u64 = 200000u64) -> Vec<str> needs { Pair } {
+    let d = ContractDriver.both(ContractLimits { patience_ms: rounds, meet_ms: rounds, settle_ms: std.num.min(2000u64, rounds) })
+    let round = 0u64
+    while true {
+        match d.step(round) {
+            ContractStep.Done => { break }
+            ContractStep.Waiting => { Pair.wait() }
+            ContractStep.Busy => {}
+        }
+        round += 1u64
+    }
+    d.result()
+}
+
+priv fn place_of(p: ContractPhase) -> u32 {
+    match p {
+        .Meet => 1u32, .Exchange => 2u32, .Order => 3u32, .Nowhere => 4u32, .Receive => 5u32, .Unordered => 6u32, .Unsendable => 7u32,
+        .HangUp => 8u32, .MeetAgain => 9u32, .ListenerDrops => 10u32, .AfterListener => 11u32, .MeetLast => 12u32,
+        .DialerDrops => 13u32, .AfterDialer => 14u32, .Done => 15u32,
+    }
+}
+
+priv fn next(p: ContractPhase) -> ContractPhase {
+    match p {
+        .Meet => .Exchange, .Exchange => .Order, .Order => .Nowhere, .Nowhere => .Receive, .Receive => .Unordered, .Unordered => .Unsendable,
+        .Unsendable => .HangUp, .HangUp => .MeetAgain, .MeetAgain => .ListenerDrops, .ListenerDrops => .AfterListener,
+        .AfterListener => .MeetLast, .MeetLast => .DialerDrops, .DialerDrops => .AfterDialer, .AfterDialer => .Done, .Done => .Done,
+    }
+}
+
+/// Whether the sides are still connected when the phase is over, so that two drivers can tell each other.
+priv fn meets_after(p: ContractPhase) -> bool { !(p is .HangUp | .ListenerDrops | .AfterListener | .DialerDrops | .AfterDialer | .Done) }
+
+/// Whether the driver of `side` gets a marker for the phase. For `HangUp` it is the listener's, that the dialer may go now.
+priv fn is_marked(p: ContractPhase, side: u32) -> bool { meets_after(p) || (p == .HangUp && side == 1u32) }
+
+priv fn has_mark(e: End, p: ContractPhase) -> bool { (e.marks >> place_of(p)) & 1u32 == 1u32 }
+
+/// Notes a marker. They go over the reliable channel 0, so each should come once, and after those before it. One that is
+/// missing is never made up for by a later one: the driver waits for it until its patience ends.
+priv fn note_mark(mut d: ContractDriver, i: u64, place: u32) {
+    let p: ContractPhase = .Meet
+    while place_of(p) < place && p != .Done {
+        if is_marked(p, d.ends[i].side) && !has_mark(d.ends[i], p) {
+            d.broken.push("the marker after ${std.json.encode(p)} was lost or overtaken by a later one, on a reliable channel")
+            break
+        }
+        p = next(p)
+    }
+    while place_of(p) < place && p != .Done { p = next(p) }
+    if place_of(p) != place || !is_marked(p, d.ends[i].side) { d.broken.push("a marker came that no driver sends"); return }
+    if has_mark(d.ends[i], p) { d.broken.push("the marker after ${std.json.encode(p)} came twice, on a reliable channel"); return }
+    d.ends[i].marks = d.ends[i].marks | (1u32 << place)
+}
+
+priv const MARK: str = "sausage contract, over with "
+
+/// What one driver tells the other when its side is over with a phase.
+priv fn marker(phase: u32) -> Vec<u8> {
+    let out = std.bytes.of_str(MARK).view_of().to_vec()
+    out.push(phase.to_u8())
+    out
+}
+
+/// The phase in a marker; 0 when it is none.
+priv fn marked(data: [u8]) -> u32 {
+    let mark = std.bytes.of_str(MARK)
+    let n = mark.len()
+    if data.len() != n + 1u64 { return 0u32 }
+    for i in 0..n { if data[i] != mark[i] { return 0u32 } }
+    data[n].to_u32()
 }
 
 /// The bytes of the `k`th test packet: its length is in the name, so that a cut or a mix-up shows.
@@ -69,162 +324,303 @@ priv fn packet(k: u64, len: u64) -> Vec<u8> {
 }
 
 priv const SIZES: [u64; 10] = [0u64, 1u64, 7u64, platform.MAX_UNORDERED - 1u64, platform.MAX_UNORDERED, platform.MAX_UNORDERED + 1u64, 4000u64, 50000u64, 64u64, 2u64]
+/// On one channel, true for the reliable ones.
+priv const KINDS: [bool; 8] = [true, false, false, true, false, true, true, false]
+/// For `receive`, into a buffer of `BUFFER` bytes.
+priv const FITS: [u64; 5] = [9u64, 0u64, 1500u64, 1501u64, 3u64]
+priv const LOOSE: [u64; 4] = [0u64, 5u64, 1180u64, platform.MAX_UNORDERED]
 
-/// `receive` gives what `poll` gives, in the caller's buffer, and passes over what does not fit.
-priv fn check_receive(guest: u32, host: u32, rounds: u64, mut broken: Vec<str>) needs { Pair } {
-    let sizes = [9u64, 0u64, 1500u64, 1501u64, 3u64]
-    for k in 0..sizes.len() { Pair.send(1u32, host, 0u8, packet(400u64 + k, sizes[k]).view_of(), true) }
-    let into = Vec.filled<u8>(1500u64, 255u8)
-    let count = 0u64
-    for _ in 0..rounds {
-        if count == sizes.len() { break }
-        let a = Pair.receive(0u32, mut into.slice_mut(0u64, 1500u64))
-        let _ = Pair.poll(1u32)
-        if a.kind == .None { Pair.wait(); continue }
-        let (size, want) = (sizes[count], packet(400u64 + count, sizes[count]))
-        if a != (platform.NetArrival { kind: .Packet, peer_id: guest, channel: 0u8, length: size.to_u32() }) {
-            broken.push("receive said ${std.json.encode(a)} of a packet of ${size} bytes")
-            return
-        }
-        let put = if size <= 1500u64 { size } else { 0u64 }
-        for i in 0..1500u64 {
-            let right = if i < put { want[i] } else { 255u8 }
-            if into[i] != right { broken.push("receive put a packet of ${size} bytes wrong into 1500, at ${i}"); return }
-        }
-        for b in mut into { b = 255u8 }
-        count += 1u64
+priv fn name_of(side: u32) -> str { if side == 0u32 { "the listener" } else { "the dialer" } }
+
+/// The side that drops the other in this phase; 2 when none does.
+priv fn dropper(p: ContractPhase) -> u32 { match p { .ListenerDrops => 0u32, .DialerDrops => 1u32, _ => 2u32 } }
+
+priv fn begin_all(mut d: ContractDriver) needs { Pair } {
+    d.since = d.at
+    for i in 0..d.ends.len() {
+        d.ends[i].heard = std.mem.take(mut d.ends[i].early)
+        d.ends[i].heard_at = d.at
+        d.ends[i].received = 0u64
+        d.ends[i].spoiled = false
+        d.ends[i].drained = false
+        d.ends[i].over = false
     }
-    if count != sizes.len() { broken.push("receive gave ${count} of ${sizes.len()} packets") }
-    if Pair.receive(0u32, mut into.slice_mut(0u64, 1500u64)).kind != .None { broken.push("receive found something where nothing was sent") }
+    // Side 1 has the most to send. But the one that drops goes last, so that the other's packet is there before.
+    if d.ends.len() == 1 { begin(mut d, 0u64) }
+    else if dropper(d.phase) == 1u32 { begin(mut d, 0u64); begin(mut d, 1u64) }
+    else { begin(mut d, 1u64); begin(mut d, 0u64) }
 }
 
-/// On a perfect link every unordered packet arrives whole, perhaps twice and in any order, on its channel and also to everyone.
-priv fn check_unordered(guest: u32, host: u32, rounds: u64, mut broken: Vec<str>) needs { Pair } {
-    let sizes = [0u64, 5u64, 1180u64, platform.MAX_UNORDERED]
-    for k in 0..sizes.len() { Pair.send_unordered(1u32, host, 1u8, packet(500u64 + k, sizes[k]).view_of()) }
-    Pair.send_unordered(0u32, 0u32, 1u8, packet(510u64, 6u64).view_of())
-    let wanted = [packet(500u64 + k, sizes[k]) for k in 0..sizes.len()]
-    let (at_host, at_guest) = (Vec.new<platform.NetEvent>(), Vec.new<platform.NetEvent>())
-    let quiet = 0u64
-    let settle = std.num.min(2000u64, rounds)
-    // Copies come right behind, so it listens a while longer than to the last of them.
-    for _ in 0..rounds {
-        let (h, g) = (Pair.poll(0u32), Pair.poll(1u32))
-        quiet = if h.kind == .None && g.kind == .None { quiet + 1u64 } else { 0u64 }
-        if h.kind != .None { at_host.push(h) }
-        if g.kind != .None { at_guest.push(g) }
-        if quiet > 0u64 { Pair.wait() }
-        if quiet >= settle && !at_guest.is_empty() && wanted.all({ w => at_host.any({ e => e.data == w }) }) { break }
+/// What a side does at the start of a phase.
+priv fn begin(mut d: ContractDriver, i: u64) needs { Pair } {
+    let (side, peer, phase) = (d.ends[i].side, d.ends[i].peer, d.phase)
+    if phase is .MeetAgain | .MeetLast {
+        d.ends[i].last = peer
+        d.ends[i].peer = 0u32
+        if side == 1u32 { d.ends[i].away = false; Pair.dial() }
+        return
     }
-    for k in 0..wanted.len() { if !at_host.any({ e => e.data == wanted[k] }) { broken.push("the unordered packet of ${sizes[k]} bytes did not arrive whole") } }
-    if at_host.any({ e => e.kind != .Packet || e.peer_id != guest || e.channel != 1u8 || !wanted.any({ w => w == e.data }) }) { broken.push("something came that was not sent unordered") }
-    if at_guest.is_empty() || at_guest.any({ e => e.kind != .Packet || e.peer_id != host || e.channel != 1u8 || e.data != packet(510u64, 6u64) }) { broken.push("the unordered packet to everyone did not arrive as it was") }
-
-    let failed = Pair.failed_sends(0u32)
-    Pair.send_unordered(0u32, guest, 1u8, packet(520u64, platform.MAX_UNORDERED + 1u64).view_of())
-    Pair.send_unordered(0u32, guest + 1000u32, 1u8, [1u8])
-    Pair.send_unordered(0u32, guest, 9u8, [1u8])
-    if Pair.failed_sends(0u32) != failed + 3u64 { broken.push("an unordered send that is too big, to nobody or on a channel there is not was not counted") }
-    let (h, g) = hear(1u64, 1u64, settle)
-    if h.len() + g.len() != 0u64 { broken.push("an unordered packet that cannot be sent arrived") }
+    if phase is .ListenerDrops | .DialerDrops {
+        if dropper(phase) == side { drop_other(mut d, i) }
+        // Perhaps received by the time of the drop: not to be heard after it.
+        else { Pair.send(side, peer, 0u8, packet(602u64, 8u64).view_of(), true) }
+        return
+    }
+    if side == 1u32 {
+        match phase {
+            .Exchange => {
+                // Reliable on one channel: whole, once, in order, also those bigger than one datagram. Unreliable ones on another.
+                for k in 0..SIZES.len() { Pair.send(1u32, peer, 0u8, packet(k, SIZES[k]).view_of(), true) }
+                for k in 0u64..4u64 { Pair.send(1u32, peer, 1u8, packet(100u64 + k, 16u64).view_of(), false) }
+            },
+            // Unreliable packets keep their place among the reliable ones of their channel: each comes after the reliable packet
+            // it was sent after, and before the next.
+            .Order => { for k in 0..KINDS.len() { Pair.send(1u32, peer, 1u8, packet(300u64 + k, 9u64).view_of(), KINDS[k]) } },
+            .Receive => { for k in 0..FITS.len() { Pair.send(1u32, peer, 0u8, packet(400u64 + k, FITS[k]).view_of(), true) } },
+            .Unordered => { for k in 0..LOOSE.len() { Pair.send_unordered(1u32, peer, 1u8, packet(500u64 + k, LOOSE[k]).view_of()) } },
+            // Alone, it waits for the listener's marker first: see `step`.
+            .HangUp => { if d.ends.len() == 2 { Pair.hang_up(); d.ends[i].away = true } },
+            _ => {},
+        }
+        return
+    }
+    match phase {
+        .Exchange => {
+            // Peer 0 is everyone.
+            Pair.send(0u32, 0u32, 1u8, packet(200u64, 5u64).view_of(), true)
+            Pair.send(0u32, peer, 0u8, packet(201u64, 3000u64).view_of(), false)
+        },
+        .Nowhere => {
+            // Sends that cannot go anywhere are counted, and nothing comes of them.
+            let failed = Pair.failed_sends(0u32)
+            Pair.send(0u32, peer + 1000u32, 0u8, [1u8], true)
+            Pair.send(0u32, peer, 9u8, [1u8], true)
+            if Pair.failed_sends(0u32) != failed + 2u64 { d.broken.push("a send to nobody or on a channel there is not was not counted") }
+        },
+        .Unordered => { Pair.send_unordered(0u32, 0u32, 1u8, packet(510u64, 6u64).view_of()) },
+        // It has the dialer's marker of the phase before, so nothing is lost when the dialer goes.
+        .HangUp => { if d.ends.len() == 1 { Pair.send(0u32, peer, 0u8, marker(place_of(phase)).view_of(), true) } },
+        .Unsendable => {
+            let failed = Pair.failed_sends(0u32)
+            Pair.send_unordered(0u32, peer, 1u8, packet(520u64, platform.MAX_UNORDERED + 1u64).view_of())
+            Pair.send_unordered(0u32, peer + 1000u32, 1u8, [1u8])
+            Pair.send_unordered(0u32, peer, 9u8, [1u8])
+            if Pair.failed_sends(0u32) != failed + 3u64 { d.broken.push("an unordered send that is too big, to nobody or on a channel there is not was not counted") }
+        },
+        _ => {},
+    }
 }
 
-/// Over a new connection, `side` drops the other. What it sent reliably just before still arrives. `last` is side 0's name for
-/// side 1 in the connection before.
-priv fn check_drop(side: u32, last: u32, rounds: u64, mut broken: Vec<str>) -> u32 needs { Pair } {
-    let who = if side == 0u32 { "the listener" } else { "the dialer" }
-    Pair.dial()
-    let (h, g) = hear(1u64, 1u64, rounds)
-    if !(h.len() == 1 && h[0].kind == .Connected && h[0].peer_id != last && g.len() == 1 && g[0].kind == .Connected) { broken.push("dialing again did not make a new peer"); return 0u32 }
-    let (guest, host) = (h[0].peer_id, g[0].peer_id)
-    let (peer, me, other) = if side == 0u32 { (guest, host, 1u32) } else { (host, guest, 0u32) }
-
+/// `drop_peer` ends one connection. What was sent reliably just before still arrives.
+priv fn drop_other(mut d: ContractDriver, i: u64) needs { Pair } {
+    let (side, peer) = (d.ends[i].side, d.ends[i].peer)
+    let who = name_of(side)
+    // The other side may have begun before, and what it sent may be heard until the drop.
+    let late = packet(602u64, 8u64)
+    d.ends[i].heard.retain({ e => e.data != late })
     // Nobody, or everybody: neither is one connection.
     Pair.drop_peer(side, 0u32)
     Pair.drop_peer(side, peer + 1000u32)
-    if Pair.peer_count(side) != 1u32 { broken.push("${who} dropped a peer that it did not name") }
+    if Pair.peer_count(side) != 1u32 { d.broken.push("${who} dropped a peer that it did not name") }
     Pair.send(side, peer, 0u8, packet(600u64, 3000u64).view_of(), true)
     Pair.send(side, peer, 0u8, packet(601u64, 8u64).view_of(), true)
-    // Perhaps received by the time of the drop: not to be heard after it.
-    Pair.send(other, me, 0u8, packet(602u64, 8u64).view_of(), true)
     Pair.drop_peer(side, peer)
     Pair.drop_peer(side, peer)
-    if Pair.peer_count(side) != 0u32 { broken.push("${who} still counts a peer that it dropped") }
+    if Pair.peer_count(side) != 0u32 { d.broken.push("${who} still counts a peer that it dropped") }
     let failed = Pair.failed_sends(side)
     Pair.send(side, peer, 0u8, [1u8], true)
-    if Pair.failed_sends(side) != failed + 1u64 { broken.push("${who} could still send to a peer that it dropped") }
-
-    let (h, g) = if side == 0u32 { hear(1u64, 3u64, rounds) } else { hear(3u64, 1u64, rounds) }
-    let (near, far) = if side == 0u32 { (h, g) } else { (g, h) }
-    if !(near.len() == 1 && near[0].kind == .Disconnected && near[0].peer_id == peer) { broken.push("${who} did not hear just one Disconnected of the peer that it dropped") }
-    if !(far.len() == 3 && far[0].data == packet(600u64, 3000u64) && far[1].data == packet(601u64, 8u64) && far[2].kind == .Disconnected && far[2].peer_id == me) {
-        broken.push("one that ${who} dropped did not hear what was sent before, and then Disconnected")
-    }
-    let (h, g) = hear(1u64, 1u64, std.num.min(2000u64, rounds))
-    if h.len() + g.len() != 0u64 { broken.push("${h.len() + g.len()} more events came after ${who} dropped its peer") }
-    if Pair.peer_count(0u32) + Pair.peer_count(1u32) != 0u32 { broken.push("a side still counts a peer after ${who} dropped it") }
-    guest
+    if Pair.failed_sends(side) != failed + 1u64 { d.broken.push("${who} could still send to a peer that it dropped") }
 }
 
-/// Each promise that was broken, in words; none when the transport keeps them all.
-pub fn check_transport(rounds: u64 = 200000u64) -> Vec<str> needs { Pair } {
-    let broken = Vec.new<str>()
-    let (h, g) = hear(1u64, 1u64, rounds)
-    if !(h.len() == 1 && h[0].kind == .Connected && h[0].peer_id != 0u32) { broken.push("the listener did not hear one Connected with a peer id"); return broken }
-    if !(g.len() == 1 && g[0].kind == .Connected && g[0].peer_id != 0u32) { broken.push("the dialer did not hear one Connected with a peer id"); return broken }
-    let (guest, host) = (h[0].peer_id, g[0].peer_id)
-    if Pair.peer_count(0u32) != 1u32 || Pair.peer_count(1u32) != 1u32 { broken.push("each side should count one peer") }
+/// Hears one event of a side. False when there was none.
+priv fn listen(mut d: ContractDriver, i: u64, alone: bool) -> bool needs { Pair } {
+    if d.ends[i].away { return false }
+    let side = d.ends[i].side
+    if d.phase == .Receive && side == 0u32 && !d.ends[i].over { return listen_into(mut d, i) }
+    let e = Pair.poll(side)
+    if e.kind == .None { return false }
+    if alone && e.kind == .Packet && e.channel == 0u8 {
+        let phase = marked(e.data.view_of())
+        if phase != 0u32 { note_mark(mut d, i, phase); return true }
+    }
+    d.ends[i].heard_at = d.at
+    // A copy that comes while the other side still listens is no fault.
+    if alone && d.ends[i].over && d.phase == .Unordered && is_loose(d.ends[i], e) { return true }
+    if alone && d.ends[i].over { d.ends[i].early.push(move e); return true }
+    // The dialer was done with the quiet after the drop first, and is back.
+    if alone && side == 0u32 && d.phase == .AfterListener && e.kind == .Connected {
+        d.ends[i].early.push(move e)
+        d.ends[i].over = true
+        judge(mut d, i)
+        return true
+    }
+    d.ends[i].heard.push(move e)
+    true
+}
 
-    // Reliable on one channel: whole, once, in order, also those bigger than one datagram. Unreliable ones on another.
-    for k in 0..SIZES.len() { Pair.send(1u32, host, 0u8, packet(k, SIZES[k]).view_of(), true) }
-    for k in 0u64..4u64 { Pair.send(1u32, host, 1u8, packet(100u64 + k, 16u64).view_of(), false) }
-    // Peer 0 is everyone.
-    Pair.send(0u32, 0u32, 1u8, packet(200u64, 5u64).view_of(), true)
-    Pair.send(0u32, guest, 0u8, packet(201u64, 3000u64).view_of(), false)
-    let (h2, g2) = hear(SIZES.len() + 4u64, 2u64, rounds)
-    let reliable = [e.clone() for e in h2 if e.kind == .Packet && e.channel == 0u8]
-    let unreliable = [e.clone() for e in h2 if e.kind == .Packet && e.channel == 1u8]
+/// `receive` gives what `poll` gives, in the caller's buffer, and passes over what does not fit.
+priv fn listen_into(mut d: ContractDriver, i: u64) -> bool needs { Pair } {
+    let a = Pair.receive(0u32, mut d.into.slice_mut(0u64, BUFFER))
+    if a.kind == .None { d.ends[i].drained = d.ends[i].received == FITS.len(); return false }
+    d.ends[i].heard_at = d.at
+    // Alone, the other side's marker comes this way too, and then it looks once more.
+    let phase = if d.ends.len() == 1 && a.kind == .Packet && a.channel == 0u8 && a.length.to_u64() <= BUFFER { marked(d.into.view_of()[0u64..a.length.to_u64()]) } else { 0u32 }
+    if phase != 0u32 {
+        for b in mut d.into { b = 255u8 }
+        note_mark(mut d, i, phase)
+        return true
+    }
+    let k = d.ends[i].received
+    if k == FITS.len() {
+        for b in mut d.into { b = 255u8 }
+        d.broken.push("receive found something where nothing was sent")
+        d.ends[i].drained = true
+        return true
+    }
+    let size = FITS[k]
+    let want = packet(400u64 + k, size)
+    if a != (platform.NetArrival { kind: .Packet, peer_id: d.ends[i].peer, channel: 0u8, length: size.to_u32() }) {
+        d.broken.push("receive said ${std.json.encode(a)} of a packet of ${size} bytes")
+        d.ends[i].spoiled = true
+    } else {
+        let put = if size <= BUFFER { size } else { 0u64 }
+        for b in 0..BUFFER {
+            let right = if b < put { want[b] } else { 255u8 }
+            if d.into[b] != right {
+                d.broken.push("receive put a packet of ${size} bytes wrong into 1500, at ${b}")
+                d.ends[i].spoiled = true
+                break
+            }
+        }
+    }
+    for b in mut d.into { b = 255u8 }
+    d.ends[i].received = k + 1u64
+    true
+}
+
+/// Whether it is one of the packets that were sent unordered to this side.
+priv fn is_loose(end: End, e: platform.NetEvent) -> bool {
+    if e.kind != .Packet || e.peer_id != end.peer || e.channel != 1u8 { return false }
+    if end.side == 1u32 { e.data == packet(510u64, 6u64) } else { loose_packets().any({ w => w == e.data }) }
+}
+
+priv fn loose_packets() -> Vec<Vec<u8>> { [packet(500u64 + k, LOOSE[k]) for k in 0..LOOSE.len()] }
+
+/// Whether a side has heard all that it wants in this phase.
+priv fn enough(d: ContractDriver, i: u64, alone: bool) -> bool {
+    let (heard, side) = (d.ends[i].heard.len(), d.ends[i].side)
+    let settled = d.at - d.since >= d.limits.settle_ms
+    match d.phase {
+        .Meet | .MeetAgain | .MeetLast => heard >= 1u64,
+        .Exchange => heard >= (if side == 0u32 { SIZES.len() + 4u64 } else { 2u64 }),
+        .Order => side == 1u32 || heard >= KINDS.len(),
+        .Receive => side == 1u32 || d.ends[i].spoiled || d.ends[i].drained,
+        // Copies come right behind, so it listens a while longer than to the last of them.
+        .Unordered => {
+            if d.ends.any({ e => d.at - e.heard_at < d.limits.settle_ms }) || heard == 0u64 { false }
+            else { side == 1u32 || loose_packets().all({ w => d.ends[i].heard.any({ e => e.data == w }) }) }
+        },
+        .Nowhere | .Unsendable | .AfterListener | .AfterDialer => settled,
+        // Alone, the dialer cannot know when the listener heard it go, so it waits before it dials again.
+        .HangUp => if side == 0u32 { heard >= 1u64 } else { !alone || (d.ends[i].away && d.at - d.ends[i].left_at >= d.limits.settle_ms) },
+        .ListenerDrops | .DialerDrops => heard >= (if dropper(d.phase) == side { 1u64 } else { 3u64 }),
+        .Done => true,
+    }
+}
+
+/// Compares what a side heard in this phase with what it should have.
+priv fn judge(mut d: ContractDriver, i: u64) needs { Pair } {
+    let (side, peer, phase) = (d.ends[i].side, d.ends[i].peer, d.phase)
+    let heard = std.mem.take(mut d.ends[i].heard)
+    let who = name_of(side)
+    match phase {
+        .Meet | .MeetAgain | .MeetLast => {
+            let again = phase != .Meet
+            if !(heard.len() == 1 && heard[0].kind == .Connected && heard[0].peer_id != 0u32 && !(again && side == 0u32 && heard[0].peer_id == d.ends[i].last)) {
+                d.broken.push(if again { "dialing again did not make a new peer for ${who}" } else { "${who} did not hear one Connected with a peer id" })
+                // Nothing else can be checked without a connection.
+                d.phase = .Done
+                return
+            }
+            d.ends[i].peer = heard[0].peer_id
+            if Pair.peer_count(side) != 1u32 { d.broken.push("${who} should count one peer") }
+        },
+        .Exchange => {
+            if heard.any({ e => e.kind != .Packet || e.peer_id != peer || e.channel > 1u8 }) { d.broken.push("${who} heard something else than the packets of its peer") }
+            if side == 0u32 { judge_exchange(heard, mut d.broken) }
+            else if !(heard.len() == 2 && heard.any({ e => e.channel == 1u8 && e.data == packet(200u64, 5u64) }) && heard.any({ e => e.channel == 0u8 && e.data == packet(201u64, 3000u64) })) {
+                d.broken.push("the dialer did not get the packet to everyone and the big unreliable one, once each, on their channels")
+            }
+        },
+        .Order => {
+            if side == 0u32 {
+                let order = [e.data.clone() for e in heard if e.kind == .Packet && e.channel == 1u8]
+                let wanted = [packet(300u64 + k, 9u64) for k in 0..KINDS.len()]
+                if order != wanted || heard.len() != wanted.len() { d.broken.push("on one channel, ${order.len()} of ${KINDS.len()} reliable and unreliable packets came, or not in the order they were sent") }
+            } else if !heard.is_empty() { d.broken.push("${heard.len()} events came to ${who} that nobody sent") }
+        },
+        .Receive => {
+            if side == 0u32 {
+                if !d.ends[i].spoiled {
+                    if d.ends[i].received != FITS.len() { d.broken.push("receive gave ${d.ends[i].received} of ${FITS.len()} packets") }
+                }
+                if !heard.is_empty() { d.broken.push("${heard.len()} events came to ${who} that nobody sent") }
+            } else if !heard.is_empty() { d.broken.push("${heard.len()} events came to ${who} that nobody sent") }
+        },
+        // On a perfect link every unordered packet arrives whole, perhaps twice and in any order, on its channel and also to everyone.
+        .Unordered => {
+            if side == 0u32 {
+                let wanted = loose_packets()
+                for k in 0..wanted.len() { if !heard.any({ e => e.data == wanted[k] }) { d.broken.push("the unordered packet of ${LOOSE[k]} bytes did not arrive whole") } }
+                if heard.any({ e => e.kind != .Packet || e.peer_id != peer || e.channel != 1u8 || !wanted.any({ w => w == e.data }) }) { d.broken.push("something came that was not sent unordered") }
+            } else if heard.is_empty() || heard.any({ e => e.kind != .Packet || e.peer_id != peer || e.channel != 1u8 || e.data != packet(510u64, 6u64) }) {
+                d.broken.push("the unordered packet to everyone did not arrive as it was")
+            }
+        },
+        .Nowhere => { if !heard.is_empty() { d.broken.push("${heard.len()} more events came to ${who} that nobody sent") } },
+        .Unsendable => { if !heard.is_empty() { d.broken.push("an unordered packet that cannot be sent arrived, or ${heard.len()} other events at ${who}") } },
+        .HangUp => {
+            if side == 0u32 {
+                if !(heard.len() == 1 && heard[0].kind == .Disconnected && heard[0].peer_id == peer) { d.broken.push("the listener did not hear its peer go") }
+                if Pair.peer_count(0u32) != 0u32 { d.broken.push("the listener still counts a peer that went") }
+            } else {
+                if !heard.is_empty() { d.broken.push("${heard.len()} events came to ${who} that nobody sent") }
+                if !d.ends[i].away {
+                    d.broken.push("the listener was not heard to be ready for the dialer to go")
+                    d.phase = .Done
+                }
+            }
+        },
+        .ListenerDrops | .DialerDrops => {
+            let by = name_of(dropper(phase))
+            if dropper(phase) == side {
+                if !(heard.len() == 1 && heard[0].kind == .Disconnected && heard[0].peer_id == peer) { d.broken.push("${by} did not hear just one Disconnected of the peer that it dropped") }
+            } else if !(heard.len() == 3 && heard[0].data == packet(600u64, 3000u64) && heard[1].data == packet(601u64, 8u64) && heard[2].kind == .Disconnected && heard[2].peer_id == peer) {
+                d.broken.push("one that ${by} dropped did not hear what was sent before, and then Disconnected")
+            }
+        },
+        .AfterListener | .AfterDialer => {
+            let by = if phase == .AfterListener { "the listener" } else { "the dialer" }
+            if !heard.is_empty() { d.broken.push("${heard.len()} more events came to ${who} after ${by} dropped its peer") }
+            // The next `Connected` may be here already.
+            let back = if d.ends[i].early.any({ e => e.kind == .Connected }) { 1u32 } else { 0u32 }
+            if Pair.peer_count(side) != back { d.broken.push("${who} still counts a peer after ${by} dropped it") }
+        },
+        .Done => {},
+    }
+}
+
+/// What the listener heard of the dialer's packets on two channels.
+priv fn judge_exchange(heard: Vec<platform.NetEvent>, mut broken: Vec<str>) {
+    let reliable = [e.data.clone() for e in heard if e.kind == .Packet && e.channel == 0u8]
+    let unreliable = [e.data.clone() for e in heard if e.kind == .Packet && e.channel == 1u8]
     if reliable.len() != SIZES.len() { broken.push("${reliable.len()} of ${SIZES.len()} reliable packets arrived") }
     for k in 0..std.num.min(reliable.len(), SIZES.len()) {
-        if reliable[k].data != packet(k, SIZES[k]) { broken.push("reliable packet ${k} of ${SIZES[k]} bytes came out of order or changed"); break }
+        if reliable[k] != packet(k, SIZES[k]) { broken.push("reliable packet ${k} of ${SIZES[k]} bytes came out of order or changed"); break }
     }
-    if h2.any({ e => e.peer_id != guest }) { broken.push("the listener heard packets from a peer it does not know") }
     if unreliable.len() != 4u64 { broken.push("${unreliable.len()} of 4 unreliable packets arrived on a perfect link") }
     for k in 0u64..4u64 {
         let want = packet(100u64 + k, 16u64)
-        if !unreliable.any({ e => e.data == want }) { broken.push("unreliable packet ${k} did not arrive whole"); break }
+        if !unreliable.any({ u => u == want }) { broken.push("unreliable packet ${k} did not arrive whole"); break }
     }
-    let to_guest = [e.clone() for e in g2 if e.kind == .Packet && e.peer_id == host]
-    if !(to_guest.len() == 2 && to_guest.any({ e => e.channel == 1u8 && e.data == packet(200u64, 5u64) }) && to_guest.any({ e => e.channel == 0u8 && e.data == packet(201u64, 3000u64) })) {
-        broken.push("the dialer did not get the packet to everyone and the big unreliable one, once each, on their channels")
-    }
-
-    // On one channel, unreliable packets keep their place among the reliable ones: each comes after the reliable packet it
-    // was sent after, and before the next.
-    let kinds = [true, false, false, true, false, true, true, false]
-    for k in 0..kinds.len() { Pair.send(1u32, host, 1u8, packet(300u64 + k, 9u64).view_of(), kinds[k]) }
-    let (h5, _) = hear(kinds.len(), 0u64, rounds)
-    let order = [e.data.clone() for e in h5 if e.kind == .Packet && e.channel == 1u8]
-    let wanted = [packet(300u64 + k, 9u64) for k in 0..kinds.len()]
-    if order != wanted { broken.push("on one channel, ${order.len()} of ${kinds.len()} reliable and unreliable packets came, or not in the order they were sent") }
-
-    // Sends that cannot go anywhere are counted, and nothing comes of them.
-    let failed = Pair.failed_sends(0u32)
-    Pair.send(0u32, guest + 1000u32, 0u8, [1u8], true)
-    Pair.send(0u32, guest, 9u8, [1u8], true)
-    if Pair.failed_sends(0u32) != failed + 2u64 { broken.push("a send to nobody or on a channel there is not was not counted") }
-    let (h3, g3) = hear(1u64, 1u64, std.num.min(2000u64, rounds))
-    if h3.len() + g3.len() != 0u64 { broken.push("${h3.len() + g3.len()} more events came that nobody sent") }
-
-    check_receive(guest, host, rounds, mut broken)
-    check_unordered(guest, host, rounds, mut broken)
-
-    Pair.hang_up()
-    let (h4, _) = hear(1u64, 0u64, rounds)
-    if !(h4.len() == 1 && h4[0].kind == .Disconnected && h4[0].peer_id == guest) { broken.push("the listener did not hear its peer go") }
-    if Pair.peer_count(0u32) != 0u32 { broken.push("the listener still counts a peer that went") }
-
-    let second = check_drop(0u32, guest, rounds, mut broken)
-    if second != 0u32 { let _ = check_drop(1u32, second, rounds, mut broken) }
-    broken
 }

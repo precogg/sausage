@@ -15,6 +15,9 @@ pub struct DevModule {
     pub layers: Vec<str> = []
     /// What else they have for it, as in `provide { .. }`.
     pub also: Vec<str> = []
+    /// Whether they are another way to the world of `platform.Physics`. Then they go wherever that goes: also to `draw`, to requests and to
+    /// the game's editor. The world refuses their writes while it is held (ADR 0115).
+    pub of_physics: bool = false
     /// Its libraries are built only when asked for, with `bun tools/build_deps.ts --with ..`. "" for those that always are.
     pub library: str = ""
 }
@@ -22,6 +25,7 @@ pub struct DevModule {
 /// All there are. A new one is another line here. `netcode.Host` draws its members' tickets from `std.sys.Random`.
 priv fn known_modules() -> Vec<DevModule> {
     [
+        DevModule { name: "box3d_api", adapter: "box3d_dev", layers: ["Direct"], of_physics: true },
         DevModule { name: "net", adapter: "net_dev", layers: ["Sockets"], also: ["std.sys.Random.Live"] },
         DevModule { name: "voice_native", adapter: "voice_dev", layers: ["Mic", "Opus"], library: "voice" },
     ]
@@ -39,14 +43,28 @@ pub fn modules_among(packages: Vec<str>) -> Vec<DevModule> {
     all
 }
 
-/// Those that the project uses, by what `sausage sync` last found in its manifests.
-pub fn modules_of(p: Project) -> Vec<DevModule> needs { std.sys.Fs } { modules_among(locked_packages(join_path(p.dir, "sausage.lock"))) }
+pub fn runner_entry(stack: DevStack, modules: Vec<DevModule>) -> str {
+    if modules.is_empty() {
+        if stack.desktop == "runner_sdl" && stack.physics == "runner_jolt" && stack.audio == "runner_audio" { return "runner.main" }
+        if stack.desktop == "runner_bgpu" && stack.physics == "runner_box3d" && stack.audio == "runner_baudio" { return "runner_blood.main" }
+    }
+    "${HOST_PACKAGE}.main"
+}
 
-/// What `blood build` makes the program around the game from.
-pub fn runner_entry(modules: Vec<DevModule>) -> str { if modules.is_empty() { "runner.main" } else { "${HOST_PACKAGE}.main" } }
+priv fn provider(name: str) -> str {
+    let caps = match name {
+        "runner_bgpu" => ", caps: [.Env, .Process]",
+        "runner_sdl_bgpu" => ", caps: [.Env]",
+        "runner_box3d" => ", caps: [.Scheduler]",
+        "runner_baudio" => ", caps: [.Scheduler, .Clock]",
+        _ => "",
+    }
+    "Dep { name: \"${name}\"${caps}, allow_ffi: true }"
+}
 
-pub fn host_manifest(modules: Vec<DevModule>) -> str {
-    let adapters = std.text.join(["        Dep { name: \"${m.adapter}\", allow_ffi: true }\n" for m in modules], "")
+pub fn host_manifest(stack: DevStack, modules: Vec<DevModule>) -> str {
+    // runner_box3d already links box3d_dev. The world supplies its live table after opening.
+    let adapters = std.text.join(["        Dep { name: \"${m.adapter}\", allow_ffi: true }\n" for m in modules if m.name != "box3d_api"], "")
     """
     // Written by `sausage dev`. Do not edit.
     Package {
@@ -55,27 +73,46 @@ pub fn host_manifest(modules: Vec<DevModule>) -> str {
         src: "src"
         entry: "${HOST_PACKAGE}.main"
         deps: [
-            Dep { name: "runner", allow_ffi: true }
-            Dep { name: "host", allow_ffi: true }
-            Dep { name: "sdl3", allow_ffi: true }
-            Dep { name: "jolt", allow_ffi: true }
-            Dep { name: "audio", allow_ffi: true }
+            Dep { name: "runner_core", allow_ffi: true }
+            ${provider(stack.desktop)}
+            ${provider(stack.physics)}
+            ${provider(stack.audio)}
     ${adapters}    ]
         ffi: Ffi {}
     }
     """
 }
 
-pub fn host_source(modules: Vec<DevModule>) -> str {
-    let services = std.text.join([", ${m.adapter}.Host" for m in modules], "")
-    let mounted = std.text.join(["runner.Module { name: \"${m.name}\", table: ${m.adapter}.Host.table() }" for m in modules], ", ")
+pub fn host_source(stack: DevStack, modules: Vec<DevModule>) -> str {
+    let services = std.text.join([", ${m.adapter}.Host" for m in modules if m.name != "box3d_api"], "")
+    let desktop = if stack.desktop == "runner_sdl" {
+        services.push(", runner_sdl.Exports")
+        "runner_sdl.ops()"
+    } else {
+        services.push(", ${stack.desktop}.AtDesktop, ${stack.desktop}.AtGpu")
+        "(${stack.desktop}.desktop(), ${stack.desktop}.gpu())"
+    }
+    let physics = if stack.physics == "runner_box3d" {
+        services.push(", runner_box3d.AtPhysics")
+        "runner_box3d.physics()"
+    } else {
+        services.push(", runner_jolt.Exports")
+        "runner_jolt.ops()"
+    }
+    let mounted = std.text.join(["runner_core.Module { name: \"${m.name}\", table: ${m.adapter}.Host.table() }" for m in modules if m.name != "box3d_api"], ", ")
     """
     /// Written by `sausage dev`. Do not edit. The engine's runner, with the native modules that this game uses.
     namespace ${HOST_PACKAGE}
 
     pub fn main() -> u8 {
-        provide { std.sys.Host, runner.Raw, host.Raw, sdl3.Raw, jolt.Raw, audio.Raw, std.Unsafe${services} } {
-            runner.run_with([${mounted}])
+        provide { runner_core.Raw, ${stack.audio}.Exports${services} } {
+            let (desktop, gpu) = ${desktop}
+            let backend = runner_core.Backend {
+                abi: runner_core.BACKEND_ABI,
+                desktop, gpu,
+                physics: ${physics}, audio: ${stack.audio}.ops(),
+            }
+            runner_core.run_with(backend, [${mounted}])
         }
     }
     """
@@ -83,18 +120,19 @@ pub fn host_source(modules: Vec<DevModule>) -> str {
 
 /// Writes the program around the game where it changed, or takes it away where the runner alone will do: Blood checks all
 /// packages in the workspace, and one that names a module that is no longer staged would fail.
-priv fn write_host(p: Project, modules: Vec<DevModule>) needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+priv fn write_host(p: Project, stack: DevStack) needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
     let dir = join_path(p.dir, HOST_DIR)
-    if modules.is_empty() {
+    let modules = stack.modules
+    if runner_entry(stack, modules) != "${HOST_PACKAGE}.main" {
         let ours = (std.sys.Fs.read_text("${dir}/package.blood") ?? "").starts_with("// Written by `sausage dev`.")
         if ours { std.sys.Fs.remove_tree(dir)? }
         return
     }
     let workspace = join_path(p.dir, "workspace.blood")
-    require_member(workspace, std.sys.Fs.read_text(workspace) ?? "", HOST_DIR, "a package `sausage dev` builds for ${modules[0].name}")?
+    require_member(workspace, std.sys.Fs.read_text(workspace) ?? "", HOST_DIR, "a package `sausage dev` builds for the selected backends")?
     std.sys.Fs.make_dir_all("${dir}/src")?
-    let _ = write_changed("${dir}/package.blood", std.bytes.of_str(host_manifest(modules)))?
-    let _ = write_changed("${dir}/src/main.blood", std.bytes.of_str(host_source(modules)))?
+    let _ = write_changed("${dir}/package.blood", std.bytes.of_str(host_manifest(stack, modules)))?
+    let _ = write_changed("${dir}/src/main.blood", std.bytes.of_str(host_source(stack, modules)))?
 }
 
 /// Dedicated Blood cache slot for the dev runner so building it does not clobber the game library's slot (or vice versa).
@@ -120,17 +158,17 @@ priv fn runner_is_fresh(out: str, stamp: Option<u64>) -> bool needs { std.sys.Fs
 
 /// Builds the program around the game at `out`: the runner as it is, or with the modules that the game uses. Gives which Blood
 /// did it, for the runner's `--blood`. Skips invoking Blood when `out` is already up to date with its engine and host inputs.
-pub fn build_runner(p: Project, out: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+pub fn build_runner(p: Project, out: str, stack: DevStack) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
     let by = blood_version()?
-    let entry = runner_entry(modules_of(p))
+    let entry = runner_entry(stack, stack.modules)
     let stamp = runner_stamp(p, entry, by)
     if runner_is_fresh(out, stamp) { return by }
-    let built = run_blood_in(if p.dir == "." { "" } else { p.dir }, "build", ["--slot", RUNNER_SLOT, "build", entry, "-o", out.clone()].to_vec())?
+    let built = run_blood_in(if p.dir == "." { "" } else { p.dir }, "build", ["--slot", RUNNER_SLOT, "build", entry.clone(), "-o", out.clone()].to_vec())?
     if built.ok {
         if stamp is .Some(s) { std.sys.Fs.write_atomic("${out}.stamp", std.bytes.of_str("${s}")) ?? () }
         return by
     }
-    fail core.Diagnostic { code: "dev.runner_not_built", path: "${STAGED}/runner", message: words(built), fix: "fix what the message names; if that is not in your project, run `sausage doctor`" }
+    fail core.Diagnostic { code: "dev.runner_not_built", path: if entry == "${HOST_PACKAGE}.main" { HOST_DIR } else { "${STAGED}/${entry.split(".")[0]}" }, message: words(built), fix: "fix what the message names; if that is not in your project, run `sausage doctor`" }
 }
 
 /// Brings what `sausage dev` once generated in line with what is staged now, as Blood checks it with the rest. Nothing is
@@ -139,7 +177,7 @@ pub fn refresh_generated(dir: str) -> Option<core.Diagnostic> needs { std.sys.Fs
     if !file_exists(join_path(dir, "sausage.toml")) { return .None }
     let glue = file_exists(join_path(dir, "${GLUE_DIR}/package.blood"))
     if !glue && !file_exists(join_path(dir, OLD_SCHEMA_DIR)) && !file_exists(join_path(dir, SCHEMA_DIR)) { return .None }
-    try { let p = load_project(dir)?; if glue { write_glue(p)? }; drop_old_schema(p)?; .None } catch {
+    try { let p = load_project(dir)?; if glue { write_glue(p, staged_stack(p)?)? }; drop_old_schema(p)?; .None } catch {
         std.sys.IoError { path, kind } => .Some(core.Diagnostic {
             code: "sync.not_refreshed", severity: "warning", path, message: "what `sausage dev` generated could not be brought up to date: ${kind}", fix: "check that you may write there, and sync again",
         }),

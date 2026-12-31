@@ -22,7 +22,7 @@ RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings
  && echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/bullseye/ llvm-toolchain-bullseye-19 main' > /etc/apt/sources.list.d/llvm.list \
  && apt-get update && apt-get install -y clang-19 lld-19 llvm-19 \
  && rm -rf /var/lib/apt/lists/* \
- && for tool in clang clang++ ld.lld llvm-ar; do ln -s "../lib/llvm-19/bin/$tool" "/usr/bin/$tool"; done
+ && for tool in clang clang++ ld.lld llvm-ar wasm-ld; do ln -s "../lib/llvm-19/bin/$tool" "/usr/bin/$tool"; done
 
 # `release.ts check` compares this version with the pin of workspace.blood.
 ARG BLOOD=0.0.25

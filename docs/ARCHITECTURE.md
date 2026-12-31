@@ -168,21 +168,35 @@ sausage/
 │   ├── scene/                    # Ring 1 (optional): Typed Blueprints (.bp.toml + Blood DSL), variant patching, Scenes (.scene.toml) (ADR 0081)
 │   ├── scene_physics/            # Ring 1 (optional): Bodies and areas out of a resolved scene, kept in line with edits (ADR 0088)
 │   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Render, Physics, Input, Window, Host, Audio, Net, Assets, Online, Telemetry)
+│   ├── desktop_io/               # Ring 1 (optional): Host-neutral native StartArgs, OS storage dirs, file locks, pure-Blood SaveStore/OptionStore/AssetLoader and clocks (ADR 0114)
+│   ├── box3d_api/                # Ring 1 (`caps: []`, optional): Capability-free direct Box3D service, 13 joint kinds, forces, movers and WorldView (ADR 0114)
+│   ├── box3d/                    # Ring 1 (optional): Pure-Blood 3D physics over `bbox3d` behind `box3d_api` and `platform.Physics`, bit-exact native ↔ wasm32 (ADR 0114)
+│   ├── audio_baudio/             # Ring 1 (optional): Pure-Blood audio mixer + WAV/Ogg streaming + all 8 BusRackDesc DSP effects over `baudio` (ADR 0114)
 │   ├── effort/                   # Ring 1 (optional): What a frame may spend on work that can wait, such as uploads: `EffortGovernor`, `EffortProfile` (ADR 0100)
 │   ├── gpu/                      # Ring 1: Low-level Render-Graph API over `platform.Gpu` + cooked shaders
 │   ├── render/                   # Ring 1: Opinionated stylized Forward+ renderer built ON TOP of `gpu` + debug overlay
 │   ├── camera/                   # Ring 1: Cinemachine-lite CameraRig, virtual cameras, blending and `.cam.toml` (ADR 0025)
 │   ├── jolt/                     # Ring 2: JoltPhysics C++17 static lib + batched rigid/articulated C ABI shim
-│   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend + multi-device input + windowing
+│   ├── gpu_bgpu/                 # Ring 2 (optional): Window-agnostic `platform.Gpu` over `bgpu` (Vulkan, D3D12, Metal, OpenGL, WebGPU) with async wasm32 validation (ADR 0114)
+│   ├── window_bgpu/              # Ring 2 (optional): Zero-C desktop Window/Input/Host over `bgpu-window` (ADR 0114)
+│   ├── web_host/                 # Ring 2 (optional): Step-driven browser host (Window, Input, Gamepad, Pointer Lock, IndexedDB SaveStore/OptionStore, Web Locks, optional packs, Web Crypto Random) (ADR 0114)
+│   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend (or window-only) + multi-device input + windowing
 │   ├── host/                     # Ring 2 (dev only): Loads, swaps and rolls back game cdylibs for hot-reload
-│   ├── runner/                   # Ring 2 (dev only): What `sausage dev` runs: window, GPU, physics, sound and input that outlive the game's code
+│   ├── runner_core/              # Ring 2 (dev only): Backend-agnostic dev loop, DVR, tape, deck, editor IPC, pure-Blood virtual pads and `@indirect` backend contract (ADR 0114)
+│   ├── runner_sdl/, runner_bgpu/, runner_sdl_bgpu/, runner_jolt/, runner_box3d/, runner_audio/, runner_baudio/  # Ring 2 (dev only): Pluggable desktop/GPU, physics and audio backend providers (ADR 0114)
+│   ├── runner/                   # Ring 2 (dev only): Stock `sdl-jolt` `sausage dev` host entry over `runner_core`
+│   ├── runner_blood/             # Ring 2 (dev only): Stock pure-Blood `sausage dev` host entry over `runner_core` with zero C archives (ADR 0114)
+│   ├── box3d_dev/                # Ring 2 (dev only): Rule D reload bridge for `box3d_api.Direct` (ADR 0114)
 │   ├── guest/                    # Ring 2 (dev only): The same services inside a reloadable game library
 │   ├── audio/                    # Ring 2: Multi-bus SDL_AudioStream mixer + WAV/OGG/DSP + headless Audio Probe
+│   ├── audio_baudio_native/      # Ring 2 (optional): Native audio device output thread for `audio_baudio` (WASAPI, Core Audio, dlopen ALSA/PulseAudio) (ADR 0114)
+│   ├── audio_baudio_web/         # Ring 2 (optional): Browser AudioWorklet PCM sink via MessagePort for main-WASM `audio_baudio` (ADR 0114)
 │   ├── sfx/                      # Ring 1: Named sound cues, `.buses.toml` racks, `.mix.toml` snapshots and procedural synth (ADR 0021, ADR 0050)
 │   ├── vfx/                      # Ring 1: Particles, trails, decals and budgeted VFX batches (ADR 0022)
 │   ├── fx/                       # Ring 1: Unified effect bundles (`.fx.toml`), haptics and show stage (ADR 0023, ADR 0043)
 │   ├── net/                      # Ring 2: ENet and libsodium static libs + UDP transport behind `platform.Net` and `platform.Sockets`
 │   ├── net_dev/                  # Ring 2 (dev only): The sockets of `net` in the program around the game, so that a reload keeps them (ADR 0074)
+│   ├── net_web/                  # Ring 2 (optional): WebRTC DataChannel transport + rendezvous rooms + hidden-tab tick worker behind `platform.Net`, `Sockets`, `Online` (ADR 0114)
 │   ├── steam/                    # Ring 2: libsteam_api loaded at run time; lobbies behind `platform.Online`, Steam Datagram Relay behind `platform.Net` (ADR 0068); Deck, Big Picture, overlay and keyboard over `platform.Host` and `Window` (ADR 0073); achievements, stats and Steam Cloud behind `awards.Storefront` and `save.Cloud` (ADR 0094); DLC and the Workshop as `steam.Content` (ADR 0089)
 │   ├── content/                  # Ring 1: Optional packs on request (`content.Delivery`, `LocalDelivery`), and packs and mods from a store (`content.Shop` over `content.Store`), for a game that names it (ADR 0089)
 │   ├── content_dev/              # Ring 1 (dev only): Disk faults for its tests (`content_dev.ContentChaos`) and a small shipped game (ADR 0089)
@@ -214,6 +228,7 @@ sausage/
 │   ├── cook/                     # Ring 1: Incremental content-hashed asset & shader cooker
 │   └── cli/                      # Ring 1: The `sausage` front-door CLI and embedded guides
 ├── shaders/                      # Built-in WGSL shaders (shadow, forward/cel, ink, sky, ui, msdf, debug, tonemap)
+├── third_party/                  # Audited, manifest-hashed vendored Blood sources (`bgpu`, `baudio`) and `.before` patch originals (ADR 0114)
 ├── vendor/                       # Pinned native sources/build scripts (SDL3, JoltPhysics, ENet, libsodium, libopus)
 ├── games/
 │   └── ragball/                  # Full showcase game built with `sausage new` (ADR 0031)
