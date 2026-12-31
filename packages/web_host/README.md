@@ -32,3 +32,9 @@ Browsers can delete what a site has stored. Offer `Session.export_slot` with `Se
 ## Optional packs
 
 `session.fetch_pack("extra")` starts to fetch a pack and what has to come with it, and returns at once. Call `session.poll_packs()` between two steps. It mounts a pack that has come, or returns the `core.Diagnostic` that says why it was refused. A refused pack changes nothing, and the next request goes past the browser's cache. The check of a pack runs in one frame and hashes every byte, so keep optional packs small or mount them behind a loading screen. In a game with other players, do not call `poll_packs` during a session unless the pack is cosmetic.
+
+For the portable API, provide `web_host.Delivery(session.delivery)` under `assets.Memory(session.memory.handle)`. A manifest with just boot under `packs` starts without fetching anything under `optional`. Keep required packs and their patches under `packs`.
+
+Ask for optional packs with `content.Delivery.request_pack(id, priority)`. Call `session.poll_packs()` between frames to start queued downloads, apply cancellations, update byte counts and mount arrivals. The highest priority request goes first, with dependencies and patches fetched in parallel. Read changes with `content.Delivery.poll` or inspect `content.view()`. A failed request reports `Corrupt` with a diagnostic in the pack status. Request it again to retry.
+
+For games that assign controllers themselves, call `session.set_auto_seats(false)`. Polling still updates `session.pads()` and leaves keyboard and mouse input on seat zero.
