@@ -47,9 +47,16 @@ RUN bun tools/build_deps.ts --with voice
 FROM base AS packages
 WORKDIR /src
 COPY package.lock .
-# A workspace of nothing but the pin, so that another member makes no other image. Blood keeps what it fetches
-# to its user, and here others copy it.
-RUN printf 'Workspace {\n    members: []\n    toolchain: "%s"\n}\n' "$BLOOD" > workspace.blood \
+# A workspace of little but the pin, so that another member makes no other image. Its one package asks for what package.lock
+# gives capabilities, as Blood fetches such a package only for one that grants them. Blood keeps what it fetches to its user,
+# and here others copy it.
+RUN printf 'Workspace {\n    members: ["seed"]\n    toolchain: "%s"\n}\n' "$BLOOD" > workspace.blood \
+ && mkdir -p seed/src && echo 'namespace seed' > seed/src/seed.blood \
+ && awk 'BEGIN { print "Package {\n    name: \"seed\"\n    version: \"0.0.0\"\n    src: \"src\"\n    deps: [" } \
+      $1 == "name:" { name = $2 } $1 == "url:" { url = $2 } $1 == "path:" { path = $2 } \
+      $1 == "ref:" { tag = $2; sub("refs/tags/", "", tag) } \
+      $1 == "caps:" { print "        Dep { name: " name ", source: .Git { url: " url ", tag: " tag ", path: " path " }, " $0 " }" } \
+      END { print "    ]\n}" }' package.lock > seed/package.blood \
  && XDG_CACHE_HOME=/tmp/cache blood pkg fetch \
  && chmod -R a+rX /tmp/cache/blood/v1/pkgs
 
