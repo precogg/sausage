@@ -1,6 +1,7 @@
 import { createStepHost } from "../../../third_party/bgpu/pkg/bgpu-hal/web/bgpu.js";
 import { createAudioHost } from "../../audio_baudio_web/web/bridge";
 import { createNetHost, createHiddenTickDriver } from "../../net_web/web/bridge";
+import { createVoiceHost } from "../../voice_web/web/bridge";
 import { inputs } from "./input";
 import { optionalPacks, type Pack } from "./packs";
 import { openStorage } from "./storage";
@@ -57,8 +58,10 @@ export async function start(
   const host = await createStepHost();
   const storage = await openStorage(game.game_id);
   const audio = createAudioHost();
+  const voice = createVoiceHost();
+  const query = new URLSearchParams(location.search);
   const net = createNetHost({
-    rendezvousUrl: options.rendezvousUrl ?? game.rendezvous ?? "",
+    rendezvousUrl: options.rendezvousUrl ?? query.get("rendezvous") ?? game.rendezvous ?? "",
     relay_only: options.relay_only ?? game.relay_only ?? false,
   });
   const controller = new AbortController();
@@ -82,6 +85,7 @@ export async function start(
     try {
       if (!trapped && handle) program.sausage_stop(handle);
     } finally {
+      voice.close();
       void audio.close();
       net.close();
       storage.close();
@@ -151,6 +155,7 @@ export async function start(
       storage.imports(host),
       optionalPacks(base, game.optional ?? [], signal, host),
       audio.imports(memory),
+      voice.imports(memory),
       net.imports(memory),
       options.imports ? options.imports(memory) : {},
       {
@@ -196,6 +201,7 @@ export async function start(
       stop,
       storage: storage.state,
       audio: audio.stats,
+      voice: voice.stats,
       net: net.stats,
       stats: () => structuredClone({ ...stats, traps, lastLog }),
     };
