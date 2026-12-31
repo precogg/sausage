@@ -18,7 +18,7 @@
  * Of each kind of finding the first one is made as small as it gets. Its pack goes to build/pack_finder.found/, and this prints a line for broken.txt.
  *
  * To keep a finding: mend the reader, put that line at the end of broken.txt with the right verdict for VERDICT (ADR 0099 and the head of
- * patty_broken_v1.txt have them) and a few words on what is wrong, then `bun packages/assets/vectors/broken.ts` and
+ * patty_broken_v2.txt have them) and a few words on what is wrong, then `bun packages/assets/vectors/broken.ts` and
  * `blood test packages/assets -k "each broken pack"`. A reader that still traps ends that test.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Random } from "../../../tools/lib/random";
 import { ROOT, fail, program, run } from "../../../tools/lib/run";
-import { CHUNK, CHUNK_BYTES, ENTRY, HEADER, TABLE, byBytes, changed, crc32c, field, hex, named, placeOf, readChange, sha256, sizeOf, tableOf, wholes, wyhash, type Change, type Fields, type Parts } from "./broken";
+import { CHUNK, CHUNK_BYTES, ENTRY, HEADER, TABLE, byBytes, changed, crc32c, field, hex, named, placeOf, readChange, sha256, sizeOf, tableOf, wholes, xxh64, type Change, type Fields, type Parts } from "./broken";
 
 const READER = join(ROOT, "build", program("pack_finder"));
 const FOUND = join(ROOT, "build/pack_finder.found");
@@ -152,7 +152,7 @@ const STEPS: Record<string, (r: Random, b: Buffer) => Buffer> = {
   // What somebody who means harm makes right again. The checksum of the table is always one of them, but for `careless`.
   mendNames: (_, b) => {
     const all = records(b, "entry");
-    const sorted = all.map(at => { const e = Buffer.from(b.subarray(at, at + sizeOf(ENTRY))), name = nameOf(b, at) ?? Buffer.alloc(0); e.writeBigUInt64LE(wyhash(name)); return { e, name }; })
+    const sorted = all.map(at => { const e = Buffer.from(b.subarray(at, at + sizeOf(ENTRY))), name = nameOf(b, at) ?? Buffer.alloc(0); e.writeBigUInt64LE(xxh64(name)); return { e, name }; })
       .sort((x, y) => { const [i, k] = [x.e.readBigUInt64LE(), y.e.readBigUInt64LE()]; return i < k ? -1 : i > k ? 1 : byBytes(x.name.toString("latin1"), y.name.toString("latin1")); });
     all.forEach((at, i) => sorted[i].e.copy(b, at));
     return b;
@@ -218,7 +218,7 @@ async function read(packs: Pick<Try, "bytes" | "start">[], silence = SILENCE_MS)
   return code ? { lines, end: `it stops the program (${reader.signalCode ?? `exit code ${code}`}): ${(await said).split(/\n\s*backtrace/)[0].trim().replace(/\s*\n\s*/g, " | ").replace(/#[0-9a-f]{64}/g, "")}` } : { lines };
 }
 
-const EMPTY = wyhash(Buffer.alloc(0)).toString(16).padStart(16, "0");
+const EMPTY = xxh64(Buffer.alloc(0)).toString(16).padStart(16, "0");
 function faultOf(line: string, whole: Whole, bytes: Buffer): string | undefined {
   const [said, wrong] = line.split(" ! "), words = said.split(" "), memory = Number(words.at(-1));
   answers.set(words[0], (answers.get(words[0]) ?? 0) + 1);

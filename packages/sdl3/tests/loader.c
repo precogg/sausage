@@ -274,7 +274,7 @@ static uint64_t ask_picture(const char *path) {
     size_t len = 0;
     void *file = SDL_LoadFile(path, &len);
     CHECK(file);
-    const uint64_t hash = sg_wyhash(file, len);
+    const uint64_t hash = sg_xxh64(file, len);
     SDL_free(file);
     return ask_file(path, len, hash, SG_DECODE_PNG);
 }
@@ -585,7 +585,7 @@ static bool without_memory(int nth, uint32_t threads) {
     uint64_t tokens[7];
     uint32_t some = 0;
     for (int i = 0; i < 7; ++i) {
-        tokens[i] = i < 6 ? ask_for(n, &odd[all[i].odd], all[i].decode) : ask_file(path, whole_len, sg_wyhash(whole, whole_len), SG_AS_IT_IS);
+        tokens[i] = i < 6 ? ask_for(n, &odd[all[i].odd], all[i].decode) : ask_file(path, whole_len, sg_xxh64(whole, whole_len), SG_AS_IT_IS);
         CHECK(tokens[i] || RAN_OUT);
         some += tokens[i] != 0;
     }
@@ -685,7 +685,7 @@ static void hangs(void) {
     sausage_sdl_loader_sounds(loader, (uint64_t)(uintptr_t)&decoder);
     const char *sound = path_of("sound", 1);
     save(sound, (const uint8_t *)"RIFFsome", 8);
-    CHECK(ask_file(sound, 8, sg_wyhash((const uint8_t *)"RIFFsome", 8), SG_DECODE_SOUND));
+    CHECK(ask_file(sound, 8, sg_xxh64((const uint8_t *)"RIFFsome", 8), SG_DECODE_SOUND));
     wait_for(&decoding, 1);
     SDL_SetAtomicInt(&reads_hang, 1);
     ask(1, 5);

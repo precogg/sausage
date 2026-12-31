@@ -43,7 +43,7 @@ uint32_t sausage_sdl_loader_mount(
 // nobody has to wait, and no file is closed while a thread reads from it. With the numbers of before it takes back what was mounted.
 void sausage_sdl_loader_publish(uint64_t loader, uint64_t generation, const uint64_t *mounts, size_t mount_count);
 // The file at `path`, or when `mount` is not 0, an asset of that pack, as SgAsset in patty.h has it: its SHA-256, and its pieces. It must
-// have so many bytes, and the hash std.hash.wyhash gives them. Neither of the two fails, and `why` says for what reason. All that is
+// have so many bytes, and the hash core.stable_hash gives them. Neither of the two fails, and `why` says for what reason. All that is
 // passed is copied. Returns the token, which comes out of sausage_sdl_loader_try_next once unless it is cancelled. 0 when there is no memory
 // left, and for what cannot be, such as pieces that do not make up the size: then nothing comes.
 uint64_t sausage_sdl_loader_enqueue(

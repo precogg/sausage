@@ -1,5 +1,5 @@
 #pragma once
-// Reads assets out of `.patty` packs, version 1 (ADR 0089). Nothing here reads the table of a pack: only packages/assets does, and with
+// Reads assets out of `.patty` packs, version 2 (ADR 0089). Nothing here reads the table of a pack: only packages/assets does, and with
 // each asset it says which pieces that is made of (ADR 0099). What it says is looked at here as if it were wrong. Nothing here needs SDL.
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,7 +12,7 @@ typedef struct SgPack SgPack;
 
 // What the table of a pack says of one asset. `pieces` has the records of its pieces one after the other, as they are in the table.
 typedef struct SgAsset {
-    uint64_t bytes, hash; // unpacked, and what std.hash.wyhash gives them
+    uint64_t bytes, hash; // unpacked, and what core.stable_hash gives them
     uint8_t sha256[32];
     const uint8_t *pieces;
     size_t pieces_len; // in bytes
@@ -48,5 +48,5 @@ SgRead sg_asset_read(const SgPack *p, const SgAsset *a, uint8_t *out, size_t out
 // They may be damaged: nothing was compared but a piece that had to be unpacked.
 SgRead sg_asset_peek(const SgPack *p, const SgAsset *a, uint8_t *out, size_t *len, uint8_t scratch[SG_SCRATCH]);
 
-// std.hash.wyhash with seed 0, which names cooked files.
-uint64_t sg_wyhash(const uint8_t *data, size_t len);
+// XXH64 with seed 0, as core.stable_hash, which names cooked files.
+uint64_t sg_xxh64(const uint8_t *data, size_t len);

@@ -34,4 +34,4 @@ if (WINDOWS) {
 } else {
   run([CC, "-std=gnu11", ...flags, ...sanitizer, "tests/patty.c", "-lpthread", "-o", exe], { cwd: PACKAGE });
 }
-run([exe, resolve(PACKAGE, "../assets/vectors/patty_v1.txt"), tmp], { env });
+run([exe, resolve(PACKAGE, "../assets/vectors/patty_v2.txt"), tmp], { env });

@@ -202,7 +202,7 @@ static void read_bytes(Load *l, uint8_t *scratch) {
         l->len = (size_t)l->bytes;
         // A pack looks at the hash itself, and at more than that.
         if (l->mount) note(l, sg_asset_read(l->mount->pack, &l->asset, l->data, l->len, scratch));
-        else if ((l->len && SDL_ReadIO(io, l->data, l->len) != l->len) || sg_wyhash(l->data, l->len) != l->hash) SDL_strlcpy(l->why, DAMAGED, sizeof(l->why));
+        else if ((l->len && SDL_ReadIO(io, l->data, l->len) != l->len) || sg_xxh64(l->data, l->len) != l->hash) SDL_strlcpy(l->why, DAMAGED, sizeof(l->why));
         if (!l->why[0] && l->decode) {
             uint32_t w, h;
             const uint64_t pixels = pixels_in(l->data, l->len, &w, &h);

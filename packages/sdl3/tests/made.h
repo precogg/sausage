@@ -29,7 +29,7 @@ static void pack_begin(void) {
 
 // Adds an asset. Each piece of it for which `packed` has a bit is in LZ4 that packs nothing, which is about as long as LZ4 can be.
 static Asset pack_add(const uint8_t *data, size_t len, uint32_t packed) {
-    Asset a = { .bytes = len, .hash = sg_wyhash(data, len) };
+    Asset a = { .bytes = len, .hash = sg_xxh64(data, len) };
     sha_text(data, len, a.sha256);
     for (size_t from = 0, i = 0; from < len; from += PIECE_BYTES, ++i) {
         const size_t n = len - from < PIECE_BYTES ? len - from : PIECE_BYTES;
