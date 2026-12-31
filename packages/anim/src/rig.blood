@@ -10,6 +10,7 @@ pub struct Joint {
     pub name: str
     pub parent: u32 = NO_PARENT
     pub offset: core.V3 = core.V3 {}
+    pub rest_turn: core.Quat = core.Quat.identity()
     pub inverse_bind: Affine = Affine {}
 }
 
@@ -26,6 +27,9 @@ pub struct Clip {
 pub struct Rig {
     pub joints: Vec<Joint> = []
     pub root_motion_joint: u64 = 0
+    /// Model-space bounds before skinning or shape keys. Absent for SSA1 and skeletons without a mesh.
+    pub bounds: core.Aabb = core.Aabb {}
+    pub has_bounds: bool = false
     pub clips: Vec<Clip> = []
     /// Packed poses at FPS: root offset as 3 f32, then each joint rotation as 4 signed 16-bit fractions.
     pub frames: Vec<u8> = []
@@ -36,10 +40,26 @@ pub struct Pose {
     pub turns: Vec<core.Quat> = []
 }
 
-pub const MAGIC: u32 = 0x31415353u32 // "SSA1" (Sausage Anim v1)
+priv const SSA1: u32 = 0x31415353u32
+pub const MAGIC: u32 = 0x32415353u32 // SSA2
+pub const HEADER_BYTES: u64 = 44
 pub const NAME_BYTES: u64 = 32
-pub const JOINT_BYTES: u64 = 96
+pub const JOINT_BYTES: u64 = 112
 pub const CLIP_BYTES: u64 = 52
+
+/// The local pose before any clip, with full precision rotations.
+pub fn Rig.rest_pose(r: Rig) -> Pose {
+    let out = Pose { turns: Vec.with_capacity<core.Quat>(r.joints.len()) }
+    r.rest_pose_into(mut out)
+    out
+}
+
+/// Reuses the room in the pose for repeated playback.
+pub fn Rig.rest_pose_into(r: Rig, mut out: Pose) {
+    out.root = if r.joints.is_empty() { core.V3 {} } else { r.joints[r.root_motion_joint].offset }
+    out.turns.clear()
+    for j in r.joints { out.turns.push(j.rest_turn) }
+}
 
 pub fn Rig.frame_bytes(r: Rig) -> u64 { 12 + r.joints.len() * 8 }
 pub fn Clip.duration(c: Clip) -> f32 { (c.count - 1).to_f64().to_f32() / FPS }
@@ -64,14 +84,18 @@ priv fn push_f32s(mut out: std.bytes.Bytes, xs: [f32]) {
 }
 
 pub fn Rig.encode(r: Rig) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(16 + r.joints.len() * JOINT_BYTES + r.clips.len() * CLIP_BYTES + r.frames.len())
+    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + r.joints.len() * JOINT_BYTES + r.clips.len() * CLIP_BYTES + r.frames.len())
     for x in [MAGIC, r.joints.len().to_u32(), r.root_motion_joint.to_u32(), r.clips.len().to_u32()] { out.push_u32_le(x) }
+    out.push_u32_le(if r.has_bounds { 1u32 } else { 0u32 })
+    for v in [r.bounds.min, r.bounds.max] { push_f32s(mut out, [v.x, v.y, v.z]) }
     for j in r.joints {
         push_name(mut out, j.name)
         out.push_u32_le(j.parent)
         let b = j.inverse_bind
         push_f32s(mut out, [j.offset.x, j.offset.y, j.offset.z])
         push_f32s(mut out, [b.x.x, b.x.y, b.x.z, b.y.x, b.y.y, b.y.z, b.z.x, b.z.y, b.z.z, b.o.x, b.o.y, b.o.z])
+        let q = j.rest_turn
+        push_f32s(mut out, [q.x, q.y, q.z, q.w])
     }
     for c in r.clips {
         push_name(mut out, c.name)
@@ -92,17 +116,32 @@ priv fn name_at(d: [u8], at: u64) -> str {
 
 /// All that a pose is made of is finite, so no file can put a NaN into what is drawn or simulated.
 pub fn Rig.decode(d: [u8]) -> Rig fails { BadRig } {
-    if d.len() < 16 || std.bytes.load_u32_le(d, 0) != MAGIC { fail BadRig { why: "not a cooked sausage animation file" } }
+    let magic = if d.len() < 16 { 0u32 } else { std.bytes.load_u32_le(d, 0) }
+    if magic != SSA1 && magic != MAGIC { fail BadRig { why: "not a cooked sausage animation file" } }
     let (joint_count, clip_count) = (u32_at(d, 4), u32_at(d, 12))
-    let clips_at = 16 + joint_count * JOINT_BYTES
+    let (header, stride) = if magic == SSA1 { (16u64, 96u64) } else { (HEADER_BYTES, JOINT_BYTES) }
+    let clips_at = header + joint_count * stride
     let frames_at = clips_at + clip_count * CLIP_BYTES
     let r = Rig { root_motion_joint: u32_at(d, 8) }
     if frames_at > d.len() || r.root_motion_joint >= joint_count { fail BadRig { why: "truncated animation file" } }
+    if magic == MAGIC {
+        r.has_bounds = u32_at(d, 16) == 1
+        r.bounds = core.Aabb { min: v3_at(d, 20), max: v3_at(d, 32) }
+        if u32_at(d, 16) > 1 || !r.bounds.min.is_finite() || !r.bounds.max.is_finite() || !r.bounds.contains(r.bounds.max) {
+            fail BadRig { why: "invalid mesh bounds" }
+        }
+    }
     for i in 0..joint_count {
-        let at = 16 + i * JOINT_BYTES
+        let at = header + i * stride
         let parent = std.bytes.load_u32_le(d, at + 32)
         if parent != NO_PARENT && parent.to_u64() >= i { fail BadRig { why: "joint ${i} comes before its parent" } }
+        let rest_turn = if magic == SSA1 { core.Quat.identity() } else {
+            core.Quat.new(f32_at(d, at + 96), f32_at(d, at + 100), f32_at(d, at + 104), f32_at(d, at + 108))
+        }
+        let norm = rest_turn.dot(rest_turn)
+        if !std.f32.is_finite(norm) || std.f32.abs(norm - 1.0f32) > 0.001f32 { fail BadRig { why: "joint ${i} has an invalid rest rotation" } }
         r.joints.push(Joint {
+            rest_turn,
             name: name_at(d, at), parent, offset: v3_at(d, at + 36),
             inverse_bind: Affine { x: v3_at(d, at + 48), y: v3_at(d, at + 60), z: v3_at(d, at + 72), o: v3_at(d, at + 84) },
         })

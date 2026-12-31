@@ -3,11 +3,11 @@ namespace core
 
 /// The longest saved state that `unpack_state` reads, which is what `packages/host` takes.
 pub const MAX_HOT_BYTES: u64 = 0x0FFF_FFFFu64
-/// The most memory that one saved state may ask for: the length of each list times the size of its items, and the bytes of each text.
+/// The most memory that one saved state may ask for: collection items, hash indices and the bytes of each text.
 pub const MAX_HOT_ALLOC: u64 = 0x4000_0000u64
 /// The most work for items that take no bytes, such as an empty struct in a list: one for each, and one for each record in it.
 pub const MAX_HOT_EMPTY: u64 = 16_777_216u64
-/// How deep structs, enums, lists and options may lie in each other.
+/// How deep structs, enums, collections and options may lie in each other.
 pub const MAX_HOT_DEPTH: u32 = 200u32
 /// What a list may reserve before its items have shown that they are there.
 priv const MAX_PREALLOC_BYTES: u64 = 1_048_576u64
@@ -20,13 +20,13 @@ pub struct HotWriter {
     pub bytes: Vec<u8> = []
     priv alloc_used: u64 = 0u64
     priv empty_used: u64 = 0u64
-    /// All structs, enums, lists and options so far.
+    /// All structs, enums, collections and options so far.
     priv opened: u64 = 0u64
     priv depth: u32 = 0u32
     priv deepest: u32 = 0u32
 }
 
-/// Writes after what is in `bytes`. Who saves often hands in the same list again, and takes no memory once it is long enough.
+/// Writes after what is in `bytes`. Reuse it to avoid growing the output on later saves. Maps and sets also need scratch space to sort their keys.
 pub fn HotWriter.new(move bytes: Vec<u8>) -> HotWriter { HotWriter { bytes: move bytes } }
 
 /// A place in the bytes of a saved state, and what reading may still cost. After a failure it is of no more use.
@@ -63,7 +63,8 @@ priv fn is_within(w: HotWriter, max_bytes: u64, alloc_budget: u64, empty_budget:
 /// but nobody can tell a changed number from another one: whoever keeps a state where it may be damaged adds a checksum.
 ///
 /// The bytes are those of `bind.Pack`: fields in declaration order with nothing between them, whole numbers above `u8` as
-/// varints, floats as they are, a length before a text or list, and the number of the variant before an enum's fields. Another
+/// varints, floats as they are, a length before a text or collection, and the number of the variant before an enum's fields.
+/// Maps and sets follow their length with entries in ascending byte order of the encoded keys. Another
 /// format needs a line in `layout_of` that says so, as the host compares nothing else.
 ///
 /// Every field needs a default: it is what the field holds after a reload that adds it. Fixed-size
@@ -100,7 +101,7 @@ pub fn hot_depth_exceeded(path: str, mut out: Vec<str>) -> bool {
 }
 priv fn is_cyclic(lines: Vec<str>) -> bool { !lines.is_empty() && lines[lines.len() - 1] == HOT_CYCLE }
 
-/// Before the fields of a struct or enum, the items of a list and the value of an option. False when it lies too deep: then
+/// Before the fields of a struct or enum, the items of a collection and the value of an option. False when it lies too deep: then
 /// nothing more is saved of it, and `checked_limit` says so.
 @inline
 pub fn hot_save_enter(mut out: HotWriter) -> bool {
@@ -325,7 +326,114 @@ impl HotState for str {
     }
 }
 
-// -------- lists and options --------
+// -------- collections and options --------
+
+@inline
+priv fn save_item<T: HotState>(item: T, mut out: HotWriter) {
+    let (at, opened) = (out.bytes.len(), out.opened)
+    HotState.save(item, mut out)
+    if out.bytes.len() == at { out.empty_used += 1u64 + out.opened - opened }
+}
+@inline
+priv fn load_item<T: HotState>(bytes: [u8], mut r: HotReader) -> T fails { std.Malformed } {
+    let (at, opened) = (r.at, r.opened)
+    let item: T = HotState.load(bytes, mut r)?
+    if r.at == at {
+        let work = 1u64 + r.opened - opened
+        if work > r.empty_budget { fail std.Malformed { at } }
+        r.empty_budget -= work
+    }
+    item
+}
+
+/// Sort the wire representation, so neither a hash table's order nor a key's native ordering matters.
+/// Keep one scratch buffer for all keys and use the same writer to account for their depth and size.
+@derive(Copy)
+priv struct HotKey { index: u64, start: u64, end: u64 }
+
+priv fn sorted_keys<K: HotState>(keys: [K], size: u64, mut out: HotWriter) -> (Vec<u8>, Vec<HotKey>) {
+    put_varint(keys.len(), mut out.bytes.items)
+    out.alloc_used += keys.len() * size
+    let saved = std.mem.replace(mut out.bytes, [])
+    let order = Vec.with_capacity<HotKey>(keys.len())
+    for i in 0..keys.len() {
+        let start = out.bytes.len()
+        save_item(keys[i], mut out)
+        order.push(HotKey { index: i, start, end: out.bytes.len() })
+    }
+    let encoded = std.mem.replace(mut out.bytes, move saved)
+    let bytes = encoded.view_of()
+    order.sort_by { a, b => std.bytes.cmp(bytes[a.start..a.end], bytes[b.start..b.end]) }
+    (move encoded, move order)
+}
+
+/// Charge for the hash index as well as keys and values. Grow only as entries arrive.
+priv const INDEX_BYTES: u64 = 16u64
+priv fn collection_count(bytes: [u8], size: u64, mut r: HotReader) -> u64 fails { std.Malformed } {
+    hot_enter(mut r)?
+    let from = r.at
+    let count = take_varint(bytes, mut r, std.u64.MAX)?
+    if count > r.alloc_budget / size { fail std.Malformed { at: from } }
+    r.alloc_budget -= count * size
+    count
+}
+
+impl<K: HotState + std.Eq + std.Hash, V: HotState> HotState for Map<K, V> {
+    fn describe(path: str, mut out: Vec<str>) {
+        if hot_depth_exceeded(path, mut out) { return }
+        hot_line(path, "map", mut out)
+        HotState.describe<K>("${path}[key]", mut out)
+        HotState.describe<V>("${path}[value]", mut out)
+    }
+    fn save(x: Self, mut out: HotWriter) {
+        if !hot_save_enter(mut out) { return }
+        let (bytes, order) = sorted_keys(x.keys_view(), INDEX_BYTES + std.mem.size_of<K>() + std.mem.size_of<V>(), mut out)
+        let values = x.values_view()
+        for k in order {
+            put_bytes(bytes.view_of()[k.start..k.end], mut out.bytes.items)
+            save_item(values[k.index], mut out)
+        }
+        hot_save_leave(mut out)
+    }
+    fn load(bytes: [u8], mut r: HotReader) -> Map<K, V> fails { std.Malformed } {
+        let count = collection_count(bytes, INDEX_BYTES + std.mem.size_of<K>() + std.mem.size_of<V>(), mut r)?
+        let out = Map.new<K, V>()
+        for _ in 0..count {
+            let at = r.at
+            let key: K = load_item(bytes, mut r)?
+            if out.contains(key) { fail std.Malformed { at } }
+            let value: V = load_item(bytes, mut r)?
+            out.insert(move key, move value)
+        }
+        hot_leave(mut r)
+        out
+    }
+}
+
+impl<T: HotState + std.Eq + std.Hash> HotState for Set<T> {
+    fn describe(path: str, mut out: Vec<str>) {
+        if hot_depth_exceeded(path, mut out) { return }
+        hot_line(path, "set", mut out)
+        HotState.describe<T>("${path}[]", mut out)
+    }
+    fn save(x: Self, mut out: HotWriter) {
+        if !hot_save_enter(mut out) { return }
+        let (bytes, order) = sorted_keys(x.items_view(), INDEX_BYTES + std.mem.size_of<T>(), mut out)
+        for k in order { put_bytes(bytes.view_of()[k.start..k.end], mut out.bytes.items) }
+        hot_save_leave(mut out)
+    }
+    fn load(bytes: [u8], mut r: HotReader) -> Set<T> fails { std.Malformed } {
+        let count = collection_count(bytes, INDEX_BYTES + std.mem.size_of<T>(), mut r)?
+        let out = Set.new<T>()
+        for _ in 0..count {
+            let at = r.at
+            let item: T = load_item(bytes, mut r)?
+            if !out.insert(move item) { fail std.Malformed { at } }
+        }
+        hot_leave(mut r)
+        out
+    }
+}
 
 impl<T: HotState> HotState for Vec<T> {
     fn describe(path: str, mut out: Vec<str>) {
@@ -339,29 +447,17 @@ impl<T: HotState> HotState for Vec<T> {
         put_varint(items.len(), mut out.bytes.items)
         out.alloc_used += items.len() * std.num.max(std.mem.size_of<T>(), 1u64)
         for i in 0..items.len() {
-            let (at, opened) = (out.bytes.len(), out.opened)
-            HotState.save(items[i], mut out)
-            if out.bytes.len() == at { out.empty_used += 1u64 + out.opened - opened }
+            save_item(items[i], mut out)
         }
         hot_save_leave(mut out)
     }
     fn load(bytes: [u8], mut r: HotReader) -> Vec<T> fails { std.Malformed } {
-        hot_enter(mut r)?
-        let from = r.at
-        let count = take_varint(bytes, mut r, std.u64.MAX)?
         let size = std.num.max(std.mem.size_of<T>(), 1u64)
-        if count > r.alloc_budget / size { fail std.Malformed { at: from } }
-        r.alloc_budget -= count * size
+        let count = collection_count(bytes, size, mut r)?
         // Nobody has seen the items yet, so the list grows as they come. All but those without bytes take one at least.
         let out = Vec.with_capacity<T>(std.num.min(count, std.num.min(bytes.len() - r.at, MAX_PREALLOC_BYTES / size)))
         for _ in 0..count {
-            let (at, opened) = (r.at, r.opened)
-            let item: T = HotState.load(bytes, mut r)?
-            if r.at == at {
-                let work = 1u64 + r.opened - opened
-                if work > r.empty_budget { fail std.Malformed { at } }
-                r.empty_budget -= work
-            }
+            let item: T = load_item(bytes, mut r)?
             out.push(move item)
         }
         hot_leave(mut r)
@@ -466,18 +562,21 @@ priv fn hot_uses(s: std.meta.Schema) -> HotUses fails { std.meta.Refused } {
 
 priv const CONTAINS_ITSELF: str = "hot state cannot contain itself: refer to other entries by Handle"
 
-/// Looks at the field's own type and through lists and options, and no further: a type that contains itself by way of another
+/// Looks at the field's own type and through collections and options, and no further: a type that contains itself by way of another
 /// one is found by `hot_depth_exceeded` when it is described.
 priv fn check_hot_field(s: std.meta.Schema, f: std.meta.Field) fails { std.meta.Refused } {
     let refined = f.refined is .Some(_)
-    let ty = f.ty
+    let pending = [f.ty].to_vec()
     loop {
+        let ty = pending.pop() ?? return
         if std.meta.is_target_ty(s, ty) || std.meta.is_self(s, ty) { fail std.meta.Refused { field: f.name.clone(), reason: CONTAINS_ITSELF } }
         if std.meta.ty_node(s, ty) is std.meta.TyNode.Named { def, .. } && std.meta.def_info(s, def).shape is std.meta.DefShape.Refined { .. } { refined = true }
         if refined { fail std.meta.Refused { field: f.name.clone(), reason: "hot state cannot hold a refined type, as its layout would not tell the rule: use the type that it refines" } }
-        if std.meta.instance_item(s, ty, "std.Vec") is .Some(item) { ty = item; continue }
-        if std.meta.instance_item(s, ty, "std.Option") is .Some(item) { ty = item; continue }
-        return
+        if std.meta.ty_node(s, ty) is std.meta.TyNode.Named { args, .. } &&
+            (std.meta.is_instance(s, ty, "std.Vec", 1) || std.meta.is_instance(s, ty, "std.Option", 1) ||
+             std.meta.is_instance(s, ty, "std.Set", 1) || std.meta.is_instance(s, ty, "std.Map", 2)) {
+            for arg in args { pending.push(arg) }
+        }
     }
 }
 
