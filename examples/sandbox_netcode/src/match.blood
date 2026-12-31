@@ -1,0 +1,344 @@
+/// The rules: 22 figures chase one crown. Who touches it carries it, a hard bump shakes it loose, and who brings it home
+/// scores. The first 14 can be played, and the game plays the rest, and those whose player is away.
+///
+/// `Match` is the state, and it changes only in `Match.tick`, which reads a `netcode.TickInput` and nothing else of the
+/// network. So the same inputs make the same match, and a copy of it is a place to go back to.
+namespace sandbox_netcode
+
+pub const FIGURES: u32 = 22u32
+pub const PLAYED: u32 = 14u32
+pub const HZ: u32 = 60u32
+priv const DT: f32 = 1.0f32 / 60.0f32
+/// The field is this far each way from the middle, in metres.
+priv const FIELD_X: f32 = 30.0f32
+priv const FIELD_Z: f32 = 18.0f32
+priv const RADIUS: f32 = 0.38f32
+/// Metres a second, and a second squared.
+priv const JOG: f32 = 4.2f32
+priv const SPRINT: f32 = 7.6f32
+priv const GRAVITY: f32 = 18.0f32
+priv const JUMP: f32 = 5.2f32
+priv const HIPS: f32 = 0.95f32
+/// Who bumps harder than this falls.
+priv const HARD: f32 = 5.5f32
+priv const DOWN_TICKS: u32 = 66u32
+/// A stick that nobody has moved for this long is let go.
+priv const STALE: u32 = 15u32
+
+/// What happened, for every machine to tell.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum Deed { Jump, Land, Bump, Fall, Take, Lose, Score, Shove }
+pub const DEEDS: [Deed; 8] = [.Jump, .Land, .Bump, .Fall, .Take, .Lose, .Score, .Shove]
+pub fn Deed.name(d: Deed) -> str {
+    match d { .Jump => "jump", .Land => "land", .Bump => "bump", .Fall => "fall", .Take => "take", .Lose => "lose", .Score => "score", .Shove => "shove" }
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Fact { pub deed: Deed = .Jump, pub who: u32 = 0u32 }
+
+/// What a player does in a tick. Presses are counters: see inputs.blood of netcode.
+@derive(Copy, Eq)
+pub struct Pad { pub x: i32 = 0i32, pub z: i32 = 0i32, pub sprint: bool = false, pub jumps: u32 = 0u32, pub shoves: u32 = 0u32 }
+
+/// Two numbers that swing after another two: a body part that lags behind the hips.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Swing { pub at: core.V2 = core.V2 {}, pub speed: core.V2 = core.V2 {} }
+pub fn Swing.pull(mut s: Swing, to: core.V2, stiff: f32, damp: f32) {
+    s.speed = s.speed.add(to.sub(s.at).scale(stiff).sub(s.speed.scale(damp)).scale(DT))
+    s.at = s.at.add(s.speed.scale(DT)).clamp_len(1.2f32)
+}
+
+/// What a guest needs to foresee its own figure: `Body.step` is all there is to it.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Body {
+    /// The hips.
+    pub at: core.V3 = core.V3 {}
+    pub speed: core.V3 = core.V3 {}
+    pub yaw: f32 = 0.0f32
+    /// Ticks until it stands again. 0 for one that is up.
+    pub down: u32 = 0u32
+    /// The presses it has acted on.
+    pub jumps: u32 = 0u32
+    pub shoves: u32 = 0u32
+}
+
+@derive(Eq, std.Json, core.HotState)
+pub struct Figure {
+    pub body: Body = Body {}
+    /// Of a step cycle, in radians. It goes with the ground covered.
+    pub stride: f32 = 0.0f32
+    /// How the trunk leans, and how the arms and the head swing after it.
+    pub lean: Swing = Swing {}
+    pub arms: Swing = Swing {}
+    pub head: Swing = Swing {}
+    /// From 0, up, to 1, on the ground.
+    pub fallen: f32 = 0.0f32
+    /// Knees after a landing.
+    pub squat: f32 = 0.0f32
+    /// Of the arms, after a shove.
+    pub reach: f32 = 0.0f32
+    pub calm: u32 = 0u32
+    /// What the game does with it when nobody plays it.
+    pub goal: core.V2 = core.V2 {}
+    pub until: u32 = 0u32
+    pub pace: f32 = 0.0f32
+    /// The counters of presses in `body` are of another time, as after the state went back: the next command says where they
+    /// are now, and does nothing by that. Without it the player would do again at once what was pressed since.
+    pub takes_over: bool = false
+}
+
+@derive(std.Json, core.HotState)
+pub struct Match {
+    pub tick: u32 = 0u32
+    pub seats: netcode.Seats = netcode.Seats {}
+    /// Who asked for a seat and has none.
+    pub asked: Vec<netcode.MemberNews> = []
+    pub figures: Vec<Figure> = []
+    pub crown: core.V3 = core.V3 {}
+    pub crown_speed: core.V3 = core.V3 {}
+    /// Who has it, from 1 on. 0 for nobody, who cannot take it before `crown_free`.
+    pub carrier: u32 = 0u32
+    pub crown_free: u32 = 0u32
+    /// Points of the two sides: figures with an even number, and with an odd one.
+    pub points: Vec<u32> = [0u32, 0u32]
+    pub facts: world.Events<Fact> = world.Events.new<Fact>(256u32)
+    pub dice: core.Rng = core.Rng {}
+}
+
+pub fn Match.new(seed: u64, tick: u32, own: u32) -> Match {
+    let m = Match { tick, seats: netcode.Seats.new(PLAYED), dice: core.Rng.from_seed(seed ^ 0x5EEDu64) }
+    for i in 0u32..FIGURES {
+        let f = Figure {}
+        f.body.at = core.V3.new(if i % 2u32 == 0u32 { -8.0f32 } else { 8.0f32 }, HIPS, (i / 2u32).to_f32() * 3.0f32 - 15.0f32)
+        f.stride = i.to_f32()
+        m.figures.push(f)
+    }
+    m.crown = core.V3.new(0.0f32, 0.2f32, 0.0f32)
+    let out: [u32; 4] = [0u32; 4]
+    let locals = [k for k in 0u32..own]
+    if m.seats.sit(0u32, locals, tick, mut out) { for k in 0u64..locals.len() { let _ = m.seats.give(out[k], (out[k] + 1u32).to_u64()) } }
+    m
+}
+
+/// What the state is to be after it went back to this copy.
+pub fn Match.went_back(mut m: Match) { for f in mut m.figures { f.takes_over = true } }
+
+pub fn read_pad(mut row: netcode.Row) -> Pad { Pad { x: row.int(), z: row.int(), sprint: row.flag(), jumps: row.uint(), shoves: row.uint() } }
+pub fn write_pad(p: Pad, mut row: netcode.Row) {
+    row.clear()
+    row.put_int(p.x)
+    row.put_int(p.z)
+    row.put_flag(p.sprint)
+    row.put_uint(p.jumps & 255u32)
+    row.put_uint(p.shoves & 255u32)
+}
+
+/// What one step did.
+@derive(Copy, Eq)
+pub struct Stepped { pub jumped: bool = false, pub landed: bool = false, pub shoved: bool = false }
+
+/// One tick of a figure by itself, without the others: on the host, and in the prediction of a guest.
+pub fn Body.step(mut b: Body, pad: Pad) -> Stepped {
+    let out = Stepped {}
+    let stick = core.V2.new(pad.x.to_f32() / 127.0f32, pad.z.to_f32() / 127.0f32).clamp_len(1.0f32)
+    let up = b.down == 0u32
+    if !up { b.down -= 1u32 }
+    let grounded = b.at.y <= HIPS + 0.001f32 && b.speed.y <= 0.0f32
+    // One press or more since the last tick is one jump.
+    if pad.jumps != b.jumps {
+        b.jumps = pad.jumps
+        if up && grounded { b.speed.y = JUMP; out.jumped = true }
+    }
+    if pad.shoves != b.shoves { b.shoves = pad.shoves; out.shoved = up }
+    let want = if up { stick.scale(if pad.sprint { SPRINT } else { JOG }) } else { core.V2 {} }
+    let have = core.V2.new(b.speed.x, b.speed.z)
+    // It stops harder than it starts, and can do little in the air or on its back.
+    let pull = if !grounded { 3.0f32 } else if !up { 9.0f32 } else if want.dot(have) < have.len_sq() * 0.5f32 { 26.0f32 } else { 15.0f32 }
+    let now = have.add(want.sub(have).clamp_len(pull * DT))
+    b.speed = core.V3.new(now.x, b.speed.y, now.y)
+    if up && stick.len() > 0.1f32 { b.yaw = turn_to(b.yaw, std.f32.atan2(stick.x, stick.y), 9.0f32 * DT) }
+    b.at = b.at.add(b.speed.scale(DT))
+    if grounded && !out.jumped { b.at.y = HIPS; b.speed.y = 0.0f32 } else { b.speed.y -= GRAVITY * DT }
+    if b.at.y < HIPS { b.at.y = HIPS; b.speed.y = 0.0f32; out.landed = !grounded }
+    if std.f32.abs(b.at.x) > FIELD_X { b.at.x = std.num.clamp(b.at.x, -FIELD_X, FIELD_X); b.speed.x = 0.0f32 }
+    if std.f32.abs(b.at.z) > FIELD_Z { b.at.z = std.num.clamp(b.at.z, -FIELD_Z, FIELD_Z); b.speed.z = 0.0f32 }
+    out
+}
+
+priv fn turn_to(from: f32, to: f32, most: f32) -> f32 {
+    let off = wrapped(to - from)
+    wrapped(from + std.num.clamp(off, -most, most))
+}
+priv fn wrapped(a: f32) -> f32 {
+    let pi = std.f32.PI
+    if a > pi { a - 2.0f32 * pi } else if a < -pi { a + 2.0f32 * pi } else { a }
+}
+
+/// Where side 0 and side 1 bring it.
+priv fn home_of(who: u32) -> core.V2 { core.V2.new(if who % 2u32 == 0u32 { 24.0f32 } else { -24.0f32 }, 0.0f32) }
+
+pub fn Match.tick(mut m: Match, net: netcode.TickInput, mut row: netcode.Row) {
+    m.tick = net.tick
+    m.facts.begin_tick()
+    m.seat_them(net)
+    for slot in 0u32..FIGURES {
+        let i = slot.to_u64()
+        let b = m.figures[i].body
+        let pad = Pad { jumps: b.jumps, shoves: b.shoves }
+        let played = false
+        if net.command(slot, mut row) is .Some(info) {
+            let given = read_pad(mut row)
+            // One that nobody has renewed for a while: the game plays on for whoever is away.
+            played = info.repeated <= STALE
+            if m.figures[i].takes_over || !played {
+                m.figures[i].takes_over = false
+                m.figures[i].body.jumps = given.jumps
+                m.figures[i].body.shoves = given.shoves
+            }
+            pad = if played { given } else { Pad { jumps: given.jumps, shoves: given.shoves } }
+        }
+        if !played { m.play(slot, mut pad) }
+        let did = m.figures[i].body.step(pad)
+        if did.jumped { m.tell(.Jump, slot) }
+        if did.landed { m.tell(.Land, slot); m.figures[i].squat = 0.55f32 }
+        if did.shoved { m.tell(.Shove, slot); m.shove(slot) }
+    }
+    m.bump()
+    m.carry()
+    for i in 0u64..FIGURES.to_u64() { m.figures[i].sway() }
+}
+
+priv fn Match.tell(mut m: Match, deed: Deed, who: u32) { m.facts.emit(Fact { deed, who }) }
+
+priv fn Match.seat_them(mut m: Match, net: netcode.TickInput) {
+    m.seats.follow(net.news, net.tick)
+    for n in net.news {
+        m.asked.retain({ a => a.member != n.member || (!n.all && a.local != n.local) || (n.change != .Left && n.change != .Asked) })
+        // Whoever has a seat, as after the state went back, needs no other.
+        if n.change == .Asked && m.seats.of_player(n.member, n.local).is_none() { m.asked.push(n) }
+    }
+    while !m.asked.is_empty() {
+        let member = m.asked[0].member
+        let locals = [a.local for a in m.asked if a.member == member]
+        let out: [u32; 4] = [0u32; 4]
+        if !m.seats.sit(member, locals, net.tick, mut out) { break }
+        for k in 0u64..locals.len() {
+            let _ = m.seats.give(out[k], (out[k] + 1u32).to_u64())
+            // A new player's counters begin at 0.
+            m.figures[out[k].to_u64()].body.jumps = 0u32
+            m.figures[out[k].to_u64()].body.shoves = 0u32
+        }
+        m.asked.retain({ a => a.member != member })
+    }
+}
+
+/// For those that nobody plays: a goal, a pace, and some time to stand about.
+priv fn Match.play(mut m: Match, slot: u32, mut pad: Pad) {
+    let i = slot.to_u64()
+    let f = m.figures[i]
+    let at = core.V2.new(f.body.at.x, f.body.at.z)
+    if m.tick >= f.until || m.tick + 600u32 < f.until {
+        let what = m.dice.f32_01()
+        f.until = m.tick + 30u32 + (m.dice.f32_01() * 150.0f32).to_u32()
+        f.pace = if what < 0.2f32 { 0.0f32 } else if what < 0.75f32 { 0.6f32 + m.dice.f32_01() * 0.4f32 } else { 2.0f32 }
+        f.goal = core.V2.new((m.dice.f32_01() * 2.0f32 - 1.0f32) * FIELD_X * 0.9f32, (m.dice.f32_01() * 2.0f32 - 1.0f32) * FIELD_Z * 0.9f32)
+        if f.pace > 0.0f32 && m.dice.f32_01() < 0.12f32 { pad.jumps = (f.body.jumps + 1u32) & 255u32 }
+    }
+    let goal = if m.carrier == slot + 1u32 { home_of(slot) } else if f.pace > 1.0f32 { core.V2.new(m.crown.x, m.crown.z) } else { f.goal }
+    let way = goal.sub(at)
+    let pace = if way.len() < 0.8f32 { 0.0f32 } else { std.num.min(f.pace, 1.0f32) }
+    let stick = way.normalized().scale(pace * 127.0f32)
+    pad.x = stick.x.to_i32()
+    pad.z = stick.y.to_i32()
+    pad.sprint = f.pace > 1.0f32
+    m.figures[i] = f
+}
+
+/// Pushes who stands just in front.
+priv fn Match.shove(mut m: Match, slot: u32) {
+    let b = m.figures[slot.to_u64()].body
+    m.figures[slot.to_u64()].reach = 1.0f32
+    let front = core.V3.new(std.f32.sin(b.yaw), 0.0f32, std.f32.cos(b.yaw))
+    for k in 0u32..FIGURES {
+        let other = m.figures[k.to_u64()].body
+        let way = other.at.sub(b.at)
+        if k == slot || way.len() > 1.3f32 || way.normalized().dot(front) < 0.6f32 || other.down > 0u32 { continue }
+        m.figures[k.to_u64()].body.speed = other.speed.add(front.scale(5.0f32))
+        m.knock(k, front, 7.0f32)
+    }
+}
+
+/// How somebody takes a hit from `way`, that hard.
+priv fn Match.knock(mut m: Match, slot: u32, way: core.V3, hard: f32) {
+    let i = slot.to_u64()
+    let b = m.figures[i].body
+    let side = core.Quat.from_axis_angle(core.V3.new(0.0f32, 1.0f32, 0.0f32), -b.yaw).rotate(way)
+    m.figures[i].lean.speed = m.figures[i].lean.speed.add(core.V2.new(side.x, side.z).scale(hard * 0.9f32))
+    if hard < HARD { return }
+    if b.down == 0u32 { m.figures[i].body.down = DOWN_TICKS; m.tell(.Fall, slot) }
+    if m.carrier == slot + 1u32 {
+        m.carrier = 0u32
+        m.crown_free = m.tick + 25u32
+        m.crown_speed = core.V3.new(way.x * 3.0f32, 4.0f32, way.z * 3.0f32)
+        m.tell(.Lose, slot)
+    }
+}
+
+/// Figures are upright cylinders that push each other apart.
+priv fn Match.bump(mut m: Match) {
+    for a in 0u32..FIGURES { for b in a + 1u32..FIGURES {
+        let (p, q) = (m.figures[a.to_u64()].body, m.figures[b.to_u64()].body)
+        let way = core.V3.new(q.at.x - p.at.x, 0.0f32, q.at.z - p.at.z)
+        let near = way.len()
+        if near >= RADIUS * 2.0f32 || std.f32.abs(q.at.y - p.at.y) > 1.2f32 { continue }
+        let out = if near > 0.001f32 { way.scale(1.0f32 / near) } else { core.V3.new(1.0f32, 0.0f32, 0.0f32) }
+        // They part over a few ticks, as soft things do.
+        let part = out.scale((RADIUS * 2.0f32 - near) * 0.25f32)
+        m.figures[a.to_u64()].body.at = p.at.sub(part)
+        m.figures[b.to_u64()].body.at = q.at.add(part)
+        let closing = p.speed.sub(q.speed).dot(out)
+        if closing <= 0.0f32 { continue }
+        let push = out.scale(closing * 0.65f32)
+        m.figures[a.to_u64()].body.speed = p.speed.sub(push)
+        m.figures[b.to_u64()].body.speed = q.speed.add(push)
+        if closing < 2.5f32 { continue }
+        if p.down == 0u32 && q.down == 0u32 { m.tell(.Bump, a) }
+        // The slower one gets the worst of it.
+        let (hit, other, dir) = if p.speed.len() < q.speed.len() { (a, b, out.scale(-1.0f32)) } else { (b, a, out) }
+        m.knock(hit, dir, closing)
+        m.knock(other, dir.scale(-1.0f32), closing * 0.4f32)
+    } }
+}
+
+/// The crown: in somebody's hand, or a thing that falls and bounces.
+priv fn Match.carry(mut m: Match) {
+    if m.carrier > 0u32 {
+        let who = m.carrier - 1u32
+        let b = m.figures[who.to_u64()].body
+        m.crown = b.at.add(core.V3.new(0.0f32, 1.0f32, 0.0f32))
+        m.crown_speed = b.speed
+        if core.V2.new(b.at.x, b.at.z).distance(home_of(who)) > 2.0f32 { return }
+        m.points[(who % 2u32).to_u64()] += 1u32
+        m.tell(.Score, who)
+        m.carrier = 0u32
+        m.crown_free = m.tick + 40u32
+        m.crown_speed = core.V3.new(if who % 2u32 == 0u32 { -9.0f32 } else { 9.0f32 }, 8.0f32, (m.dice.f32_01() - 0.5f32) * 12.0f32)
+        return
+    }
+    m.crown_speed.y -= GRAVITY * DT
+    m.crown = m.crown.add(m.crown_speed.scale(DT))
+    if m.crown.y < 0.2f32 {
+        m.crown.y = 0.2f32
+        m.crown_speed = core.V3.new(m.crown_speed.x * 0.7f32, if m.crown_speed.y < -1.0f32 { -m.crown_speed.y * 0.5f32 } else { 0.0f32 }, m.crown_speed.z * 0.7f32)
+    }
+    m.crown.x = std.num.clamp(m.crown.x, -FIELD_X, FIELD_X)
+    m.crown.z = std.num.clamp(m.crown.z, -FIELD_Z, FIELD_Z)
+    if m.tick < m.crown_free && m.tick + 600u32 > m.crown_free { return }
+    for k in 0u32..FIGURES {
+        let b = m.figures[k.to_u64()].body
+        if b.down > 0u32 || b.at.distance(m.crown) > 1.05f32 { continue }
+        m.carrier = k + 1u32
+        m.tell(.Take, k)
+        return
+    }
+}

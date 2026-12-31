@@ -1,0 +1,105 @@
+namespace audio_baudio
+
+@derive(core.HotState)
+struct Source {
+    origin: u64 = 0
+    channels: u32 = 0u32
+    rate: u32 = 0u32
+    samples: Vec<f32> = []
+    file: Vec<u8> = []
+}
+fn Source.key(src: Source) -> u64 {
+    if src.channels == 0u32 { core.stable_hash(src.file,src.origin) }
+    else { platform.hash_samples(src.samples,src.channels,src.rate) }
+}
+fn Source.clip(src: Source) -> Option<baudio.Clip> {
+    if src.channels == 0u32 { return decode(src.file) }
+    let fmt = baudio.Format { channels: src.channels.to_u64(), sample_rate: src.rate }
+    try { baudio.Clip.new(fmt,src.samples.clone())? }
+}
+// Outside DVR, unload and end-of-stream must release the retained bytes too.
+fn State.forget(mut s: State, key: u64) {
+    if s.pinned.contains(key) { return }
+    for sound in s.sounds { if sound.key == key { return } }
+    for p in s.playing { if p.ogg is .Some && p.key == key { return } }
+    let _ = s.files.remove(key)
+}
+fn State.load_file(mut s: State, file: [u8], origin: u64) -> u32 {
+    let key = core.stable_hash(file,origin)
+    let id = s.load(decode(file),key)
+    if id != 0u32 { s.files.insert(key,Source { origin, file: file.to_vec() }) }
+    id
+}
+fn State.open_ogg(mut s: State, file: [u8], d: platform.StreamDesc, p: platform.StreamPlayback) -> u32 {
+    let id = s.ogg(file,d,p,false)
+    if id != 0u32 { s.files.insert(core.stable_hash(file,0),Source { file: file.to_vec() }) }
+    id
+}
+pub fn Mixer.load_from(m: Mixer, file: [u8], origin: u64) -> u32 {
+    std.hot.with_box_mut<State,u32>(m.handle) { mut s => s.load_file(file,origin) }
+}
+pub fn Mixer.last_error(m: Mixer) -> Option<core.Diagnostic> {
+    std.hot.with_box_mut<State,Option<core.Diagnostic>>(m.handle) { mut s =>
+        if s.damaged {
+            s.damaged = false
+            .Some(core.Diagnostic { code: "audio.bad_ogg", path: "audio.stream", message: "Vorbis decoding stopped",
+                expected: "a complete audio packet", actual: "invalid packet", did_you_mean: "the original recording", fix: "re-export the Vorbis file" })
+        } else { s.complaint.take() }
+    }
+}
+pub fn Mixer.skip(m: Mixer, frames: u32) {
+    let block = [0.0f32;1024]
+    let left = frames.to_u64()
+    while left > 0 {
+        let n = std.num.min(left,512u64)
+        if !m.render_into(mut block[..2*n]) { return }
+        left -= n
+    }
+}
+
+fn Playing.envelope(p: Playing, now: u64) -> baudio.Fade {
+    let age = std.num.min(now.saturating_sub(p.since),p.curve.frames.to_u64()).to_u32()
+    baudio.Fade { start: p.curve.gain(age), end: p.curve.end, frames: p.curve.frames-age }
+}
+fn Playing.ramp(mut p: Playing, now: u64, end: f32, frames: u32, releasing: bool) {
+    p.curve = baudio.Fade { start: p.envelope(now).start, end, frames }
+    p.since = std.num.max(now,p.cue.start_frame)
+    p.releasing = releasing
+}
+
+fn State.sound(s: State, id: u32) -> Option<Sound> {
+    for sound in s.sounds { if sound.id == id { return .Some(sound) } }
+    .None
+}
+
+priv fn State.replace(mut s: State, id: u32, file: [u8], origin: u64) -> bool {
+    let .Some(old) = s.sound(id) else { let _ = s.reject(); return false }
+    let serial = s.last_sound
+    let temp = s.load_file(file,origin)
+    if temp == 0u32 { return false }
+    s.last_sound = serial
+    let .Ok(next) = try { s.sounds.pop()? } else { return false }
+    for sound in mut s.sounds { if sound.id == id { sound = Sound { id, ..next } } }
+    for p in mut s.playing {
+        if p.cue.sound != id { continue }
+        let pos = s.engine.position(p.voice) ?? 0u64
+        let at = pos*next.rate.to_u64()/old.rate.to_u64()
+        let c = p.cue
+        let (volume,pan) = placement(c,s.ears)
+        let opts = baudio.Options { volume, pan, pitch: c.pitch, looping: c.looping != 0u32,
+            fade: p.envelope(s.stats.frame), bus: s.buses[c.bus.index().to_u64()], delay: c.start_frame.saturating_sub(s.stats.frame) }
+        if try { s.engine.stop(p.voice)? } is .Err { s.stats.refused += 1; continue }
+        if at >= next.count && c.looping == 0u32 { continue }
+        let .Ok(v) = try { s.engine.play(next.clip,opts)? } else { s.stats.refused += 1; continue }
+        p.voice = v
+        if try { s.engine.seek(v,at%next.count)? } is .Err { s.stats.refused += 1 }
+        if p.releasing && try { s.engine.fade_out(v,opts.fade.frames)? } is .Err { s.stats.refused += 1 }
+    }
+    s.reap()
+    if try { s.engine.remove(old.clip)? } is .Err { s.stats.refused += 1 }
+    s.forget(old.key)
+    true
+}
+pub fn Mixer.replace_sound(m: Mixer, id: u32, file: [u8], origin: u64) -> bool {
+    std.hot.with_box_mut<State,bool>(m.handle) { mut s => s.replace(id,file,origin) }
+}

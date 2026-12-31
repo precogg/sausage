@@ -1,0 +1,295 @@
+// Awards, stats and the cloud over the fake library (ADR 0094), with the same helpers as steam_tests.blood.
+namespace steam
+
+@derive(std.Json) priv struct Progress { pub level: u32 = 0u32 }
+@derive(std.Json) priv struct Shown { pub title: str = "" }
+impl save.SaveSchema for Progress {
+    fn current_version() -> u32 { 1u32 }
+    fn migrate(_from_ver: u32, raw_json: str) -> str fails { core.Diagnostic } { raw_json.clone() }
+}
+
+/// A tick that `sausage dev` runs again.
+priv layer Again: platform.Keeper {
+    fn tick(_key: u32, mut _into: [u8]) -> platform.TickRead { platform.TickRead { source: .Kept } }
+    fn keep_tick(_key: u32, _data: [u8]) {}
+    fn note(_key: u32, _data: [u8]) -> bool { false }
+    fn noted(_key: u32, mut _into: [u8]) -> u32 { 0u32 }
+}
+
+priv const PUBLISHED: str = "account=76561198000000001\nawards=FIRST_WIN,TEN_WINS\nstats=wins:int,distance:float\n"
+
+priv fn catalog() -> awards.Catalog {
+    awards.Catalog {
+        awards: [awards.Award { id: "first_win", store: "FIRST_WIN" }, awards.Award { id: "ten_wins", store: "TEN_WINS" }],
+        stats: [awards.Stat { id: "wins" }, awards.Stat { id: "distance", kind: .Decimal }],
+    }
+}
+
+/// Frames of a tenth of a second.
+priv fn frames(s: u64, mut t: awards.Teller, l: awards.Ledger, seconds: u32) needs { Raw } {
+    provide { Awards(s), platform.NoKeeper } { for _ in 0u32..seconds * 10u32 { t.step(l, 0.1f64) } }
+}
+
+/// What the player's fake was told, in one line.
+priv fn told(world: str, name: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("${world}/${name}/stats.txt") ?? "").trim().replace("\n", ", ") }
+
+test "an award and stats reach Steam once, however often the game says so, and are there at the next start" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-awards")?
+        defer t.close() ?? ()
+        let lib = player(t.path(), build_fake(t.path(), false)?, "ann", PUBLISHED)?
+        let (teller, l) = (awards.Teller.new(catalog())?, awards.Ledger {})
+        {
+            let s = Session.open(Options { library: lib.clone() })?
+            defer s.close()
+            frames(s.handle, mut teller, l, 1u32)
+            assert told(t.path(), "ann") == ""
+            let _ = l.unlock("first_win")
+            let _ = l.set("wins", 1.0f64)
+            let _ = l.set("distance", 12.5f64)
+            // A tick that runs again tells nothing.
+            provide { Awards(s.handle), Again } { for _ in 0u32..100u32 { teller.step(l, 0.1f64) }; teller.finish(l) }
+            assert told(t.path(), "ann") == ""
+            for _ in 0u32..5u32 { let _ = l.unlock("first_win"); frames(s.handle, mut teller, l, 1u32) }
+            assert told(t.path(), "ann") == "unlock FIRST_WIN, set wins 1, set distance 12.5, store"
+            // A second award waits for its ten seconds, stats alone for two minutes, the end of the game for nothing.
+            let _ = l.unlock("ten_wins")
+            frames(s.handle, mut teller, l, 3u32)
+            assert told(t.path(), "ann").ends_with("store, unlock TEN_WINS")
+            frames(s.handle, mut teller, l, 10u32)
+            assert told(t.path(), "ann").ends_with("unlock TEN_WINS, store")
+            let _ = l.set("wins", 2.0f64)
+            frames(s.handle, mut teller, l, 60u32)
+            assert told(t.path(), "ann").ends_with("store, set wins 2")
+            provide { Awards(s.handle), platform.NoKeeper } { teller.finish(l) }
+            assert told(t.path(), "ann").ends_with("set wins 2, store") && teller.last_diagnostic is .None
+        }
+
+        let again = Session.open(Options { library: lib })?
+        defer again.close()
+        let before = told(t.path(), "ann")
+        let fresh = awards.Teller.new(catalog())?
+        // The same ledger out of a save, and then an older one: neither sends, and nothing falls.
+        frames(again.handle, mut fresh, l, 15u32)
+        let _ = l.set("wins", 1.0f64)
+        frames(again.handle, mut fresh, l, 130u32)
+        assert told(t.path(), "ann") == before
+        assert provide { Awards(again.handle) } { awards.Storefront.award("TEN_WINS") == .Unlocked && awards.Storefront.stat("wins", .Whole) == .Some(2.0f64) }
+    }
+}
+
+test "stats that come late, are of another kind, or are refused lose no award" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-late")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let l = awards.Ledger {}
+        let _ = l.unlock("first_win")
+        let _ = l.set("wins", 5.0f64)
+
+        let late = Session.open(Options { library: player(t.path(), fake, "late", "${PUBLISHED}stats_late=30\n")? })?
+        defer late.close()
+        let teller = awards.Teller.new(catalog())?
+        frames(late.handle, mut teller, l, 1u32)
+        assert told(t.path(), "late") == ""
+        frames(late.handle, mut teller, l, 9u32)
+        assert told(t.path(), "late") == "unlock FIRST_WIN, set wins 5, store" && teller.last_diagnostic is .None
+
+        let odd = Session.open(Options { library: player(t.path(), fake, "odd", "account=2\nawards=FIRST_WIN\nstats=wins:float,distance:float\n")? })?
+        defer odd.close()
+        teller = awards.Teller.new(catalog())?
+        frames(odd.handle, mut teller, l, 13u32)
+        let d = teller.last_diagnostic.clone() ?? core.Diagnostic {}
+        assert d.code == "awards.not_in_store" && d.actual == "TEN_WINS, wins" && told(t.path(), "odd") == "unlock FIRST_WIN, store"
+
+        let strict = Session.open(Options { library: player(t.path(), fake, "strict", "account=3\nawards=FIRST_WIN,TEN_WINS\nstats=wins:int,distance:float\nstore=refuse\n")? })?
+        defer strict.close()
+        teller = awards.Teller.new(catalog())?
+        frames(strict.handle, mut teller, l, 20u32)
+        let r = teller.last_diagnostic.clone() ?? core.Diagnostic {}
+        assert r.code == "awards.stat_refused" && r.path == "wins" && told(t.path(), "strict") == "unlock FIRST_WIN, set wins 5, store"
+        assert provide { Awards(strict.handle) } { awards.Storefront.award("FIRST_WIN") == .Unlocked }
+    }
+}
+
+test "a sending that Steam declines, fails or does not answer is tried again, more and more slowly" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-fail")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        // After 30, 60 and 120 s, and 30 s more for each answer that does not come.
+        for (how, sends) in [("declined", 4u64), ("fail", 4u64), ("silent", 3u64)] {
+            let s = Session.open(Options { library: player(t.path(), fake, how, "${PUBLISHED}store=${how}\n")? })?
+            defer s.close()
+            let (teller, l) = (awards.Teller.new(catalog())?, awards.Ledger {})
+            let _ = l.unlock("first_win")
+            frames(s.handle, mut teller, l, 220u32)
+            let lines = told(t.path(), how)
+            assert lines.split("store").len() == sends + 1u64 && lines.split("unlock").len() == 2u64
+            assert (teller.last_diagnostic.clone() ?? core.Diagnostic {}).code == "awards.not_sent"
+        }
+    }
+}
+
+// -------- the cloud --------
+
+/// One of the player's computers: its own disk, and Steam's cloud.
+priv struct Pc { steam: u64 = 0u64, disk: u64 = 0u64, saves: save.SaveManager = save.SaveManager.new(), sync: save.CloudSync = save.CloudSync.new() }
+
+priv fn pc(steam: Session) -> Pc { Pc { steam: steam.handle, disk: std.hot.box_new(platform.MemorySaveStoreState { paths: platform.StoragePaths { mode: .Headless } }) } }
+
+/// This account's setup lines.
+priv fn mine(world: str, fake: str, name: str, setup: str) -> Options needs { std.sys.Fs } fails { core.Diagnostic } {
+    Options { library: player(world, fake, name, "account=76561198000000001
+${setup}")? }
+}
+
+priv fn begin(mut p: Pc) needs { Raw } fails { core.Diagnostic } {
+    p.saves = save.SaveManager.new()
+    p.sync = save.CloudSync.new()
+    provide { platform.MemorySaveStore(p.disk), Cloud(p.steam) } { p.sync.start<Progress>(mut p.saves, "default")? }
+}
+
+priv fn go(mut p: Pc, n: u32) needs { Raw } {
+    provide { platform.MemorySaveStore(p.disk), Cloud(p.steam) } { for _ in 0u32..n { p.saves.poll(0.016f32); p.sync.poll(mut p.saves, 0.016f32) } }
+}
+
+priv fn keep(mut p: Pc, level: u32) fails { core.Diagnostic } {
+    provide { platform.MemorySaveStore(p.disk) } { p.saves.request_save("default", "slot1", save.SlotSummary { meta: Shown { title: "level ${level}" } }, Progress { level })? }
+}
+
+priv fn level(mut p: Pc, slot: str) -> u32 { provide { platform.MemorySaveStore(p.disk) } { try { p.saves.load<Progress>("default", slot)?.data.level } catch { core.Diagnostic { .. } => 0u32 } } }
+priv fn done(p: Pc) { let _ = std.hot.box_into_inner<platform.MemorySaveStoreState>(p.disk) }
+
+test "a save goes through Steam's cloud to the player's other computer, and both keep it when they part" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-cloud")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let first = Session.open(mine(t.path(), fake, "desk", "cloud_late=5\n")?)?
+        defer first.close()
+        let second = Session.open(mine(t.path(), fake, "deck", "")?)?
+        defer second.close()
+        let (desk, deck) = (pc(first), pc(second))
+        begin(mut desk)?
+        begin(mut deck)?
+        keep(mut desk, 1u32)?
+        go(mut desk, 3u32)
+        assert !desk.sync.is_idle()
+        go(mut desk, 20u32)
+        assert desk.sync.is_idle()
+        let files = provide { Cloud(deck.steam) } { save.Cloud.files() }
+        assert files.len() == 1u64 && files[0].name == "default/slot1.sav" && files[0].bytes > 40u64
+        // The deck runs, so it is told, and takes nothing by itself.
+        go(mut deck, 3u32)
+        assert deck.sync.rows[0].state == .NewerInCloud && level(mut deck, "slot1") == 0u32
+        provide { platform.MemorySaveStore(deck.disk), Cloud(deck.steam) } { deck.sync.settle(mut deck.saves, "slot1", .Cloud)? }
+        go(mut deck, 8u32)
+        assert level(mut deck, "slot1") == 1u32 && deck.sync.is_idle()
+        // Both play on: the one that comes second is asked.
+        keep(mut desk, 2u32)?
+        go(mut desk, 20u32)
+        keep(mut deck, 3u32)?
+        go(mut deck, 20u32)
+        assert deck.sync.rows[0].state == .Conflict
+        provide { platform.MemorySaveStore(deck.disk), Cloud(deck.steam) } {
+            let both = deck.sync.sides<Shown>("slot1")?
+            assert both.here is .Some(h) && h.meta.title == "level 3" && both.there is .Some(c) && c.meta.title == "level 2"
+            assert deck.sync.keep_both<Shown>(mut deck.saves, "slot1")? == "slot1-2"
+        }
+        go(mut deck, 20u32)
+        assert deck.sync.is_idle() && level(mut deck, "slot1") == 3u32 && level(mut deck, "slot1-2") == 2u32
+        begin(mut desk)?
+        go(mut desk, 8u32)
+        assert level(mut desk, "slot1") == 3u32 && level(mut desk, "slot1-2") == 2u32
+        provide { platform.MemorySaveStore(desk.disk), Cloud(desk.steam) } { assert desk.sync.delete(mut desk.saves, "slot1-2")? && save.Cloud.files().len() == 1u64 }
+        done(desk)
+        done(deck)
+    }
+}
+
+test "a read that Steam cannot finish is not taken for a cloud without the file" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-short")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        let first = Session.open(mine(t.path(), fake, "desk", "")?)?
+        defer first.close()
+        let desk = pc(first)
+        begin(mut desk)?
+        keep(mut desk, 1u32)?
+        go(mut desk, 20u32)
+        for (name, setup) in [("half", "cloud_short=1\n"), ("none", "cloud_short=2\n")] {
+            let s = Session.open(mine(t.path(), fake, name, setup)?)?
+            defer s.close()
+            let deck = pc(s)
+            keep(mut deck, 2u32)?
+            provide { platform.MemorySaveStore(deck.disk) } { deck.saves.poll(0.1f32); deck.saves.poll(0.1f32) }
+            begin(mut deck)?
+            go(mut deck, 40u32)
+            assert provide { Cloud(s.handle) } { save.Cloud.read("default/slot1.sav") is .Unreadable && save.Cloud.read("default/slot2.sav") is .Absent }
+            assert deck.sync.rows[0].state == .Stuck && (deck.sync.rows[0].problem.clone() ?? core.Diagnostic {}).code == "cloud.unreadable" && level(mut deck, "slot1") == 2u32
+            done(deck)
+        }
+        begin(mut desk)?
+        assert desk.sync.rows[0].state == .InStep && level(mut desk, "slot1") == 1u32
+        done(desk)
+    }
+}
+
+test "a cloud that is full, failing or turned off leaves the save on this computer, and says why" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-full")?
+        defer t.close() ?? ()
+        let fake = build_fake(t.path(), false)?
+        for (name, setup, code, state) in [
+            ("full", "quota=50\n", "cloud.full", save.CloudState.On), ("fails", "cloud_fail=1\n", "cloud.not_sent", .On),
+            ("off", "cloud_account=0\n", "", .PlayerOff), ("app", "cloud_app=0\n", "", .PlayerOff),
+        ] {
+            let s = Session.open(mine(t.path(), fake, name, setup)?)?
+            defer s.close()
+            let p = pc(s)
+            begin(mut p)?
+            keep(mut p, 4u32)?
+            go(mut p, 10u32)
+            assert level(mut p, "slot1") == 4u32 && (p.sync.last_diagnostic.clone() ?? core.Diagnostic { code: "" }).code == code && p.sync.view().status.state == state
+            assert provide { Cloud(p.steam) } { save.Cloud.files().is_empty() && save.Cloud.read("default/slot1.sav") is .Absent }
+            done(p)
+        }
+        // Past its quota Steam answers EResult 25, for a store whose quota was not known.
+        let s = Session.open(mine(t.path(), fake, "limit", "quota=50\n")?)?
+        defer s.close()
+        provide { Cloud(s.handle) } {
+            assert save.Cloud.write("a.sav", std.Vec.filled(60u64, 1u8)) && !save.Cloud.write("b.sav", [1u8])
+            let end = save.Cloud.poll_write()
+            for _ in 0u32..5u32 { if end == .Pending { end = save.Cloud.poll_write() } }
+            assert end is .Err(why) && why.contains("quota")
+            assert !save.Cloud.write("", [1u8]) && !save.Cloud.write("empty.sav", []) && !save.Cloud.delete("nothing.sav")
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady(mut p: Pc, mut t: awards.Teller, l: awards.Ledger) needs { platform.SaveStore, save.Cloud, awards.Storefront, platform.Keeper } {
+    for _ in 0u32..300u32 { p.saves.poll(0.016f32); p.sync.poll(mut p.saves, 0.016f32); t.step(l, 0.016f64) }
+}
+
+test "a frame without news takes nothing from the heap, and lobby events come through" {
+    provide { std.sys.Host, Raw } {
+        let t = std.r#test.TempDir.with_prefix("steam-steady")?
+        defer t.close() ?? ()
+        let s = Session.open(mine(t.path(), build_fake(t.path(), false)?, "ann", "awards=FIRST_WIN,TEN_WINS\nstats=wins:int,distance:float\n")?)?
+        defer s.close()
+        let p = pc(s)
+        let (teller, l) = (awards.Teller.new(catalog())?, awards.Ledger {})
+        let _ = l.unlock("first_win")
+        begin(mut p)?
+        keep(mut p, 1u32)?
+        go(mut p, 100u32)
+        frames(p.steam, mut teller, l, 2u32)
+        let made = provide { Live(p.steam) } { platform.Online.create_lobby(.Hidden, 4u32)? }
+        provide { platform.MemorySaveStore(p.disk), Cloud(p.steam), Awards(p.steam), platform.NoKeeper } { steady(mut p, mut teller, l) }
+        assert answer(p.steam, made).kind == .LobbyCreated
+        done(p)
+    }
+}

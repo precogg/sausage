@@ -1,0 +1,244 @@
+/// What a field holds in a file, and the checks that every file and every struct built in code goes through.
+namespace scene
+
+/// One field of a sparse patch. What is `Unset` stays as it is in whatever the patch goes on top of.
+@derive(Eq, std.Json)
+pub enum Val<T> {
+    Unset
+    Is { v: T }
+    /// `"$name"`: what the blueprint's parameter of that name has.
+    Param { name: str }
+}
+pub fn Val.is_set<T>(v: Val<T>) -> bool { !(v is .Unset) }
+
+/// A value whose type the file cannot know: of `[data]`, or bound to a parameter. `Schema` or the parameter's kind says later
+/// what it has to be.
+@derive(Eq, std.Json)
+pub enum Value {
+    Flag { v: bool }
+    Int { v: i64 }
+    Num { v: f64 }
+    /// A color too, as `"#rrggbb"`.
+    Text { v: str }
+    /// `[x, y, z]` or `[r, g, b, a]`.
+    Nums { v: Vec<f64> }
+    Texts { v: Vec<str> }
+    Param { name: str }
+}
+pub fn Value.text(s: str) -> Value { .Text(s.clone()) }
+pub fn Value.num(x: f32) -> Value { .Num(x.to_f64()) }
+pub fn Value.v3(p: core.V3) -> Value { .Nums([p.x.to_f64(), p.y.to_f64(), p.z.to_f64()]) }
+pub fn Value.color(c: core.Color) -> Value { if hex_of(c) is .Some(s) { .Text(s) } else { .Nums([c.r.to_f64(), c.g.to_f64(), c.b.to_f64(), c.a.to_f64()]) } }
+
+/// `tags`, `tags_add` and `tags_remove` of a file. A list that is set replaces the one below it, and then the other two count.
+@derive(Eq, std.Json)
+pub struct ListEdit {
+    pub set: Option<Vec<str>> = .None
+    pub add: Vec<str> = []
+    pub remove: Vec<str> = []
+}
+pub fn ListEdit.is_empty(e: ListEdit) -> bool { e.set.is_none() && e.add.is_empty() && e.remove.is_empty() }
+
+/// Where something is attached to a socket.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum SnapMode {
+    /// Exactly there.
+    Socket
+    /// `at` and `turn` count from there.
+    Relative
+}
+
+/// What a number may be.
+@derive(Copy, Eq)
+priv enum Rule {
+    Any
+    NotBelow0
+    Above0
+    Not0
+    Between { low: f32, high: f32 }
+    /// 0 to 1, or a plain yes or no.
+    Share
+}
+/// What one number means where three are wanted.
+@derive(Copy, Eq)
+priv enum Short { Never, Yaw, All }
+
+// -------- text --------
+
+/// Names of fields: capitals, `-`, `_` and spaces do not matter.
+priv fn plain(s: str) -> str { std.text.ascii_lower_str(s.trim()).replace("_", "").replace("-", "").replace(" ", "") }
+priv fn join(field: str, key: str) -> str { if field.is_empty() { key.clone() } else { "${field}.${key}" } }
+
+/// A value as its author would know it again.
+priv fn shown(v: Value) -> str {
+    match v {
+        .Flag { v: x } => "${x}", .Int { v: x } => "${x}", .Num { v: x } => "${x}", .Text { v: x } => x.clone(),
+        .Nums { v: x } => { let all = ["${n}" for n in x]; "[${std.text.join(all, ", ")}]" },
+        .Texts { v: x } => { let all = [toml.format_toml_string(s) for s in x]; "[${std.text.join(all, ", ")}]" },
+        .Param { name } => "$$${name}",
+    }
+}
+
+priv const HEX: str = "0123456789abcdef"
+/// The hex code, when it says all of the color.
+priv fn hex_of(c: core.Color) -> Option<str> {
+    let out = "#"
+    let parts = [c.r, c.g, c.b, c.a]
+    for i in 0..(if c.a == 1.0f32 { 3u64 } else { 4u64 }) {
+        let x = parts[i]
+        if !(x >= 0.0f32 && x <= 1.0f32) { return .None }
+        let n = std.f32.floor(x * 255.0f32 + 0.5f32)
+        if n / 255.0f32 != x { return .None }
+        let byte = n.to_u64()
+        out = "${out}${HEX[byte / 16..byte / 16 + 1]}${HEX[byte % 16..byte % 16 + 1]}"
+    }
+    .Some(out)
+}
+
+// -------- diagnostics --------
+
+priv fn bad(field: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "scene.bad_value", field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: fix.clone() }
+}
+/// Whether two diagnostics tell of one mistake, whatever else has changed in the files: what it is, the file and the field.
+pub fn same_problem(a: core.Diagnostic, b: core.Diagnostic) -> bool { a.code == b.code && a.path == b.path && a.field == b.field }
+/// For a name that is not one of `names`.
+priv fn no_such(code: str, field: str, message: str, given: str, names: [str]) -> core.Diagnostic {
+    let near = if given.is_empty() { "" } else { core.suggest_closest(given, names) ?? "" }
+    core.Diagnostic {
+        code: code.clone(), field: field.clone(), message: message.clone(), expected: if names.is_empty() { "nothing: there are none" } else { core.some_of(names) },
+        actual: given.clone(), did_you_mean: near.clone(),
+        fix: if !near.is_empty() { "write \"${near}\"" } else if names.is_empty() { "take it out" } else { "use one of these names" },
+    }
+}
+priv fn twice(field: str, key: str) -> core.Diagnostic {
+    core.Diagnostic { code: "scene.given_twice", field: field.clone(), message: "${field} is here twice", expected: "it once", actual: key.clone(), did_you_mean: field.clone(), fix: "take one out" }
+}
+
+// -------- what a value is --------
+
+/// Neither endless nor so large that sums of it are.
+priv fn sane(x: f64) -> bool { std.f64.abs(x) <= 1.0e30f64 }
+
+/// A number as `rule` takes it. Whether it is within the rule is for `check_num`.
+priv fn need_num_for(v: Value, field: str, rule: Rule) -> f32 fails { core.Diagnostic } {
+    if rule is .Share {
+        if v is .Flag { v: on } { return if on { 1.0f32 } else { 0.0f32 } }
+        if v is .Text { v: s } { match plain(s) { "true" | "on" | "yes" => return 1.0f32, "false" | "off" | "no" => return 0.0f32, _ => {} } }
+    }
+    need_num(v, field)?
+}
+/// Text that is a number counts as one.
+priv fn need_num(v: Value, field: str) -> f32 fails { core.Diagnostic } {
+    let n = match v {
+        .Int { v: n } => n.to_f64(), .Num { v: n } => n,
+        .Text { v: s } => std.num.parse_f64(s.trim()) ?? fail bad(field, "this is not a number", "a number", s, "write a number, such as 1.0"),
+        _ => fail bad(field, "this is not a number", "a number", shown(v), "write a number, such as 1.0"),
+    }
+    if !sane(n) { fail bad(field, "this is no finite number", "a finite number", shown(v), "write a number, such as 1.0") }
+    n.to_f32()
+}
+priv fn is_number(s: str) -> bool { try { let _ = std.num.parse_f64(s.trim())?; true } catch { std.Malformed { .. } => false } }
+priv fn need_int(v: Value, field: str) -> i64 fails { core.Diagnostic } {
+    match v {
+        .Int { v: n } => n,
+        .Num { v: n } => if std.f64.abs(n) < 9.0e15f64 && std.f64.floor(n) == n { n.to_i64() } else { fail bad(field, "this is not a whole number", "a whole number", shown(v), "write a number without a fraction, such as 1") },
+        .Text { v: s } => std.num.parse_i64(s.trim()) ?? fail bad(field, "this is not a whole number", "a whole number", s, "write a number without a fraction, such as 1"),
+        _ => fail bad(field, "this is not a whole number", "a whole number", shown(v), "write a number without a fraction, such as 1"),
+    }
+}
+priv fn need_flag(v: Value, field: str) -> bool fails { core.Diagnostic } {
+    match v {
+        .Flag { v: on } => on, .Int { v: 0 } => false, .Int { v: 1 } => true,
+        _ => match plain(shown(v)) { "true" | "on" | "yes" => true, "false" | "off" | "no" => false, _ => fail bad(field, "this is neither on nor off", "true or false", shown(v), "write true or false") },
+    }
+}
+priv fn need_text(v: Value, field: str) -> str fails { core.Diagnostic } {
+    let .Text { v: s } = v else { fail bad(field, "this is not text", "text in quotes", shown(v), "write it as \"name\"") }
+    s.clone()
+}
+/// One text alone is a list of one.
+priv fn need_texts(v: Value, field: str) -> Vec<str> fails { core.Diagnostic } {
+    match v {
+        .Text { v: s } => [s.clone()], .Texts { v: all } => all.clone(), .Nums { v: none } if none.is_empty() => [], .Param { name } => ["$$${name}"],
+        _ => fail bad(field, "this is not a list of names", "[\"a\", \"b\"]", shown(v), "write names in quotes, in brackets"),
+    }
+}
+priv fn need_color(v: Value, field: str) -> core.Color fails { core.Diagnostic } {
+    if v is .Text { v: s } { return try { core.Color.parse_hex(s)? } catch { d => fail core.Diagnostic { code: "scene.bad_value", field: field.clone(), ..d } } }
+    let n: Vec<f64> = if v is .Nums { v: n } { n.clone() } else { [] }
+    if n.len() != 3 && n.len() != 4 { fail bad(field, "this is not a color", "\"#rrggbb\", or [r, g, b, a] from 0 to 1", shown(v), "write \"#ff8800\"") }
+    let c = core.Color { r: n[0].to_f32(), g: n[1].to_f32(), b: n[2].to_f32(), a: if n.len() == 4 { n[3].to_f32() } else { 1.0f32 } }
+    check_color(c, field)?
+    c
+}
+priv fn need_v3(v: Value, field: str, short: Short) -> core.V3 fails { core.Diagnostic } {
+    let .Nums { v: n } = v else {
+        if short == .Never || !(v is .Int | .Num || (v is .Text { v: s } && is_number(s))) {
+            let one = match short { .Never => "", .Yaw => ", or degrees about y", .All => ", or one number for all three" }
+            fail bad(field, "these are not three numbers", "[x, y, z]${one}", shown(v), "write [0.0, 1.0, 0.0]")
+        }
+        let x = need_num(v, field)?
+        return if short == .Yaw { core.V3 { y: x } } else { core.V3.new(x, x, x) }
+    }
+    if n.len() != 3 { fail bad(field, "these are not three numbers", "[x, y, z]", shown(v), "write three numbers in brackets") }
+    for x in n { if !sane(x) { fail bad(field, "this is no finite number", "finite numbers", shown(v), "write numbers, such as 1.0") } }
+    core.V3.new(n[0].to_f32(), n[1].to_f32(), n[2].to_f32())
+}
+
+// -------- what is allowed --------
+
+priv fn check_num(x: f32, field: str, rule: Rule) fails { core.Diagnostic } {
+    if !sane(x.to_f64()) { fail bad(field, "this is no finite number", "a finite number", "${x}", "write a number, such as 1.0") }
+    let (ok, want) = match rule { .Any => (true, ""), .NotBelow0 => (x >= 0.0f32, "0 or more"), .Above0 => (x > 0.0f32, "more than 0"), .Not0 => (x != 0.0f32, "any number but 0"), .Between { low, high } => (x >= low && x <= high, "${low} to ${high}"), .Share => (x >= 0.0f32 && x <= 1.0f32, "0 to 1, or true or false") }
+    if !ok { fail bad(field, "this number cannot be used here", want, "${x}", "write 1.0, or leave it out") }
+}
+priv fn check_v3(p: core.V3, field: str, rule: Rule) fails { core.Diagnostic } { for (k, x) in [("x", p.x), ("y", p.y), ("z", p.z)] { check_num(x, "${field}.${k}", rule)? } }
+priv fn check_color(c: core.Color, field: str) fails { core.Diagnostic } {
+    for (k, x) in [("r", c.r), ("g", c.g), ("b", c.b), ("a", c.a)] {
+        if !(x >= 0.0f32 && x <= 1.0f32) { fail bad("${field}.${k}", "a color goes from 0 to 1", "0 to 1", "${x}", "write \"#ff8800\", or numbers from 0 to 1") }
+    }
+}
+
+/// Letters, digits, `_` and `-`: a key is a part of a path with dots in it.
+priv fn key_is_good(key: str) -> bool {
+    if key.is_empty() || key.len() > 64 { return false }
+    for b in std.bytes.of_str(key) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false } }
+    true
+}
+priv fn check_key(key: str, field: str) fails { core.Diagnostic } {
+    if key_is_good(key) { return }
+    let better = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(key) { if better.len() < 64 { better.push_byte(if key_is_good(std.text.from_utf8_lossy([b])) { b } else { '_' }) } }
+    fail core.Diagnostic { did_you_mean: std.text.from_utf8_lossy(better.view_of()), ..bad(field, "this name cannot be used", "1 to 64 letters, digits, _ or -", key, "rename it") }
+}
+
+priv const BLUEPRINT: str = ".bp.toml"
+priv const SCENE: str = ".scene.toml"
+/// The parts of a model that hold a scene, for `Library.scenes`.
+priv const MODEL_SCENES: [str; 2] = [".glb#scene", ".gltf#scene"]
+
+/// `props/crate` is `props/crate.bp.toml`.
+priv fn full_name(raw: str, ending: str) -> str {
+    let name = raw.trim().clone()
+    let parts = name.split("/")
+    if parts[parts.len() - 1].is_empty() || parts[parts.len() - 1].contains(".") { name } else { "${name}${ending}" }
+}
+/// Names stay in the folder (ADR 0017).
+priv fn stays_inside(name: str) -> bool { !name.is_empty() && !name.starts_with("/") && !name.contains("\\") && !name.contains(":") && !name.split("/").any({ p => p == ".." || p == "." || p.is_empty() }) }
+priv fn check_blueprint_name(name: str, field: str) fails { core.Diagnostic } {
+    if name.ends_with(BLUEPRINT) && name.len() > BLUEPRINT.len() && stays_inside(name) { return }
+    fail bad(field, "this is not the name of a blueprint", "a file in assets/ that ends in ${BLUEPRINT}", name, "write a name such as \"props/crate.bp.toml\"")
+}
+priv fn check_scene_name(name: str, field: str) fails { core.Diagnostic } {
+    if stays_inside(name) && ((name.ends_with(SCENE) && name.len() > SCENE.len()) || MODEL_SCENES.any({ e => name.ends_with(e) && name.len() > e.len() })) { return }
+    fail bad(field, "this is not the name of a scene", "a file in assets/ that ends in ${SCENE}, or \"NAME.glb#scene\"", if name.is_empty() { "nothing" } else { name.clone() }, "write a name such as \"rooms/office.scene.toml\"")
+}
+/// `kinds` are those that go here.
+priv fn check_asset_name(name: str, field: str, kinds: [assets.Kind]) fails { core.Diagnostic } {
+    let ok = if assets.kind_of(name) is .Some(k) { stays_inside(name) && kinds.any({ o => o == k }) && (k != .Data || kinds.len() == 1 || name.ends_with(".sfx.toml")) } else { false }
+    if ok { return }
+    let endings: Vec<str> = []
+    for k in kinds { if k == .Data && kinds.len() > 1 { endings.push(".sfx.toml") } else { for e in k.endings() { endings.push(e.clone()) } } }
+    fail bad(field, "this is not the name of such a file", "a file in assets/ that ends in ${std.text.join(endings, ", ")}", name, "write a name such as \"${match kinds[0] { .Mesh => "kit.glb#Crate", .Texture => "props/wood.png", _ => "props/name${endings[0]}" }}\"")
+}

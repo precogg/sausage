@@ -1,0 +1,143 @@
+/// A block resampler with one source frame of history and a fourth-order Butterworth filter.
+/// Based on ma_linear_resampler, ma_lpf, ma_lpf2 and ma_biquad in miniaudio 0.11.26.
+namespace baudio
+
+@derive(Copy)
+priv struct Coefficients {
+    priv a: f64
+    priv b: f64
+    priv c: f64
+}
+
+@derive(Copy)
+priv struct Delay {
+    priv first: f64 = 0.0
+    priv second: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct History {
+    priv before: f32 = 0.0
+    priv after: f32 = 0.0
+    priv low: Delay = .{}
+    priv high: Delay = .{}
+}
+
+/// Frame counts for advancing the two independent caller buffers after a conversion.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub consumed: u64
+    pub written: u64
+}
+
+pub struct Resampler {
+    priv channels: u64
+    priv input_rate: u64
+    priv output_rate: u64
+    priv first: Coefficients
+    priv second: Coefficients
+    priv history: Vec<History>
+    priv needed: u64 = 1
+    priv phase: u64 = 0
+}
+
+priv fn coefficients(omega: f64, angle: f64) -> Coefficients {
+    // Two trapezoidal integrators realize each Butterworth section. Express the
+    // tangent in half-angle sines and cosines so the ratio stays well-conditioned
+    // near Nyquist, even for adjacent integer rates.
+    let s = (omega * 0.5).sin()
+    let c = (omega * 0.5).cos()
+    let d = 1.0 + 2.0 * angle.cos() * s * c
+    Coefficients { a: c * c / d, b: s * c / d, c: s * s / d }
+}
+
+/// Construct off the audio thread. The channel count is fixed. Ratios up to 256:1 are supported.
+pub fn Resampler.new(input: Format, output_rate: u32) -> Resampler fails { Error } {
+    input.validate()?
+    let src = input.sample_rate.to_u64()
+    let dst = output_rate.to_u64()
+    let smaller = std.num.min(src, dst)
+    let larger = std.num.max(src, dst)
+    if smaller == 0 || larger > smaller * 256 { fail .InvalidFormat }
+    let pi = 3.141592653589793f64
+    let omega = pi * smaller.to_f64() / larger.to_f64()
+    Resampler {
+        channels: input.channels, input_rate: src, output_rate: dst,
+        first: coefficients(omega, pi / 8.0), second: coefficients(omega, 3.0 * pi / 8.0),
+        history: Vec.filled(input.channels, History {})
+    }
+}
+
+/// Forget the fractional clock and both filter stages without replacing their storage.
+pub fn Resampler.reset(mut converter: Resampler) {
+    converter.needed = 1
+    converter.phase = 0
+    for channel in mut converter.history { channel = History {} }
+}
+
+/// Input frames needed to satisfy an output request given the current history and phase.
+/// Saturates for requests whose input count cannot fit in a u64.
+pub fn Resampler.required_input_frames(r: Resampler, output_frames: u64) -> u64 {
+    if output_frames == 0 { return 0 }
+    let advances = output_frames - 1
+    // Both rates started as u32, so the partial cycle and the phase fit in u64.
+    let cycles = (advances / r.output_rate).saturating_mul(r.input_rate)
+    let tail = (advances % r.output_rate) * r.input_rate + r.phase
+    cycles.saturating_add(r.needed + tail / r.output_rate)
+}
+
+@inline
+priv fn biquad(coef: Coefficients, mut d: Delay, input: f64) -> f64 {
+    let diff = input - d.second
+    let band = coef.a * d.first + coef.b * diff
+    let low = d.second + coef.b * d.first + coef.c * diff
+    d.first = 2.0 * band - d.first
+    d.second = 2.0 * low - d.second
+    low
+}
+
+@inline
+priv fn lowpass(first: Coefficients, second: Coefficients, mut history: History, input: f32) -> f32 {
+    let stage = biquad(first, mut history.low, input.to_f64())
+    finite_sample(biquad(second, mut history.high, stage))
+}
+
+/// Convert whole interleaved frames. Unwritten output stays untouched. Advance the input
+/// by the returned consumed count, even if a partial downsampling step produced no output.
+pub fn Resampler.process(mut converter: Resampler, input: [f32], mut output: [f32]) -> Progress fails { Error } {
+    let channels = converter.channels
+    if input.len() % channels != 0 || output.len() % channels != 0 { fail .PartialFrame }
+    let requested = output.len() / channels
+    let available = std.num.min(input.len() / channels, converter.required_input_frames(requested))
+    for value in input[..available * channels] { if !value.is_finite() { fail .InvalidSample } }
+    let consumed = 0u64
+    let written = 0u64
+    while written < requested {
+        while converter.needed > 0 && consumed < available {
+            for c in 0..channels {
+                let x = input[consumed * channels + c]
+                let value = if converter.input_rate > converter.output_rate {
+                    lowpass(converter.first, converter.second, mut converter.history[c], x)
+                } else { x }
+                converter.history[c].before = converter.history[c].after
+                converter.history[c].after = value
+            }
+            converter.needed -= 1
+            consumed += 1
+        }
+        if converter.needed > 0 { break }
+        let t = converter.phase.to_f32() / converter.output_rate.to_f32()
+        for c in 0..channels {
+            let x = interpolate(converter.history[c].before, converter.history[c].after, t)
+            let value = if converter.input_rate < converter.output_rate {
+                lowpass(converter.first, converter.second, mut converter.history[c], x)
+            } else { x }
+            output[written * channels + c] = value
+        }
+        written += 1
+        let tick = converter.phase + converter.input_rate
+        converter.needed = tick / converter.output_rate
+        converter.phase = tick % converter.output_rate
+    }
+    Progress { consumed, written }
+}

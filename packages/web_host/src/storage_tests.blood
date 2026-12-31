@@ -1,0 +1,136 @@
+namespace web_host
+
+priv fn stored(key: str, text: str) -> Stored { Stored { key: key.clone(), bytes: .Some(std.bytes.of_str(text)) } }
+priv fn damaged(key: str) -> Stored { Stored { key: key.clone(), bytes: .None } }
+priv fn saves(slot: str, text: str) -> Change { .Save { profile: "default", slot: slot.clone(), bytes: std.bytes.of_str(text) } }
+priv fn main_of(s: Storage, slot: str) -> str { if s.slots[s.slot("default", slot) ?? return "gone"].primary is .Some(b) { std.text.from_utf8_lossy(b) } else { "none" } }
+priv fn backup_of(s: Storage, slot: str) -> str { if s.slots[s.slot("default", slot) ?? return "gone"].backup is .Some(b) { std.text.from_utf8_lossy(b) } else { "none" } }
+
+test "records sort into slots, and what is damaged or gone comes back from its backup and says so" {
+    let s = Storage.of("g", [stored("save/default/two", "2"), stored("save/default/one", "1"), stored("save/default/one.bak", "0"), damaged("save/default/bad"),
+        stored("save/default/bad.bak", "older"), stored("save/default/lost.bak", "left"), damaged("save/other/dead"), damaged("options"), stored("options.bak", "level = 3"), stored("junk", "x")])
+    assert [x.slot.clone() for x in s.list("default")] == ["bad", "lost", "one", "two"].to_vec() && s.list("other").len() == 1
+    assert main_of(s, "one") == "1" && backup_of(s, "one") == "0" && main_of(s, "bad") == "none" && backup_of(s, "bad") == "older"
+    // `save.SaveManager` takes 0 bytes with a backup for a file that is gone, and loads the backup.
+    assert s.list("default")[0].bytes == 0u64 && s.list("default")[0].has_backup
+    assert s.options == .Some("level = 3")
+    assert ["${p.code} ${p.path}" for p in s.problems] == ["web.storage_recovered default/bad", "web.storage_damaged other/dead", "web.storage_recovered default/lost", "web.storage_recovered options.toml"].to_vec()
+    assert Storage.of("g", [stored("save/default/one", "1")]).problems.is_empty()
+}
+
+test "a save is there once the browser has it, with the one before as the backup" {
+    let s = Storage.of("g", [stored("save/default/one", "a")])
+    assert s.take_saved() is .Idle
+    s.begin(1u32, saves("one", "b"))
+    assert s.take_saved() is .Pending && main_of(s, "one") == "a"
+    s.end("")
+    assert s.take_saved() is .Ok && s.take_saved() is .Idle && main_of(s, "one") == "b" && backup_of(s, "one") == "a"
+    s.begin(2u32, saves("new", "n"))
+    s.end("")
+    assert [x.slot.clone() for x in s.list("default")] == ["new", "one"].to_vec() && backup_of(s, "new") == "none"
+}
+
+test "a full disk is told, never as Ok, and leaves the save and its backup" {
+    let s = Storage.of("g", [stored("save/default/one", "a"), stored("save/default/one.bak", "z")])
+    s.begin(1u32, saves("one", "b"))
+    s.begin(2u32, saves("two", "c"))
+    s.end("QuotaExceededError\nno room")
+    assert s.take_saved() is .Pending
+    s.end("")
+    // The second went well, and the first is not forgotten.
+    let why = if s.take_saved() is .Err(text) { text } else { "" }
+    assert why.starts_with("web.storage_full") && s.take_saved() is .Idle && main_of(s, "one") == "a" && backup_of(s, "one") == "z" && main_of(s, "two") == "c"
+    assert s.problems.len() == 1 && s.problems[0].path == "default/one" && s.problems[0].actual == "QuotaExceededError"
+    s.begin(3u32, saves("one", "b"))
+    s.end("")
+    assert s.take_saved() is .Ok && s.problems.is_empty()
+}
+
+test "a damaged save never replaces its good backup" {
+    let s = Storage.of("g", [damaged("save/default/one"), stored("save/default/one.bak", "good")])
+    s.begin(1u32, saves("one", "new"))
+    s.end("")
+    assert main_of(s, "one") == "new" && backup_of(s, "one") == "good" && s.problems.is_empty()
+}
+
+test "a slot is gone while it is deleted, and back when that fails" {
+    let s = Storage.of("g", [stored("save/default/one", "a")])
+    s.begin(1u32, .Delete { profile: "default", slot: "one" })
+    assert main_of(s, "one") == "gone" && s.list("default").is_empty() && s.take_saved() is .Idle
+    s.end("UnknownError\nbusy")
+    assert main_of(s, "one") == "a" && s.problems[0].code == "web.storage_failed"
+    s.begin(2u32, saves("one", "b"))
+    s.begin(3u32, .Delete { profile: "default", slot: "one" })
+    s.end("")
+    s.end("")
+    assert s.slots.is_empty() && s.problems.is_empty() && s.take_saved() is .Ok
+}
+
+test "options and saves tell their own ends, and another tab is a reason of its own" {
+    let s = Storage.of("g", [])
+    s.begin(1u32, .Options("a = 1"))
+    s.begin(2u32, saves("one", "x"))
+    s.end("QuotaExceededError\n")
+    assert s.take_options_saved() is .Err(_) && s.take_options_saved() is .Idle && s.options is .None && s.take_saved() is .Pending
+    s.end("")
+    assert s.take_saved() is .Ok
+    s.begin(3u32, .Options("a = 2"))
+    s.end("")
+    assert s.take_options_saved() is .Ok && s.options == .Some("a = 2") && s.problems.is_empty()
+    let tab = storage_problem("default/one", "SecondTab\nAnother tab has the saves")
+    assert tab.code == "web.storage_busy" && !tab.fix.is_empty() && storage_problem("", "Odd").actual == "Odd"
+}
+
+test "a failure of the options waits for who asks for it, also when the saves are asked first and more is written" {
+    let s = Storage.of("g", [])
+    s.begin(1u32, .Options("a = 1"))
+    s.end("QuotaExceededError\n")
+    // `SaveStore.poll_status` hears of all ends, and gives only its own.
+    assert s.take_saved() is .Idle
+    s.begin(2u32, .Options("a = 2"))
+    assert s.take_saved() is .Idle
+    s.end("")
+    let why = if s.take_options_saved() is .Err(text) { text } else { "" }
+    assert why.starts_with("web.storage_full") && s.take_options_saved() is .Ok && s.take_options_saved() is .Idle && s.options == .Some("a = 2")
+    // Two reasons are told one after the other, and the same one twice only once.
+    for said in ["Odd\nx", "Odd\nx", "QuotaExceededError\n"] { s.begin(3u32, .Options("a = 3")); s.end(said) }
+    assert s.take_options_saved() is .Err(_) && s.take_options_saved() is .Err(_) && s.take_options_saved() is .Idle && s.options == .Some("a = 2")
+}
+
+priv fn container(text: str) -> Vec<u8> fails { core.Diagnostic } { save.encode_container(1u32, std.json.encode(save.SlotStamp { slot: "one", schema_version: 1u32 }), text)? }
+priv fn put_in(mut s: Storage, bytes: Vec<u8>) { s.begin(1u32, .Save { profile: "default", slot: "one", bytes: bytes.clone() }); s.end("") }
+
+test "a save that was damaged before it was written never replaces a whole backup" {
+    let first = container("1")?
+    let next = container("2")?
+    for at in [0u64, 12u64, save.HEADER_LEN + 1, first.len() - 1] {
+        let bad = first.clone()
+        bad[at] ^= 2u8
+        assert is_whole(first) && !is_whole(bad)
+        let s = Storage.of("g", [])
+        put_in(mut s, first)
+        put_in(mut s, bad)
+        assert s.slots[0].primary == .Some(bad.clone()) && s.slots[0].backup == .Some(first.clone())
+        put_in(mut s, next)
+        assert s.slots[0].primary == .Some(next.clone()) && s.slots[0].backup == .Some(first.clone())
+        put_in(mut s, first)
+        assert s.slots[0].backup == .Some(next.clone())
+    }
+    // A newer build's save is whole, whatever this one makes of it.
+    let newer = first.clone()
+    newer[8] = 9u8
+    assert is_whole(newer) && !is_whole([]) && !is_whole(first.view_of()[0..first.len() - 1])
+}
+
+test "a delete that fails alone is told, and leaves the ends of others" {
+    let s = Storage.of("g", [stored("save/default/one", "a")])
+    s.begin(1u32, saves("two", "b"))
+    s.begin(2u32, .Options("a = 1"))
+    s.begin(3u32, .Delete { profile: "default", slot: "one" })
+    // As `Session.publish` hears them, with nobody asking.
+    s.end("")
+    s.end("")
+    s.end("UnknownError\nno")
+    assert main_of(s, "one") == "a" && s.problems.len() == 1 && s.problems[0].path == "default/one"
+    assert s.take_saved() is .Ok && s.take_options_saved() is .Ok
+}

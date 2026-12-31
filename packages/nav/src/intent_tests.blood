@@ -1,0 +1,657 @@
+namespace nav
+
+/// What the controller of somebody does at a link.
+@derive(Copy, Eq)
+pub enum Climb { Takes, Ignores, Hangs }
+/// Somebody who is driven by `NavAgent.follow`, and what is noted of them.
+pub struct Going {
+    pub fb: NavAgentFeedback = NavAgentFeedback {}
+    pub goal: Option<core.V3> = .None
+    pub nav: NavAgent = NavAgent {}
+    pub intent: NavIntent = NavIntent {}
+    pub can: u32 = 1u32
+    pub there: bool = false
+    /// How often it was told to step back or to go first, how often it got over a link, and how often it had to leave one.
+    pub turns: u32 = 0u32
+    pub crossed: u32 = 0u32
+    pub lost: u32 = 0u32
+    pub climb: Climb = .Takes
+    /// How far over the link, from 0 to 1, or less than 0 for who is on the ground.
+    pub over: f32 = -1.0f32
+    pub longest_wait: u32 = 0u32
+    pub waited: u32 = 0u32
+}
+pub fn going(id: u64, from: core.V3, goal: core.V3) -> Going { Going { fb: NavAgentFeedback { id, pos: from }, goal: .Some(goal), nav: NavAgent.with_capacity(32u32) } }
+/// A crowd and the memory it needs.
+pub struct Town {
+    pub m: NavMesh = NavMesh {}
+    pub crowd: NavCrowd = NavCrowd {}
+    pub s: QueryScratch = QueryScratch {}
+    pub ring: ContextSteer16 = ContextSteer16 {}
+    pub opts: SteerOptions = SteerOptions {}
+    pub lag: f32 = 0.0f32
+    /// So long somebody is on a link.
+    pub climb_ticks: u32 = 60u32
+    pub out: Walked = Walked {}
+}
+pub fn town(m: NavMesh) -> Town { Town { m: m.clone(), crowd: NavCrowd.with_capacity(32u32), s: QueryScratch.with_capacity(m.nodes(), 0u32) } }
+pub fn profile_of(a: Going) -> AgentProfile { AgentProfile { radius: a.fb.radius, capability_mask: a.can } }
+/// One tick for all, asked in this order. Everybody does what they are told, or with a delay, and takes the links as they can.
+pub fn town_tick_in(mut t: Town, mut all: Vec<Going>, order: [u64]) {
+    let told = [all[i].fb for i in order]
+    t.crowd.tick(t.m, TICK_S)
+    let wrong = line_fault(t.crowd.links, t.m)
+    if wrong != "" { t.out.wrong = wrong }
+    t.out.all_there = true
+    for i in order {
+        let a = all[i].clone()
+        a.intent = a.nav.follow(t.m, a.goal, a.fb, told, profile_of(a), t.opts, TICK_S, mut t.crowd, mut t.s, mut t.ring)
+        a.there = a.intent.status == .Arrived
+        a.waited = if a.intent.trace.reason == .LinkWait { a.waited + 1u32 } else { 0u32 }
+        a.longest_wait = std.num.max(a.longest_wait, a.waited)
+        if a.intent.trace.reason == .StuckReplan { a.turns += 1u32 }
+        if !a.there { t.out.all_there = false }
+        a.fb.claim = a.intent.claim
+        if a.over >= 0.0f32 && a.nav.link.phase != .Traversing {
+            // Off it, whether it wants to or not.
+            a.over = -1.0f32
+            a.lost += 1u32
+            a.fb.pos = (t.m.nearest_footing(a.fb.pos, profile_of(a)) ?? PolyHit { pos: a.fb.pos }).pos
+        }
+        if a.intent.status == .OffMeshHandoff && a.nav.link.phase == .ReadyForHandoff && a.climb != .Ignores { if a.nav.begin_link(mut t.crowd) { a.over = 0.0f32 } }
+        if a.over >= 0.0f32 {
+            a.fb.actual_velocity = core.V3 {}
+            if a.climb == .Takes { a.over += 1.0f32 / t.climb_ticks.to_f32() }
+            a.fb.pos = a.nav.link.ahead.enter.lerp(a.nav.link.ahead.leave, std.num.min(a.over, 1.0f32))
+            if a.over >= 1.0f32 { a.over = -1.0f32; a.crossed += 1u32; if !a.nav.end_link(mut t.crowd) { t.out.wrong = "${a.fb.id} could not leave the link" } }
+        } else if a.fb.role == .Steered {
+            let v = a.fb.actual_velocity.lerp(a.intent.desired_velocity, if t.lag > 0.0f32 { TICK_S / t.lag } else { 1.0f32 })
+            let kept = if t.lag > 0.0f32 { a.nav.way.clamp_velocity(t.m, a.fb.pos, core.V2.new(v.x, v.z), a.fb.radius, TICK_S) } else { core.V2.new(v.x, v.z) }
+            a.fb.actual_velocity = at0(kept.x, kept.y)
+            a.fb.pos = a.fb.pos.add(a.fb.actual_velocity.scale(TICK_S))
+        }
+        if !a.intent.desired_velocity.is_finite() || a.intent.desired_velocity.len() > a.fb.max_speed * 1.001f32 { t.out.wrong = "${a.fb.id} was told ${a.intent.desired_velocity.x}, ${a.intent.desired_velocity.z}" }
+        all[i] = move a
+    }
+    for i in 0..all.len() { for j in 0..i { t.out.overlap = std.num.max(t.out.overlap, all[i].fb.radius + all[j].fb.radius - all[i].fb.pos.distance(all[j].fb.pos)) } }
+    t.out.ticks += 1u32
+}
+pub fn town_tick(mut t: Town, mut all: Vec<Going>) { let order = [i for i in 0..all.len()]; town_tick_in(mut t, mut all, order.view_of()) }
+pub fn town_walk(mut t: Town, mut all: Vec<Going>, seconds: u32) {
+    let end = t.out.ticks + seconds * 60u32
+    while t.out.ticks < end { town_tick(mut t, mut all); if t.out.all_there { break } }
+}
+/// Right after a tick: what is wrong with who has a slot and who waits, or nothing.
+pub fn line_fault(lp: LinkPool, m: NavMesh) -> str {
+    for s in lp.seats() {
+        let .Some(l) = m.link(s.link_id) else { return "a seat of no link" }
+        let slots = l.link.slot_capacity.to_u32()
+        let (held, waiting) = lp.count(s.link_id)
+        if !l.link.enabled { return "a seat of a link that is shut" }
+        if slots > 0u32 && held > slots { return "${held} on link ${s.link_id}, which has ${slots}" }
+        // Of a link with a width, a free slot may be too narrow for the first one who waits, or have no ground for them.
+        let first = !s.held && (s.behind.is_none() || lp.holds(s.link_id, s.behind ?? 0u64))
+        let idle = if l.link.width == 0.0f32 { waiting > 0u32 && held < slots } else { first && free_slot([o for o in lp.seats() if o.link_id == s.link_id].view_of(), s, slots.to_u64()).is_some() }
+        if idle { return "${waiting} wait for link ${s.link_id}, where ${held} of ${slots} are taken" }
+        if s.held && lp.now() - s.held_since >= timeout_of(l.link) { return "${s.agent_id} is on link ${s.link_id} for too long" }
+        // Who gets a slot now came before all who go on waiting.
+        if s.held && s.held_since == lp.now() { for o in lp.seats() { if o.link_id == s.link_id && !o.held && (o.since < s.since || o.since == s.since && o.agent_id < s.agent_id) { return "${s.agent_id} was served before ${o.agent_id}" } } }
+        for o in lp.seats() { if o.agent_id == s.agent_id && (o.link_id != s.link_id || o.since != s.since) { return "${s.agent_id} has two seats" } }
+    }
+    ""
+}
+pub fn at_the_door(n: u32, mut r: core.Rng) -> Vec<Going> { [{ going(w.fb.id, w.fb.pos, w.goal) } for w in meeting(.Doorway, n, mut r)] }
+
+/// Two yards with a gap of 2 m between them, and links over it.
+pub fn two_yards(links: [OffMeshLink]) -> NavMesh fails { core.Diagnostic } {
+    let m = NavMesh.build_2d([slab(-13.0f32, -6.0f32, 12.0f32, 12.0f32).view_of(), slab(1.0f32, -6.0f32, 12.0f32, 12.0f32).view_of()], [], 0.0f32)?
+    for l in links { let _ = m.add_link(l)? }
+    m
+}
+pub fn over_gap(z: f32, slots: u16) -> OffMeshLink { OffMeshLink { start: at0(-1.4f32, z), end: at0(1.4f32, z), kind: .Jump, capability_bit: 1u32, slot_capacity: slots, timeout_ticks: 120u16 } }
+/// So many on both sides, who want to get to the other one.
+pub fn at_the_gap(n: u32, mut r: core.Rng) -> Vec<Going> {
+    let ids = mixed_ids(mut r, n)
+    [{
+        let (side, row, k) = (if i % 2u32 == 0u32 { -1.0f32 } else { 1.0f32 }, (i / 10u32).to_f32(), (i / 2u32 % 5u32).to_f32())
+        going(ids[i.to_u64()], at0(side * (4.0f32 + row + r.range_f32(0.0f32, 0.1f32)), k - 2.0f32 + r.range_f32(-0.1f32, 0.1f32)), at0(-side * (8.0f32 + row), (k - 2.0f32) * 1.5f32))
+    } for i in 0u32..n]
+}
+
+test "one after another over a link with one slot, from both sides, first come first served" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let slots = 1u16 + pick(mut r, 3u32).to_u16()
+    let t = town(two_yards([over_gap(r.range_f32(-3.0f32, 3.0f32), slots)])?)
+    let all = at_the_gap(12u32, mut r)
+    town_walk(mut t, mut all, 60u32)
+    assert t.out.wrong == ""
+    assert t.out.all_there
+    for a in all { assert a.crossed == 1u32 && a.lost == 0u32 && a.nav.searches <= 6u32 }
+    assert t.crowd.links.seats().is_empty()
+}
+test "two links whose lines stand where the others come out do not hold each other" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (there, back) = (OffMeshLink { bidirectional: false, ..over_gap(-0.4f32, 1u16) }, OffMeshLink { start: at0(1.4f32, 0.4f32), end: at0(-1.4f32, 0.4f32), bidirectional: false, ..over_gap(0.4f32, 1u16) })
+    // In the open, and with only a passage of 1.6 m on both sides.
+    let wide = two_yards([there, back])?
+    let tight = NavMesh.build_2d([slab(-13.0f32, -0.8f32, 12.0f32, 1.6f32).view_of(), slab(1.0f32, -0.8f32, 12.0f32, 1.6f32).view_of()], [], 0.0f32)?
+    for l in [there, back] { let _ = tight.add_link(l)? }
+    for (m, n) in [(wide, 12u32), (tight, 6u32)] {
+        let (t, all) = (town(m), at_the_gap(n, mut r))
+        if n == 6u32 { for a in mut all { a.fb.pos.z *= 0.2f32; a.goal = .Some(at0((a.goal ?? core.V3 {}).x, 0.0f32)) }; t.opts.arrive_radius = 1.5f32 }
+        town_walk(mut t, mut all, 90u32)
+        assert t.out.wrong == ""
+        assert t.out.all_there
+    }
+}
+/// Three on each side of the gap with a passage of 1.6 m, and a link each way.
+test "who is pushed out of the line again and again is stuck as well" {
+    let (there, back) = (OffMeshLink { bidirectional: false, ..over_gap(-0.4f32, 1u16) }, OffMeshLink { start: at0(1.4f32, 0.4f32), end: at0(-1.4f32, 0.4f32), bidirectional: false, ..over_gap(0.4f32, 1u16) })
+    let m = NavMesh.build_2d([slab(-13.0f32, -0.8f32, 12.0f32, 1.6f32).view_of(), slab(1.0f32, -0.8f32, 12.0f32, 1.6f32).view_of()], [], 0.0f32)?
+    for l in [there, back] { let _ = m.add_link(l)? }
+    // In these, who came over and who waits there held each other for ever as long as waiting was a new beginning.
+    for seed in [2u64, 62u64, 111u64, 122u64] {
+        let r = core.Rng.from_seed(seed)
+        let (t, all) = (town(m), at_the_gap(6u32, mut r))
+        for a in mut all { a.fb.pos.z *= 0.2f32; a.goal = .Some(at0((a.goal ?? core.V3 {}).x, 0.0f32)) }
+        t.opts.arrive_radius = 1.5f32
+        town_walk(mut t, mut all, 60u32)
+        assert t.out.all_there && t.out.wrong == ""
+    }
+}
+test "waiting for a link is not standing" {
+    let (t, all) = town_in_phase(.Approaching, false)?
+    // Another one is before it, and has the slot until its time is up.
+    assert t.crowd.links.release(1u32, 7u64) && !t.crowd.links.reserve(1u32, 99u64)
+    let idle = all[0].nav.view().idle_ticks
+    for _ in 0..200 { let _ = t.crowd.links.reserve(1u32, 99u64); town_tick(mut t, mut all); if t.crowd.links.holds(1u32, 7u64) { break } }
+    assert all[0].longest_wait >= 100u32 && all[0].nav.view().idle_ticks <= idle + 2u32 && all[0].turns == 0u32
+}
+
+/// Takes one body, alone, to a phase at a link, and stops there.
+pub fn town_in_phase(phase: LinkPhase, held: bool) -> (Town, Vec<Going>) fails { core.Diagnostic } {
+    let t = town(two_yards([over_gap(0.0f32, 1u16)])?)
+    let all: Vec<Going> = [going(7u64, at0(-6.0f32, 0.0f32), at0(6.0f32, 0.0f32))]
+    if phase == .None { town_tick(mut t, mut all); return (move t, move all) }
+    // Somebody else has the slot, for as long as it takes to be seen waiting.
+    if phase == .Approaching && !held { let _ = t.crowd.links.reserve(1u32, 99u64) }
+    if phase == .ReadyForHandoff { all[0].climb = .Ignores }
+    for _ in 0..600 {
+        if phase == .Approaching && !held { let _ = t.crowd.links.reserve(1u32, 99u64) }
+        town_tick(mut t, mut all)
+        let l = all[0].nav.link
+        if l.phase == phase && l.held == held && l.elapsed_ticks >= 5u32 * (if held && phase != .ReadyForHandoff { 1u32 } else { 0u32 }) { break }
+    }
+    if phase == .Approaching && !held { let _ = t.crowd.links.release(1u32, 99u64) }
+    (move t, move all)
+}
+test "an abort in every phase frees the slot, says where the ground is, and the body plans again and arrives" {
+    for (phase, held) in [(LinkPhase.None, false), (LinkPhase.Approaching, false), (LinkPhase.Approaching, true), (LinkPhase.ReadyForHandoff, true), (LinkPhase.Traversing, true)] {
+        let (t, all) = town_in_phase(phase, held)?
+        assert all[0].nav.link.phase == phase && all[0].nav.link.held == held
+        let searched = all[0].nav.searches
+        let at = if phase == .Traversing { all[0].fb.pos } else { all[0].fb.pos.add(core.V3.new(0.0f32, 1.0f32, 0.0f32)) }
+        let .Some(ground) = all[0].nav.abort_link(t.m, at, profile_of(all[0]), mut t.crowd) else { assert false; return }
+        assert t.crowd.links.seats().is_empty() && all[0].nav.link.phase == .None && all[0].nav.way.is_empty()
+        // Where the body has room, and no other such place is nearer.
+        assert ground.pos.y == 0.0f32 && std.f32.abs(ground.pos.x) >= 1.349f32 && std.f32.abs(ground.pos.x - at.x) <= std.num.max(1.36f32 - std.f32.abs(at.x), 0.0f32) + 0.01f32
+        all[0].over = -1.0f32
+        all[0].climb = .Takes
+        all[0].fb.pos = ground.pos
+        town_tick(mut t, mut all)
+        assert all[0].nav.searches == searched + 1u32 && !all[0].nav.way.is_empty()
+        town_walk(mut t, mut all, 20u32)
+        assert t.out.all_there && t.out.wrong == ""
+        assert all[0].crossed == 1u32
+        // Twice is no harm.
+        let here = all[0].fb.pos
+        let _ = all[0].nav.abort_link(t.m, here, AgentProfile {}, mut t.crowd)
+        assert !all[0].nav.end_link(mut t.crowd) && !all[0].nav.begin_link(mut t.crowd)
+    }
+}
+test "whatever becomes of a body, its slot is free again" {
+    for (phase, held) in [(LinkPhase.Approaching, false), (LinkPhase.Approaching, true), (LinkPhase.ReadyForHandoff, true), (LinkPhase.Traversing, true)] {
+        for what in 0u32..8u32 {
+            let (t, all) = town_in_phase(phase, held)?
+            assert t.crowd.links.seats().len() == 1
+            let ticks = 1u32
+            match what {
+                // Gone without a word, or with one.
+                0u32 => { all.clear(); ticks = 130u32 }
+                1u32 => { t.crowd.forget(7u64); all.clear() }
+                // It fell, or somebody else steers it now.
+                2u32 => { all[0].fb.role = .Suspended }
+                3u32 => { all[0].fb.role = .External }
+                // Carried off. On the link only a controller moves it, so that has to say so.
+                4u32 => { if phase == .Traversing { let _ = all[0].nav.abort_link(t.m, at0(-9.0f32, 3.0f32), profile_of(all[0]), mut t.crowd); all[0].over = -1.0f32 }; all[0].fb.pos = at0(-11.0f32, 3.0f32) }
+                // It wants to go elsewhere. Who is on the link is let across first.
+                5u32 => { all[0].goal = .Some(at0(-11.0f32, 3.0f32)); while all[0].over >= 0.0f32 { town_tick(mut t, mut all) } }
+                6u32 => { assert t.m.set_link_enabled(1u32, false) }
+                // The ground on the other side is another piece now, and has none where the link ends.
+                _ => { t.m.replace_tile(0u32, NavTile.build(0u32, [NavSurface.flat(slab(-13.0f32, -6.0f32, 12.0f32, 12.0f32), 0.0f32), NavSurface.flat(slab(5.0f32, -6.0f32, 8.0f32, 12.0f32), 0.0f32)], [], [])?)? }
+            }
+            // Who has just come across may ask at once for the way back.
+            if what != 5u32 || phase != .Traversing { for _ in 0u32..ticks { town_tick(mut t, mut all) } }
+            assert t.crowd.links.seats().is_empty()
+            assert t.out.wrong == ""
+            if what == 6u32 || what == 7u32 { assert all[0].nav.link.phase == .None && !all[0].nav.way.view().links.contains(1u32) }
+            // The next one gets it.
+            let next: Vec<Going> = [going(8u64, at0(-6.0f32, 0.0f32), at0(6.0f32, 0.0f32))]
+            if what < 6u32 { town_walk(mut t, mut next, 20u32); assert t.out.all_there }
+        }
+    }
+}
+test "new ground under a link does not take the slot of who waits there" {
+    let (t, all) = town_in_phase(.Approaching, true)?
+    let since = t.crowd.links.seats()[0].since
+    t.m.replace_tile(0u32, NavTile.build(0u32, [NavSurface.flat(slab(-13.0f32, -6.0f32, 12.0f32, 12.0f32), 0.0f32), NavSurface.flat(slab(1.0f32, -6.0f32, 12.0f32, 12.0f32), 0.0f32)], [], [])?)?
+    town_tick(mut t, mut all)
+    assert t.crowd.links.seats().len() == 1 && t.crowd.links.seats()[0].since == since && all[0].nav.link.held && all[0].nav.searches == 2u32
+}
+test "nobody waits for ever behind who does nothing, at the link or on it" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let t = town(two_yards([over_gap(0.0f32, 1u16)])?)
+    let all = at_the_gap(8u32, mut r)
+    all[pick(mut r, 8u32).to_u64()].climb = .Ignores
+    all[pick(mut r, 8u32).to_u64()].climb = .Hangs
+    let still = 0u32
+    for a in all { if a.climb != .Takes { still += 1u32 } }
+    for _ in 0..3600 {
+        town_tick(mut t, mut all)
+        let there = 0u32
+        for a in all { if a.there { there += 1u32 } }
+        if there == 8u32 - still { break }
+    }
+    assert t.out.wrong == ""
+    for a in all { assert a.there == (a.climb == .Takes) && a.longest_wait < 3000u32 && a.nav.searches < 40u32 }
+    // Those two go on trying, and take turns.
+    for _ in 0..3600 { town_tick(mut t, mut all) }
+    for a in all { assert a.nav.searches <= 6u32 + t.out.ticks / 120u32 }
+    assert t.out.wrong == ""
+}
+test "who is too often late at a link takes another way if there is one" {
+    let long = over_gap(5.0f32, 1u16)
+    long.cost = 60.0f32
+    let t = town(two_yards([over_gap(0.0f32, 1u16), long])?)
+    let all: Vec<Going> = [going(1u64, at0(-6.0f32, 0.0f32), at0(6.0f32, 0.0f32))]
+    all[0].climb = .Hangs
+    let reasons = 0u32
+    for _ in 0..1200 {
+        town_tick(mut t, mut all)
+        if all[0].intent.trace.reason == .LinkTimeout { reasons += 1u32 }
+        // The other one works.
+        all[0].climb = if all[0].nav.link.ahead.link_id == 2u32 { .Takes } else { .Hangs }
+        if t.out.all_there { break }
+    }
+    assert t.out.all_there && all[0].crossed == 1u32 && all[0].lost == 2u32 && reasons == 2u32
+}
+test "who gives a link up twice takes another way if there is one" {
+    let long = over_gap(5.0f32, 1u16)
+    long.cost = 60.0f32
+    let t = town(two_yards([over_gap(0.0f32, 1u16), long])?)
+    let all: Vec<Going> = [going(1u64, at0(-6.0f32, 0.0f32), at0(6.0f32, 0.0f32))]
+    let given = 0u32
+    for _ in 0..1200 {
+        town_tick(mut t, mut all)
+        if all[0].over >= 0.0f32 && all[0].nav.link.ahead.link_id == 1u32 {
+            let start = all[0].nav.link.ahead.enter
+            assert all[0].nav.give_up_link(t.m, start, profile_of(all[0]), mut t.crowd).is_some() && t.crowd.links.seats().is_empty()
+            all[0].over = -1.0f32
+            all[0].fb.pos = start
+            given += 1u32
+        }
+        if t.out.all_there { break }
+    }
+    assert t.out.all_there && given == 2u32 && all[0].crossed == 1u32 && t.out.wrong == ""
+}
+test "a link that is shut while others wait lets them all go, and they come back when it opens" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let t = town(two_yards([over_gap(0.0f32, 1u16)])?)
+    let all = at_the_gap(8u32, mut r)
+    for _ in 0u32..100u32 + pick(mut r, 120u32) { town_tick(mut t, mut all) }
+    assert t.m.set_link_enabled(1u32, false)
+    for _ in 0..600 { town_tick(mut t, mut all); assert t.crowd.links.seats().is_empty() }
+    for a in all {
+        let side = a.fb.pos.x * (a.goal ?? core.V3 {}).x > 0.0f32
+        assert a.over < 0.0f32 && a.intent.status == (if side { .Arrived } else { .Stuck }) && a.nav.searches <= 5u32
+        if !side { assert a.intent.trace.reason == .OffNav }
+    }
+    assert t.m.set_link_enabled(1u32, true)
+    town_walk(mut t, mut all, 60u32)
+    assert t.out.all_there && t.out.wrong == ""
+}
+test "a link whose both ends are on the same ground is taken once" {
+    // Around the wall it is 24 m, over it 2.
+    let m = NavMesh.build_2d([slab(-10.0f32, -12.0f32, 20.0f32, 24.0f32).view_of()], [slab(-0.5f32, -11.0f32, 1.0f32, 23.0f32).view_of()], 0.0f32)?
+    let _ = m.add_link(over_gap(8.0f32, 1u16))?
+    let t = town(m)
+    let all: Vec<Going> = [going(1u64, at0(-4.0f32, 8.0f32), at0(4.0f32, 8.0f32))]
+    town_walk(mut t, mut all, 10u32)
+    assert t.out.all_there && all[0].crossed == 1u32 && all[0].nav.searches == 1u32
+    // And one across the open, on one polygon.
+    let flat_link = OffMeshLink { cost: 0.5f32, ..over_gap(0.0f32, 1u16) }
+    let open = NavMesh.build_2d([slab(-10.0f32, -5.0f32, 20.0f32, 10.0f32).view_of()], [], 0.0f32)?
+    let _ = open.add_link(flat_link)?
+    let across = town(open)
+    let other: Vec<Going> = [going(1u64, at0(-4.0f32, 0.0f32), at0(4.0f32, 0.0f32))]
+    town_walk(mut across, mut other, 10u32)
+    assert across.out.all_there && other[0].crossed == 1u32
+}
+
+test "the same to the last bit in whatever order they are asked, and after a save in the middle" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let (t, all) = (town(two_yards([over_gap(0.0f32, 1u16), over_gap(2.0f32, 2u16)])?), at_the_gap(10u32, mut r))
+    all[pick(mut r, 10u32).to_u64()].climb = .Hangs
+    let (u, same) = (town(t.m), all.clone())
+    let order = [i for i in 0..all.len()]
+    let saved = pick(mut r, 600u32)
+    for tick in 0u32..900u32 {
+        for i in 0..order.len() { let j = pick(mut r, 10u32).to_u64(); let k = order[i]; order[i] = order[j]; order[j] = k }
+        town_tick(mut t, mut all)
+        town_tick_in(mut u, mut same, order.view_of())
+        // Somebody falls, and gets up a little later.
+        if tick % 150u32 == 70u32 || tick % 150u32 == 100u32 {
+            let (k, role) = ((tick / 150u32).to_u64(), if tick % 150u32 == 70u32 { AgentRole.Suspended } else { AgentRole.Steered })
+            all[k].fb.role = role
+            same[k].fb.role = role
+        }
+        if tick == saved {
+            u.crowd = core.unpack_state(core.pack_state(u.crowd))?
+            for a in mut same { a.nav = core.unpack_state(core.pack_state(a.nav))? }
+        }
+        assert core.pack_state(t.crowd) == core.pack_state(u.crowd)
+        for i in 0..all.len() { assert all[i].fb == same[i].fb && all[i].intent == same[i].intent && core.pack_state(all[i].nav) == core.pack_state(same[i].nav) }
+    }
+    assert t.out.wrong == "" && u.out.wrong == ""
+}
+
+// -------- who is stuck --------
+
+test "the doors where bodies held each other for ever" {
+    // Of 999, 200 and 200 crowds these did not get through without help.
+    for (seed, n, lag) in [(737u64, 20u32, 0.0f32), (536u64, 20u32, 0.0f32), (39u64, 6u32, 0.15f32), (141u64, 6u32, 0.15f32), (21u64, 20u32, 0.15f32)] {
+        let (r, t) = (core.Rng.from_seed(seed), town(two_rooms()?))
+        t.lag = lag
+        let all = at_the_door(n, mut r)
+        town_walk(mut t, mut all, 60u32)
+        let turns = 0u32
+        for a in all { turns += a.turns; assert a.nav.searches <= 6u32 }
+        assert t.out.all_there && t.out.wrong == "" && turns > 0u32
+        if lag == 0.0f32 { assert t.out.overlap <= 0.01f32 }
+    }
+}
+test "whose goal moves all the time is stuck as well" {
+    let (r, t) = (core.Rng.from_seed(39u64), town(two_rooms()?))
+    t.lag = 0.15f32
+    let all = at_the_door(6u32, mut r)
+    let goals = [a.goal ?? core.V3 {} for a in all]
+    let through = false
+    while t.out.ticks < 3600u32 && !through {
+        let turn = t.out.ticks.to_f32() * 0.05f32
+        for i in 0..all.len() { all[i].goal = .Some(goals[i].add(at0(0.5f32 * std.f32.cos(turn), 0.5f32 * std.f32.sin(turn)))) }
+        town_tick(mut t, mut all)
+        through = true
+        for i in 0..all.len() { if all[i].fb.pos.x * goals[i].x < 0.0f32 { through = false } }
+    }
+    assert through
+    for a in all { assert a.nav.searches <= 4u32 + t.out.ticks / 120u32 }
+}
+test "a goal that moves is no progress" {
+    let t = town(two_rooms()?)
+    let all: Vec<Going> = [going(1u64, core.V3 {}, core.V3 {}), going(2u64, at0(-2.0f32, 0.0f32), at0(5.0f32, 0.0f32))]
+    all[0].fb.role = .Locked
+    let most = 0u32
+    for _ in 0u32..400u32 {
+        let turn = t.out.ticks.to_f32() * 0.05f32
+        all[1].goal = .Some(at0(5.0f32 + 0.5f32 * std.f32.cos(turn), 0.5f32 * std.f32.sin(turn)))
+        town_tick(mut t, mut all)
+        most = std.num.max(most, all[1].nav.view().idle_ticks)
+    }
+    assert most >= 180u32 && all[1].turns > 0u32
+}
+test "whose turn it is goes before a lower id, and the others go back" {
+    let t = town(two_yards([])?)
+    let all: Vec<Going> = [going(3u64, at0(-7.0f32, 0.0f32), at0(-3.0f32, 0.0f32)), going(4u64, at0(-7.0f32, 3.0f32), at0(-3.0f32, 3.0f32))]
+    town_tick(mut t, mut all)
+    assert all[0].intent.claim.errand == 3u64
+    for (k, turn) in [(0u64, JamTurn.Go), (1u64, JamTurn.Back)] { t.crowd.bodies[k].turn = turn; t.crowd.bodies[k].until = 1000u64 }
+    for _ in 0..10 { town_tick(mut t, mut all) }
+    assert all[0].intent.claim.errand == 0u64 && all[0].intent.desired_velocity.x > 0.0f32
+    assert all[1].intent.claim.errand == 4u64 && all[1].intent.desired_velocity.x < 0.0f32
+    // Not at full speed, still looking at where it wants to get to, and no further than makes room, however long the turn is.
+    assert all[1].intent.desired_velocity.len() <= all[1].fb.max_speed * BACK_SPEED + 0.001f32 && all[1].intent.desired_facing.x > 0.9f32
+    for _ in 0..240 { town_tick(mut t, mut all) }
+    let gone = -7.0f32 - all[1].fb.pos.x
+    assert !all[1].there && gone > STEP_BACK - 0.2f32 && gone < STEP_BACK + 0.2f32
+}
+test "a way is kept when a nearer one opens, until somebody says to look again" {
+    // A wall with two gaps. The one straight ahead is shut.
+    let ground = [NavSurface.flat(slab(-10.0f32, -6.0f32, 20.0f32, 12.0f32).view_of(), 0.0f32), NavSurface { area_id: 1u8, flags: FLAG_BLOCKED, ..NavSurface.flat(slab(-0.25f32, -0.6f32, 0.5f32, 1.2f32).view_of(), 0.0f32) }]
+    let m = build_from_polygons(ground, [NavObstacle { outline: slab(-0.25f32, -6.0f32, 0.5f32, 5.4f32) }, NavObstacle { outline: slab(-0.25f32, 0.6f32, 0.5f32, 4.0f32) }])?
+    let t = town(m)
+    let all: Vec<Going> = [going(1u64, at0(-6.0f32, 0.0f32), at0(6.0f32, 0.0f32))]
+    for _ in 0..20 { town_tick(mut t, mut all) }
+    let (far, searches) = (all[0].intent.trace.remaining, all[0].nav.searches)
+    assert far > 14.0f32 && searches == 1u32
+    for p in 0u32..t.m.poly_count() { if t.m.poly(p) is .Some(q) && q.area_id == 1u8 { assert t.m.set_poly_area(p, 1u8, 0u32) } }
+    for _ in 0..5 { town_tick(mut t, mut all) }
+    assert all[0].nav.searches == searches && all[0].intent.trace.remaining > 13.0f32
+    all[0].nav.look_again()
+    town_tick(mut t, mut all)
+    assert all[0].nav.searches == searches + 1u32 && all[0].intent.trace.remaining < 12.5f32
+}
+test "a line that moves is left alone, and one behind who will not move stays behind them" (seed: u64) {
+    let (r, t) = (core.Rng.from_seed(seed), town(two_rooms()?))
+    // Eight go one after another through the door, very slowly.
+    let ids = mixed_ids(mut r, 8u32)
+    let all = [{ let a = going(ids[i.to_u64()], at0(-1.0f32 - i.to_f32() * 0.8f32, 0.0f32), at0(3.0f32 + (7u32 - i).to_f32() * 0.8f32, 0.0f32)); a.fb.max_speed = 0.8f32; a } for i in 0u32..8u32]
+    town_walk(mut t, mut all, 60u32)
+    assert t.out.all_there
+    for a in all { assert a.turns == 0u32 }
+    // Now somebody stands in the door.
+    let t = town(two_rooms()?)
+    let all: Vec<Going> = [going(100u64, core.V3 {}, core.V3 {})]
+    all[0].fb.role = .Locked
+    for i in 0u32..6u32 { all.push(going(ids[i.to_u64()], at0(-2.0f32 - i.to_f32() * 0.8f32, r.range_f32(-0.1f32, 0.1f32)), at0(5.0f32, 0.0f32))) }
+    for _ in 0..900 { town_tick(mut t, mut all) }
+    let (stuck, back) = (0u32, 0u32)
+    for _ in 0..900 {
+        town_tick(mut t, mut all)
+        for b in t.crowd.bodies { if b.turn == .Back { back += 1u32 } }
+        for i in 1..all.len() { if all[i].intent.status == .Stuck { stuck += 1u32 } }
+    }
+    for i in 1..all.len() {
+        assert all[i].nav.searches <= 20u32 && all[i].fb.pos.x < 0.0f32
+    }
+    // Two in the line that hold each other look like a jam, so in one of eight such lines some step back. Never most of the time.
+    assert stuck >= 300u32 && back < 2700u32
+    // It goes, and so do they.
+    all[0].fb.pos = at0(8.0f32, 5.0f32)
+    for i in 1..all.len() { all[i].goal = .Some(at0(3.0f32 + i.to_f32(), 0.0f32)) }
+    town_walk(mut t, mut all, 20u32)
+    for i in 1..all.len() { assert all[i].there }
+}
+
+// -------- ways and goals --------
+
+test "a goal that cannot be reached is gone to as near as possible, and looked for again only when something is another way" {
+    let t = town(two_yards([])?)
+    let all: Vec<Going> = [going(1u64, at0(-6.0f32, 0.0f32), at0(6.0f32, 0.0f32))]
+    town_walk(mut t, mut all, 10u32)
+    assert all[0].intent.status == .Stuck && all[0].intent.trace.reason == .OffNav && all[0].fb.pos.x > -1.5f32 && all[0].nav.searches <= 2u32
+    let _ = t.m.add_link(over_gap(0.0f32, 1u16))?
+    town_walk(mut t, mut all, 10u32)
+    assert t.out.all_there && all[0].nav.searches <= 3u32
+    // One beside the ground: as near as it gets, and it is told that this is not all the way.
+    all[0].goal = .Some(at0(0.0f32, 0.0f32))
+    town_walk(mut t, mut all, 10u32)
+    assert all[0].fb.pos.distance(core.V3 {}) < 1.5f32 && all[0].intent.status == .Stuck && all[0].intent.desired_velocity == core.V3.zero()
+    // Nowhere: it stays, and comes back when it had to make room.
+    all[0].goal = .None
+    town_tick(mut t, mut all)
+    let home = all[0].fb.pos
+    town_walk(mut t, mut all, 1u32)
+    assert all[0].intent.status == .Idle && all[0].fb.pos.distance(home) < 0.01f32
+    all[0].fb.pos = home.add(at0(2.0f32, 1.0f32))
+    town_walk(mut t, mut all, 3u32)
+    assert all[0].intent.status == .Idle && all[0].fb.pos.distance(home) < 0.15f32
+    // In the air it waits until there is ground.
+    all[0].goal = .Some(at0(6.0f32, 0.0f32))
+    all[0].fb.pos.y = 9.0f32
+    let searched = all[0].nav.searches
+    town_walk(mut t, mut all, 5u32)
+    assert all[0].intent.status == .OffNav && all[0].nav.searches == searched
+    let fell = all[0].fb.pos
+    all[0].fb.pos = (all[0].nav.abort_link(t.m, fell, AgentProfile {}, mut t.crowd) ?? PolyHit {}).pos
+    assert all[0].fb.pos.y == 0.0f32
+    town_walk(mut t, mut all, 5u32)
+    assert t.out.all_there
+    assert t.m.nearest_footing(at0(500.0f32, 0.0f32), AgentProfile {}).is_none()
+}
+test "whatever changes in each tick, nobody looks for a way too often" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let t = town(two_yards([over_gap(0.0f32, 1u16)])?)
+    let all = at_the_gap(4u32, mut r)
+    for tick in 0u32..1800u32 {
+        // One's goal jumps about, one is thrown about, the link opens and shuts, and one cannot get anywhere.
+        all[0].goal = .Some(at0(r.range_f32(-12.0f32, 12.0f32), r.range_f32(-5.0f32, 5.0f32)))
+        if all[1].over < 0.0f32 { all[1].fb.pos = at0(if r.chance(0.5f32) { -5.0f32 } else { 5.0f32 }, r.range_f32(-5.0f32, 5.0f32)) }
+        assert t.m.set_link_enabled(1u32, tick % 2u32 == 0u32)
+        all[2].can = 0u32
+        town_tick(mut t, mut all)
+        for a in all { assert a.nav.searches.to_f32() <= MOST_CREDIT + 2.0f32 + (tick + 1u32).to_f32() * TICK_S * CREDIT_PER_S + 0.01f32 }
+    }
+    assert t.out.wrong == ""
+    // It is over, and all that can arrive.
+    all[0].goal = .Some(at0(6.0f32, 4.0f32))
+    all[1].goal = .Some(at0(-6.0f32, -4.0f32))
+    all[2].can = 1u32
+    assert t.m.set_link_enabled(1u32, true)
+    town_walk(mut t, mut all, 60u32)
+    assert t.out.all_there
+}
+test "numbers that are none get an answer, take no slot and spoil nothing" (seed: u64) {
+    let r = core.Rng.from_seed(seed)
+    let t = town(two_yards([over_gap(0.0f32, 1u16)])?)
+    let all = at_the_gap(6u32, mut r)
+    for a in mut all { a.fb.id += 100u64 }
+    let (me_nav, crowd) = (NavAgent {}, NavCrowd {})
+    for _ in 0..400 {
+        town_tick(mut t, mut all)
+        // Somebody of another crowd is asked with anything at all.
+        let me = odd_body(mut r, 50u64)
+        if r.chance(0.5f32) { me.role = .Steered }
+        if r.chance(0.7f32) { me.pos = at0(r.range_f32(-5.0f32, 5.0f32), r.range_f32(-5.0f32, 5.0f32)) }
+        let goal = if r.chance(0.1f32) { Option.None<core.V3> } else if r.chance(0.3f32) { Option.Some(odd_place(mut r)) } else { Option.Some(at0(6.0f32, 0.0f32)) }
+        let dt = if r.chance(0.2f32) { [0.0f32, -1.0f32, std.f32.NAN, std.f32.INFINITY, 1.0e-30f32, 900.0f32][pick(mut r, 6u32).to_u64()] } else { TICK_S }
+        let p = AgentProfile { radius: if r.chance(0.1f32) { odd(mut r) } else { 0.35f32 }, capability_mask: 1u32 }
+        crowd.tick(t.m, dt)
+        if dt == TICK_S { assert line_fault(crowd.links, t.m) == "" }
+        let told = [a.fb for a in all]
+        let out = me_nav.follow(t.m, goal, me, told, p, SteerOptions {}, dt, mut crowd, mut t.s, mut t.ring)
+        assert out.desired_velocity.is_finite() && out.desired_facing.is_finite() && out.claim.ahead.is_finite() && out.push_out.is_finite() && out.status == out.trace.status
+        if !(me.pos.is_finite()) && dt > 0.0f32 && dt <= 1000.0f32 { assert out.status == .OffNav || out.status == .OffMeshHandoff || me_nav.link.phase == .None }
+        if out.status == .OffMeshHandoff { let _ = me_nav.begin_link(mut crowd) }
+        if r.chance(0.02f32) { let hit = me_nav.abort_link(t.m, odd_place(mut r), p, mut crowd); if hit is .Some(h) { assert h.pos.is_finite() } }
+        assert crowd.links.seats().len() <= 1
+    }
+    // A last time with good ones.
+    let _ = me_nav.abort_link(t.m, core.V3 {}, AgentProfile {}, mut crowd)
+    for _ in 0..600 { crowd.tick(t.m, TICK_S); let _ = me_nav.follow(t.m, .Some(at0(-6.0f32, 0.0f32)), NavAgentFeedback { id: 50u64, pos: at0(-3.0f32, 0.0f32) }, [], AgentProfile {}, SteerOptions {}, TICK_S, mut crowd, mut t.s, mut t.ring) }
+    assert me_nav.view().whole && me_nav.link.phase == .None
+}
+test "options of a crowd say what is wrong with them" {
+    for (o, field) in [(CrowdOptions { queue_radius: -1.0f32 }, "queue_radius"), (CrowdOptions { enter_radius: 0.0f32 }, "enter_radius"), (CrowdOptions { stuck_s: std.f32.NAN }, "stuck_s"), (CrowdOptions { turn_s: std.f32.INFINITY }, "turn_s")] {
+        let said = match (try NavCrowd.new(4u32, o)) { .Ok(_) => "", .Err(d) => "${d.code} ${d.field}" }
+        assert said == "nav.bad_crowd ${field}" && !o.is_valid()
+    }
+    assert NavCrowd.new(4u32, CrowdOptions {})? == NavCrowd {}
+}
+
+// -------- memory, and to look at --------
+
+@budget(max_heap_allocs: 0)
+priv fn follow_within_budget(m: NavMesh, mut all: [NavAgent], told: [NavAgentFeedback], goals: [core.V3], mut crowd: NavCrowd, mut s: QueryScratch, mut ring: ContextSteer16, mut out: [NavIntent]) {
+    crowd.tick(m, TICK_S)
+    let p = AgentProfile { capability_mask: 1u32 }
+    for i in 0..all.len() {
+        out[i] = all[i].follow(m, .Some(goals[i]), told[i], told, p, SteerOptions {}, TICK_S, mut crowd, mut s, mut ring)
+        if all[i].link.phase == .ReadyForHandoff { let _ = all[i].begin_link(mut crowd) }
+        if all[i].link.phase == .Traversing && all[i].link.elapsed_ticks > 20u32 { if i % 2 == 0 { let _ = all[i].end_link(mut crowd) } else { let _ = all[i].abort_link(m, told[i].pos, p, mut crowd) } }
+    }
+}
+test "no memory from the heap, whether they walk, wait, look for a way or give up" {
+    let m = two_yards([over_gap(0.0f32, 1u16)])?
+    let (r, crowd, s, ring) = (core.Rng.from_seed(3u64), NavCrowd.with_capacity(12u32), QueryScratch.with_capacity(m.nodes(), 0u32), ContextSteer16 {})
+    let list = at_the_gap(12u32, mut r)
+    let (all, told, goals, out) = ([NavAgent.with_capacity(32u32) for _ in 0..12], [a.fb for a in list], [a.goal ?? core.V3 {} for a in list], [NavIntent {}; 12])
+    for k in 0..900 {
+        if k == 40 {
+            // As after a reload of the game's state, which has no spare room.
+            for i in 0..12 { let back: NavAgent = std.json.decode(std.json.encode(all[i]))?; back.reserve(); all[i] = move back }
+            let back: NavCrowd = std.json.decode(std.json.encode(crowd))?
+            back.reserve(12u32)
+            crowd = move back
+        }
+        follow_within_budget(m, mut all, told, goals, mut crowd, mut s, mut ring, mut out)
+        for i in 0..12 { told[i].actual_velocity = out[i].desired_velocity; told[i].claim = out[i].claim; told[i].pos = told[i].pos.add(out[i].desired_velocity.scale(TICK_S)) }
+    }
+    let searches = 0u32
+    for a in all { searches += a.searches }
+    assert searches > 16u32
+}
+test "a crowd at a link can be read as JSON, as text and as lines" {
+    let r = core.Rng.from_seed(5u64)
+    let t = town(two_yards([over_gap(0.0f32, 1u16), over_gap(4.0f32, 3u16)])?)
+    let lines: Vec<geo.LineSegment> = []
+    links_debug_lines(t.m, t.crowd, 0.1f32, mut lines)
+    // Two free links, with one and three slots.
+    assert lines.len() == 6 && lines[0].color == core.Color.lime() && lines[1].color == core.Color.white()
+    let all = at_the_gap(6u32, mut r)
+    for a in mut all { a.fb.pos.z *= 0.3f32 }
+    for _ in 0..90 { town_tick(mut t, mut all) }
+    let (held, waiting) = t.crowd.links.count(1u32)
+    assert held == 1u32 && waiting >= 2u32
+    lines.clear()
+    links_debug_lines(t.m, t.crowd, 0.1f32, mut lines)
+    assert lines.len() == 6 + 32 + waiting.to_u64() && lines[0].color == core.Color.crimson() && lines[1].color == core.Color.crimson() && lines[0].a.y == 0.1f32
+    let v: CrowdView = std.json.decode(t.crowd.inspect())?
+    assert v.bodies.len() == 6 && v.links.links.len() == 1 && v.links.links[0].waiting.len() == waiting.to_u64()
+    assert t.crowd.inspect_text().contains("6 bodies, nobody stuck; link 1 taken by ")
+    for a in all {
+        let w: AgentView = std.json.decode(a.nav.inspect())?
+        assert w.link == a.nav.link && w.searches == a.nav.searches && a.nav.inspect_text().contains(match w.link.phase { .None => "no link", .Approaching => if w.link.held { "walks up to link 1" } else { "waits for link 1" }, .ReadyForHandoff => "at link 1", .Traversing => "on link 1 for" })
+        if a.nav.link.phase == .Approaching && !a.nav.link.held { assert a.intent.trace.reason == .LinkWait && a.intent.trace.blocker.is_some() }
+        if a.nav.link.phase == .Traversing {
+            let .Some(hand) = a.intent.active_link else { assert false; return }
+            assert hand.kind == .Jump && hand.ahead.link_id == 1u32 && std.f32.abs(a.intent.desired_facing.x) == 1.0f32 && a.intent.desired_facing.x == hand.ahead.leave.x.signum()
+        }
+    }
+    assert t.m.set_link_enabled(1u32, false)
+    lines.clear()
+    links_debug_lines(t.m, NavCrowd {}, 0.0f32, mut lines)
+    assert lines[0].color == core.Color.rgb(0.5f32, 0.5f32, 0.5f32)
+}
+test "who holds each other is said, and shown" {
+    let t = town(two_yards([])?)
+    t.crowd.tick(t.m, TICK_S)
+    // 1 waits for 2 and 2 for 3 and 3 for 1. 4 is behind them. 5 waits for 6, who gets on. 7 waits for somebody unknown.
+    let say: [(u64, u32, Option<u64>)] = [(1u64, 500u32, .Some(2u64)), (2u64, 500u32, .Some(3u64)), (3u64, 500u32, .Some(1u64)), (4u64, 500u32, .Some(1u64)), (5u64, 500u32, .Some(6u64)), (6u64, 3u32, .None), (7u64, 500u32, .Some(70u64))]
+    for (id, idle, behind) in say { tell_crowd(mut t.crowd, id, at0(-5.0f32 + 10.0f32 * (id / 5u64).to_f32() + id.to_f32() * 0.1f32, 0.0f32), idle, true, behind) }
+    t.crowd.tick(t.m, TICK_S)
+    let v = t.crowd.view()
+    assert [b.jammed for b in v.bodies] == [true, true, true, true, false, false, true]
+    assert [b.turn for b in v.bodies] == [.Go, .Back, .Back, .Back, .None, .None, .None]
+    assert t.crowd.inspect_text().contains("stuck: 1 2 3 4 7")
+    let lines: Vec<geo.LineSegment> = []
+    links_debug_lines(t.m, t.crowd, 0.1f32, mut lines)
+    assert lines.len() == 4 && lines[0].color == core.Color.crimson()
+    // 7 has somebody beside it who gets on. Without that one it looks for another way by itself.
+    for _ in 0..400 { for (id, idle, behind) in say { if id != 6u64 { tell_crowd(mut t.crowd, id, at0(-5.0f32 + 10.0f32 * (id / 5u64).to_f32() + id.to_f32() * 0.1f32, 0.0f32), idle, true, behind) } }; t.crowd.tick(t.m, TICK_S); if t.crowd.view().bodies[1].turn == .Go { break } }
+    // Next time it is another one's turn to go.
+    let turns = [b.turn for b in t.crowd.view().bodies]
+    assert turns[0] == .Back && turns[1] == .Go && turns[2] == .Back && turns[3] == .Back
+    let looked = false
+    for _ in 0..400 { tell_crowd(mut t.crowd, 7u64, at0(5.0f32, 0.0f32), 500u32, true, .Some(70u64)); t.crowd.tick(t.m, TICK_S); if t.crowd.bodies[t.crowd.bodies.len() - 1].turn == .Look { looked = true } }
+    assert looked && t.crowd.view().bodies.len() == 1
+}

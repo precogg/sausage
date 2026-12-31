@@ -1,0 +1,867 @@
+/// Snapshots: the host's rows, kept the same on each guest over a link that loses packets (ADR 0079, section 5). There is no
+/// session in here and no clock: a host and a guest are built on these two, and a test joins them by hand.
+///
+/// The host has one `StateSender` for all its guests:
+///
+///     let out = netcode.StateSender.open(plan, 7u32, 72000u32)?       // guests 0 to 6, bytes a second for each
+///     out.join(guest)                                                 // when it is let in, and again when it comes back
+///
+///     out.put(0u32, slot, row)?                                       // each tick; a row that is not put stays as it is
+///     out.want(guest, 0u32, slot, 2u32, 1.0f32)?                      // at every second send, with weight 1
+///     out.heard(guest, ack)                                           // from an input packet
+///     if out.begin(tick) {                                            // false on a tick without a send
+///         for guest in 0u32..7u32 {
+///             while out.next(guest, command_tick, early, mut w) {     // `w` is a BitWriter.sized(PACKET_BYTES)
+///                 platform.Net.send_unordered(peer, netcode.CHANNEL_FLOW, w.bytes())
+///             }
+///         }
+///     }
+///
+/// A guest has one `StateReceiver`:
+///
+///     let state = netcode.StateReceiver.open(plan, tick)?             // the host's tick, from the welcome
+///     match state.take(data) {                                        // a packet that starts with TAG_STATE
+///         .Rows(head) => {                                            // its tick, and what it says about commands
+///             for i in 0u32..head.rows { let (kind, slot) = state.came(i) }
+///         },
+///         .Again => {},                                               // a copy, or too late to be told from one
+///         .Malformed | .NoBaseline => {},                             // nothing of it was used
+///     }
+///     send(state.ack)                                                 // in the next input packet
+///
+///     state.samples(0u32, slot, mut samples)                          // newest first: tick, life, gone
+///     plan.kinds[0].unpack(state.steps(0u32, slot, samples[0].tick), mut row)
+///
+/// After `open` neither uses the heap, except for a diagnostic and in `show`.
+namespace netcode
+
+/// Sends that both sides keep the rows of.
+pub const KEPT_SENDS: u32 = 32u32
+/// The oldest send that a sender takes as a baseline. A packet that later ones overtake must still find its baseline, and the
+/// guest puts send n + 32 in the place of send n. So 7 later sends may overtake it.
+pub const MAX_BASE_AGE: u32 = 24u32
+/// Packets to a guest of which the host remembers what was in them.
+pub const KEPT_PACKETS: u32 = 64u32
+priv const PACKET_BITS: u64 = PACKET_BYTES.to_u64() * 8u64
+
+// -------- where each row is, on both sides --------
+
+@derive(Copy)
+priv struct RowSpot { kind: u32, slot: u32, at: u64 }
+
+/// All slots of all kinds in one line, and where the steps of each begin.
+priv struct RowSpots { rows: Vec<RowSpot>, first: Vec<u64>, steps: u64 }
+
+priv fn spots_of(plan: Plan) -> RowSpots {
+    let s = RowSpots { rows: [], first: [], steps: 0u64 }
+    for k in 0u64..plan.kinds.len() {
+        s.first.push(s.rows.len())
+        for slot in 0u32..plan.schema.kinds[k].slots {
+            s.rows.push(RowSpot { kind: k.to_u32(), slot, at: s.steps })
+            s.steps += plan.kinds[k].size.to_u64()
+        }
+    }
+    s.first.push(s.rows.len())
+    s
+}
+
+@inline
+priv fn find_row(s: RowSpots, kind: u32, slot: u32) -> Option<u64> {
+    if kind.to_u64() + 1u64 >= s.first.len() { return .None }
+    let i = s.first[kind.to_u64()] + slot.to_u64()
+    if i < s.first[kind.to_u64() + 1u64] { .Some(i) } else { .None }
+}
+
+priv fn need_row(s: RowSpots, kinds: [RowPlan], kind: u32, slot: u32) -> u64 fails { core.Diagnostic } {
+    if find_row(s, kind, slot) is .Some(i) { return i }
+    let known = kind.to_u64() < kinds.len()
+    let slots = if known { s.first[kind.to_u64() + 1u64] - s.first[kind.to_u64()] } else { 0u64 }
+    fail core.Diagnostic {
+        code: "netcode.no_such_row", path: if known { "${kinds[kind.to_u64()].name}[${slot}]" } else { "kinds[${kind}]" }, field: if known { "slot" } else { "kind" },
+        message: "the schema has no such row",
+        expected: if known { "a slot below ${slots}" } else { "a kind below ${kinds.len()}" }, actual: "${if known { slot } else { kind }}",
+        fix: if known { "give the kind more slots in the schema, or use one that it has" } else { "give the kind's place in `Schema.kinds`" },
+    }
+}
+
+/// The most rows that fit in a packet: ones that are gone, which are nothing but what is before a row.
+priv fn most_rows(s: RowSpots) -> u64 { std.num.min(s.rows.len(), (PACKET_BITS - STATE_HEAD_BITS.to_u64() - 1u64) / ROW_HEAD_BITS.to_u64()) }
+
+priv fn copy_steps(from: [u32], mut to: [u32]) { for i in 0u64..from.len() { to[i] = from[i] } }
+
+// -------- the host's side --------
+
+@derive(Copy, Eq)
+/// `Noted`: it was there in the host before this one, and the game has not put it since.
+priv enum RowUse { Never, There, Gone, Noted }
+
+/// A row as the game last gave it. Its steps are in `StateSender.now`.
+@derive(Copy)
+priv struct HostRow {
+    use: RowUse = .Never
+    life: u32 = 0u32
+    /// Something changed after the last send.
+    touched: bool = false
+    /// It has a new life since the last send, and one is enough: four would look like none.
+    jumped: bool = false
+    /// The first send with the row as it is now.
+    changed: u32 = 0u32
+}
+
+/// A packet to a guest, until 64 later ones.
+@derive(Copy)
+priv struct SentPacket {
+    sequence: u32 = 0u32
+    /// 0 for none.
+    send: u32 = 0u32
+    rows: u32 = 0u32
+    came: bool = false
+}
+
+/// What the host keeps for one guest. Its turns are in `StateSender.turns`.
+priv struct GuestFlow {
+    here: bool = false
+    /// Of the next packet.
+    sequence: u32 = 0u32
+    /// The newest one of which the guest said that it came.
+    newest: Option<u32> = .None
+    /// The last send that was made for it, and the packets of that.
+    send: u32 = 0u32
+    packets: u32 = 0u32
+    purse: Purse
+    memory: Vec<SentPacket>
+    /// Which rows each packet of `memory` had: `StateSender.most` places for each.
+    sent_rows: Vec<u16>
+    sent: StateSent = StateSent {}
+    /// Of the last send: deltas, the sum of their ages, and the oldest.
+    deltas: u32 = 0u32
+    ages: u32 = 0u32
+    oldest: u32 = 0u32
+}
+
+/// What one guest was sent since `join`.
+@derive(Eq, std.Json)
+pub struct StateSent {
+    pub packets: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub rows_whole: u64 = 0u64
+    pub rows_delta: u64 = 0u64
+    /// Rows without steps, which say that a slot is empty.
+    pub rows_gone: u64 = 0u64
+    /// How often a row waited for more than 8 sends, and the longest that one that went had waited, in sends.
+    pub starved: u64 = 0u64
+    pub longest_wait: u32 = 0u32
+    /// Packets that the guest acknowledged, and that it did not before they were forgotten.
+    pub came: u64 = 0u64
+    pub lost: u64 = 0u64
+    /// Acknowledgements of packets that were never sent.
+    pub false_acks: u64 = 0u64
+    /// In the second up to the last send.
+    pub bytes_a_second: u32 = 0u32
+    pub packets_a_second: u32 = 0u32
+    /// Of the last packets, without the newest, which may still come.
+    pub lost_pct: f32 = 0.0f32
+    /// How many sends old the baselines of the last send were.
+    pub oldest_base: u32 = 0u32
+    pub mean_base: f32 = 0.0f32
+}
+
+/// The rows of one kind: to all guests on the host, and from it on a guest.
+@derive(Copy, Eq, std.Json)
+pub struct KindFlow {
+    pub rows: u64 = 0u64
+    /// With what is before each row.
+    pub bits: u64 = 0u64
+    /// Fields that were brought into their range, and rows refused for a value that is no number or not of its field's type.
+    /// Only on the host.
+    pub clamped: u64 = 0u64
+    pub not_finite: u64 = 0u64
+}
+
+pub struct StateSender {
+    priv kinds: Vec<RowPlan>
+    priv on_change: Vec<bool>
+    priv send_every: u32
+    priv spots: RowSpots
+    priv rows: Vec<HostRow>
+    /// The steps of all rows as the game last gave them, and scratch space for one.
+    priv now: Vec<u32>
+    priv scratch: Vec<u32>
+    /// The same of the last 32 sends, whether each row was gone, and which send each is.
+    priv ring: Vec<u32>
+    priv ring_gone: Vec<bool>
+    priv ring_send: Vec<u32>
+    /// The present send, which is `tick / send_every + 1`. 0 before the first.
+    priv send: u32 = 0u32
+    priv tick: u32 = 0u32
+    priv guests: Vec<GuestFlow>
+    /// For each guest, all rows.
+    priv turns: Vec<RowTurn>
+    priv most: u64
+    /// The rows that ask to go to `lined_up`, from `line_at` on, as `turn_key`s.
+    priv line: Vec<u64>
+    priv line_at: u64 = 0u64
+    priv lined_up: u32 = 0u32
+    priv loads: Vec<u32>
+    priv flows: Vec<KindFlow>
+}
+
+/// For guests 0 to `guests - 1`, with `budget_bytes` a second for each: what netcode gives the transport, without what that
+/// adds. Fails with `netcode.low_budget` when the largest row could never be paid for.
+pub fn StateSender.open(plan: Plan, guests: u32, budget_bytes: u32) -> StateSender fails { core.Diagnostic } {
+    let spots = spots_of(plan)
+    let (hz, every) = (plan.schema.hz, plan.schema.send_every)
+    let largest = 0u64
+    for k in plan.kinds { largest = std.num.max(largest, (STATE_HEAD_BITS + ROW_HEAD_BITS + k.bits + 1u32 + 7u32).to_u64() / 8u64) }
+    if purse_most(purse_of(budget_bytes, hz, every)) < largest {
+        let twice = 2u64 * every.to_u64()
+        let least = std.num.max(largest, (largest * hz.to_u64() + twice - 1u64) / twice)
+        fail core.Diagnostic {
+            code: "netcode.low_budget", path: "budget_bytes", field: "budget_bytes", message: "the largest row could never be sent within the budget",
+            expected: "at least ${least} bytes a second", actual: "${budget_bytes}", did_you_mean: "${least}",
+            fix: "raise the budget, or split the largest kind of the schema",
+        }
+    }
+    let (rows, most) = (spots.rows.len(), most_rows(spots))
+    let flows: Vec<GuestFlow> = []
+    for _ in 0u32..guests {
+        flows.push(GuestFlow {
+            purse: purse_of(budget_bytes, hz, every), memory: Vec.filled<SentPacket>(KEPT_PACKETS.to_u64(), SentPacket {}),
+            sent_rows: Vec.filled<u16>(KEPT_PACKETS.to_u64() * most, 0u16),
+        })
+    }
+    let widest = 0u32
+    for k in plan.kinds { widest = std.num.max(widest, k.size) }
+    let kept = KEPT_SENDS.to_u64()
+    let steps = spots.steps
+    StateSender {
+        kinds: plan.kinds.clone(), on_change: [k.on_change for k in plan.schema.kinds], send_every: every, spots,
+        rows: Vec.filled<HostRow>(rows, HostRow {}), now: Vec.filled<u32>(steps, 0u32), scratch: Vec.filled<u32>(widest.to_u64(), 0u32),
+        ring: Vec.filled<u32>(steps * kept, 0u32), ring_gone: Vec.filled<bool>(rows * kept, false), ring_send: Vec.filled<u32>(kept, 0u32),
+        guests: flows, turns: Vec.filled<RowTurn>(rows * guests.to_u64(), RowTurn {}), most,
+        line: Vec.with_capacity<u64>(rows), loads: Vec.filled<u32>(MAX_EVERY.to_u64(), 0u32), flows: Vec.filled<KindFlow>(plan.kinds.len(), KindFlow {}),
+    }
+}
+
+/// A guest that has nothing yet: one that came, or came back with an empty `StateReceiver`. Its packets count from 0 again, and
+/// what was wanted for it before is forgotten, unless `keep_wants` says that it is the same one. Its budget goes on: coming
+/// back does not give a second's bytes twice.
+pub fn StateSender.join(mut s: StateSender, guest: u32, keep_wants: bool = false) {
+    if guest.to_u64() >= s.guests.len() { return }
+    let g = guest.to_u64()
+    s.guests[g].here = true
+    s.guests[g].sequence = 0u32
+    s.guests[g].newest = .None
+    s.guests[g].send = 0u32
+    s.guests[g].packets = 0u32
+    s.guests[g].sent = StateSent {}
+    s.guests[g].deltas = 0u32
+    s.guests[g].ages = 0u32
+    s.guests[g].oldest = 0u32
+    for p in mut s.guests[g].memory { p = SentPacket {} }
+    let rows = s.rows.len()
+    for i in g * rows..(g + 1u64) * rows {
+        let t = s.turns[i]
+        s.turns[i] = if keep_wants { RowTurn { every: t.every, phase: t.phase, weight: t.weight } } else { RowTurn {} }
+    }
+}
+
+/// A row of the host before this one, which may have been put already since. It goes to all guests whole. Before the first `begin`.
+priv fn resume_row(mut s: StateSender, i: u64, was: NotedRow) {
+    if !was.used { return }
+    // What the game did here since: a life for each time that it cut the row, and one more for a row that was gone.
+    let since = s.rows[i].life
+    let (life, use): (u32, RowUse) = match s.rows[i].use {
+        .Never | .Noted => (was.life, if was.there { .Noted } else { .Gone }),
+        .There => (was.life + since + if was.there { 0u32 } else { 1u32 }, .There),
+        .Gone => (was.life + since, .Gone),
+    }
+    s.rows[i].life = life & 3u32
+    s.rows[i].use = use
+    s.rows[i].touched = true
+}
+/// A guest of the host before this one, whose next packet has that number. It has rows, but nobody knows which.
+priv fn resume_guest(mut s: StateSender, guest: u32, sequence: u32) {
+    s.join(guest)
+    let (g, rows) = (guest.to_u64(), s.rows.len())
+    s.guests[g].sequence = sequence
+    for i in g * rows..(g + 1u64) * rows { s.turns[i].had = true }
+}
+
+/// Nothing is made for it until it joins again.
+pub fn StateSender.leave(mut s: StateSender, guest: u32) { if guest.to_u64() < s.guests.len() { s.guests[guest.to_u64()].here = false } }
+
+/// Gives a row its values. The first `put` into a slot that was never used or is empty makes a new life. A row that cannot be
+/// used leaves the slot as it was, is counted, and the diagnostic names its kind, slot and field.
+pub fn StateSender.put(mut s: StateSender, kind: u32, slot: u32, row: Row) fails { core.Diagnostic } {
+    let i = need_row(s.spots, s.kinds, kind, slot)?
+    let k = kind.to_u64()
+    let (at, size) = (s.spots.rows[i].at, s.kinds[k].size.to_u64())
+    let packed = s.kinds[k].pack(row, mut s.scratch[0u64..size])
+    match packed {
+        .Fine { clamped } => { s.flows[k].clamped += clamped.to_u64() },
+        .NotFinite | .WrongShape => {
+            s.flows[k].not_finite += 1u64
+            if s.kinds[k].problem(slot, row, packed) is .Some(d) { fail d.clone() }
+        },
+    }
+    if s.rows[i].use == .Gone { new_life(mut s.rows[i]) }
+    if s.rows[i].use != .There {
+        s.rows[i].use = .There
+        s.rows[i].touched = true
+    }
+    for n in 0u64..size {
+        if s.now[at + n] == s.scratch[n] { continue }
+        s.now[at + n] = s.scratch[n]
+        s.rows[i].touched = true
+    }
+}
+
+/// Empties a slot. The guests that ever had it are told until they acknowledge it.
+pub fn StateSender.remove(mut s: StateSender, kind: u32, slot: u32) fails { core.Diagnostic } {
+    let i = need_row(s.spots, s.kinds, kind, slot)?
+    if !(s.rows[i].use is .There | .Noted) { return }
+    s.rows[i].use = .Gone
+    s.rows[i].touched = true
+}
+
+/// The row jumps, or its slot has another owner: no guest blends from what it was before. Give it with the `put` of the same
+/// tick, before or after.
+pub fn StateSender.cut(mut s: StateSender, kind: u32, slot: u32) fails { core.Diagnostic } {
+    let i = need_row(s.spots, s.kinds, kind, slot)?
+    if !(s.rows[i].use is .There | .Noted) { return }
+    new_life(mut s.rows[i])
+}
+/// The same for all rows: the game jumped.
+pub fn StateSender.cut_all(mut s: StateSender) { for r in mut s.rows { if r.use is .There | .Noted { new_life(mut r) } } }
+
+priv fn new_life(mut r: HostRow) {
+    r.touched = true
+    if r.jumped { return }
+    r.jumped = true
+    r.life = r.life + 1u32 & 3u32
+}
+
+/// How much a guest needs a row: at every so many sends (more than 256 count as 256), and how heavy it is against others when
+/// they do not all fit. `every` 0 keeps the row from that guest from now on. Until this is called it is 1 and 1. A weight of 0
+/// goes only when nothing else waits. For an `on_change` kind only 0 or not 0 and the weight matter.
+/// May be called each tick: the same again changes nothing.
+pub fn StateSender.want(mut s: StateSender, guest: u32, kind: u32, slot: u32, every: u32, weight: f32) fails { core.Diagnostic } {
+    let i = need_row(s.spots, s.kinds, kind, slot)?
+    if guest.to_u64() >= s.guests.len() {
+        fail core.Diagnostic {
+            code: "netcode.no_such_guest", path: "guests[${guest}]", field: "guest", message: "there is no such guest",
+            expected: "a guest below ${s.guests.len()}", actual: "${guest}", fix: "open the sender for more guests, or give the guest's own number",
+        }
+    }
+    if !std.f32.is_finite(weight) || weight < 0.0f32 {
+        fail core.Diagnostic {
+            code: "netcode.bad_weight", path: "${s.kinds[kind.to_u64()].name}[${slot}]", field: "weight", message: "a row cannot have that weight, and keeps its last",
+            expected: "a finite number of at least 0", actual: "${weight}", did_you_mean: "1.0", fix: "give 1 for a usual row and more for one that matters more",
+        }
+    }
+    let sends = std.num.min(every, if s.on_change[kind.to_u64()] { 1u32 } else { MAX_EVERY })
+    let first = guest.to_u64() * s.rows.len()
+    let t = first + i
+    // -0 would sort as the greatest claim.
+    s.turns[t].weight = if weight == 0.0f32 { 0.0f32 } else { weight }
+    if s.turns[t].every == sends { return }
+    if sends == 0u32 { turn_rest(mut s.turns[t]) }
+    let phase = if sends < 2u32 { 0u32 } else { free_phase(s.turns[first..first + s.rows.len()], sends, s.send, mut s.loads) }
+    s.turns[t].every = sends
+    s.turns[t].phase = phase
+}
+
+/// What a guest says has come. Of packets that were never sent, or that are forgotten, it is ignored.
+pub fn StateSender.heard(mut s: StateSender, guest: u32, ack: Ack) {
+    let g = guest.to_u64()
+    if g >= s.guests.len() || !s.guests[g].here { return }
+    let .Some(newest) = ack.newest else { return }
+    if newest >= s.guests[g].sequence {
+        s.guests[g].sent.false_acks += 1u64
+        return
+    }
+    if s.guests[g].newest is .Some(last) && last > newest {} else { s.guests[g].newest = .Some(newest) }
+    s.packet_came(g, newest)
+    for back in 1u32..33u32 {
+        if back <= newest && ack.before >> (back - 1u32) & 1u32 == 1u32 { s.packet_came(g, newest - back) }
+    }
+}
+
+priv fn StateSender.packet_came(mut s: StateSender, g: u64, sequence: u32) {
+    let m = (sequence % KEPT_PACKETS).to_u64()
+    let p = s.guests[g].memory[m]
+    if p.send == 0u32 || p.sequence != sequence || p.came { return }
+    s.guests[g].memory[m].came = true
+    s.guests[g].sent.came += 1u64
+    for n in m * s.most..m * s.most + p.rows.to_u64() {
+        let t = g * s.rows.len() + s.guests[g].sent_rows[n].to_u64()
+        s.turns[t].base = std.num.max(s.turns[t].base, p.send)
+    }
+}
+
+/// The number that `widen` needs for the 16 bits of an acknowledgement: the last packet that was made for the guest.
+pub fn StateSender.last_sequence(s: StateSender, guest: u32) -> u32 {
+    if guest.to_u64() >= s.guests.len() { return 0u32 }
+    let next = s.guests[guest.to_u64()].sequence
+    if next == 0u32 { 0u32 } else { next - 1u32 }
+}
+
+/// Starts the send of this tick, with the rows as they are now. False, and nothing happens, on a tick that has none
+/// (`tick % send_every` is not 0) or that is not after the last.
+pub fn StateSender.begin(mut s: StateSender, tick: u32) -> bool {
+    if tick % s.send_every != 0u32 || tick == 0xFFFFFFFFu32 { return false }
+    let send = tick / s.send_every + 1u32
+    if send <= s.send { return false }
+    s.send = send
+    s.tick = tick
+    // So that nothing of the last send's line goes out as this one's.
+    s.line.clear()
+    s.line_at = 0u64
+    let cell = (send % KEPT_SENDS).to_u64()
+    s.ring_send[cell] = send
+    let (steps, rows) = (s.spots.steps, s.rows.len())
+    copy_steps(s.now, mut s.ring[cell * steps..(cell + 1u64) * steps])
+    for i in 0u64..rows {
+        // What the game does not put any more after a reload is gone.
+        if s.rows[i].use == .Noted { s.rows[i].use = .Gone }
+        s.ring_gone[cell * rows + i] = s.rows[i].use == .Gone
+        s.rows[i].jumped = false
+        if s.rows[i].touched {
+            s.rows[i].touched = false
+            s.rows[i].changed = send
+        }
+    }
+    true
+}
+
+/// Makes the guest's next packet of this send in `w`, which is cleared first. False when there is none. Make all packets of a
+/// guest before those of the next. Each send has at least one packet, even without rows, so that the guest knows the tick;
+/// only a guest whose budget is all used gets none.
+///
+/// `command_tick` and `early` are told to the guest as they are, from `CommandInbox.report`: the newest command that came, of
+/// which the low 16 bits go out, and how early it was, as `early_to_bits` gives it. `w` has to hold a packet: `BitWriter.sized(PACKET_BYTES)`.
+pub fn StateSender.next(mut s: StateSender, guest: u32, command_tick: u32, early: u8, mut w: BitWriter) -> bool requires w.limit >= PACKET_BITS {
+    let g = guest.to_u64()
+    if s.send == 0u32 || g >= s.guests.len() || !s.guests[g].here { return false }
+    if s.guests[g].send != s.send { s.line_up(g) }
+    else if s.lined_up != guest || s.line_at >= s.line.len() { return false }
+    let limit = std.num.min(purse_left(s.guests[g].purse) * 8u64, PACKET_BITS)
+    if limit < STATE_HEAD_BITS.to_u64() + 1u64 { s.line_at = s.line.len(); return false }
+
+    w.clear()
+    w.put(TAG_STATE, 8u32)
+    w.put(s.guests[g].sequence, 16u32)
+    w.put(s.tick, 16u32)
+    w.put(command_tick, 16u32)
+    w.put(early.to_u32(), 8u32)
+    let m = (s.guests[g].sequence % KEPT_PACKETS).to_u64()
+    let rows = 0u64
+    while s.line_at < s.line.len() && rows < s.most {
+        let i = row_of_key(s.line[s.line_at])
+        let (bits, age) = s.shortest(g, i)
+        // The greatest claim waits until it can be paid for. Were smaller ones let past it, it could wait for ever.
+        if w.bits() + ROW_HEAD_BITS.to_u64() + bits.to_u64() + 1u64 > limit { break }
+        s.write_row(g, i, bits, age, mut w)
+        s.guests[g].sent_rows[m * s.most + rows] = i.to_u16()
+        rows += 1u64
+        s.line_at += 1u64
+    }
+    if rows == 0u64 {
+        s.line_at = s.line.len()
+        if s.guests[g].packets > 0u32 { return false }
+    }
+    w.put_flag(false)
+    let old = s.guests[g].memory[m]
+    if old.send > 0u32 && !old.came { s.guests[g].sent.lost += 1u64 }
+    s.guests[g].memory[m] = SentPacket { sequence: s.guests[g].sequence, send: s.send, rows: rows.to_u32(), came: false }
+    s.guests[g].sequence += 1u32
+    s.guests[g].packets += 1u32
+    let bytes = w.bytes().len()
+    purse_pay(mut s.guests[g].purse, bytes)
+    s.guests[g].sent.packets += 1u64
+    s.guests[g].sent.bytes += bytes
+    true
+}
+
+/// Every row that asks to go to that guest, in the order in which they may.
+priv fn StateSender.line_up(mut s: StateSender, g: u64) {
+    s.guests[g].send = s.send
+    s.guests[g].packets = 0u32
+    s.guests[g].deltas = 0u32
+    s.guests[g].ages = 0u32
+    s.guests[g].oldest = 0u32
+    purse_advance(mut s.guests[g].purse, s.send)
+    s.lined_up = g.to_u32()
+    s.line_at = 0u64
+    s.line.clear()
+    for i in 0u64..s.rows.len() {
+        let r = s.rows[i]
+        if r.use == .Never { continue }
+        let t = g * s.rows.len() + i
+        let turn = s.turns[t]
+        // These two go until the guest has them, and then no more.
+        let first = r.use == .Gone || s.on_change[s.spots.rows[i].kind.to_u64()]
+        let quiet = if r.use == .Gone { (turn.went == 0u32 && !turn.had) || turn.base >= r.changed }
+            else if turn.every == 0u32 { true }
+            else if first { turn.base >= r.changed }
+            else { !turn_due(turn, s.send) }
+        if quiet {
+            turn_rest(mut s.turns[t])
+            continue
+        }
+        if turn_ask(mut s.turns[t]) { s.guests[g].sent.starved += 1u64 }
+        s.line.push(turn_key(first, s.turns[t].claim, i))
+    }
+    s.line.sort()
+}
+
+/// How long the row is for that guest, and how old its baseline: 0 for the whole row.
+priv fn StateSender.shortest(s: StateSender, g: u64, i: u64) -> (u32, u32) {
+    if s.rows[i].use == .Gone { return (0u32, 0u32) }
+    let p = s.kinds[s.spots.rows[i].kind.to_u64()]
+    let base = s.turns[g * s.rows.len() + i].base
+    let age = s.send - base
+    if base == 0u32 || age == 0u32 || age > MAX_BASE_AGE { return (p.bits, 0u32) }
+    let cell = (base % KEPT_SENDS).to_u64()
+    if s.ring_send[cell] != base || s.ring_gone[cell * s.rows.len() + i] { return (p.bits, 0u32) }
+    let (then, now, size) = (cell * s.spots.steps + s.spots.rows[i].at, s.spots.rows[i].at, p.size.to_u64())
+    // From the ring and not from `now`, which the game may have changed since `begin`.
+    let now = (s.send % KEPT_SENDS).to_u64() * s.spots.steps + now
+    let bits = p.delta_bits(s.ring[then..then + size], s.ring[now..now + size])
+    if bits < p.bits { (bits, age) } else { (p.bits, 0u32) }
+}
+
+priv fn StateSender.write_row(mut s: StateSender, g: u64, i: u64, bits: u32, age: u32, mut w: BitWriter) {
+    let spot = s.spots.rows[i]
+    let k = spot.kind.to_u64()
+    let gone = s.rows[i].use == .Gone
+    w.put_flag(true)
+    w.put(spot.kind, 4u32)
+    w.put(spot.slot, 8u32)
+    w.put(age, 5u32)
+    w.put(s.rows[i].life, 2u32)
+    w.put_flag(gone)
+    let (steps, size) = (s.spots.steps, s.kinds[k].size.to_u64())
+    let now = (s.send % KEPT_SENDS).to_u64() * steps + spot.at
+    if gone { s.guests[g].sent.rows_gone += 1u64 }
+    else if age == 0u32 {
+        s.kinds[k].write(s.ring[now..now + size], mut w)
+        s.guests[g].sent.rows_whole += 1u64
+    } else {
+        let then = ((s.send - age) % KEPT_SENDS).to_u64() * steps + spot.at
+        s.kinds[k].write_delta(s.ring[then..then + size], s.ring[now..now + size], mut w)
+        s.guests[g].sent.rows_delta += 1u64
+        s.guests[g].deltas += 1u32
+        s.guests[g].ages += age
+        s.guests[g].oldest = std.num.max(s.guests[g].oldest, age)
+    }
+    s.flows[k].rows += 1u64
+    s.flows[k].bits += (ROW_HEAD_BITS + bits).to_u64()
+    let t = g * s.rows.len() + i
+    s.guests[g].sent.longest_wait = std.num.max(s.guests[g].sent.longest_wait, s.turns[t].asked - 1u32)
+    s.turns[t].went = s.send
+    turn_rest(mut s.turns[t])
+}
+
+/// What that guest was sent. All 0 for one that there is not.
+pub fn StateSender.sent(s: StateSender, guest: u32) -> StateSent {
+    if guest.to_u64() >= s.guests.len() { return StateSent {} }
+    let f = s.guests[guest.to_u64()]
+    let out = f.sent.clone()
+    out.bytes_a_second = f.purse.bytes_in_all.to_u32()
+    for n in f.purse.packets { out.packets_a_second += n }
+    let (old, lost) = (0u32, 0u32)
+    if f.newest is .Some(newest) {
+        for p in f.memory {
+            if p.send == 0u32 || p.sequence + 8u32 > newest { continue }
+            old += 1u32
+            if !p.came { lost += 1u32 }
+        }
+    }
+    out.lost_pct = if old == 0u32 { 0.0f32 } else { lost.to_f32() * 100.0f32 / old.to_f32() }
+    out.oldest_base = f.oldest
+    out.mean_base = if f.deltas == 0u32 { 0.0f32 } else { f.ages.to_f32() / f.deltas.to_f32() }
+    out
+}
+
+/// The rows of a kind to all guests since `open`. All 0 for a kind that there is not.
+pub fn StateSender.flow(s: StateSender, kind: u32) -> KindFlow { if kind.to_u64() < s.flows.len() { s.flows[kind.to_u64()] } else { KindFlow {} } }
+
+/// One line, for a view of the host.
+pub fn StateSent.show(v: StateSent) -> str {
+    "${v.packets} packets, ${v.bytes} bytes (${v.packets_a_second} and ${v.bytes_a_second} in the last second), lost ${v.lost_pct} %, rows ${v.rows_whole} whole ${v.rows_delta} deltas ${v.rows_gone} gone, baselines ${v.mean_base} sends old, at most ${v.oldest_base}, starved ${v.starved}, longest wait ${v.longest_wait}, false acks ${v.false_acks}"
+}
+pub fn KindFlow.show(v: KindFlow) -> str { "${v.rows} rows, ${v.bits} bits, clamped ${v.clamped}, not finite ${v.not_finite}" }
+
+// -------- a guest's side --------
+
+/// One row at one tick. Its steps are at `StateReceiver.steps(kind, slot, tick)`.
+@derive(Copy, Eq, std.Json)
+pub struct RowSample {
+    pub tick: u32 = 0u32
+    /// 0 to 3, and round again. Two samples with different ones are not the same thing, or it jumped between them.
+    pub life: u32 = 0u32
+    /// The slot is empty from here on. There are no steps.
+    pub gone: bool = false
+}
+
+/// What a packet says besides its rows.
+@derive(Copy, Eq, std.Json)
+pub struct StateHead {
+    pub sequence: u32 = 0u32
+    pub tick: u32 = 0u32
+    /// What the host gave to `StateSender.next`. The tick is the one nearest to `tick` that ends in the 16 bits sent.
+    pub command_tick: u32 = 0u32
+    pub early: u8 = 0u8
+    /// How many: see `StateReceiver.came`.
+    pub rows: u32 = 0u32
+}
+
+/// What became of a packet.
+@derive(Copy, Eq, std.Json)
+pub enum StateTaken {
+    Rows(StateHead)
+    /// It came already, or so late that nobody can tell.
+    Again
+    /// Not a state packet of this schema.
+    Malformed
+    /// A row stands on one that is not here, which a correct host never causes.
+    NoBaseline
+}
+
+@derive(Copy, Eq)
+priv struct GuestCell {
+    /// 0 for none.
+    send: u32 = 0u32
+    life: u32 = 0u32
+    gone: bool = false
+}
+
+@derive(Copy)
+priv struct CameRow { row: u32 = 0u32, life: u32 = 0u32, gone: bool = false, whole: bool = false, bits: u32 = 0u32 }
+
+/// What came since `start`.
+@derive(Copy, Eq, std.Json)
+pub struct StateGot {
+    pub packets: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub rows_whole: u64 = 0u64
+    pub rows_delta: u64 = 0u64
+    pub rows_gone: u64 = 0u64
+    /// Packets that were dropped, by why.
+    pub again: u64 = 0u64
+    pub malformed: u64 = 0u64
+    pub no_baseline: u64 = 0u64
+}
+
+pub struct StateReceiver {
+    /// For the next input packet.
+    pub ack: Ack = Ack {}
+    /// The newest that is known.
+    pub tick: u32
+    /// What is from before it was sent to this guest's last self, over the same connection.
+    priv first: u32 = 0u32
+    priv kinds: Vec<RowPlan>
+    priv send_every: u32
+    priv spots: RowSpots
+    /// The last 32 sends of each row: steps, and what else a sample has.
+    priv ring: Vec<u32>
+    priv cells: Vec<GuestCell>
+    /// For each row its newest send, 0 for none.
+    priv newest: Vec<u32>
+    /// The rows of the packet that is being read, each in its own place, and which are there.
+    priv scratch: Vec<u32>
+    priv rows: Vec<CameRow>
+    /// The packet, counted from 1, that last had the row: so none has it twice.
+    priv seen: Vec<u64>
+    priv reading: u64 = 0u64
+    priv most: u64
+    priv got: StateGot = StateGot {}
+    priv flows: Vec<KindFlow>
+}
+
+/// `tick` is the host's when it let the guest in, whole. It may be off by some minutes.
+pub fn StateReceiver.open(plan: Plan, tick: u32) -> StateReceiver {
+    let spots = spots_of(plan)
+    let (rows, kept, steps, most) = (spots.rows.len(), KEPT_SENDS.to_u64(), spots.steps, most_rows(spots))
+    StateReceiver {
+        tick, kinds: plan.kinds.clone(), send_every: plan.schema.send_every, spots,
+        ring: Vec.filled<u32>(steps * kept, 0u32), cells: Vec.filled<GuestCell>(rows * kept, GuestCell {}), newest: Vec.filled<u32>(rows, 0u32),
+        scratch: Vec.filled<u32>(steps, 0u32), rows: Vec.with_capacity<CameRow>(most), seen: Vec.filled<u64>(rows, 0u64), most,
+        flows: Vec.filled<KindFlow>(plan.kinds.len(), KindFlow {}),
+    }
+}
+
+/// Forgets all rows and packets, with the same buffers: for a guest that comes back, whose host has called `join` in that tick.
+/// Packets of earlier ticks are `Again`.
+pub fn StateReceiver.start(mut s: StateReceiver, tick: u32) {
+    s.ack = Ack {}
+    s.tick = tick
+    s.first = tick
+    for c in mut s.cells { c = GuestCell {} }
+    for n in mut s.newest { n = 0u32 }
+    s.rows.clear()
+    s.got = StateGot {}
+    for f in mut s.flows { f = KindFlow {} }
+}
+
+/// Reads a packet. All of it is read and checked before any of it counts. Unless this is `.Rows`, no row, tick or
+/// acknowledgement has changed, and only the counters say that it came.
+pub fn StateReceiver.take(mut s: StateReceiver, data: [u8]) -> StateTaken {
+    s.rows.clear()
+    let r = BitReader.new()
+    if data.len() > PACKET_BYTES.to_u64() || r.get(data, 8u32) != TAG_STATE { r.refuse() }
+    let sequence = widen(s.ack.newest ?? 0u32, r.get(data, 16u32))
+    let tick = widen(s.tick, r.get(data, 16u32))
+    let command_tick = widen(tick, r.get(data, 16u32))
+    let early = r.get(data, 8u32).to_u8()
+    if tick % s.send_every != 0u32 || tick == 0xFFFFFFFFu32 { r.refuse() }
+    if !r.fine() { return s.drop_malformed() }
+    // Tried on a copy: this one is not acknowledged yet.
+    let ack = s.ack
+    if tick < s.first || !ack.take(sequence) {
+        s.got.again += 1u64
+        return .Again
+    }
+    let send = tick / s.send_every + 1u32
+    s.reading += 1u64
+    let steps = s.spots.steps
+    loop {
+        let before = r.left(data)
+        if !r.get_flag(data) { break }
+        let kind = r.get(data, 4u32)
+        let slot = r.get(data, 8u32)
+        let age = r.get(data, 5u32)
+        let life = r.get(data, 2u32)
+        let gone = r.get_flag(data)
+        let .Some(i) = find_row(s.spots, kind, slot) else { r.refuse(); break }
+        // A row that is gone has no baseline, and none comes from before the first send.
+        if s.rows.len() >= s.most || s.seen[i] == s.reading || (gone && age > 0u32) || age >= send { r.refuse() }
+        if !r.fine() { break }
+        s.seen[i] = s.reading
+        let (k, at) = (kind.to_u64(), s.spots.rows[i].at)
+        let size = s.kinds[k].size.to_u64()
+        if gone {}
+        else if age == 0u32 { s.kinds[k].read(mut r, data, mut s.scratch[at..at + size]) }
+        else {
+            let base = send - age
+            let cell = (base % KEPT_SENDS).to_u64()
+            let c = s.cells[cell * s.newest.len() + i]
+            if c.send != base || c.gone {
+                s.rows.clear()
+                s.got.no_baseline += 1u64
+                return .NoBaseline
+            }
+            let then = cell * steps + at
+            s.kinds[k].read_delta(mut r, data, s.ring[then..then + size], mut s.scratch[at..at + size])
+        }
+        s.rows.push(CameRow { row: i.to_u32(), life, gone, whole: age == 0u32, bits: (before - r.left(data)).to_u32() })
+    }
+    if !r.done(data) { return s.drop_malformed() }
+
+    s.ack = ack
+    s.tick = std.num.max(s.tick, tick)
+    s.got.packets += 1u64
+    s.got.bytes += data.len()
+    for n in 0u64..s.rows.len() {
+        let c = s.rows[n]
+        if c.gone { s.got.rows_gone += 1u64 } else if c.whole { s.got.rows_whole += 1u64 } else { s.got.rows_delta += 1u64 }
+        s.keep(c, send)
+    }
+    .Rows(StateHead { sequence, tick, command_tick, early, rows: s.rows.len().to_u32() })
+}
+
+priv fn StateReceiver.drop_malformed(mut s: StateReceiver) -> StateTaken {
+    s.rows.clear()
+    s.got.malformed += 1u64
+    .Malformed
+}
+
+priv fn StateReceiver.keep(mut s: StateReceiver, c: CameRow, send: u32) {
+    let i = c.row.to_u64()
+    let k = s.spots.rows[i].kind.to_u64()
+    s.flows[k].rows += 1u64
+    s.flows[k].bits += c.bits.to_u64()
+    let cell = (send % KEPT_SENDS).to_u64()
+    let n = cell * s.newest.len() + i
+    // A late one does not take the place of one 32 sends newer, nor of the same, which others may stand on.
+    if s.cells[n].send >= send { return }
+    let (at, size) = (s.spots.rows[i].at, s.kinds[k].size.to_u64())
+    let to = cell * s.spots.steps + at
+    if s.cells[n].send > 0u32 && s.cells[n].send == s.newest[i] {
+        // The last one from before a long silence is still drawn for a while. It is too old for a baseline, so it may stand in
+        // another place, one that nobody needs for the next 16 sends.
+        let aside = ((send % KEPT_SENDS + KEPT_SENDS / 2u32) % KEPT_SENDS).to_u64()
+        s.cells[aside * s.newest.len() + i] = s.cells[n]
+        let there = aside * s.spots.steps + at
+        for x in 0u64..size { s.ring[there + x] = s.ring[to + x] }
+    }
+    s.cells[n] = GuestCell { send, life: c.life, gone: c.gone }
+    s.newest[i] = std.num.max(s.newest[i], send)
+    if c.gone { return }
+    copy_steps(s.scratch[at..at + size], mut s.ring[to..to + size])
+}
+
+/// The kind and slot of a row of the packet that `take` read last, `index` below its `StateHead.rows`. (0, 0) beyond.
+pub fn StateReceiver.came(s: StateReceiver, index: u32) -> (u32, u32) {
+    if index.to_u64() >= s.rows.len() { return (0u32, 0u32) }
+    let spot = s.spots.rows[s.rows[index.to_u64()].row.to_u64()]
+    (spot.kind, spot.slot)
+}
+
+/// The sample of a row at its newest tick. `.None` for a row that never came, or that there is not.
+pub fn StateReceiver.newest(s: StateReceiver, kind: u32, slot: u32) -> Option<RowSample> {
+    let .Some(i) = find_row(s.spots, kind, slot) else { return .None }
+    s.sample_of(i, s.newest[i])
+}
+
+priv fn StateReceiver.sample_of(s: StateReceiver, i: u64, send: u32) -> Option<RowSample> {
+    if send == 0u32 { return .None }
+    let c = s.cells[(send % KEPT_SENDS).to_u64() * s.newest.len() + i]
+    if c.send != send { return .None }
+    .Some(RowSample { tick: (send - 1u32) * s.send_every, life: c.life, gone: c.gone })
+}
+
+/// All that is kept of a row, newest first: `out` is cleared, and gets at most 32. Those are of the 32 sends up to its newest,
+/// and a send whose packet was lost, or that did not have the row, is not among them. Make `out` once with room for 32.
+pub fn StateReceiver.samples(s: StateReceiver, kind: u32, slot: u32, mut out: Vec<RowSample>) {
+    out.clear()
+    let .Some(i) = find_row(s.spots, kind, slot) else { return }
+    let newest = s.newest[i]
+    for back in 0u32..KEPT_SENDS {
+        if back >= newest { return }
+        if s.sample_of(i, newest - back) is .Some(x) { out.push(x) }
+    }
+}
+
+/// Every sample that is kept of a row, for `RowPlan.blend`: in no order, and where the steps of each begin in `ring`. Unlike
+/// `samples` also those from before a silence of more than 32 sends. False when there is no such row.
+priv fn timed_rows(s: StateReceiver, kind: u32, slot: u32, mut out: Vec<TimedRow>) -> bool {
+    out.clear()
+    let .Some(i) = find_row(s.spots, kind, slot) else { return false }
+    for cell in 0u64..KEPT_SENDS.to_u64() {
+        let c = s.cells[cell * s.newest.len() + i]
+        if c.send > 0u32 { out.push(TimedRow { tick: (c.send - 1u32) * s.send_every, life: c.life, gone: c.gone, at: cell * s.spots.steps + s.spots.rows[i].at }) }
+    }
+    true
+}
+
+/// The steps of a sample, for `RowPlan.unpack` and `local`. Empty when there is no such sample, or it is one that is gone.
+pub fn StateReceiver.steps(s: StateReceiver, kind: u32, slot: u32, tick: u32) -> [u32] {
+    let .Some(i) = find_row(s.spots, kind, slot) else { return s.ring[0u64..0u64] }
+    if tick % s.send_every != 0u32 || tick == 0xFFFFFFFFu32 { return s.ring[0u64..0u64] }
+    let send = tick / s.send_every + 1u32
+    if !(s.sample_of(i, send) is .Some(x) && !x.gone) { return s.ring[0u64..0u64] }
+    let from = (send % KEPT_SENDS).to_u64() * s.spots.steps + s.spots.rows[i].at
+    s.ring[from..from + s.kinds[kind.to_u64()].size.to_u64()]
+}
+
+pub fn StateReceiver.got(s: StateReceiver) -> StateGot { s.got }
+/// The rows of a kind since `start`. All 0 for a kind that there is not.
+pub fn StateReceiver.flow(s: StateReceiver, kind: u32) -> KindFlow { if kind.to_u64() < s.flows.len() { s.flows[kind.to_u64()] } else { KindFlow {} } }
+
+/// One line, for a view of the guest.
+pub fn StateGot.show(v: StateGot) -> str {
+    "${v.packets} packets, ${v.bytes} bytes, rows ${v.rows_whole} whole ${v.rows_delta} deltas ${v.rows_gone} gone, dropped ${v.again} again ${v.malformed} malformed ${v.no_baseline} without a baseline"
+}

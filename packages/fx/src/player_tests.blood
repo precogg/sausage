@@ -1,0 +1,416 @@
+/// Bundles over `platform.AudioProbe` and `platform.HapticsProbe`.
+namespace fx
+
+priv const HZ: u32 = 60u32
+
+priv struct Boxes { pub audio: u64, pub pads: u64 }
+priv fn boxes() -> Boxes {
+    Boxes { audio: std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}), pads: std.hot.box_new<platform.HapticsProbeState>(platform.HapticsProbeState {}) }
+}
+priv fn heard(b: Boxes) -> Vec<platform.HeardCue> { std.hot.with_box<platform.AudioProbeState, Vec<platform.HeardCue>>(b.audio) { s => s.cues.clone() } }
+priv fn stops(b: Boxes) -> Vec<platform.HeardStop> { std.hot.with_box<platform.AudioProbeState, Vec<platform.HeardStop>>(b.audio) { s => s.stops.clone() } }
+priv fn changes(b: Boxes) -> Vec<platform.VoiceChange> { std.hot.with_box<platform.AudioProbeState, Vec<platform.VoiceChange>>(b.audio) { s => s.changes.clone() } }
+priv fn pad(b: Boxes, seat: u64) -> platform.RumbleState { std.hot.with_box<platform.HapticsProbeState, platform.RumbleState>(b.pads) { s => [s.last0, s.last1, s.last2, s.last3][seat] } }
+priv fn pad_writes(b: Boxes) -> u64 { std.hot.with_box<platform.HapticsProbeState, u64>(b.pads) { s => s.history.len() } }
+priv fn frames(n: i64) -> time.SimTime { TICK.times(n) }
+
+/// A game with some assets: a burst, a stream, a flash, a trail, a decal, a hit that switches on the surface, and a hum.
+priv struct Game { pub p: Player, pub s: Stage, pub c: time.ClockTree }
+priv fn game_of(limit: u32) -> Game needs { platform.Audio } fails { core.Diagnostic } {
+    let g = Game { p: Player.with_limits(Limits { active: limit }), s: Stage.new(1u64), c: time.ClockTree.new() }
+    let look = vfx.Look {}
+    let burst = vfx.EmitterDef { burst: vfx.CountRange.of(4u32), size: vfx.OverLife.of(1.0f32), lifetime: vfx.TimeRange.of(time.SimTime.ms(2000i64)) }
+    g.p.add_vfx("burst", .Particles { def: burst.clone() }, look, mut g.s)?
+    g.p.add_vfx("flash", .Particles { def: burst.clone() }, look, mut g.s)?
+    let stream = burst.clone()
+    stream.burst = vfx.CountRange.of(0u32)
+    stream.rate = 60.0f32
+    g.p.add_vfx("stream", .Particles { def: move stream }, look, mut g.s)?
+    g.p.add_vfx("ribbon", .Trail { def: vfx.TrailDef {} }, look, mut g.s)?
+    g.p.add_vfx("scorch", .Decal { def: vfx.DecalDef {} }, look, mut g.s)?
+    for (name, x) in [("tick", 0.1f32), ("clang", 0.2f32), ("hum", 0.3f32)] { g.s.sfx.add_sound(name, platform.Audio.load_samples(Vec.filled<f32>(24_000u64, x), 1u32, 48_000u32))? }
+    let line = time.Curve.new([time.CurveKey { slope_out: 1.0f32 }, time.CurveKey { t: 1.0f32, value: 1.0f32, slope_in: 1.0f32 }])?
+    let _ = g.p.add_cue("hit", sfx.CueDef {
+        spatial: sfx.Spatial { near: 2.0f32, far: 30.0f32 },
+        root: sfx.Node.switch("surface", "stone", [sfx.Node.single("tick").for_tag("stone"), sfx.Node.single("clang").for_tag("metal")]).with_bind("intensity", .Gain, line.clone()),
+    }, mut g.s)?
+    let _ = g.p.add_cue("hum", sfx.CueDef { looping: true, fade_out: time.SimTime.ms(80i64), root: sfx.Node.single("hum").with_bind("charge", .Pitch, line.clone()) }, mut g.s)?
+    let _ = g.p.add_cue("plain", sfx.CueDef { root: sfx.Node.single("tick") }, mut g.s)?
+    g
+}
+priv fn game() -> Game needs { platform.Audio } fails { core.Diagnostic } { game_of(64u32)? }
+priv fn step(mut g: Game, b: Boxes, n: u64) needs { platform.Audio, platform.Haptics } {
+    for _ in 0..n {
+        g.c.step(TICK)
+        platform.next_audio_tick(b.audio)
+        platform.next_haptics_tick(b.pads)
+        g.p.step(mut g.s, mut g.c)
+    }
+}
+priv fn play(mut g: Game, id: EffectId, ctx: FxContext) -> EffectHandle needs { platform.Audio } { g.p.play(id, ctx, mut g.s, mut g.c) }
+priv fn start(mut g: Game, id: EffectId, ctx: FxContext) -> EffectHandle needs { platform.Audio } { g.p.start(id, ctx, mut g.s, mut g.c) }
+priv fn add(mut g: Game, name: str, move d: EffectDef) -> EffectId needs { platform.Audio } fails { core.Diagnostic } { g.p.add_effect(name, move d, mut g.s)? }
+priv fn drawn(g: Game) -> vfx.Batch { let b = vfx.Batch.for_budget(g.s.vfx.budget()); g.s.vfx.emit(core.V3 { z: 5.0f32 }, mut b); b }
+priv fn seat(n: u32) -> SeatMask { SeatMask.seat(n) }
+
+/// The whole of a charge: stream, ribbon, hum and rumble.
+priv fn charge() -> EffectDef {
+    let zero = time.SimTime {}
+    EffectDef.new().with_param("charge", 0.5f32).with_vfx(zero, "stream").scaled_by("charge").with_vfx(zero, "ribbon").with_sfx(zero, "hum")
+        .with_rumble(zero, RumbleDef.steady(0.8f32, 0.0f32)).scaled_by("charge")
+}
+
+test "a moment reaches every part, with its context, and later entries wait for a hitstop" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let zero = time.SimTime {}
+        let id = add(mut g, "impact", EffectDef.new().with_vfx(zero, "burst").scaled_by("intensity").with_sfx(zero, "hit")
+            .with_rumble(zero, RumbleDef { low: Envelope.flat(0.8f32), duration: time.SimTime.ms(100i64) }).scaled_by("intensity")
+            .with_trauma(zero, 0.4f32).scaled_by("intensity").with_decal(frames(1i64), "scorch").with_hitstop(zero, 3u32))?
+        let h = play(mut g, id, FxContext { pos: core.V3.new(3.0f32, 0.0f32, 0.0f32), normal: core.V3 { x: 1.0f32 }, surface: "metal", intensity: 0.5f32, scale: 2.0f32, seats: seat(1u32) })
+        assert h.valid() && g.p.last_problem() is .None
+        let cue = heard(b)[0].cue
+        assert cue.sound == 2u32 && near(cue.gain, 0.5f32) && cue.x == 3.0f32
+        let d = drawn(g)
+        assert d.particles.len() == 4 && d.particles[0].pos_x == 3.0f32 && near(d.particles[0].size, 1.0f32)
+        assert near(g.s.trauma[1].level, 0.2f32) && g.s.trauma[0].level == 0.0f32 && near(g.s.shared_trauma().level, 0.2f32)
+        assert g.c.freeze_ticks(.WORLD) == 3u32
+        step(mut g, b, 1u64)
+        assert near(pad(b, 1u64).low, 0.4f32) && pad(b, 0u64).low == 0.0f32
+        step(mut g, b, 2u64)
+        assert g.p.view().pending_entries == 1 && drawn(g).decals.is_empty()
+        step(mut g, b, 1u64)
+        let decals = drawn(g).decals
+        assert decals.len() == 1 && !g.p.is_active(h) && g.p.view().active_one_shots == 0
+        // Cues that read no parameter are not told of any, and nobody complains.
+        let plain = add(mut g, "plain", EffectDef.new().with_sfx(zero, "plain"))?
+        let _ = play(mut g, plain, FxContext { surface: "metal" })
+        assert g.s.sfx.view().refused == 0u32 && heard(b).len() == 2
+    }
+}
+
+test "an effect is felt by those near it" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        for (n, x) in [(0u32, 0.0f32), (1u32, 11.0f32), (2u32, 40.0f32)] { g.s.haptics.set_listener(n, core.V3.new(x, 0.0f32, 0.0f32))? }
+        let id = add(mut g, "blast", EffectDef.new().with_rumble(time.SimTime {}, RumbleDef { low: Envelope.flat(0.8f32) }).with_trauma(time.SimTime {}, 0.6f32))?
+        let _ = play(mut g, id, FxContext {})
+        assert near(g.s.trauma[0].level, 0.6f32) && near(g.s.trauma[1].level, 0.3f32) && g.s.trauma[2].level == 0.0f32
+        step(mut g, b, 1u64)
+        assert near(pad(b, 0u64).low, 0.8f32) && near(pad(b, 1u64).low, 0.4f32) && pad(b, 2u64).low == 0.0f32
+    }
+}
+
+test "what goes on follows its place and its parameters, and stop ends all of it" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "charge", charge())?
+        let h = start(mut g, id, FxContext { seats: seat(0u32) })
+        for i in 1..=10u64 { assert g.p.set_transform(h, core.V3.new(i.to_f32(), 0.0f32, 0.0f32), core.Quat {}, mut g.s); step(mut g, b, 1u64) }
+        let v = g.p.view()
+        assert v.active_loops == 1 && v.effects[0].emitters == 1u32 && v.effects[0].trails == 1u32 && v.effects[0].sounds == 1u32 && v.effects[0].rumbles == 1u32
+        assert near(pad(b, 0u64).low, 0.4f32) && near(heard(b)[0].cue.pitch, 0.5f32) && changes(b).any({ c => c.x == 10.0f32 })
+        let d = drawn(g)
+        assert d.ribbon_spans.len() == 1 && d.particles.any({ p => p.pos_x >= 9.0f32 }) && d.particles.all({ p => near(p.size, 0.5f32) })
+        assert g.p.set_param(h, "charge", 1.0f32, mut g.s)
+        step(mut g, b, 4u64)
+        assert near(pad(b, 0u64).low, 0.8f32) && changes(b).any({ c => c.pitch == 1.0f32 && c.flags & platform.VOICE_PITCH != 0u32 })
+        assert drawn(g).particles.any({ p => near(p.size, 1.0f32) }) && g.s.vfx.view().active_emitters == 1
+
+        assert g.p.stop(h, mut g.s) && !g.p.stop(h, mut g.s) && !g.p.is_active(h)
+        assert stops(b).len() == 1 && near(stops(b)[0].fade, 0.08f32)
+        let given = g.s.vfx.view().active_particles
+        step(mut g, b, 1u64)
+        assert pad(b, 0u64) == platform.RumbleState {} && g.s.vfx.view().active_emitters == 0 && g.s.vfx.view().active_particles <= given
+        step(mut g, b, 60u64)
+        assert g.s.vfx.view().active_trails == 0
+        // An old handle does nothing, and says so.
+        assert !g.p.set_param(h, "charge", 1.0f32, mut g.s) && !g.p.set_transform(h, core.V3 {}, core.Quat {}, mut g.s) && g.p.last_problem() is .None
+    }
+}
+
+test "a parameter that begins at 0 brings its emitter in later" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "x", EffectDef.new().with_param("charge", 0.0f32).with_vfx(time.SimTime {}, "stream").scaled_by("charge"))?
+        let h = start(mut g, id, FxContext {})
+        step(mut g, b, 10u64)
+        assert g.s.vfx.view().active_particles == 0
+        for i in 1..=60u64 { assert g.p.set_param(h, "charge", i.to_f32() / 60.0f32, mut g.s); step(mut g, b, 1u64) }
+        assert g.s.vfx.view().active_particles > 20 && g.s.vfx.view().active_emitters == 1
+    }
+}
+
+test "played once, what would never end is ended" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "charge", charge().with_duration(frames(10i64)))?
+        let h = play(mut g, id, FxContext { seats: seat(0u32) })
+        step(mut g, b, 9u64)
+        assert g.p.is_active(h) && stops(b).is_empty()
+        step(mut g, b, 1u64)
+        assert !g.p.is_active(h) && stops(b).len() == 1
+        step(mut g, b, 1u64)
+        assert pad(b, 0u64) == platform.RumbleState {} && g.s.vfx.view().active_emitters == 0
+        // With no duration it is over with its last entry, and a sound that ends by itself plays out.
+        let short = add(mut g, "short", EffectDef.new().with_sfx(time.SimTime {}, "hit").with_sfx(time.SimTime {}, "hum"))?
+        let _ = play(mut g, short, FxContext {})
+        step(mut g, b, 1u64)
+        assert g.p.view().active_one_shots == 0 && stops(b).len() == 2 && g.s.sfx.view().active_voices == 1u32
+    }
+}
+
+test "a window's effects end with it, also when the timeline is cancelled" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let (loop_id, hit_id) = (add(mut g, "charge", charge())?, add(mut g, "hit", EffectDef.new().with_sfx(time.SimTime {}, "hit"))?)
+        let tl = time.Timeline.new(time.TimelineDef.new("dash").with_window("active", frames(2i64), frames(20i64)).with_cue("step", frames(4i64)), .WORLD)?
+        let fx = TimelineEffects.new()
+        fx.on_window("active", loop_id)
+        fx.on_cue("step", hit_id)
+        fx.check(tl.def())?
+        let ctx = FxContext { seats: seat(2u32) }
+        for cancel in [true, false] {
+            let (from, quiet) = (heard(b).len(), stops(b).len())
+            let events: Vec<time.TimelineEvent> = []
+            tl.play(mut events)
+            for _ in 0..6u64 {
+                step(mut g, b, 1u64)
+                tl.step(g.c, mut events)
+                fx.handle(events, ctx, mut g.p, mut g.s, mut g.c)
+                events.clear()
+            }
+            assert heard(b).len() == from + 2 && g.p.view().active_loops == 1 && pad(b, 2u64).low > 0.0f32
+            let h = fx.active("active") ?? EffectHandle {}
+            assert g.p.is_active(h)
+            fx.set_transform(core.V3 { x: 4.0f32 }, core.Quat {}, mut g.p, mut g.s)
+            fx.set_param("charge", 0.25f32, mut g.p, mut g.s)
+            assert g.p.view().effects.any({ e => e.held && e.pos.x == 4.0f32 })
+            if cancel { tl.cancel(mut events) } else { for _ in 0..30u64 { g.c.step(TICK); tl.step(g.c, mut events) } }
+            fx.handle(events, ctx, mut g.p, mut g.s, mut g.c)
+            assert !g.p.is_active(h) && fx.active("active") is .None && stops(b).len() == quiet + 1
+            step(mut g, b, 2u64)
+            assert pad(b, 2u64) == platform.RumbleState {} && g.p.view().active_loops == 0 && g.s.vfx.view().active_emitters == 0
+            step(mut g, b, 60u64)
+            assert g.s.vfx.view().active_trails == 0
+        }
+        // An actor that goes without a word.
+        fx.handle([.WindowEnter { name: "active", at: time.SimTime {} }, .WindowEnter { name: "active", at: time.SimTime {} }], ctx, mut g.p, mut g.s, mut g.c)
+        assert g.p.view().active_loops == 1
+        fx.stop_all(mut g.p, mut g.s)
+        assert g.p.view().active_loops == 0
+        fx.on_cue("stp", hit_id)
+        let d = try { fx.check(tl.def())?; core.Diagnostic {} } catch { e => e }
+        assert d.code == "fx.unknown_name" && d.did_you_mean == "step" && d.path == "dash"
+    }
+}
+
+test "the player's options reach everything" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let zero = time.SimTime {}
+        let id = add(mut g, "all", EffectDef.new().with_flash(zero, "flash").with_vfx(zero, "burst").with_rumble(zero, RumbleDef { low: Envelope.flat(0.8f32) }).with_trauma(zero, 0.8f32))?
+        let ctx = FxContext { seats: seat(0u32) }
+        g.p.set_settings(FxSettings { reduce_flashes: true, screen_shake: 0.5f32, rumble_strength: 0.25f32 }, mut g.s)?
+        let _ = play(mut g, id, ctx)
+        assert drawn(g).particles.len() == 4 && near(g.s.trauma[0].level, 0.4f32) && g.s.vfx.view().reduce_flashes && g.p.view().stats.flashes_left_out == 1
+        step(mut g, b, 1u64)
+        assert near(pad(b, 0u64).low, 0.2f32)
+        g.p.clear(mut g.s)
+        g.p.set_settings(FxSettings { screen_shake: 0.0f32, rumble_strength: 0.0f32, vfx_density: 0.0f32 }, mut g.s)?
+        let writes = pad_writes(b)
+        let _ = play(mut g, id, ctx)
+        step(mut g, b, 5u64)
+        assert g.s.trauma[0].level == 0.0f32 && pad_writes(b) == writes && drawn(g).particles.is_empty()
+        let d = try { g.p.set_settings(FxSettings { screen_shake: 50.0f32 }, mut g.s)?; core.Diagnostic {} } catch { e => e }
+        assert d.code == "fx.out_of_range" && d.did_you_mean == "0.5" && g.p.settings().screen_shake == 0.0f32
+    }
+}
+
+test "clear ends everything before it returns" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "charge", charge().with_sfx(frames(20i64), "hit").with_trauma(time.SimTime {}, 1.0f32))?
+        let _ = start(mut g, id, FxContext { seats: SeatMask.all() })
+        step(mut g, b, 5u64)
+        assert pad(b, 3u64).low > 0.0f32
+        g.p.clear(mut g.s)
+        assert pad(b, 3u64) == platform.RumbleState {} && g.p.view().effects.is_empty() && g.s.shared_trauma().level == 0.0f32 && drawn(g).particles.is_empty()
+        let (n, writes) = (heard(b).len(), pad_writes(b))
+        step(mut g, b, 40u64)
+        assert heard(b).len() == n && pad_writes(b) == writes
+    }
+}
+
+test "a hitstop shakes on, and a pause holds still" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "x", EffectDef.new().with_trauma(time.SimTime {}, 1.0f32).with_hitstop(time.SimTime {}, 6u32))?
+        let _ = play(mut g, id, FxContext { seats: seat(0u32) })
+        step(mut g, b, 6u64)
+        assert near(g.s.trauma[0].level, 0.9f32)
+        g.c.set_paused(.WORLD, true)?
+        step(mut g, b, 6u64)
+        assert near(g.s.trauma[0].level, 0.9f32)
+    }
+}
+
+test "a missing or mistaken asset costs its entry, and can come later" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = g.p.add_file("a.fx.toml", "[[entries]]\nkind = \"sfx\"\nasset = \"hti\"\n[[entries]]\nkind = \"smoke\"\n[[entries]]\nkind = \"decal\"\nasset = \"burst\"\n[[entries]]\nkind = \"sfx\"\nasset = \"plain\"", HZ, mut g.s)?
+        let found = ["${d.code} ${d.field} ${d.did_you_mean}" for d in g.p.problems()]
+        assert found == ["fx.unknown_kind entries[1].kind ", "fx.missing_asset entries[0].asset hit", "fx.missing_asset entries[1].asset "]
+        let _ = play(mut g, id, FxContext {})
+        assert heard(b).len() == 1 && g.p.view().stats.missing == 2
+        let d = g.p.last_problem() ?? core.Diagnostic {}
+        assert d.code == "fx.missing_asset" && d.severity == "warning" && d.path == "a.fx.toml"
+        let _ = g.p.add_cue("hti", sfx.CueDef { root: sfx.Node.single("hum") }, mut g.s)?
+        assert g.p.problems().len() == 2
+        let _ = play(mut g, id, FxContext {})
+        assert heard(b).len() == 3
+    }
+}
+
+test "wrong calls play nothing and say why" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "charge", charge())?
+        let nan = 0.0f32 / 0.0f32
+        for ctx in [FxContext { pos: core.V3 { x: nan } }, FxContext { intensity: nan }, FxContext { scale: -1.0f32 }, FxContext { near: 5.0f32, far: 1.0f32 }] {
+            assert !play(mut g, id, ctx).valid() && g.p.last_problem() is .Some(_)
+        }
+        assert !play(mut g, EffectId {}, FxContext {}).valid()
+        assert (g.p.last_problem() ?? core.Diagnostic {}).code == "fx.unknown_effect" && heard(b).is_empty()
+        let h = start(mut g, id, FxContext {})
+        assert !g.p.set_param(h, "chrge", 1.0f32, mut g.s)
+        assert (g.p.last_problem() ?? core.Diagnostic {}).did_you_mean == "charge"
+        assert !g.p.set_param(h, "charge", nan, mut g.s) && !g.p.set_transform(h, core.V3 { y: nan }, core.Quat {}, mut g.s)
+        assert (g.p.last_problem() ?? core.Diagnostic {}).code == "fx.not_finite" && g.p.effect("charge")? == id
+        let d = try { let _ = g.p.effect("chagre")?; core.Diagnostic {} } catch { e => e }
+        assert d.code == "fx.unknown_effect" && d.did_you_mean == "charge"
+        // A clock that is not there costs the hitstop alone.
+        let stop = add(mut g, "stop", EffectDef.new().with_entry(time.SimTime {}, .Hitstop { ticks: 2u32, clock: .Owner }).with_sfx(time.SimTime {}, "plain"))?
+        let n = heard(b).len()
+        assert play(mut g, stop, FxContext { clock: .LOCAL { id: 9u32 } }).valid() && heard(b).len() == n + 1
+        assert (g.p.last_problem() ?? core.Diagnostic {}).code == "time.unknown_clock"
+    }
+}
+
+test "a changed file takes over what goes on, without a second hitstop" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "charge", charge().with_hitstop(time.SimTime {}, 1u32))?
+        let h = start(mut g, id, FxContext { seats: seat(0u32) })
+        assert g.p.set_param(h, "charge", 1.0f32, mut g.s)
+        step(mut g, b, 5u64)
+        assert near(pad(b, 0u64).low, 0.8f32)
+        let text = "params = { heat = 0.1, charge = 0.5 }\n[[entries]]\npriority = \"loop\"\nlow = 0.3\nscale_by = \"charge\"\n[[entries]]\nticks = 5"
+        assert g.p.add_file("charge", text, HZ, mut g.s)? == id && g.p.is_active(h)
+        step(mut g, b, 2u64)
+        assert near(pad(b, 0u64).low, 0.3f32) && g.c.freeze_ticks(.WORLD) == 0u32 && stops(b).len() == 1 && g.s.vfx.view().active_emitters == 0
+        // What cannot be read changes nothing.
+        let code = try { let _ = g.p.add_file("charge", "= 1", HZ, mut g.s)?; "" } catch { e => e.code.clone() }
+        assert code == "fx.bad_toml" && g.p.is_active(h) && g.p.has_param(id, "heat")
+    }
+}
+
+test "a full pool lets the finished go, and never what was started" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game_of(2u32)?
+        let (quick, slow, on) = (add(mut g, "q", EffectDef.new().with_sfx(time.SimTime {}, "plain"))?, add(mut g, "s", EffectDef.new().with_sfx(frames(9i64), "plain"))?, add(mut g, "c", charge())?)
+        let held = start(mut g, on, FxContext {})
+        let first = play(mut g, quick, FxContext {})
+        let waits = play(mut g, slow, FxContext {})
+        assert waits.valid() && !g.p.is_active(first)
+        assert !play(mut g, quick, FxContext {}).valid() && g.p.is_active(waits)
+        let more = start(mut g, on, FxContext {})
+        assert more.valid() && !g.p.is_active(waits) && g.p.is_active(held)
+        assert !start(mut g, on, FxContext {}).valid()
+        let v = g.p.view()
+        assert v.stats.steals == 2 && v.stats.drops == 2 && v.stats.peak == 2 && v.active_loops == 2
+    }
+}
+
+test "a player can be looked at" {
+    let b = boxes()
+    provide { platform.AudioProbe(b.audio), platform.HapticsProbe(b.pads) } {
+        let g = game()?
+        let id = add(mut g, "charge", charge().with_sfx(frames(9i64), "hit"))?
+        let _ = start(mut g, id, FxContext { pos: core.V3 { x: 1.0f32 } })
+        let v = std.json.decode<PlayerView>(g.p.inspect())?
+        assert v == g.p.view() && v.pending_entries == 1 && v.effects[0].name == "charge" && v.max_active == 64
+        assert g.p.inspect_text().contains("charge (loop): at 0.0 s, 1 to come; 1 emitters, 1 trails, 1 sounds")
+        let lines: Vec<platform.DebugLine> = []
+        g.p.debug_lines(mut lines)
+        assert lines.len() == 3 && near(lines[2].by, 0.5f32)
+    }
+}
+
+/// `Audio` that remembers nothing, and so takes no memory.
+priv layer Silent: platform.Audio {
+    fn load_sound(_file: [u8]) -> platform.SoundId { platform.SoundId { raw: 1u32 } }
+    fn load_samples(_samples: [f32], _channels: u32, _rate: u32) -> platform.SoundId { platform.SoundId { raw: 1u32 } }
+    fn seconds(_sound: platform.SoundId) -> f32 { 0.15f32 }
+    fn play(_cue: platform.AudioCue) -> platform.VoiceId { platform.VoiceId { raw: 1u32 } }
+    fn stop(_voice: platform.VoiceId, _fade: f32) {}
+    fn stop_all(_fade: f32) {}
+    fn adjust(_changes: [platform.VoiceChange]) {}
+    fn set_bus_gain(_bus: platform.AudioBus, _gain: f32) {}
+    fn apply_bus_rack(_rack: platform.BusRackDesc) fails { core.Diagnostic } {  }
+    fn apply_bus_mix(_mix: platform.BusMixDesc) {  }
+    fn mix_frame() -> u64 { 0u64 }
+    fn stop_at(_voice: platform.VoiceId, _fade: f32, _stop_frame: u64) {  }
+    fn open_pcm_stream(_channels: u32, _rate: u32, _desc: platform.StreamDesc) -> platform.StreamId { platform.StreamId {} }
+    fn open_ogg_stream(_file: [u8], _desc: platform.StreamDesc, _playback: platform.StreamPlayback) -> platform.StreamId { platform.StreamId {} }
+    fn push_pcm(_stream: platform.StreamId, _samples: [f32]) -> u32 { 0u32 }
+    fn stream_room(_stream: platform.StreamId) -> u32 { 0u32 }
+    fn set_stream_gain(_stream: platform.StreamId, _gain: f32, _fade_s: f32) {  }
+    fn close_stream(_stream: platform.StreamId, _fade_s: f32) {  }
+    fn close_stream_at(_stream: platform.StreamId, _fade_s: f32, _stop_frame: u64) {  }
+    fn set_bus_lowpass(_bus: platform.AudioBus, _cutoff_hz: f32, _ramp_s: f32) {}
+    fn unload_sound(_id: platform.SoundId) {}
+    fn set_listeners(_ears: [platform.Listener]) {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn busy_game(mut g: Game, i: u64, impact: EffectId, on: EffectId, mut h: EffectHandle, mut fx: TimelineEffects) needs { platform.Audio, platform.Haptics } {
+    g.c.step(TICK)
+    g.p.step(mut g.s, mut g.c)
+    let ctx = FxContext { pos: core.V3 { x: (i % 7).to_f32() }, normal: core.V3 { z: 1.0f32 }, surface: if i % 2 == 0 { "metal" } else { "stone" }, intensity: 0.7f32, seats: SeatMask.all() }
+    let _ = g.p.play(impact, ctx, mut g.s, mut g.c)
+    if i % 9 == 0 { let _ = g.p.stop(h, mut g.s); h = g.p.start(on, ctx, mut g.s, mut g.c) }
+    let _ = g.p.set_transform(h, ctx.pos, core.Quat {}, mut g.s)
+    let _ = g.p.set_param(h, "charge", (i % 11).to_f32() / 10.0f32, mut g.s)
+    let edge: time.TimelineEvent = if i % 12 == 0 { time.TimelineEvent.WindowEnter { name: "active", at: time.SimTime {} } } else if i % 12 == 6 { time.TimelineEvent.WindowExit { name: "active", at: time.SimTime {}, cut: true } } else { time.TimelineEvent.Cue { name: "step", at: time.SimTime {} } }
+    fx.handle([edge], ctx, mut g.p, mut g.s, mut g.c)
+}
+
+test "a busy tick of the player takes no memory" {
+    provide { Silent, platform.HapticsNull } {
+        let g = game_of(8u32)?
+        let zero = time.SimTime {}
+        let impact = add(mut g, "impact", EffectDef.new().with_vfx(zero, "burst").scaled_by("intensity").with_sfx(zero, "hit").with_rumble(zero, RumbleDef.impact(0.9f32, 0.5f32, time.SimTime.ms(140i64))).with_trauma(zero, 0.2f32).with_decal(frames(2i64), "scorch").with_hitstop(frames(1i64), 1u32))?
+        let on = add(mut g, "charge", charge())?
+        let fx = TimelineEffects.new()
+        fx.on_window("active", on)
+        fx.on_cue("step", impact)
+        let h = EffectHandle {}
+        for i in 0..400u64 { busy_game(mut g, i, impact, on, mut h, mut fx) }
+        let v = g.p.view()
+        assert v.stats.played > 300 && v.stats.refused == 0 && v.stats.missing == 0 && v.stats.peak == 8 && v.stats.drops + v.stats.steals > 0 && g.p.last_problem() is .None && g.s.sfx.last_problem() is .None
+    }
+}

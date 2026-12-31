@@ -1,0 +1,199 @@
+/// RIFF/WAVE in memory. Only whole-clip decoding and encoding allocate.
+namespace baudio
+
+@derive(Copy, Eq, Show)
+pub enum WavError {
+    InvalidContainer
+    Truncated
+    MissingFormat
+    MissingData
+    DuplicateChunk
+    InvalidFormat
+    UnsupportedEncoding
+    EmptyData
+    PartialFrame
+    InvalidFrame
+    InvalidSample
+    TooLarge
+}
+
+/// A checked view of one data chunk. Keep its backing bytes alive while reading.
+@derive(Copy)
+pub struct Wav {
+    priv format: Format
+    priv encoding: Encoding
+    priv data: [u8]
+}
+
+pub fn Wav.format(wav: Wav) -> Format { wav.format }
+
+pub fn Wav.encoding(wav: Wav) -> Encoding { wav.encoding }
+
+priv fn Wav.stride(wav: Wav) -> u64 { wav.format.channels * wav.encoding.bytes_per_sample() }
+
+pub fn Wav.frames(wav: Wav) -> u64 { wav.data.len() / wav.stride() }
+
+// KSDATAFORMAT_SUBTYPE_PCM and IEEE_FLOAT share all but the first word of the GUID.
+priv const SUBTYPE_TAIL: [u8; 14] = [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+
+priv fn wav_format(chunk: [u8]) -> (Format, Encoding) fails { WavError } {
+    if chunk.len() < 16 { fail .InvalidFormat }
+    let tag = std.bytes.load_u16_le(chunk, 0)
+    let format = Format {
+        channels: std.bytes.load_u16_le(chunk, 2).to_u64(),
+        sample_rate: std.bytes.load_u32_le(chunk, 4)
+    }
+    if (try format.validate()) is .Err(_) { fail .InvalidFormat }
+    let bits = std.bytes.load_u16_le(chunk, 14)
+    if tag == 0xfffe {
+        if chunk.len() != 40 || std.bytes.load_u16_le(chunk, 16) != 22 { fail .InvalidFormat }
+        let mask = std.bytes.load_u32_le(chunk, 20)
+        if mask != 0 && mask.popcount().to_u64() != format.channels { fail .InvalidFormat }
+        if std.bytes.load_u16_le(chunk, 18) != bits || !std.bytes.eq(chunk[26..40], SUBTYPE_TAIL) {
+            fail .UnsupportedEncoding
+        }
+        tag = std.bytes.load_u16_le(chunk, 24)
+    } else if chunk.len() != 16 && (chunk.len() != 18 || std.bytes.load_u16_le(chunk, 16) != 0) {
+        fail .InvalidFormat
+    }
+    let encoding: Encoding = match (tag, bits) {
+        (1, 8) => .U8,
+        (1, 16) => .S16,
+        (1, 24) => .S24,
+        (1, 32) => .S32,
+        (3, 32) => .F32,
+        _ => { fail .UnsupportedEncoding }
+    }
+    let stride = format.channels * encoding.bytes_per_sample()
+    if std.bytes.load_u16_le(chunk, 12).to_u64() != stride ||
+       std.bytes.load_u32_le(chunk, 8).to_u64() != format.sample_rate.to_u64() * stride {
+        fail .InvalidFormat
+    }
+    (format, encoding)
+}
+
+/// Validate the entire chunk table before exposing data. Float samples are checked when read.
+pub fn Wav.parse(bytes: [u8]) -> Wav fails { WavError } {
+    if bytes.len() < 12 { fail .Truncated }
+    if !std.bytes.eq(bytes[..4], "RIFF") || !std.bytes.eq(bytes[8..12], "WAVE") { fail .InvalidContainer }
+    let end = std.bytes.load_u32_le(bytes, 4).to_u64() + 8
+    if end > bytes.len() { fail .Truncated }
+    if end != bytes.len() { fail .InvalidContainer }
+
+    let header: Option<(Format, Encoding)> = .None
+    let data: Option<[u8]> = .None
+    let fact: Option<u64> = .None
+    let at = 12u64
+    while at < end {
+        if end - at < 8 { fail .Truncated }
+        let id = bytes[at..at + 4]
+        // RIFF sizes are u32. Widen before adding the header and word padding.
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let start = at + 8
+        at = start + size + size % 2
+        if at > end { fail .Truncated }
+        let chunk = bytes[start..start + size]
+        if std.bytes.eq(id, "fmt ") {
+            if header.is_some() { fail .DuplicateChunk }
+            header = .Some(wav_format(chunk)?)
+        } else if std.bytes.eq(id, "data") {
+            if header.is_none() { fail .MissingFormat }
+            if data.is_some() { fail .DuplicateChunk }
+            data = .Some(chunk)
+        } else if std.bytes.eq(id, "fact") {
+            if fact.is_some() { fail .DuplicateChunk }
+            if size < 4 { fail .InvalidFormat }
+            fact = .Some(std.bytes.load_u32_le(chunk, 0).to_u64())
+        }
+    }
+    let .Some(info) = header else { fail .MissingFormat }
+    let .Some(payload) = data else { fail .MissingData }
+    if payload.len() == 0 { fail .EmptyData }
+    let wav = Wav { format: info.0, encoding: info.1, data: payload }
+    if payload.len() % wav.stride() != 0 { fail .PartialFrame }
+    if fact is .Some(frames) {
+        if frames != wav.frames() { fail .InvalidFormat }
+    }
+    wav
+}
+
+/// Read up to a block from a frame offset. Return frames written, leaving any tail untouched.
+pub fn Wav.read_into(wav: Wav, first: u64, mut output: [f32]) -> u64 fails { WavError } {
+    let channels = wav.format.channels
+    if output.len() % channels != 0 { fail .PartialFrame }
+    if first > wav.frames() { fail .InvalidFrame }
+    let frames = std.num.min(output.len() / channels, wav.frames() - first)
+    let stride = wav.stride()
+    let input = wav.data[first * stride..(first + frames) * stride]
+    if (try wav.encoding.decode_into(mut output[..frames * channels], input)) is .Err(_) {
+        fail .InvalidSample
+    }
+    frames
+}
+
+/// Decode a checked view into a clip, respecting the caller's sample-memory budget in bytes.
+pub fn Wav.decode(wav: Wav, max_bytes: u64) -> Clip fails { WavError } {
+    if wav.frames() > max_bytes / 4 / wav.format.channels { fail .TooLarge }
+    let samples = Vec.filled(wav.frames() * wav.format.channels, 0.0f32)
+    let dst = samples.view_of_mut()
+    let _ = wav.read_into(0, mut dst)?
+    let .Ok(clip) = try Clip.new(wav.format, move samples) else { fail .InvalidSample }
+    move clip
+}
+
+/// Allocate interleaved floats only after the complete RIFF and frame sizes agree.
+pub fn decode_wav(bytes: [u8]) -> Clip fails { WavError } {
+    let wav = Wav.parse(bytes)?
+    wav.decode(std.u64.MAX)?
+}
+
+/// Write a single RIFF/WAVE. More than two channels use an unspecified extensible layout.
+pub fn encode_wav(clip: Clip, encoding: Encoding) -> Vec<u8> fails { WavError } {
+    let format = clip.format()
+    let width = encoding.bytes_per_sample()
+    let stride = format.channels * width
+    let rate = format.sample_rate.to_u64() * stride
+    let limit = std.u32.MAX.to_u64()
+    if rate > limit || clip.frames() > limit / stride { fail .TooLarge }
+    let size = clip.frames() * stride
+    let extended = format.channels > 2
+    let floating = encoding == .F32
+    let fmt_size = if extended { 40u32 } else if floating { 18u32 } else { 16u32 }
+    let tag = if floating { 3u16 } else { 1u16 }
+    let bits = (width * 8).to_u16()
+    // RIFF, fmt and data headers, plus the optional fact chunk.
+    let total = 28 + fmt_size.to_u64() + (if floating { 12u64 } else { 0u64 }) + size + size % 2
+    if total - 8 > limit { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("RIFF")
+    out.push_u32_le((total - 8).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(fmt_size)
+    out.push_u16_le(if extended { 0xfffe } else { tag })
+    out.push_u16_le(format.channels.to_u16())
+    out.push_u32_le(format.sample_rate)
+    out.push_u32_le(rate.to_u32())
+    out.push_u16_le(stride.to_u16())
+    out.push_u16_le(bits)
+    if extended {
+        out.push_u16_le(22)
+        out.push_u16_le(bits)
+        out.push_u32_le(0)
+        out.push_u16_le(tag)
+        out.push_bytes(SUBTYPE_TAIL)
+    } else if floating {
+        out.push_u16_le(0)
+    }
+    if floating {
+        out.push_str("fact")
+        out.push_u32_le(4)
+        out.push_u32_le(clip.frames().to_u32())
+    }
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    let start = out.len()
+    out.resize(total, 0)
+    let dst = out.slice_mut(start, start + size)
+    if (try encoding.encode_into(mut dst, clip.samples())) is .Err(_) { fail .InvalidSample }
+    out.into_vec()
+}

@@ -1,0 +1,856 @@
+/// Long ways over large maps of cells, found on a small graph of where chunks can be entered. See ADR 0082.
+namespace nav
+
+/// In a gap between two chunks there is a portal at least every so many cells.
+priv const PORTAL_EVERY: u32 = 8u32
+/// A search over the cells themselves takes in this many cells around both ends when these are no further apart than a chunk.
+priv const NEAR_MARGIN: u32 = 16u32
+priv const NO_WAY: u64 = 0xffff_ffff_ffff_ffffu64
+// How a node was come to: over the ground of its chunk, or over the border from the one next to it.
+priv const WALKED: u32 = 0u32
+priv const CROSSED: u32 = 1u32
+
+/// One end of a step from a chunk into the next one.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Portal {
+    /// Which neighbour: 0 is +x, 1 +y, 2 -x and 3 -y.
+    pub side: u32 = 0u32
+    /// The place here and the one there, as each chunk numbers its own.
+    pub cell: u32 = 0u32
+    pub other: u32 = 0u32
+    pub cost: u64 = 0u64
+    /// Of the ground here.
+    pub height: f32 = 0.0f32
+    /// The first portal of this chunk that can be walked to from here without leaving it.
+    pub part: u32 = 0u32
+    /// Which of the neighbour's portals is the other end. `NO_NODE` while the neighbour does not know of it.
+    pub mate: u32 = 0xffff_ffffu32
+}
+/// The versions of what the places in a chunk depend on: its own cells, and for a wide body those of the next ones.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct ChunkSeen {
+    pub own: NavVersion = NavVersion { n: 0u32 }
+    pub right: NavVersion = NavVersion { n: 0u32 }
+    pub up: NavVersion = NavVersion { n: 0u32 }
+    pub corner: NavVersion = NavVersion { n: 0u32 }
+}
+@derive(std.Json, core.HotState)
+priv struct HpaChunk {
+    pub seen: ChunkSeen = ChunkSeen {}
+    pub waiting: bool = true
+    /// Its portals have their numbers, and those of the other ends.
+    pub joined: bool = false
+    /// The multiplier of the ground, if nothing at all is in the way in here. Else 0.
+    pub open: u32 = 0u32
+    pub portals: Vec<Portal> = []
+    /// From portal i to an earlier one j, at i * (i - 1) / 2 + j.
+    pub costs: Vec<u64> = []
+}
+/// A portal, as the search over all of them sees it.
+@derive(Copy, std.Json, core.HotState)
+priv struct HpaNode {
+    pub place: Place = Place {}
+    pub height: f32 = 0.0f32
+    pub chunk: u32 = 0u32
+    /// The lowest number of a node that can be reached from here.
+    pub group: u32 = 0u32
+}
+@derive(Copy, std.Json, core.HotState)
+priv struct Crossing {
+    pub to: u32 = 0xffff_ffffu32
+    pub cost: u64 = 0u64
+    /// The layer of the next one in the same gap, and whether there is one before it.
+    pub next: u32 = 0xffff_ffffu32
+    pub follows: bool = false
+}
+
+/// A small graph over a `NavGrid` or a `LayeredNavGrid`, for one kind of body.
+///
+/// The map is cut into chunks of 32 by 32 columns, with all their layers. Where two chunks touch, each gap that the body gets
+/// through has portals, and each chunk knows what it costs to walk from any of its portals to any other within it. A search over the
+/// portals says which way to go, and between them it is worked out cell by cell, on the map as it is now.
+///
+/// `refresh` brings it up to date after changes, a few chunks at a time if wanted. It may be asked at any time.
+@derive(std.Json, core.HotState)
+pub struct HpaGraph {
+    priv profile: AgentProfile = AgentProfile {}
+    priv frame: GridFrame = GridFrame {}
+    priv layers: u32 = 0u32
+    priv chunks: Vec<HpaChunk> = []
+    /// The map's version when it was last looked at, how many chunks wait, and where to go on with them.
+    priv version: NavVersion = NavVersion { n: 0u32 }
+    priv waiting: u32 = 0u32
+    priv cursor: u32 = 0u32
+    priv refreshed: u64 = 0u64
+    /// The number of each chunk's first node, and all nodes.
+    priv first: Vec<u32> = []
+    priv nodes: Vec<HpaNode> = []
+    // Only while a chunk is worked on.
+    priv work: QueryScratch = QueryScratch {}
+    priv steps: Vec<u64> = []
+    priv multipliers: Vec<u32> = []
+    priv gaps: Vec<Crossing> = []
+    priv found: Vec<Portal> = []
+}
+
+/// For bodies with this profile. It knows nothing until the first `refresh`.
+pub fn HpaGraph.new(profile: AgentProfile) -> HpaGraph fails { core.Diagnostic } {
+    profile.check()?
+    HpaGraph { profile }
+}
+pub fn HpaGraph.profile(h: HpaGraph) -> AgentProfile { h.profile }
+/// Forgets everything and keeps the memory. A state that holds one packs almost nothing after this.
+pub fn HpaGraph.clear(mut h: HpaGraph) {
+    h.chunks.clear()
+    h.first.clear()
+    h.nodes.clear()
+    h.work.clear()
+    h.steps.clear()
+    h.multipliers.clear()
+    h.gaps.clear()
+    h.found.clear()
+    h.frame = GridFrame {}
+    h.version = NavVersion { n: 0u32 }
+    h.waiting = 0u32
+    h.cursor = 0u32
+}
+
+/// Brings up to `max_chunks` chunks up to date: those whose cells changed, for a body wider than a cell also those before them in x, in y and in
+/// both, and those whose gaps to one of these came out different. `.Found` when none waits any more, `.Partial` while some do, and
+/// `.InvalidProfile`. The first time, and on a map of another size, that is all of them.
+///
+/// Always the same map: it looks at its size and versions, and cannot tell two alike apart. It asks for memory when a chunk has more
+/// portals than it ever had.
+pub fn HpaGraph.refresh<G: CellMap>(mut h: HpaGraph, g: G, max_chunks: u32) -> QueryStatus {
+    let .Some(w) = CellMap.walker_of(g, h.profile) else { return .InvalidProfile }
+    let (frame, layers) = (CellMap.frame(g), CellMap.layer_count(g))
+    if h.frame != frame || h.layers != layers {
+        h.clear()
+        h.frame = frame
+        h.layers = layers
+        for _ in 0..chunks_in(frame.width) * chunks_in(frame.height) { h.chunks.push(HpaChunk {}) }
+        h.waiting = h.chunks.len().to_u32()
+    }
+    let now = CellMap.now(g)
+    if h.version != now {
+        h.version = now
+        for c in 0..h.chunks.len() { if !h.chunks[c].waiting && h.chunks[c].seen != seen_now(g, h.frame, c.to_u32(), w) { h.wait(c) } }
+    }
+    let (left, any) = (max_chunks, false)
+    while left > 0u32 && h.waiting > 0u32 {
+        let c = h.cursor.to_u64()
+        h.cursor = if c + 1 < h.chunks.len() { h.cursor + 1u32 } else { 0u32 }
+        if !h.chunks[c].waiting { continue }
+        h.refresh_chunk(g, c.to_u32(), w)
+        left -= 1u32
+        any = true
+    }
+    if any { h.join() }
+    if h.waiting == 0u32 { .Found } else { .Partial }
+}
+priv fn HpaGraph.wait(mut h: HpaGraph, c: u64) {
+    if h.chunks[c].waiting { return }
+    h.chunks[c].waiting = true
+    h.waiting += 1u32
+}
+/// Whether it knows this map as it is now.
+pub fn HpaGraph.is_up_to_date<G: CellMap>(h: HpaGraph, g: G) -> bool { h.knows(g) && h.waiting == 0u32 && h.version == CellMap.now(g) }
+priv fn HpaGraph.knows<G: CellMap>(h: HpaGraph, g: G) -> bool { h.chunks.len() > 0 && h.first.len() == h.chunks.len() && h.frame == CellMap.frame(g) && h.layers == CellMap.layer_count(g) }
+/// How many chunks were worked on since it was made.
+pub fn HpaGraph.refreshed(h: HpaGraph) -> u64 { h.refreshed }
+/// How many are known to be out of date.
+pub fn HpaGraph.waiting(h: HpaGraph) -> u32 { h.waiting }
+
+priv fn seen_now<G: CellMap>(g: G, f: GridFrame, c: u32, w: CellWalker) -> ChunkSeen {
+    let across = chunks_in(f.width).to_u32()
+    let (x, y) = (c % across, c / across)
+    if w.body.size == 1u32 { return ChunkSeen { own: CellMap.chunk_now(g, x, y) } }
+    ChunkSeen { own: CellMap.chunk_now(g, x, y), right: CellMap.chunk_now(g, x + 1u32, y), up: CellMap.chunk_now(g, x, y + 1u32), corner: CellMap.chunk_now(g, x + 1u32, y + 1u32) }
+}
+priv fn chunk_part(f: GridFrame, layers: u32, c: u32) -> Part {
+    let across = chunks_in(f.width).to_u32()
+    let (x0, y0) = (c % across * CHUNK, c / across * CHUNK)
+    Part { x0, y0, width: std.num.min(CHUNK, f.width - x0), height: std.num.min(CHUNK, f.height - y0), layers }
+}
+priv fn chunk_of(f: GridFrame, p: Place) -> u32 { (p.y / CHUNK) * chunks_in(f.width).to_u32() + p.x / CHUNK }
+/// The chunk on this side, or `NO_NODE`.
+priv fn chunk_beside(f: GridFrame, c: u32, side: u32) -> u32 {
+    let (across, down) = (chunks_in(f.width).to_u32(), chunks_in(f.height).to_u32())
+    let (x, y) = (c % across, c / across)
+    if side == 0u32 { if x + 1u32 < across { c + 1u32 } else { NO_NODE } }
+    else if side == 1u32 { if y + 1u32 < down { c + across } else { NO_NODE } }
+    else if side == 2u32 { if x > 0u32 { c - 1u32 } else { NO_NODE } }
+    else if y > 0u32 { c - across } else { NO_NODE }
+}
+
+// -------- one chunk --------
+
+priv fn HpaGraph.refresh_chunk<G: CellMap>(mut h: HpaGraph, g: G, c: u32, w: CellWalker) {
+    let (i, part) = (c.to_u64(), chunk_part(h.frame, h.layers, c))
+    h.found.clear()
+    for side in 0u32..4u32 {
+        let there = chunk_beside(h.frame, c, side)
+        if there == NO_NODE { continue }
+        let from = h.found.len()
+        if side < 2u32 { h.find_gaps(g, w, part, chunk_part(h.frame, h.layers, there), side, false) } else { h.find_gaps(g, w, chunk_part(h.frame, h.layers, there), part, side, true) }
+        if !same_gaps(h.found.view_of()[from..h.found.len()], h.chunks[there.to_u64()].portals.view_of(), (side + 2u32) % 4u32) { h.wait(there.to_u64()) }
+    }
+    let n = h.found.len()
+    h.chunks[i].portals.clear()
+    h.chunks[i].portals.reserve(std.num.max(n, 32))
+    for k in 0..n { let p = h.found[k]; h.chunks[i].portals.push(p) }
+    h.read_cells(g, w, part, i)
+    h.measure(g, w, part, i)
+    h.chunks[i].seen = seen_now(g, h.frame, c, w)
+    h.chunks[i].waiting = false
+    h.chunks[i].joined = false
+    for side in 0u32..4u32 { let there = chunk_beside(h.frame, c, side); if there != NO_NODE { h.chunks[there.to_u64()].joined = false } }
+    h.waiting -= 1u32
+    h.refreshed += 1
+}
+/// Whether the neighbour knows the same portals on its side.
+priv fn same_gaps(mine: [Portal], theirs: [Portal], side: u32) -> bool {
+    let k = 0u64
+    for t in theirs {
+        if t.side != side { continue }
+        if k >= mine.len() || mine[k].cell != t.other || mine[k].other != t.cell || mine[k].cost != t.cost { return false }
+        k += 1
+    }
+    k == mine.len()
+}
+/// Adds the portals of the border from `low` to `high`, which is next to it in x or in y. Both chunks ask in the same way, so that they find the same.
+///
+/// A gap is a row of steps over the border where those next to each other can also be walked between on both sides.
+priv fn HpaGraph.find_gaps<G: CellMap>(mut h: HpaGraph, g: G, w: CellWalker, low: Part, high: Part, side: u32, from_high: bool) {
+    let (along_y, layers) = (side % 2u32 == 0u32, h.layers)
+    let length = if along_y { low.height } else { low.width }
+    // The way over, and the way back along the border.
+    let (over, back) = (if along_y { 0u64 } else { 2u64 }, if along_y { 6u64 } else { 4u64 })
+    h.gaps.clear()
+    for _ in 0u32..length * layers { h.gaps.push(Crossing {}) }
+    for k in 0u32..length {
+        let (x, y) = if along_y { (low.x0 + low.width - 1u32, low.y0 + k) } else { (low.x0 + k, low.y0 + low.height - 1u32) }
+        let (tx, ty) = moved_u(x, y, along_y)
+        for layer in 0u32..layers {
+            if !CellMap.stands(g, x, y, layer, w) { continue }
+            let steps = CellMap.steps(g, x, y, layer, w)
+            if (steps >> over) & 1u64 == 0u64 { continue }
+            let to = step_layer(steps, over)
+            let cost = step_cost(CellMap.multiplier(g, x, y, layer, w), CellMap.multiplier(g, tx, ty, to, w), over)
+            let follows = false
+            if k > 0u32 && (steps >> back) & 1u64 == 1u64 {
+                let (before, theirs) = (step_layer(steps, back), CellMap.steps(g, tx, ty, to, w))
+                let at = ((k - 1u32) * layers + before).to_u64()
+                if h.gaps[at].to != NO_NODE && (theirs >> back) & 1u64 == 1u64 && step_layer(theirs, back) == h.gaps[at].to {
+                    h.gaps[at].next = layer
+                    follows = true
+                }
+            }
+            h.gaps[(k * layers + layer).to_u64()] = Crossing { to, cost, follows }
+        }
+    }
+    for k in 0u32..length {
+        for layer in 0u32..layers {
+            let first = h.gaps[(k * layers + layer).to_u64()]
+            if first.to == NO_NODE || first.follows { continue }
+            let (n, at) = (1u32, first)
+            while at.next != NO_NODE { at = h.gaps[((k + n) * layers + at.next).to_u64()]; n += 1u32 }
+            // Evenly spread, each in the middle of its share.
+            let count = (n + PORTAL_EVERY - 1u32) / PORTAL_EVERY
+            let (on, placed) = (layer, 0u32)
+            for j in 0u32..n {
+                let here = h.gaps[((k + j) * layers + on).to_u64()]
+                if placed < count && j == (placed * 2u32 + 1u32) * n / (count * 2u32) {
+                    placed += 1u32
+                    let (x, y) = if along_y { (low.x0 + low.width - 1u32, low.y0 + k + j) } else { (low.x0 + k + j, low.y0 + low.height - 1u32) }
+                    let (tx, ty) = moved_u(x, y, along_y)
+                    let (a, b) = (Place { x, y, layer: on }, Place { x: tx, y: ty, layer: here.to })
+                    let (cell, other, mine) = if from_high { (node_in(high, b), node_in(low, a), b) } else { (node_in(low, a), node_in(high, b), a) }
+                    h.found.push(Portal { side, cell, other, cost: here.cost, height: CellMap.ground_height(g, mine.x, mine.y, mine.layer, w) })
+                }
+                on = here.next
+            }
+        }
+    }
+}
+@inline
+priv fn moved_u(x: u32, y: u32, along_y: bool) -> (u32, u32) { if along_y { (x + 1u32, y) } else { (x, y + 1u32) } }
+
+/// Reads which steps there are within the chunk, and what they cost. `open` is set when every column has one place, all of them cost the
+/// same, and no step is missing.
+priv fn HpaGraph.read_cells<G: CellMap>(mut h: HpaGraph, g: G, w: CellWalker, part: Part, c: u64) {
+    h.steps.clear()
+    h.multipliers.clear()
+    let (stand, same, full, one) = (0u32, true, true, 0u32)
+    let ways = if CellMap.has_diagonals(g) { 255u64 } else { 0x55u64 }
+    for layer in 0u32..part.layers {
+        for dy in 0u32..part.height {
+            for dx in 0u32..part.width {
+                let (x, y) = (part.x0 + dx, part.y0 + dy)
+                if !CellMap.stands(g, x, y, layer, w) { h.steps.push(0u64); h.multipliers.push(0u32); continue }
+                let (inside, m) = (ways_inside(part, dx, dy), CellMap.multiplier(g, x, y, layer, w))
+                let steps = CellMap.steps(g, x, y, layer, w) & (0xffff_ffff_ffff_ff00u64 | inside)
+                if steps & 255u64 != inside & ways { full = false }
+                if stand == 0u32 { one = m } else if m != one { same = false }
+                stand += 1u32
+                h.steps.push(steps)
+                h.multipliers.push(m)
+            }
+        }
+    }
+    h.chunks[c].open = if same && full && stand == part.width * part.height { one } else { 0u32 }
+}
+/// A bit for each way that does not leave the part from here.
+priv fn ways_inside(part: Part, dx: u32, dy: u32) -> u64 {
+    let out = 255u64
+    if dx + 1u32 == part.width { out = out & 0x7cu64 }
+    if dy + 1u32 == part.height { out = out & 0xf1u64 }
+    if dx == 0u32 { out = out & 0xc7u64 }
+    if dy == 0u32 { out = out & 0x1fu64 }
+    out
+}
+priv fn in_the_open(a: Place, b: Place, diagonals: bool, multiplier: u32) -> u64 { free_cost(apart(a.x, b.x), apart(a.y, b.y), diagonals, multiplier.to_u64()) }
+/// The costs between all portals of a chunk.
+priv fn HpaGraph.measure<G: CellMap>(mut h: HpaGraph, g: G, w: CellWalker, part: Part, c: u64) {
+    let n = h.chunks[c].portals.len()
+    let (pairs, diagonals, open) = (if n > 1 { n * (n - 1) / 2 } else { 0 }, CellMap.has_diagonals(g), h.chunks[c].open)
+    h.chunks[c].costs.clear()
+    h.chunks[c].costs.reserve(std.num.max(pairs, 32 * 31 / 2))
+    h.work.reserve(cells_of(part), 0u32)
+    for i in 0..n {
+        let cell = h.chunks[c].portals[i].cell
+        if open == 0u32 && i > 0 { h.walk(part, c, cell, i) }
+        let first = i
+        for j in 0..i {
+            let other = h.chunks[c].portals[j].cell
+            let cost = if open != 0u32 { in_the_open(place_in_part(part, cell), place_in_part(part, other), diagonals, open) } else if h.work.is_taken(other) { h.work.cost(other) } else { NO_WAY }
+            if cost != NO_WAY && first == i { first = j }
+            h.chunks[c].costs.push(cost)
+        }
+        h.chunks[c].portals[i].part = first.to_u32()
+    }
+}
+/// Dijkstra from one place over the cells that `read_cells` read, until the first `count` portals were all taken.
+priv fn HpaGraph.walk(mut h: HpaGraph, part: Part, c: u64, from: u32, count: u64) {
+    let _ = h.work.begin(cells_of(part))
+    let _ = h.work.offer(from, 0u64, 0u64, NO_NODE, 0u32)
+    let (across, per_layer, checked) = (part.width.to_i64(), part.width * part.height, 0u64)
+    while h.work.take() is .Some(node) {
+        // Those before this one are done, so it is mostly one look.
+        while checked < count { if !h.work.is_taken(h.chunks[c].portals[checked].cell) { break }; checked += 1 }
+        if checked == count { return }
+        let (steps, cost, mine, flat) = (h.steps[node.to_u64()], h.work.cost(node), h.multipliers[node.to_u64()], (node % per_layer).to_i64())
+        for d in 0..8 {
+            if (steps >> d) & 1u64 == 0u64 { continue }
+            let n = (flat + WAY_Y[d] * across + WAY_X[d]).to_u32() + step_layer(steps, d) * per_layer
+            let _ = h.work.offer(n, cost + step_cost(mine, h.multipliers[n.to_u64()], d), 0u64, node, 0u32)
+        }
+    }
+}
+
+// -------- the graph --------
+
+/// Numbers all portals, and finds the other end of each and which are joined. Chunks where nothing is new keep their numbers if they can.
+priv fn HpaGraph.join(mut h: HpaGraph) {
+    let (n, same) = (0u64, h.first.len() == h.chunks.len())
+    for c in 0..h.chunks.len() {
+        if same { if h.first[c].to_u64() != n { same = false } }
+        n += h.chunks[c].portals.len()
+    }
+    if !same || h.nodes.len() != n {
+        h.first.clear()
+        h.nodes.clear()
+        h.first.reserve(h.chunks.len())
+        h.nodes.reserve(n)
+        for c in 0..h.chunks.len() {
+            h.first.push(h.nodes.len().to_u32())
+            for _ in 0..h.chunks[c].portals.len() { h.nodes.push(HpaNode {}) }
+        }
+        same = false
+    }
+    for c in 0..h.chunks.len() {
+        if same && h.chunks[c].joined { continue }
+        let part = chunk_part(h.frame, h.layers, c.to_u32())
+        for k in 0..h.chunks[c].portals.len() {
+            let p = h.chunks[c].portals[k]
+            h.nodes[h.first[c].to_u64() + k] = HpaNode { place: place_in_part(part, p.cell), height: p.height, chunk: c.to_u32() }
+            if !h.chunks[c].joined { h.chunks[c].portals[k].mate = h.other_end(c.to_u32(), k, p) }
+        }
+        h.chunks[c].joined = true
+    }
+    for i in 0..n { h.nodes[i].group = i.to_u32() }
+    // Each points to a lower one or to itself, so the lowest of all ends up as the root.
+    for c in 0..h.chunks.len() {
+        for k in 0..h.chunks[c].portals.len() {
+            let p = h.chunks[c].portals[k]
+            let at = h.first[c] + k.to_u32()
+            if p.part.to_u64() != k { join_nodes(mut h.nodes, at, h.first[c] + p.part) }
+            // Each border from its lower side. The other end may not know of it yet.
+            if p.mate != NO_NODE && p.side < 2u32 { join_nodes(mut h.nodes, at, h.first[chunk_beside(h.frame, c.to_u32(), p.side).to_u64()] + p.mate) }
+        }
+    }
+    for i in 0..n { let r = group_root(mut h.nodes, i.to_u32()); h.nodes[i].group = r }
+}
+priv fn HpaGraph.other_end(h: HpaGraph, c: u32, k: u64, p: Portal) -> u32 {
+    let there = chunk_beside(h.frame, c, p.side).to_u64()
+    // Mostly both know the same, in the same order. How many are on this side before this one?
+    let (before, i) = (0u64, k)
+    while i > 0 { i -= 1; if h.chunks[c.to_u64()].portals[i].side != p.side { break }; before += 1 }
+    let side = (p.side + 2u32) % 4u32
+    let start = h.chunks[there].portals.len()
+    for j in 0..h.chunks[there].portals.len() { if h.chunks[there].portals[j].side == side { start = j; break } }
+    if start + before < h.chunks[there].portals.len() { if is_mate(h.chunks[there].portals[start + before], p, side) { return (start + before).to_u32() } }
+    for j in start..h.chunks[there].portals.len() { if is_mate(h.chunks[there].portals[j], p, side) { return j.to_u32() } }
+    NO_NODE
+}
+priv fn is_mate(q: Portal, p: Portal, side: u32) -> bool { q.side == side && q.cell == p.other && q.other == p.cell }
+priv fn group_root(mut nodes: [HpaNode], n: u32) -> u32 {
+    let at = n
+    while nodes[at.to_u64()].group != at {
+        let up = nodes[nodes[at.to_u64()].group.to_u64()].group
+        nodes[at.to_u64()].group = up
+        at = up
+    }
+    at
+}
+priv fn join_nodes(mut nodes: [HpaNode], a: u32, b: u32) {
+    let (x, y) = (group_root(mut nodes, a), group_root(mut nodes, b))
+    if x < y { nodes[y.to_u64()].group = x } else { nodes[x.to_u64()].group = y }
+}
+
+// -------- questions --------
+
+/// What the last query did.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct HpaStats {
+    /// Portals and cells that were taken by its searches.
+    pub portals_taken: u32 = 0u32
+    pub cells_taken: u32 = 0u32
+    /// Of the way in `corridor`, also of the part that had no room there: how many cells, and the cost in the unit of `COST_PER_CELL`.
+    pub length: u32 = 0u32
+    pub cost: u64 = 0u64
+    /// It ended at `max_nodes`.
+    pub limited: bool = false
+    /// The graph knew the map as it is.
+    pub up_to_date: bool = false
+}
+/// The caller's memory for queries on an `HpaGraph`, for one after the other. It needs much less than a search over all cells.
+@derive(std.Json, core.HotState)
+pub struct HpaScratch {
+    /// A search takes no more portals than this.
+    pub max_nodes: u32 = 0xffff_ffffu32
+    priv cells: QueryScratch = QueryScratch {}
+    priv nodes: QueryScratch = QueryScratch {}
+    /// From the start and to the goal, for each portal of their chunks.
+    priv from: Vec<u64> = []
+    priv to: Vec<u64> = []
+    priv room: u32 = 0u32
+    priv max_corridor: u32 = 0u32
+    priv corridor: Vec<u32> = []
+    priv stats: HpaStats = HpaStats {}
+}
+/// For this graph as it is, with half as many portals to spare, and ways of up to `max_corridor` cells.
+pub fn HpaScratch.new(h: HpaGraph, max_corridor: u32) -> HpaScratch {
+    let s = HpaScratch { max_corridor }
+    s.reserve(h)
+    s
+}
+/// Makes room when a graph has grown beyond that. A query with too little answers `.OutOfScratch`.
+pub fn HpaScratch.reserve(mut s: HpaScratch, h: HpaGraph) {
+    let n = h.nodes.len().to_u32()
+    if s.nodes.room >= n + 1u32 && s.cells.room >= h.near_cells() && s.room >= h.most_portals() { return }
+    s.nodes.reserve(n + n / 2u32 + 64u32, n + n / 2u32 + 64u32)
+    s.cells.reserve(h.near_cells(), h.near_cells())
+    s.room = std.num.max(s.room, std.num.max(h.most_portals() * 2u32, 64u32))
+    spare(mut s.from, s.room.to_u64())
+    spare(mut s.to, s.room.to_u64())
+    spare(mut s.corridor, s.max_corridor.to_u64())
+}
+/// Forgets the last query and keeps the memory.
+pub fn HpaScratch.clear(mut s: HpaScratch) {
+    s.cells.clear()
+    s.nodes.clear()
+    s.from.clear()
+    s.to.clear()
+    s.corridor.clear()
+    s.stats = HpaStats {}
+}
+/// The cells of the last way, as far as there was room, each as (layer * height + y) * width + x.
+pub fn HpaScratch.corridor(s: HpaScratch) -> [u32] { s.corridor.view_of() }
+pub fn HpaScratch.stats(s: HpaScratch) -> HpaStats { s.stats }
+/// As JSON.
+pub fn HpaScratch.inspect(s: HpaScratch) -> str { std.json.encode(s.stats) }
+/// One line.
+pub fn HpaScratch.inspect_text(s: HpaScratch) -> str {
+    let v = s.stats
+    "${v.portals_taken} portals and ${v.cells_taken} cells taken, ${v.length} cells in the way${if v.limited { ", ended at max_nodes" } else { "" }}${if v.up_to_date { "" } else { ", on a graph that is out of date" }}"
+}
+priv fn HpaGraph.near_cells(h: HpaGraph) -> u32 {
+    let side = CHUNK + NEAR_MARGIN * 2u32
+    std.num.min(side, h.frame.width) * std.num.min(side, h.frame.height) * h.layers
+}
+priv fn HpaGraph.most_portals(h: HpaGraph) -> u32 {
+    let most = 0u64
+    for c in h.chunks { most = std.num.max(most, c.portals.len()) }
+    most.to_u32()
+}
+
+/// The places that a way goes through one by one, and the positions where it turns.
+@derive(Copy)
+priv struct Line {
+    count: u64
+    at: Place
+    way: u64
+    moved: bool
+}
+priv fn put_point(mut out: [core.V3], mut l: Line, at: core.V3) {
+    if l.count < out.len() { out[l.count] = at }
+    l.count += 1
+}
+priv fn go_on<G: CellMap>(g: G, w: CellWalker, mut l: Line, to: Place, d: u64, mut s: HpaScratch, mut out: [core.V3]) {
+    if l.moved && (d != l.way || to.layer != l.at.layer) { put_point(mut out, mut l, place_middle_of(g, l.at, w)) }
+    l.at = to
+    l.way = d
+    l.moved = true
+    keep_cell(g, to, mut s)
+}
+priv fn keep_cell<G: CellMap>(g: G, p: Place, mut s: HpaScratch) {
+    if s.corridor.len() < s.max_corridor.to_u64() { s.corridor.push(node_in(whole(g), p)) }
+    s.stats.length += 1u32
+}
+/// Goes along the way that the last search in this part found to `node`.
+priv fn walk_found<G: CellMap>(g: G, w: CellWalker, part: Part, node: u32, mut l: Line, mut s: HpaScratch, mut out: [core.V3]) {
+    let n = s.cells.trace(node)
+    s.stats.cost += s.cells.cost(node)
+    for i in 1..n.to_u64() { let c = s.cells.corridor[i]; let d = s.cells.via(c); go_on(g, w, mut l, place_in_part(part, c), d.to_u64(), mut s, mut out) }
+}
+priv fn look<G: CellMap>(g: G, w: CellWalker, part: Part, from: Place, to: Place, mut s: HpaScratch) -> bool {
+    let found = search_part(g, w, part, from, to, mut s.cells)
+    s.stats.cells_taken += s.cells.stats().taken
+    found
+}
+
+/// A cheap way for this body, near to the cheapest. Finds one if and only if `find_path` of the map does, and gives the same kind of answer: the positions
+/// where it turns, on the ground, and how many. For a `NavGrid`, `y` is the height of its ground, and that of `start` and `goal` does not matter.
+///
+/// It works on the way only as far as `out` has room, so with a short `out` a long way costs less; that is `.Partial`. When there is no way,
+/// it ends at the nearest place in one chunk: that of the portal nearest to the goal, or of the start. This need not be the nearest of all.
+///
+/// While the graph is not up to date a way may be missed, or lead around something that is gone. So then there is no `.Unreachable`, only `.Partial`.
+/// Each step is always one that can be made now: where a portal has been shut since, the way ends before it.
+pub fn HpaGraph.find_path<G: CellMap>(h: HpaGraph, g: G, start: core.V3, goal: core.V3, mut s: HpaScratch, mut out: [core.V3]) -> (QueryStatus, u32) {
+    s.corridor.clear()
+    s.stats = HpaStats {}
+    let .Some(w) = CellMap.walker_of(g, h.profile) else { return (.InvalidProfile, 0u32) }
+    let .Some(from) = place_at_height(g, start, w) else { return (.InvalidStart, 0u32) }
+    let .Some(to) = place_at_height(g, goal, w) else { return (.InvalidGoal, 0u32) }
+    if !h.has_room(g, s) { return (.OutOfScratch, 0u32) }
+    s.stats.up_to_date = h.is_up_to_date(g)
+    let aim = aim_at(g, w, to)
+    let line = Line { count: 0u64, at: from, way: 0u64, moved: false }
+    put_point(mut out, mut line, start)
+    keep_cell(g, from, mut s)
+    // Near ones first over the cells alone, as a portal would be out of the way.
+    let (near, direct) = (near_part(g, from, to), NO_WAY)
+    if near is .Some(part) { if look(g, w, part, from, to, mut s) { direct = s.cells.cost(node_in(part, to)) } }
+    // On an old graph a way that is sure is worth more than one that may be shorter.
+    let (known, sure) = (h.knows(g), direct != NO_WAY && !s.stats.up_to_date || direct == left_from(g, w, aim, from))
+    let reached = NO_NODE
+    if known && !sure { reached = h.search_nodes(g, w, from, aim, direct, mut s) }
+    let goal_node = h.nodes.len().to_u32()
+    if direct != NO_WAY && reached != goal_node {
+        let .Some(part) = near else { return (.Partial, 0u32) }
+        if !sure { let _ = look(g, w, part, from, to, mut s) }
+        walk_found(g, w, part, node_in(part, to), mut line, mut s, mut out)
+        return arrive(g, w, start, goal, to, true, mut line, mut s, mut out)
+    }
+    if reached == goal_node {
+        let all = h.refine(g, w, to, mut line, mut s, mut out)
+        return arrive(g, w, start, goal, to, all, mut line, mut s, mut out)
+    }
+    // There is none. The nearest place around the start, or in the chunk of the nearest portal.
+    let mine = near ?? h.home(g, from)
+    let _ = look(g, w, mine, from, to, mut s)
+    let end = s.cells.nearest()
+    let best = left_from(g, w, aim, place_in_part(mine, end))
+    if reached != NO_NODE {
+        let node = h.nodes[reached.to_u64()]
+        let part = chunk_part(h.frame, h.layers, node.chunk)
+        // One that a search cut short ended at may be shut by now.
+        if CellMap.stands(g, node.place.x, node.place.y, node.place.layer, w) {
+            let _ = look(g, w, part, node.place, to, mut s)
+            let there = place_in_part(part, s.cells.nearest())
+            if left_from(g, w, aim, there) < best {
+                if h.refine(g, w, node.place, mut line, mut s, mut out) && line.count <= out.len() {
+                    let _ = look(g, w, part, node.place, there, mut s)
+                    walk_found(g, w, part, node_in(part, there), mut line, mut s, mut out)
+                }
+                return arrive(g, w, start, goal, to, false, mut line, mut s, mut out)
+            }
+        }
+    }
+    if best < left_from(g, w, aim, from) {
+        let there = place_in_part(mine, end)
+        let _ = look(g, w, mine, from, there, mut s)
+        walk_found(g, w, mine, node_in(mine, there), mut line, mut s, mut out)
+    }
+    arrive(g, w, start, goal, to, false, mut line, mut s, mut out)
+}
+priv fn HpaGraph.has_room<G: CellMap>(h: HpaGraph, g: G, s: HpaScratch) -> bool {
+    let f = CellMap.frame(g)
+    let side = CHUNK + NEAR_MARGIN * 2u32
+    s.cells.room >= std.num.min(side, f.width) * std.num.min(side, f.height) * CellMap.layer_count(g) && s.cells.max_corridor >= s.cells.room && s.nodes.room > h.nodes.len().to_u32() && s.room >= h.most_portals()
+}
+/// The end of the way, and what kind of answer it is.
+priv fn arrive<G: CellMap>(g: G, w: CellWalker, start: core.V3, goal: core.V3, to: Place, found: bool, mut l: Line, mut s: HpaScratch, mut out: [core.V3]) -> (QueryStatus, u32) {
+    let whole_way = l.count <= out.len()
+    let last = if found { settled_on(g, goal, to, w) } else { place_middle_of(g, l.at, w) }
+    if l.moved || found && !is_over(last, start) { put_point(mut out, mut l, last) }
+    if !whole_way || l.count > out.len() { return (.Partial, out.len().to_u32()) }
+    let status: QueryStatus = if found { .Found } else if l.moved || s.stats.limited || !s.stats.up_to_date { .Partial } else { .Unreachable }
+    (status, l.count.to_u32())
+}
+/// The cells around both, if they are near to each other.
+priv fn near_part<G: CellMap>(g: G, a: Place, b: Place) -> Option<Part> {
+    if apart(a.x, b.x) > CHUNK.to_u64() - 1 || apart(a.y, b.y) > CHUNK.to_u64() - 1 { return .None }
+    let f = CellMap.frame(g)
+    let (x0, y0) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    let (x1, y1) = (std.num.min(std.num.max(a.x, b.x) + NEAR_MARGIN, f.width - 1u32), std.num.min(std.num.max(a.y, b.y) + NEAR_MARGIN, f.height - 1u32))
+    x0 -= std.num.min(x0, NEAR_MARGIN)
+    y0 -= std.num.min(y0, NEAR_MARGIN)
+    .Some(Part { x0, y0, width: x1 - x0 + 1u32, height: y1 - y0 + 1u32, layers: CellMap.layer_count(g) })
+}
+priv fn HpaGraph.home<G: CellMap>(h: HpaGraph, g: G, p: Place) -> Part { chunk_part(CellMap.frame(g), CellMap.layer_count(g), chunk_of(CellMap.frame(g), p)) }
+
+/// What it costs to walk from a place to each portal of its chunk, on the map as it is, and to `other` if that is in the same chunk.
+priv fn HpaGraph.walk_from<G: CellMap>(h: HpaGraph, g: G, w: CellWalker, from: Place, other: Place, mut cells: QueryScratch, mut stats: HpaStats, mut out: Vec<u64>) -> u64 {
+    let (c, diagonals) = (chunk_of(h.frame, from), CellMap.has_diagonals(g))
+    let (part, same) = (chunk_part(h.frame, h.layers, c), chunk_of(h.frame, other) == c)
+    let chunk = c.to_u64()
+    let n = h.chunks[chunk].portals.len()
+    out.clear()
+    if h.chunks[chunk].open != 0u32 && h.chunks[chunk].seen == seen_now(g, h.frame, c, w) {
+        let m = h.chunks[chunk].open
+        for k in 0..n { out.push(in_the_open(from, place_in_part(part, h.chunks[chunk].portals[k].cell), diagonals, m)) }
+        return if same { in_the_open(from, other, diagonals, m) } else { NO_WAY }
+    }
+    // Everything here, as no guess is right for all portals.
+    let _ = cells.begin(cells_of(part))
+    let _ = cells.offer(node_in(part, from), 0u64, 0u64, NO_NODE, 0u32)
+    let checked = 0u64
+    while cells.take() is .Some(node) {
+        while checked < n { if !cells.is_taken(h.chunks[chunk].portals[checked].cell) { break }; checked += 1 }
+        if checked == n && !same { break }
+        let at = place_in_part(part, node)
+        let (steps, cost, mine) = (CellMap.steps(g, at.x, at.y, at.layer, w), cells.cost(node), CellMap.multiplier(g, at.x, at.y, at.layer, w))
+        for d in 0..8 {
+            if (steps >> d) & 1u64 == 0u64 { continue }
+            let (nx, ny) = (at.x.to_i64() + WAY_X[d], at.y.to_i64() + WAY_Y[d])
+            if !is_in(part, nx, ny) { continue }
+            let to = Place { x: nx.to_u32(), y: ny.to_u32(), layer: step_layer(steps, d) }
+            let _ = cells.offer(node_in(part, to), cost + step_cost(mine, CellMap.multiplier(g, to.x, to.y, to.layer, w), d), 0u64, node, d.to_u32())
+        }
+    }
+    stats.cells_taken += cells.stats().taken
+    for k in 0..n { let cell = h.chunks[chunk].portals[k].cell; out.push(if cells.is_taken(cell) { cells.cost(cell) } else { NO_WAY }) }
+    if same { if cells.is_taken(node_in(part, other)) { return cells.cost(node_in(part, other)) } }
+    NO_WAY
+}
+/// A* over the portals. Returns the number behind the last node when it got to the goal for less than `below`, else the portal that is
+/// nearest to the goal of those that can be reached, or `NO_NODE`. The search in `s.nodes` ends at what it returns.
+priv fn HpaGraph.search_nodes<G: CellMap>(h: HpaGraph, g: G, w: CellWalker, from: Place, goal: Aim, below: u64, mut s: HpaScratch) -> u32 {
+    let to = goal.to
+    let within = h.walk_from(g, w, from, to, mut s.cells, mut s.stats, mut s.from)
+    let _ = h.walk_from(g, w, to, from, mut s.cells, mut s.stats, mut s.to)
+    let (home, goal_home, goal_node) = (h.first[chunk_of(h.frame, from).to_u64()], h.first[chunk_of(h.frame, to).to_u64()], h.nodes.len().to_u32())
+    let (group, joined) = (NO_NODE, within != NO_WAY)
+    for k in 0..s.from.len() {
+        if s.from[k] == NO_WAY { continue }
+        let r = h.nodes[home.to_u64() + k].group
+        if group == NO_NODE { group = r }
+        for j in 0..s.to.len() { if s.to[j] != NO_WAY && h.nodes[goal_home.to_u64() + j].group == r { joined = true } }
+    }
+    let (target, aim) = (goal_node, goal)
+    if !joined {
+        // No search can get there.
+        if group == NO_NODE || below != NO_WAY { return NO_NODE }
+        target = h.nearest_node(g, w, group, goal)
+        if target == NO_NODE { return NO_NODE }
+        aim = Aim { to: h.nodes[target.to_u64()].place, height: h.nodes[target.to_u64()].height, ..goal }
+    }
+    let end = h.run(home, goal_home, within, target, aim, mut s)
+    if end == goal_node { if s.nodes.cost(end) >= below { return NO_NODE } }
+    end
+}
+/// Of this group, where the body can still be.
+priv fn HpaGraph.nearest_node<G: CellMap>(h: HpaGraph, g: G, w: CellWalker, group: u32, goal: Aim) -> u32 {
+    let (best, at) = (NO_WAY, NO_NODE)
+    for n in 0..h.nodes.len() {
+        let node = h.nodes[n]
+        if node.group != group { continue }
+        let left = left_to(goal, node.place, node.height)
+        if left < best { if CellMap.stands(g, node.place.x, node.place.y, node.place.layer, w) { best = left; at = n.to_u32() } }
+    }
+    at
+}
+priv fn HpaGraph.left_at(h: HpaGraph, aim: Aim, n: u32) -> u64 { left_to(aim, h.nodes[n.to_u64()].place, h.nodes[n.to_u64()].height) }
+priv fn HpaGraph.run(h: HpaGraph, home: u32, goal_home: u32, within: u64, target: u32, aim: Aim, mut s: HpaScratch) -> u32 {
+    let goal_node = h.nodes.len().to_u32()
+    s.nodes.max_nodes = s.max_nodes
+    let _ = s.nodes.begin(goal_node + 1u32)
+    if target == goal_node && within != NO_WAY { let _ = s.nodes.offer(goal_node, within, 0u64, NO_NODE, WALKED) }
+    for k in 0..s.from.len() {
+        if s.from[k] == NO_WAY { continue }
+        let n = home + k.to_u32()
+        let _ = s.nodes.offer(n, s.from[k], h.left_at(aim, n), NO_NODE, WALKED)
+    }
+    let end = NO_NODE
+    while s.nodes.take() is .Some(n) {
+        if n == target { end = n; break }
+        let (c, cost) = (h.nodes[n.to_u64()].chunk.to_u64(), s.nodes.cost(n))
+        let k = (n - h.first[c]).to_u64()
+        if target == goal_node && h.first[c] == goal_home && k < s.to.len() {
+            if s.to[k] != NO_WAY { let _ = s.nodes.offer(goal_node, cost + s.to[k], 0u64, n, WALKED) }
+        }
+        if s.nodes.via(n) == WALKED {
+            // To walk on from here to a third portal was offered from the first one already.
+            let p = h.chunks[c].portals[k]
+            if p.mate == NO_NODE { continue }
+            let m = h.first[chunk_beside(h.frame, c.to_u32(), p.side).to_u64()] + p.mate
+            let _ = s.nodes.offer(m, cost + p.cost, h.left_at(aim, m), n, CROSSED)
+            continue
+        }
+        let row = k * (if k > 0 { k - 1 } else { 0 }) / 2
+        for j in 0..h.chunks[c].portals.len() {
+            if j == k { continue }
+            let leg = if j < k { h.chunks[c].costs[row + j] } else { h.chunks[c].costs[j * (j - 1) / 2 + k] }
+            if leg == NO_WAY { continue }
+            let m = h.first[c] + j.to_u32()
+            let _ = s.nodes.offer(m, cost + leg, h.left_at(aim, m), n, WALKED)
+        }
+    }
+    s.stats.portals_taken = s.nodes.stats().taken
+    s.stats.limited = s.nodes.stats().limited
+    if end == NO_NODE { end = s.nodes.nearest() }
+    let _ = s.nodes.trace(end)
+    end
+}
+
+/// Works out the way over the portals in `s.nodes` cell by cell, as long as `out` has room. False when it cannot be walked any more.
+priv fn HpaGraph.refine<G: CellMap>(h: HpaGraph, g: G, w: CellWalker, to: Place, mut l: Line, mut s: HpaScratch, mut out: [core.V3]) -> bool {
+    let goal_node = h.nodes.len().to_u32()
+    for i in 0..s.nodes.corridor.len() {
+        if l.count > out.len() { return true }
+        let n = s.nodes.corridor[i]
+        let next = if n == goal_node { to } else { h.nodes[n.to_u64()].place }
+        if next == l.at { continue }
+        if s.nodes.via(n) == CROSSED {
+            let (steps, d) = (CellMap.steps(g, l.at.x, l.at.y, l.at.layer, w), if next.x > l.at.x { 0u64 } else if next.y > l.at.y { 2u64 } else if next.x < l.at.x { 4u64 } else { 6u64 })
+            if (steps >> d) & 1u64 == 0u64 || step_layer(steps, d) != next.layer { return false }
+            s.stats.cost += step_cost(CellMap.multiplier(g, l.at.x, l.at.y, l.at.layer, w), CellMap.multiplier(g, next.x, next.y, next.layer, w), d)
+            go_on(g, w, mut l, next, d, mut s, mut out)
+            continue
+        }
+        let part = chunk_part(h.frame, h.layers, chunk_of(h.frame, next))
+        if !look(g, w, part, l.at, next, mut s) { return false }
+        walk_found(g, w, part, node_in(part, next), mut l, mut s, mut out)
+    }
+    true
+}
+
+/// Whether there is a way, without working it out: `.Found` or `.Unreachable`, or `.Partial` when the graph is not up to date and knows of none.
+/// It looks at no more than the chunks of both, and the cells between them when they are near.
+pub fn HpaGraph.can_reach<G: CellMap>(h: HpaGraph, g: G, start: core.V3, goal: core.V3, mut s: HpaScratch) -> QueryStatus {
+    s.corridor.clear()
+    s.stats = HpaStats {}
+    let .Some(w) = CellMap.walker_of(g, h.profile) else { return .InvalidProfile }
+    let .Some(from) = place_at_height(g, start, w) else { return .InvalidStart }
+    let .Some(to) = place_at_height(g, goal, w) else { return .InvalidGoal }
+    if !h.has_room(g, s) { return .OutOfScratch }
+    s.stats.up_to_date = h.is_up_to_date(g)
+    if h.knows(g) {
+        if h.walk_from(g, w, from, to, mut s.cells, mut s.stats, mut s.from) != NO_WAY { return .Found }
+        let _ = h.walk_from(g, w, to, from, mut s.cells, mut s.stats, mut s.to)
+        let (a, b) = (h.first[chunk_of(h.frame, from).to_u64()].to_u64(), h.first[chunk_of(h.frame, to).to_u64()].to_u64())
+        if s.stats.up_to_date {
+            for k in 0..s.from.len() { for j in 0..s.to.len() { if s.from[k] != NO_WAY && s.to[j] != NO_WAY && h.nodes[a + k].group == h.nodes[b + j].group { return .Found } } }
+            return .Unreachable
+        }
+    }
+    if near_part(g, from, to) is .Some(part) { if look(g, w, part, from, to, mut s) { return .Found } }
+    .Partial
+}
+
+// -------- to look at --------
+
+@derive(Copy, std.Json)
+pub struct HpaView {
+    pub chunks: u32 = 0u32
+    /// Chunks that are known to be out of date, and how many were worked on since it was made.
+    pub waiting: u32 = 0u32
+    pub refreshed: u64 = 0u64
+    pub portals: u32 = 0u32
+    /// The most that one chunk has.
+    pub most_portals: u32 = 0u32
+    /// Portals from which there is no way to each other are in different groups.
+    pub groups: u32 = 0u32
+    /// Of the map, when it was last looked at.
+    pub version: u32 = 0u32
+    /// How many cells wide the body is.
+    pub body: u32 = 0u32
+}
+pub fn HpaGraph.view(h: HpaGraph) -> HpaView {
+    let v = HpaView { chunks: h.chunks.len().to_u32(), waiting: h.waiting, refreshed: h.refreshed, portals: h.nodes.len().to_u32(), most_portals: h.most_portals(), version: h.version.n }
+    for n in 0..h.nodes.len() { if h.nodes[n].group == n.to_u32() { v.groups += 1u32 } }
+    let nothing: [u32; 0] = []
+    if h.chunks.len() > 0 { if body_for(h.frame.cell, nothing, true, h.profile) is .Some(b) { v.body = b.size } }
+    v
+}
+/// As JSON.
+pub fn HpaGraph.inspect(h: HpaGraph) -> str { std.json.encode(h.view()) }
+/// One line.
+pub fn HpaGraph.inspect_text(h: HpaGraph) -> str {
+    let v = h.view()
+    "${v.portals} portals in ${v.chunks} chunks, ${v.groups} groups, for a body ${v.body} cells wide, ${v.waiting} chunks waiting, ${v.refreshed} refreshed"
+}
+/// A sign for each chunk, the row with the highest y first: in how many parts its portals are (`+` for more than 9), `.` when nothing at all is in the
+/// way in it, `#` when it cannot be entered, and `~` when it is out of date.
+pub fn HpaGraph.map_text(h: HpaGraph) -> str {
+    let (out, across) = ("", chunks_in(h.frame.width))
+    let row = if h.chunks.len() == 0 { 0 } else { h.chunks.len() / across }
+    while row > 0 {
+        row -= 1
+        for x in 0..across {
+            let c = row * across + x
+            let parts = 0u64
+            for k in 0..h.chunks[c].portals.len() { if h.chunks[c].portals[k].part.to_u64() == k { parts += 1 } }
+            out.push(if h.chunks[c].waiting { "~" } else if h.chunks[c].open != 0u32 { "." } else if parts == 0 { "#" } else if parts > 9 { "+" } else { "123456789"[parts - 1..parts] })
+        }
+        if row > 0 { out.push("\n") }
+    }
+    out
+}
+/// Lines `lift` above the ground, added to `out`: over the border at each portal that has another end, and in `inside` from each portal to
+/// the first one of its chunk that it can walk to.
+pub fn HpaGraph.debug_lines<G: CellMap>(h: HpaGraph, g: G, lift: f32, border: core.Color, inside: core.Color, mut out: Vec<geo.LineSegment>) {
+    let .Some(w) = CellMap.walker_of(g, h.profile) else { return }
+    if !h.knows(g) { return }
+    for n in 0..h.nodes.len() {
+        let c = h.nodes[n].chunk
+        let p = h.chunks[c.to_u64()].portals[n - h.first[c.to_u64()].to_u64()]
+        let a = h.portal_middle(g, w, n.to_u32(), lift)
+        // Each border once.
+        if p.side < 2u32 && p.mate != NO_NODE {
+            out.push(geo.LineSegment { a, b: h.portal_middle(g, w, h.first[chunk_beside(h.frame, c, p.side).to_u64()] + p.mate, lift), color: border })
+        }
+        let first = h.first[c.to_u64()] + p.part
+        if first != n.to_u32() { out.push(geo.LineSegment { a, b: h.portal_middle(g, w, first, lift), color: inside }) }
+    }
+}
+/// The ground may be gone since; then it is at 0.
+priv fn HpaGraph.portal_middle<G: CellMap>(h: HpaGraph, g: G, w: CellWalker, node: u32, lift: f32) -> core.V3 {
+    let p = h.nodes[node.to_u64()].place
+    if CellMap.stands(g, p.x, p.y, p.layer, w) { return place_middle_of(g, p, w).add(core.V3 { x: 0.0f32, y: lift, z: 0.0f32 }) }
+    let at = middle(h.frame, p.x, p.y, w.body.size)
+    core.V3 { x: at.x, y: lift, z: at.y }
+}

@@ -1,0 +1,306 @@
+/// All rumbles of a game, mixed into what each seat's motors do.
+///
+/// Once for each tick, after `clocks.step`: `HapticsMixer.step`. It takes no memory.
+namespace fx
+
+pub const CLIPS_PER_SEAT: u64 = 8u64
+/// Changes smaller than this wait, unless a motor starts or stops.
+pub const HYSTERESIS: f32 = 0.03f32
+/// Pads are told again this often while a motor runs, as `platform.Haptics` may let one stop by itself after 150 ms.
+priv const KEEP_ALIVE: time.SimTime = time.SimTime { subticks: 3_600i64 }
+
+/// One rumble, on all seats that feel it. When it is over, using this does nothing.
+@derive(Copy, Eq, std.Json)
+pub struct RumbleHandle { pub raw: u64 = 0u64 }
+/// False when nobody felt it.
+pub fn RumbleHandle.valid(h: RumbleHandle) -> bool { h.raw != 0u64 }
+
+/// A rumble on one seat.
+priv struct Clip {
+    /// The handle's number, and 0 for a free place.
+    pub id: u64 = 0u64
+    pub def: RumbleDef = RumbleDef {}
+    pub at: time.SimTime = time.SimTime {}
+    /// It starts over until it is stopped.
+    pub held: bool = false
+    pub strength: f32 = 1.0f32
+    pub route: Route = .Seats { mask: SeatMask {} }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct MixerSettings {
+    /// How much of a `Loop` goes while an `Impact` or a `Ui` is felt: 0.75 leaves a quarter.
+    pub duck_factor: f32 = 0.75f32
+    /// The least time between two writes to the pads, but for a motor that starts or stops. 16 to 20 ms suits Bluetooth.
+    pub interval: time.SimTime = time.SimTime { subticks: 576i64 }
+}
+
+pub struct HapticsMixer {
+    priv settings: MixerSettings = MixerSettings {}
+    /// `CLIPS_PER_SEAT` for each seat in turn.
+    priv clips: Vec<Clip> = []
+    priv ears: [Option<core.V3>; 4] = [Option<core.V3>.None; 4]
+    /// The player's options.
+    priv strength: f32 = 1.0f32
+    priv seat_strength: [f32; 4] = [1.0f32; 4]
+    priv sent: [platform.RumbleState; 4] = [platform.RumbleState {}; 4]
+    priv since: time.SimTime = time.SimTime {}
+    priv serial: u64 = 0u64
+    priv stats: MixerStats = MixerStats {}
+}
+
+/// Since the mixer was made.
+@derive(Copy, Eq, std.Json)
+pub struct MixerStats {
+    /// Writes to the pads, and changes that were too small or too soon for one.
+    pub writes: u64 = 0u64
+    pub skipped: u64 = 0u64
+    /// Clips that went for another, and clips that found no place.
+    pub steals: u64 = 0u64
+    pub drops: u64 = 0u64
+}
+
+/// Takes all the memory it will need.
+pub fn HapticsMixer.new() -> HapticsMixer {
+    let m = HapticsMixer { clips: [Clip {} for _ in 0..MAX_SEATS * CLIPS_PER_SEAT] }
+    // The first write need not wait.
+    m.since = m.settings.interval
+    for c in mut m.clips {
+        c.def.low.curve.keys.reserve(MAX_CURVE_KEYS)
+        c.def.high.curve.keys.reserve(MAX_CURVE_KEYS)
+        c.def.trig_l.curve.keys.reserve(MAX_CURVE_KEYS)
+        c.def.trig_r.curve.keys.reserve(MAX_CURVE_KEYS)
+    }
+    m
+}
+pub fn HapticsMixer.with_settings(s: MixerSettings) -> HapticsMixer fails { core.Diagnostic } {
+    within(s.duck_factor, 0.0f32, 1.0f32, "duck_factor")?
+    if s.interval.subticks < 0i64 || s.interval.subticks > KEEP_ALIVE.subticks { fail fx_error("fx.out_of_range", "interval", "pads cannot be told this seldom", "0 to 100 ms", "${s.interval.to_ms()}ms", "16ms", "use SimTime.ms(16)") }
+    let m = HapticsMixer.new()
+    m.settings = s
+    m.since = s.interval
+    m
+}
+
+// -------- what the player wants --------
+
+/// `options.rumble_strength` as 0 to 1. At 0 nothing is written to the pads, but for the one write that stops them.
+pub fn HapticsMixer.set_strength(mut m: HapticsMixer, strength: f32) fails { core.Diagnostic } {
+    within(strength, 0.0f32, 1.0f32, "rumble_strength")?
+    m.strength = strength
+}
+/// The same for one seat, on top of it.
+pub fn HapticsMixer.set_seat_strength(mut m: HapticsMixer, seat: u32, strength: f32) fails { core.Diagnostic } {
+    check_seat(seat)?
+    within(strength, 0.0f32, 1.0f32, "rumble_strength")?
+    m.seat_strength[seat.to_u64()] = strength
+}
+
+/// Where a seat's player or camera is, for `Route.At`. Without one, a seat feels only what is meant for it.
+pub fn HapticsMixer.set_listener(mut m: HapticsMixer, seat: u32, pos: core.V3) fails { core.Diagnostic } {
+    check_seat(seat)?
+    if !pos.is_finite() { fail fx_error("fx.not_finite", "listener", "a listener cannot be here", "[x, y, z]", "[${pos.x}, ${pos.y}, ${pos.z}]", "", "look for a division by 0 before this") }
+    m.ears[seat.to_u64()] = .Some(pos)
+}
+pub fn HapticsMixer.clear_listener(mut m: HapticsMixer, seat: u32) { if seat < 4u32 { m.ears[seat.to_u64()] = .None } }
+
+priv fn check_seat(seat: u32) fails { core.Diagnostic } {
+    if seat >= 4u32 { fail fx_error("fx.unknown_seat", "seat", "there is no such seat", "0 to 3", "${seat}", "3", "count seats from 0") }
+}
+pub fn check_route(r: Route) fails { core.Diagnostic } {
+    let .At { pos, near, far } = r else { return }
+    if pos.is_finite() && near >= 0.0f32 && far >= near && std.f32.is_finite(far) { return }
+    fail fx_error("fx.bad_place", "route", "nothing can be felt from here", "a place, and 0 <= near <= far", "[${pos.x}, ${pos.y}, ${pos.z}], ${near} to ${far}", "", "use finite numbers, such as near 2 and far 20")
+}
+
+/// How much of a rumble or a shake a seat feels, 0 to 1.
+pub fn HapticsMixer.weight(m: HapticsMixer, route: Route, seat: u32) -> f32 {
+    if seat >= 4u32 { return 0.0f32 }
+    match route {
+        .Seats { mask } => if mask.has(seat.to_u64()) { 1.0f32 } else { 0.0f32 },
+        .At { pos, near, far } => if m.ears[seat.to_u64()] is .Some(ear) { falloff(ear.distance(pos), near, far) } else { 0.0f32 },
+    }
+}
+
+// -------- playing --------
+
+/// Plays it once, a `Loop` for one round. It is felt from the next `step` on. The handle is not valid when no seat is
+/// near enough, or none has a place for it.
+pub fn HapticsMixer.pulse(mut m: HapticsMixer, def: RumbleDef, route: Route, strength: f32) -> RumbleHandle fails { core.Diagnostic } { m.begin(def, route, strength, false)? }
+/// As `pulse`, but a `Loop` goes on until `stop`, whoever comes near it.
+pub fn HapticsMixer.start(mut m: HapticsMixer, def: RumbleDef, route: Route, strength: f32) -> RumbleHandle fails { core.Diagnostic } { m.begin(def, route, strength, def.priority == .Loop)? }
+
+priv fn HapticsMixer.begin(mut m: HapticsMixer, def: RumbleDef, route: Route, strength: f32, held: bool) -> RumbleHandle fails { core.Diagnostic } {
+    def.check()?
+    check_route(route)?
+    within(strength, 0.0f32, 1000.0f32, "strength")?
+    let id = m.serial + 1u64
+    let placed = false
+    for seat in 0..MAX_SEATS {
+        let far = held && route is .At
+        if !far && !(m.weight(route, seat.to_u32()) > 0.0f32) { continue }
+        let .Some(i) = m.make_room(seat, def.priority) else { m.stats.drops += 1u64; continue }
+        m.clips[i].def.copy_from(def)
+        m.clips[i].id = id
+        m.clips[i].at = time.SimTime {}
+        m.clips[i].held = held
+        m.clips[i].strength = strength
+        m.clips[i].route = route
+        placed = true
+    }
+    if !placed { return RumbleHandle {} }
+    m.serial = id
+    RumbleHandle { raw: id }
+}
+
+/// A free place, or that of the least important: of those the weakest now, and of those the oldest. None when all there
+/// are matter more.
+priv fn HapticsMixer.make_room(mut m: HapticsMixer, seat: u64, p: RumblePriority) -> Option<u64> {
+    let first = seat * CLIPS_PER_SEAT
+    let (least, level) = (first, 0.0f32)
+    for i in first..first + CLIPS_PER_SEAT {
+        if m.clips[i].id == 0u64 { return .Some(i) }
+        let now = strongest(m.felt(i, seat))
+        let (a, b) = (m.clips[i].def.priority.rank(), m.clips[least].def.priority.rank())
+        if i == first || a < b || a == b && (now < level || now == level && m.clips[i].id < m.clips[least].id) { least = i; level = now }
+    }
+    if m.clips[least].def.priority.rank() > p.rank() { return .None }
+    m.stats.steals += 1u64
+    .Some(least)
+}
+
+priv fn strongest(r: platform.RumbleState) -> f32 { std.num.max(std.num.max(r.low, r.high), std.num.max(r.trig_l, r.trig_r)) }
+priv fn scaled(r: platform.RumbleState, k: f32) -> platform.RumbleState { platform.RumbleState { low: r.low * k, high: r.high * k, trig_l: r.trig_l * k, trig_r: r.trig_r * k } }
+priv fn more_of(a: platform.RumbleState, b: platform.RumbleState) -> platform.RumbleState {
+    platform.RumbleState { low: std.num.max(a.low, b.low), high: std.num.max(a.high, b.high), trig_l: std.num.max(a.trig_l, b.trig_l), trig_r: std.num.max(a.trig_r, b.trig_r) }
+}
+
+/// What a clip alone would do now.
+priv fn HapticsMixer.felt(m: HapticsMixer, i: u64, seat: u64) -> platform.RumbleState {
+    let weight = m.weight(m.clips[i].route, seat.to_u32()) * m.clips[i].strength
+    if !(weight > 0.0f32) { return platform.RumbleState {} }
+    scaled(m.clips[i].def.sample(m.clips[i].at.fraction_of(m.clips[i].def.duration)), weight).clamped()
+}
+
+pub fn HapticsMixer.is_playing(m: HapticsMixer, h: RumbleHandle) -> bool { h.valid() && m.clips.any({ c => c.id == h.raw }) }
+/// False when it is over, or this is no strength.
+pub fn HapticsMixer.set_clip_strength(mut m: HapticsMixer, h: RumbleHandle, strength: f32) -> bool {
+    if !m.is_playing(h) || !(strength >= 0.0f32 && strength <= 1000.0f32) { return false }
+    for c in mut m.clips { if c.id == h.raw { c.strength = strength } }
+    true
+}
+/// For one that has a place. False when it is over, or this is no place.
+pub fn HapticsMixer.move_to(mut m: HapticsMixer, h: RumbleHandle, to: core.V3) -> bool {
+    if !m.is_playing(h) || !to.is_finite() { return false }
+    for c in mut m.clips { if c.id == h.raw && c.route is .At { pos: _, near, far } { c.route = .At { pos: to, near, far } } }
+    true
+}
+/// It is felt no more from the next `step` on. False when it was over already.
+pub fn HapticsMixer.stop(mut m: HapticsMixer, h: RumbleHandle) -> bool {
+    if !m.is_playing(h) { return false }
+    for c in mut m.clips { if c.id == h.raw { c.id = 0u64 } }
+    true
+}
+
+/// Everything is over and the pads are told so now, not in the next tick. Call it when the game rewinds, is scrubbed, or
+/// loses the window.
+pub fn HapticsMixer.silence_all(mut m: HapticsMixer) needs { platform.Haptics } {
+    for c in mut m.clips { c.id = 0u64 }
+    m.write([platform.RumbleState {}; 4])
+}
+
+priv fn HapticsMixer.write(mut m: HapticsMixer, out: [platform.RumbleState; 4]) needs { platform.Haptics } {
+    platform.Haptics.set_rumble(out)
+    m.sent = out
+    m.since = time.SimTime {}
+    m.stats.writes += 1u64
+}
+
+/// One tick, after `clocks.step`. Rumbles run in real time, so that a hitstop is felt to its end. While the world is paused,
+/// all but `Ui` wait in silence.
+pub fn HapticsMixer.step(mut m: HapticsMixer, clocks: time.ClockTree) needs { platform.Haptics } {
+    let dt = clocks.step_of(.REAL).dt
+    let paused = clocks.step_of(.WORLD).paused
+    let out = [platform.RumbleState {}; 4]
+    for seat in 0..MAX_SEATS { out[seat] = m.mix_seat(seat, paused) }
+    for c in mut m.clips {
+        if c.id == 0u64 || paused && c.def.priority != .Ui { continue }
+        c.at = c.at.add(dt)
+        if c.at.subticks < c.def.duration.subticks { continue }
+        if c.held { c.at = time.SimTime { subticks: c.at.subticks % c.def.duration.subticks } } else { c.id = 0u64 }
+    }
+    m.since = m.since.add(dt).min(KEEP_ALIVE)
+    m.dispatch(out)
+}
+
+priv fn HapticsMixer.mix_seat(m: HapticsMixer, seat: u64, paused: bool) -> platform.RumbleState {
+    let gain = m.strength * m.seat_strength[seat]
+    if gain == 0.0f32 { return platform.RumbleState {} }
+    // The strongest counts for each motor. A sum would only be a buzz.
+    let (hits, loops) = (platform.RumbleState {}, platform.RumbleState {})
+    for i in seat * CLIPS_PER_SEAT..(seat + 1) * CLIPS_PER_SEAT {
+        if m.clips[i].id == 0u64 || paused && m.clips[i].def.priority != .Ui { continue }
+        let now = m.felt(i, seat)
+        if m.clips[i].def.priority == .Loop { loops = more_of(loops, now) } else { hits = more_of(hits, now) }
+    }
+    if strongest(hits) > 0.0f32 { loops = scaled(loops, 1.0f32 - m.settings.duck_factor) }
+    scaled(more_of(hits, loops), gain)
+}
+
+priv fn HapticsMixer.dispatch(mut m: HapticsMixer, out: [platform.RumbleState; 4]) needs { platform.Haptics } {
+    let (edge, large, changed, running) = (false, false, false, false)
+    for s in 0..MAX_SEATS {
+        for (now, was) in [(out[s].low, m.sent[s].low), (out[s].high, m.sent[s].high), (out[s].trig_l, m.sent[s].trig_l), (out[s].trig_r, m.sent[s].trig_r)] {
+            if (now == 0.0f32) != (was == 0.0f32) { edge = true }
+            if std.f32.abs(now - was) >= HYSTERESIS { large = true }
+            if now != was { changed = true }
+            if now > 0.0f32 { running = true }
+        }
+    }
+    let due = m.since.subticks >= m.settings.interval.subticks
+    if edge || large && due || running && m.since.subticks >= KEEP_ALIVE.subticks { m.write(out) } else if changed { m.stats.skipped += 1u64 }
+}
+
+// -------- looking at it --------
+
+@derive(Copy, Eq, std.Json)
+pub struct SeatRumbleView {
+    pub seat: u32 = 0u32
+    /// What the pad was told last.
+    pub out: platform.RumbleState = platform.RumbleState {}
+    pub active_clips: u32 = 0u32
+    pub ui: u32 = 0u32
+    pub impact: u32 = 0u32
+    pub looping: u32 = 0u32
+    pub strength: f32 = 1.0f32
+}
+
+/// For `.sausage/dev/state.json`, as `haptics`.
+@derive(Eq, std.Json)
+pub struct HapticsView {
+    pub seats: Vec<SeatRumbleView> = []
+    pub strength: f32 = 1.0f32
+    pub stats: MixerStats = MixerStats {}
+}
+
+pub fn HapticsMixer.view(m: HapticsMixer) -> HapticsView {
+    let out = HapticsView { strength: m.strength, stats: m.stats }
+    for s in 0..MAX_SEATS {
+        let v = SeatRumbleView { seat: s.to_u32(), out: m.sent[s], strength: m.seat_strength[s] }
+        for i in s * CLIPS_PER_SEAT..(s + 1) * CLIPS_PER_SEAT {
+            if m.clips[i].id == 0u64 { continue }
+            v.active_clips += 1u32
+            match m.clips[i].def.priority { .Ui => v.ui += 1u32, .Impact => v.impact += 1u32, .Loop => v.looping += 1u32 }
+        }
+        out.seats.push(v)
+    }
+    out
+}
+/// As JSON.
+pub fn HapticsMixer.inspect(m: HapticsMixer) -> str { std.json.encode(m.view()) }
+pub fn HapticsMixer.inspect_text(m: HapticsMixer) -> str {
+    let v = m.view()
+    let lines: Vec<str> = ["rumble at ${v.strength}: ${v.stats.writes} writes, ${v.stats.skipped} skipped, ${v.stats.steals} stolen, ${v.stats.drops} dropped"]
+    for s in v.seats { lines.push("seat ${s.seat}: low ${s.out.low}, high ${s.out.high}, triggers ${s.out.trig_l} and ${s.out.trig_r}; ${s.ui} ui, ${s.impact} impact, ${s.looping} loop") }
+    std.text.join(lines, "\n")
+}

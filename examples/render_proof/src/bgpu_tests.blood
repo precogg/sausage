@@ -1,0 +1,176 @@
+namespace render_proof
+
+priv fn lit_pixels() -> (Vec<u8>, u64) needs { platform.Gpu } fails { core.Diagnostic } {
+    let gfx = render.Session.open(render.Look {})?
+    defer gfx.close()
+    let pixels = [0u8; 76800]
+    let start = 0u64
+    provide { render.Live(gfx.handle) } {
+        let boxes = proof_boxes()
+        for i in 0..33 {
+            if i == 3 {
+                if platform.Gpu.read_texture(platform.SCREEN, mut pixels) != 76800 { fail gpu.failure() }
+                start = std.perf.now_ns()
+            }
+            if !platform.Render.render_frame([view(0.0f32, 0.0f32, 160.0f32, 120.0f32)], boxes, [], [], [], []) {
+                fail gfx.last_error() ?? gpu.failure()
+            }
+        }
+    }
+    if platform.Gpu.read_texture(platform.SCREEN, mut pixels) != 76800 { fail gpu.failure() }
+    let ns = (std.perf.now_ns() - start) / 30
+    (pixels.to_vec(), ns)
+}
+
+test "bgpu and SDL render the same lit boxes" {
+    provide { std.sys.Host, std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, sdl3.Raw } {
+        let native = sdl3.Session.open("reference", 160u32, 120u32, true, render.shader_formats())?
+        defer native.close()
+        let (expected, native_ns) = provide { sdl3.Gpu(native.handle) } { try { lit_pixels()? } catch { e => { std.sys.Stdio.eprintln(e.format_human()); fail e } } }
+        let device = gpu_bgpu.Session.headless(160u32, 120u32)?
+        defer device.close()
+        let (actual, bgpu_ns) = provide { gpu_bgpu.Live(device) } { try { lit_pixels()? } catch { e => { std.sys.Stdio.eprintln(e.format_human()); fail e } } }
+        std.sys.Stdio.eprintln("160x120 lit boxes, 30 frames including final readback, ns/frame SDL=${native_ns} bgpu=${bgpu_ns}")
+        for i in 0..actual.len() { assert (actual[i].to_i32() - expected[i].to_i32()).abs() <= 2i32 }
+    } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn present_warm(pipeline: platform.PipelineId) -> bool needs { platform.Gpu } {
+    platform.Gpu.begin_screen().ready != 0u32 && platform.Gpu.submit([platform.PassDesc { color: platform.SCREEN, draw_count: 1u32 }], [platform.DrawCall { pipeline, count: 3u32 }], [], [], [])
+}
+
+priv fn has_display() -> bool needs { std.sys.Env } {
+    if !(std.os.target() is .Linux) { return true }
+    !(std.sys.Env.var("DISPLAY") ?? "").is_empty() || !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty()
+}
+
+priv fn check_present_warm() needs { platform.Gpu, std.test.Asserts } fails { core.Diagnostic } {
+    let vs = platform.Gpu.create_shader(.{ format: .Wgsl }, std.bytes.of_str("@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let p = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3)); return vec4f(p[i],0,1); }"))
+    if !vs.valid() { fail gpu.failure() }
+    let fs = platform.Gpu.create_shader(.{ format: .Wgsl, stage: .Fragment }, std.bytes.of_str("@fragment fn main() -> @location(0) vec4f { return vec4f(0,1,0,1); }"))
+    if !fs.valid() { fail gpu.failure() }
+    let pipeline = platform.Gpu.create_pipeline(.{ vertex: vs, fragment: fs, color: .Screen }, [])
+    if !pipeline.valid() { fail gpu.failure() }
+    platform.Gpu.release(.Shader, vs.raw)
+    platform.Gpu.release(.Shader, fs.raw)
+    for _ in 0..16 {
+        assert platform.Gpu.begin_screen().ready == 1u32
+        if !platform.Gpu.submit([platform.PassDesc { color: platform.SCREEN, draw_count: 1u32 }], [platform.DrawCall { pipeline, count: 3u32 }], [], [], []) { fail gpu.failure() }
+    }
+    assert present_warm(pipeline)
+    platform.Gpu.release(.Pipeline, pipeline.raw)
+}
+
+test "bgpu presents to a window handle with no warmed submission allocations" {
+    provide { std.sys.Host, std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, std.Log.Null } {
+        let windowed = has_display() && (!(std.os.target() is .Linux) || !(std.sys.Env.var("DISPLAY") ?? "").is_empty())
+        if windowed {
+            let window = bgpu_window.Window.open(title: "Sausage GPU", width: 160, height: 120)?
+            defer window.close()
+            let device = gpu_bgpu.Session.window(window.handle(), 160u32, 120u32)?
+            defer device.close()
+            assert device.resize(160u32, 120u32)
+            provide { gpu_bgpu.Live(device) } { check_present_warm()? }
+        } else {
+            let device = gpu_bgpu.Session.headless(160u32, 120u32)?
+            defer device.close()
+            assert device.resize(160u32, 120u32)
+            provide { gpu_bgpu.Live(device) } { check_present_warm()? }
+        }
+    } }
+}
+
+test "bgpu skips WGSL-only cutouts in the reused depth prepass" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let device = gpu_bgpu.Session.headless(160u32, 120u32)?
+        defer device.close()
+        provide { gpu_bgpu.Live(device) } {
+            let gfx = render.Session.open(render.Look {})?
+            defer gfx.close()
+            provide { render.Live(gfx.handle) } {
+                assert platform.Render.set_quality(platform.RenderQuality { anti_aliasing: .Off })
+                let mesh = platform.Render.load_mesh(ball(8u32, 12u32).view_of()).raw
+                for cutout in [false, true] {
+                    let body = if cutout { "if p.x < 80.0 { discard; }" } else { "" }
+                    let src = [cook.Source { path: "cutout.saus.wgsl", bytes: std.bytes.of_str("@fragment fn main(@builtin(position) p: vec4f) -> @location(0) vec4f { ${body} return vec4f(1.0); }") }]
+                    let code = cook.shader_texts(src, false, cook.Formats { spirv: false, msl: false, dxil: false, wgsl: true })?.encode([])
+                    assert gpu.shader_codes(code).len() == 1 && gpu.shader_discards(code) == cutout
+                    let surface = platform.Render.add_surface(code)
+                    if !surface.valid() { fail gfx.last_error() ?? gpu.failure() }
+                    let material = platform.Render.add_material(platform.MaterialDesc { surface: surface.raw }).raw
+                    platform.Render.set_frame_look(platform.Environment { fog: platform.Fog { mode: .Distance, amount: 0.5f32 } }, [])
+                    if !platform.Render.render_frame([view(0.0f32, 0.0f32, 160.0f32, 120.0f32)], [], [platform.DrawMesh { mesh, material, pos_y: 1.0f32 }], [], [], []) { fail gfx.last_error() ?? gpu.failure() }
+                    let depth = 0u32
+                    let scene = 0u32
+                    for p in gfx.describe().passes {
+                        if p.name == "depth" { depth = p.depth; assert p.draws == (if cutout { 0u32 } else { 1u32 }) }
+                        if p.name == "scene" { scene = p.depth; assert p.depth_load == .Load && p.draws > 0u32 }
+                    }
+                    assert depth != 0u32 && depth == scene
+                }
+            }
+        }
+    } }
+}
+
+test "bgpu decodes PNG pixels and reports invalid input" {
+    let pixels = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let png = (observe.Canvas { width: 1u32, height: 1u32, rgba: pixels.to_vec() }).encode_png()?
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let device = gpu_bgpu.Session.headless(1u32, 1u32)?
+        defer device.close()
+        provide { gpu_bgpu.Live(device) } {
+            let t = platform.Gpu.create_texture_from_png(png.view_of(), true, false)
+            if !t.valid() { fail gpu.failure() }
+            let rgba = [0u8; 4]
+            assert platform.Gpu.read_texture(t, mut rgba) == 4 && rgba == pixels
+            platform.Gpu.release(.Texture, t.raw)
+            assert !platform.Gpu.create_texture_from_png([0u8], true, false).valid()
+            assert gpu.failure().code == "texture.bad_png"
+        }
+    } }
+}
+
+test "SDL window only presents through bgpu" {
+    provide { std.sys.Host, std.Unsafe, sdl3.Raw } { provide { bgpu.Gpu, std.Log.Null } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close() ?? ()
+        let disk = desktop_io.SaveDisk.open(platform.StoragePaths { save: tmp.path().clone() })?
+        defer disk.close()
+        if !has_display() {
+            provide { desktop_io.SaveStore(disk) } {
+                assert platform.SaveStore.write_slot_atomic("proof", "mixed", [42u8])
+                assert platform.SaveStore.read_slot("proof", "mixed") == .Some([42u8].to_vec())
+            }
+            return
+        }
+        let window = sdl3.Session.open_window_only("mixed", 320u32, 240u32)?
+        defer window.close()
+        let size = window.window_state()
+        let device = gpu_bgpu.Session.native(window.native_window()?, size.pixel_w, size.pixel_h)?
+        defer device.close()
+        provide { desktop_io.SaveStore(disk), gpu_bgpu.Live(device), sdl3.Window(window.handle), sdl3.Input(window.handle) } {
+            assert platform.Window.set_present_mode(.VSync)
+            assert !platform.Window.set_present_mode(.Immediate)
+            assert platform.Gpu.submit([platform.PassDesc { color: platform.SCREEN }], [], [], [], [])
+            assert platform.Window.set_rect(core.Rect.new(10.0f32, 10.0f32, 480.0f32, 360.0f32))
+            assert platform.SaveStore.write_slot_atomic("proof", "mixed", [42u8])
+            for _ in 0..50 {
+                let _ = platform.Input.poll()
+                if platform.Window.state().pixel_w != size.pixel_w { break }
+                sdl3.delay_ms(5u32)
+            }
+            let after = platform.Window.state()
+            assert after.pixel_w != size.pixel_w && after.pixel_h != size.pixel_h
+            assert device.resize(after.pixel_w, after.pixel_h)
+            assert platform.SaveStore.read_slot("proof", "mixed") == .Some([42u8].to_vec())
+            let gfx = render.Session.open(render.Look {})?
+            defer gfx.close()
+            provide { render.Live(gfx.handle) } {
+                assert platform.Render.render_frame([view(0.0f32, 0.0f32, after.pixel_w.to_f32(), after.pixel_h.to_f32())], proof_boxes(), [], [], [], [])
+            }
+            assert platform.Gpu.submit([platform.PassDesc { color: platform.SCREEN }], [], [], [], [])
+        }
+    } }
+}
