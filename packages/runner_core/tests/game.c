@@ -317,6 +317,12 @@ EXPORT uint32_t sausage_game_frame(uint64_t inst) {
     return 1;
 }
 #endif
+#ifdef FRAME
+EXPORT uint32_t sausage_game_frame_limit(uint64_t inst) {
+    (void)inst;
+    return g_width == 681 ? 0 : g_width == 682 ? 31 : 1;
+}
+#endif
 /* platform.Viewport: its rectangle, and a camera with an eye, a target, fov, roll, near and far. */
 static void render(float x, float y, float z, float w, float h, size_t lines) {
     float view[14] = {0, 0, w, h, x, y, z, 0, 0, 0, 50, 0, 0.1f, 1000}, line[10] = {0, 0, 0, 1, 1, 1, 1, 1, 1, 1};
