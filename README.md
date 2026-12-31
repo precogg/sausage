@@ -21,7 +21,7 @@
 
 > [!WARNING]
 > **Sausage is early pre-alpha (`0.0.1`) and will change a lot, with no backward compatibility before `1.0`.**
-> It targets Blood `0.0.25` and currently supports **Linux x86-64**, **Windows x86-64** (both on Vulkan) and **macOS on Apple silicon** (Metal).
+> It targets Blood `0.0.28` and currently supports **Linux x86-64**, **Windows x86-64** (both on Vulkan) and **macOS on Apple silicon** (Metal).
 
 Sausage puts game rules, assets, rendering, physics, UI, audio, networking, and observability into one coherent Blood workspace — with thin, statically linked, batched C/C++ shims (`SDL3` / `SDL_GPU`, `JoltPhysics`, `ENet`, `libsodium`, `libopus`) isolated behind Blood's algebraic effect system (`service` / `layer` / `provide`).
 
@@ -34,7 +34,7 @@ Sausage puts game rules, assets, rendering, physics, UI, audio, networking, and 
 
 ## Get started
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) first (`0.0.25`; Sausage uses the version pinned by each project's `workspace.blood`).
+Install [Blood](https://github.com/anomalyco/blood#get-started) first (`0.0.28`; Sausage uses the version pinned by each project's `workspace.blood`).
 
 **Linux (x86-64) and macOS 15+ (Apple silicon):**
 

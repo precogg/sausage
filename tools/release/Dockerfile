@@ -25,8 +25,8 @@ RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings
  && for tool in clang clang++ ld.lld llvm-ar wasm-ld; do ln -s "../lib/llvm-19/bin/$tool" "/usr/bin/$tool"; done
 
 # `release.ts check` compares this version with the pin of workspace.blood.
-ARG BLOOD=0.0.25
-ARG BLOOD_SHA256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+ARG BLOOD=0.0.28
+ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 RUN curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz \
  && echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | sha256sum -c \
  && mkdir -p "/opt/blood/toolchains/v$BLOOD" && tar -xzf /tmp/blood.tar.gz -C "/opt/blood/toolchains/v$BLOOD" --no-same-owner \

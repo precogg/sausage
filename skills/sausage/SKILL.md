@@ -7,7 +7,7 @@ description: Make, play, test, inspect and ship a game with the Sausage engine, 
 
 A native game engine written in [Blood](https://github.com/anomalyco/blood), built to be driven by humans and coding agents: every game can be played, seen, scrubbed, diffed and verified with or without a window.
 
-> **Prerequisite:** Sausage games are written in Blood (`0.0.25`). Also load Blood's own skill (`blood guide std`, `blood guide traps`, or `skills/blood/SKILL.md` from `anomalyco/blood`).
+> **Prerequisite:** Sausage games are written in Blood (`0.0.28`). Also load Blood's own skill (`blood guide std`, `blood guide traps`, or `skills/blood/SKILL.md` from `anomalyco/blood`).
 
 ## Begin
 
