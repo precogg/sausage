@@ -413,6 +413,32 @@ static void frame_without_memory(SgGpu *g) {
     sg_gpu_release(g, SG_BUFFER, s.id);
 }
 
+// Exercise the same attachments across multiple outstanding command buffers.
+static void reuse_targets(SgGpu *g) {
+    doing = "resolve and discard into graph-owned targets";
+    if (g->samples == 1) return;
+    const SgTextureDesc many = { 64, 64, SG_FMT_RGBA8, g->samples, 0, SG_TEX_TARGET };
+    const SgTextureDesc depth = { 64, 64, SG_FMT_DEPTH32, g->samples, 0, SG_TEX_TARGET };
+    const SgTextureDesc flat = { 64, 64, SG_FMT_RGBA8, 1, 0, SG_TEX_TARGET | SG_TEX_SAMPLED | SG_TEX_TRANSIENT };
+    SgPassDesc pass = { .color = sg_gpu_texture(g, &many, NULL, 0), .depth = sg_gpu_texture(g, &depth, NULL, 0),
+                        .resolve = sg_gpu_texture(g, &flat, NULL, 0), .clear_depth = 1.0f };
+    CHECK(pass.color && pass.depth && pass.resolve);
+    const SgFrame frame = { .passes = &pass, .pass_count = 1 };
+    for (int round = 0; round < 2; ++round) {
+        for (int i = 0; i < 9; ++i) {
+            pass.clear_color[0] = (float)((round + i) & 1);
+            CHECK(sg_gpu_submit(g, &frame));
+        }
+        uint8_t pixels[64 * 64 * 4];
+        CHECK(sg_gpu_read(g, pass.resolve, pixels, sizeof pixels) == sizeof pixels);
+        for (size_t i = 0; i < sizeof pixels; i += 4) CHECK(pixels[i] == round * 255);
+    }
+    CHECK(!texture_of(g, pass.color)->cycled_in && !texture_of(g, pass.depth)->cycled_in && !texture_of(g, pass.resolve)->cycled_in);
+    sg_gpu_release(g, SG_TEXTURE, pass.color);
+    sg_gpu_release(g, SG_TEXTURE, pass.depth);
+    sg_gpu_release(g, SG_TEXTURE, pass.resolve);
+}
+
 int main(void) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     CHECK(SDL_Init(SDL_INIT_VIDEO));
@@ -426,6 +452,7 @@ int main(void) {
     failing(g);
     pacing(g);
     frame_without_memory(g);
+    reuse_targets(g);
     // It is closed with uploads under way.
     doing = "closing while the GPU is busy";
     CHECK(SDL_SubmitGPUCommandBuffer(wide_commands(g, copies)));

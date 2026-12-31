@@ -51,6 +51,20 @@ fn occlusion_at(world: vec3f) -> vec2f {
     return sum.xy / sum.z;
 }
 
+// The nearest texel alone, whatever it was measured on. For fine cutouts that the depth before the scene leaves out: no texel is
+// their own, so occlusion_at would gather four and end with this one.
+fn occlusion_near(world: vec3f) -> vec2f {
+    if textureDimensions(occlusion_map).x == 1u {
+        return vec2f(1.0);
+    }
+    let wide = max(frame.shadow_map.w, 1.0);
+    let clip = frame.view_proj * vec4f(world, 1.0);
+    let px = frame.viewport.zw + (clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * frame.viewport.xy;
+    let low = vec2i(ceil(floor(max(frame.viewport.zw, vec2f(0.0))) / wide));
+    let high = min(vec2i(ceil(floor(frame.viewport.zw + frame.viewport.xy) / wide)), vec2i(textureDimensions(occlusion_map))) - 1;
+    return textureLoad(occlusion_map, clamp(vec2i(round((px - 0.5) / wide)), low, max(high, low)), 0).xy;
+}
+
 // Whether a texel was measured where the surface would be there: 1 to 0. there and room are one over metres.
 fn same_surface(texel: vec4f, there: f32, room: f32) -> f32 {
     return saturate(2.0 - abs(1.0 / unpack_metres(texel.zw) - there) / room);

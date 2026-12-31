@@ -6,6 +6,9 @@
 @fragment fn main(screen: ScreenIn) -> Fogged {
     let at = screen.at;
     let px = vec2i(at.xy);
+    if is_clear(px) {
+        discard;
+    }
     let sides = sides_at(px);
     if sides.far <= 0.0 {
         discard;

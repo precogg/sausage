@@ -22,6 +22,7 @@ uint32_t sausage_runner_load_mesh(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_load_png(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
 void sausage_runner_prepare_png(uint64_t, const uint8_t *, size_t);
 uint32_t sausage_runner_load_rgba(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
+uint32_t sausage_runner_load_rgba_linear(uint64_t, const uint8_t *, size_t, uint32_t, uint32_t);
 uint32_t sausage_runner_replace_rgba(uint64_t, uint32_t, const uint8_t *, size_t, uint32_t, uint32_t);
 uint32_t sausage_runner_add_target(uint64_t, uint32_t, uint32_t);
 uint32_t sausage_runner_add_mipped_target(uint64_t, uint32_t, uint32_t);
@@ -163,6 +164,7 @@ static SausageApi g_api = {
     .load_png = sausage_runner_load_png,
     .prepare_png = sausage_runner_prepare_png,
     .load_rgba = sausage_runner_load_rgba,
+    .load_rgba_linear = sausage_runner_load_rgba_linear,
     .replace_rgba = sausage_runner_replace_rgba,
     .add_target = sausage_runner_add_target,
     .add_mipped_target = sausage_runner_add_mipped_target,

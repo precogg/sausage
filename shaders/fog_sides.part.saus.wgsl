@@ -60,6 +60,26 @@ fn sides_at(px: vec2i) -> Sides {
     return Sides(select(far, here, here > 0.0 && here <= between), select(near, here, here > between), between);
 }
 
+// The depth up to which there is no fog yet along the pixel's line of sight, for fog that begins at a distance. Else 2, which none has.
+fn clear_to(px: vec2i) -> f32 {
+    if frame.fog_range.x != FOG_DISTANCE || frame.fog_range.y <= frame.eye.w { return 2.0; }
+    let ahead = max(frame.fog_range.y / length(ray_through(pane_uv(vec2f(px) + 0.5))), frame.eye.w);
+    // metres_of, the other way round.
+    return (frame.eye.w * frame.ahead.w / ahead - frame.eye.w) / (frame.ahead.w - frame.eye.w);
+}
+
+// Whether the pixel and all around it are nearer than any fog, or sky. Most of a picture is, and needs no search for edges.
+fn is_clear(px: vec2i) -> bool {
+    let enough = clear_to(px);
+    if depth_at(px) < enough { return false; }
+    var around = AROUND;
+    for (var i = 0; i < 8; i++) {
+        let depth = depth_near(px, around[i] * 1.4143);
+        if depth > 0.0 && depth < enough { return false; }
+    }
+    return true;
+}
+
 fn fog_at(px: vec2i, depth: f32) -> vec4f {
     // With no sky draw to cover the fog, empty pixels must stay clear.
     if frame.sky_zenith.w < 0.0 && depth_at(px) <= 0.0 { return vec4f(0.0); }

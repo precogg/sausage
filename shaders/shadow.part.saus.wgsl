@@ -52,6 +52,28 @@ fn sun_visible(world: vec3f, n: vec3f) -> f32 {
     return mix(lit, next, smoothstep(0.0, 1.0, over));
 }
 
+// For fine cutouts: one bilinear comparison in the containing cascade, with
+// the usual fade at the end of the last one. Keep the lighting position too.
+fn sun_visible_fast(world: vec3f, n: vec3f) -> f32 {
+    lit_world = vec4f(world, 1.0);
+    if frame.shadow.x < 0.5 { return 1.0; }
+    let reach = frame.cascade_ends.w;
+    if reach == 0.0 { return tile_visible_one(0, world, n); }
+    let metres = dot(world - frame.eye.xyz, frame.ahead.xyz);
+    if metres >= reach { return 1.0; }
+    let last = i32(frame.shadow.x + 0.5) - 1;
+    var i = 0;
+    var begin = 0.0;
+    while i < last && metres >= frame.cascade_ends[i] {
+        begin = frame.cascade_ends[i];
+        i++;
+    }
+    let lit = tile_visible_one(i, world, n);
+    if i < last { return lit; }
+    let over = 1.0 - (reach - metres) / max((reach - begin) * frame.shadow.y, 1e-4);
+    return mix(lit, 1.0, smoothstep(0.0, 1.0, over));
+}
+
 // The map around what the camera looks at. Nothing outside of it has a shadow.
 fn one_map(world: vec3f, n: vec3f) -> f32 {
     if frame.shadow.w < 1.5 {
@@ -100,8 +122,8 @@ fn tile_visible_one(i: i32, world: vec3f, n: vec3f) -> f32 {
 }
 
 fn tile_visible(i: i32, world: vec3f, n: vec3f) -> f32 {
-    // Distant cascades (far cascade on Medium, >72 m cascades on High) use one hardware-bilinear comparison tap.
-    if (frame.shadow.w < 2.5 && i >= 1) || i >= 2 {
+    // The last one on Medium, and on High those that the look has relaxed, use one hardware-bilinear comparison tap.
+    if f32(i) >= frame.sun_color.w {
         return tile_visible_one(i, world, n);
     }
     let soft = shadow_softness();
