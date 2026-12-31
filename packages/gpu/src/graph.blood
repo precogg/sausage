@@ -16,20 +16,21 @@ pub struct Pass {
 }
 
 @derive(Copy)
-priv struct Transient { desc: platform.TextureDesc = platform.TextureDesc {}, sampled: bool = false, written: bool = false, texture: platform.TextureId = platform.TextureId {} }
+priv struct Transient { desc: platform.TextureDesc = platform.TextureDesc {}, sampled: bool = false, first: u64 = std.u64.MAX, last: u64 = 0, texture: platform.TextureId = platform.TextureId {} }
 
 @derive(Copy)
-priv struct Pooled { desc: platform.TextureDesc, texture: platform.TextureId, used: u64 }
+priv struct Pooled { desc: platform.TextureDesc, texture: platform.TextureId, used: u64, last: u64, screen: u64 }
 
 priv const TRANSIENT: u32 = 0x8000_0000u32
-/// Textures nobody asked for in this many frames are released. Enough for a few targets of different sizes to take
-/// turns, small enough that dragging a window's edge does not pile them up.
+/// Count screen frames separately so offscreen work cannot evict the window's targets.
+/// Also age offscreen-only graphs, which may never draw to a screen.
 priv const KEEP_FRAMES: u64 = 4
 
 /// A frame: passes, their draws, and the data both use. Reuse one graph for every frame, so that a steady frame
 /// allocates nothing. Transient textures exist from the pass that writes them to the last that reads them, and come
 /// from a pool.
 pub struct Graph {
+    priv draw_view: [f32; 4] = [0.0f32; 4]
     priv names: Vec<str> = []
     priv passes: Vec<platform.PassDesc> = []
     priv draws: Vec<platform.DrawCall> = []
@@ -38,6 +39,7 @@ pub struct Graph {
     priv transients: Vec<Transient> = []
     priv pool: Vec<Pooled> = []
     priv frame: u64 = 0
+    priv screen: u64 = 0
     /// Buffer contents and shader data. Push words, and name them with `since`.
     pub data: Vec<u32> = []
 }
@@ -57,7 +59,7 @@ pub fn Graph.begin(mut g: Graph) {
 
 /// A texture for this frame only. Its `usage` follows from the passes.
 pub fn Graph.transient(mut g: Graph, desc: platform.TextureDesc) -> platform.TextureId {
-    g.transients.push(Transient { desc: platform.TextureDesc { usage: platform.TEX_TARGET, ..desc } })
+    g.transients.push(Transient { desc: platform.TextureDesc { usage: platform.TEX_TARGET | platform.TEX_TRANSIENT, ..desc } })
     platform.TextureId { raw: TRANSIENT | (g.transients.len() - 1).to_u32() }
 }
 
@@ -70,6 +72,7 @@ pub fn Graph.since(g: Graph, at: u64) -> platform.Words { platform.Words { at: a
 pub fn Graph.write(mut g: Graph, buffer: platform.BufferId, words: platform.Words) { g.writes.push(platform.BufferWrite { buffer, words }) }
 
 pub fn Graph.pass(mut g: Graph, move p: Pass) {
+    g.draw_view = [0.0f32; 4]
     let label = [0u8; 24]
     for i in 0..std.num.min(p.name.len(), 24u64) { label[i] = p.name.byte(i) }
     g.passes.push(platform.PassDesc {
@@ -90,11 +93,16 @@ pub fn Graph.bind(mut g: Graph, textures: [platform.TextureBind]) -> u32 {
 /// Draws of all passes so far.
 pub fn Graph.draw_count(g: Graph) -> u32 { g.draws.len().to_u32() }
 
+/// Override the viewport for subsequent draws in this pass. Zero restores the pass viewport.
+pub fn Graph.viewport(mut g: Graph, rect: [f32; 4]) { g.draw_view = rect }
+
 /// Adds a draw to the last pass.
 pub fn Graph.draw(mut g: Graph, d: platform.DrawCall) {
     let n = g.passes.len()
     if n == 0 { return }
-    g.draws.push(d)
+    if g.draw_view[2] > 0.0f32 && d.view[2] == 0.0f32 {
+        g.draws.push(platform.DrawCall { view: g.draw_view, ..d })
+    } else { g.draws.push(d) }
     g.passes[n - 1].draw_count += 1u32
 }
 
@@ -119,13 +127,19 @@ priv fn Graph.desc_of(g: Graph, d: Device, pass: u64, id: platform.TextureId, ro
 }
 
 priv fn Graph.reads(mut g: Graph, pass: u64, id: platform.TextureId, what: str) fails { core.Diagnostic } {
-    if transient_index(id) is .Some(i) && !g.transients[i].written {
-        fail g.fault(pass, "gpu.read_before_write", "it ${what} transient ${i}, which no earlier pass has drawn", "an earlier pass that draws it", "none", "move the pass that draws it up, or clear it here")
+    if transient_index(id) is .Some(i) {
+        if g.transients[i].first == std.u64.MAX {
+            fail g.fault(pass, "gpu.read_before_write", "it ${what} transient ${i}, which no earlier pass has drawn", "an earlier pass that draws it", "none", "move the pass that draws it up, or clear it here")
+        }
+        g.transients[i].last = pass
     }
 }
 
-priv fn Graph.wrote(mut g: Graph, id: platform.TextureId) {
-    if transient_index(id) is .Some(i) { g.transients[i].written = true }
+priv fn Graph.wrote(mut g: Graph, pass: u64, id: platform.TextureId) {
+    if transient_index(id) is .Some(i) {
+        if g.transients[i].first == std.u64.MAX { g.transients[i].first = pass }
+        g.transients[i].last = pass
+    }
 }
 
 /// Finds mistakes in terms of passes and names, before anything is submitted.
@@ -179,9 +193,10 @@ priv fn Graph.check(mut g: Graph, d: Device) fails { core.Diagnostic } {
                 }
             }
         }
-        g.wrote(p.color)
-        g.wrote(p.depth)
-        g.wrote(p.resolve)
+        g.wrote(i, p.color)
+        g.wrote(i, p.depth)
+        if p.resolve.valid() { let _ = g.desc_of(d, i, p.resolve, "resolve")? }
+        g.wrote(i, p.resolve)
     }
 }
 
@@ -202,25 +217,32 @@ priv fn Graph.needed(g: Graph, pass: u64, id: platform.TextureId) -> bool {
     false
 }
 
-/// Gives every transient a real texture that no other one has this frame.
+/// Visit in first-write order, even if the author reserved the final output first.
+/// A sampled input and its pass's output must never alias, so the comparison is strict.
 priv fn Graph.realise(mut g: Graph, mut d: Device) needs { platform.Gpu } fails { core.Diagnostic } {
-    for i in 0..g.transients.len() {
-        let t = g.transients[i]
-        if !t.written { continue }
-        let desc = platform.TextureDesc { usage: if t.sampled { platform.TEX_TARGET | platform.TEX_SAMPLED } else { platform.TEX_TARGET }, ..t.desc }
-        let found = platform.TextureId {}
-        for k in 0..g.pool.len() {
-            if g.pool[k].used != g.frame && g.pool[k].desc == desc {
-                g.pool[k].used = g.frame
-                found = g.pool[k].texture
-                break
+    for p in g.passes {
+        for id in [p.color, p.depth, p.resolve] {
+            let .Some(i) = transient_index(id) else { continue }
+            let t = g.transients[i]
+            if t.texture.valid() { continue }
+            let desc = platform.TextureDesc { usage: if t.sampled { t.desc.usage | platform.TEX_SAMPLED } else { t.desc.usage }, ..t.desc }
+            let found = platform.TextureId {}
+            for k in 0..g.pool.len() {
+                let entry = g.pool[k]
+                if (entry.used != g.frame || entry.last < t.first) && entry.desc == desc {
+                    g.pool[k].used = g.frame
+                    g.pool[k].screen = g.screen
+                    g.pool[k].last = t.last
+                    found = entry.texture
+                    break
+                }
             }
+            if !found.valid() {
+                found = d.texture(desc, [])?
+                g.pool.push(Pooled { desc, texture: found, used: g.frame, screen: g.screen, last: t.last })
+            }
+            g.transients[i].texture = found
         }
-        if !found.valid() {
-            found = d.texture(desc, [])?
-            g.pool.push(Pooled { desc, texture: found, used: g.frame })
-        }
-        g.transients[i].texture = found
     }
 }
 
@@ -234,6 +256,7 @@ pub fn Graph.submit(mut g: Graph, mut d: Device) needs { platform.Gpu } fails { 
     g.check(d)?
     d.settle_draws(g.draws.view_of())?
     g.frame += 1
+    if g.passes.any({ p => p.color == platform.SCREEN }) { g.screen += 1 }
     g.realise(mut d)?
     for i in 0..g.passes.len() {
         g.passes[i].keep_color = if g.needed(i, g.passes[i].color) { 1u32 } else { 0u32 }
@@ -248,7 +271,7 @@ pub fn Graph.submit(mut g: Graph, mut d: Device) needs { platform.Gpu } fails { 
     let ok = platform.Gpu.submit(g.passes.view_of(), g.draws.view_of(), g.binds.view_of(), g.writes.view_of(), g.data.view_of())
     let k = 0u64
     while k < g.pool.len() {
-        if g.pool[k].used + KEEP_FRAMES <= g.frame {
+        if g.pool[k].screen + KEEP_FRAMES <= g.screen || g.pool[k].used + 16 <= g.frame {
             d.release_texture(g.pool[k].texture)
             let last = g.pool.len() - 1
             g.pool[k] = g.pool[last]

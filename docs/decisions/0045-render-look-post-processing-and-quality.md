@@ -61,6 +61,7 @@ output       the picture, then the UI at the screen's size
 - **Decals, fog and see-through things are now in the scene's pass.** They had passes of their own because the depth they read was drawn after the scene. A frame with all three stores and loads its multisampled target once instead of three times.
 - **The sky comes after the solid things and the fog**, at the far plane. Its shader runs only where it is seen, and it takes back what the fog did to samples of the sky at the edges of things.
 - **Fog is two draws in that pass**, from the depth. At the edge of a thing they split the samples of a pixel into those before and those behind, so there is no halo. Whatever writes depth is in it without its shader knowing. See-through things write none, so the built-in ones fade themselves, and a game's shader calls `fogged(color, world)` or, for added light, `fogged_light(color, world)`, which goes to black and not to the fog's color.
+- **Occlusion is found for each pixel or for each 2x2,** as `RenderQuality.occlusion_size` says. `Auto` takes each pixel with `High` in a scene of up to 1440 lines.
 - **No compute shaders.** All of this is triangles that fill a pane.
 
 ### 4. What a shader may read
@@ -75,7 +76,7 @@ Shaders have to be cooked again, so `COOK_VERSION` goes up, and so does `SAUSAGE
 
 ### 6. Shadows
 
-Up to four cascades lie in one texture, as tiles of 2048. `Shadows.distance` turns them on; at 0 there is the one map around what the camera looks at. `High` has four. `Medium` has two and reaches to `split_3`, and `Low` has one and reaches to `split_2`, so that near shadows stay sharp on a weak machine too. Each cascade is a sphere around its part of the view and moves in whole texels, so that edges do not crawl. The number of cascades and the reach are uniforms, so changing them from frame to frame makes no pipeline and no stall. Contact shadows find what is too small for a texel by walking a few steps through the depth toward the sun.
+Up to four cascades lie in one texture, as tiles of 2048. `Shadows.distance` turns them on; at 0 there is the one map around what the camera looks at. `High` has four. `Medium` has two and reaches to `split_3`, and `Low` has one and reaches to `split_2`, so that near shadows stay sharp on a weak machine too. Each cascade is a sphere around its part of the view and moves in whole texels, so that edges do not crawl. The number of cascades and the reach are uniforms, so changing them from frame to frame makes no pipeline and no stall. From `Shadows.relaxed_from` on, 0 being nowhere, whole cascades cost less: one comparison instead of the soft filter, and what moves in them is drawn in every second frame, or every fourth with more than two panes. Only a game knows where its shadows stop mattering, so none are relaxed unless it says so, and the first two never are. Contact shadows find what is too small for a texel by walking a few steps through the depth toward the sun.
 
 ### 7. Post-processing
 

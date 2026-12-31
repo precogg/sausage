@@ -129,7 +129,7 @@ struct SgGpu {
     SDL_Window *window;
     SDL_GPUTextureFormat screen_format;
     SDL_GPUTextureFormat stencil_format; // INVALID when the device has none
-    uint32_t samples, sample_mask;
+    uint32_t samples, sample_mask, packed_sample_mask;
     uint32_t driver, shader_format; // SG_DRIVER_* and SG_SHADER_*
     char passed[384]; // why the drivers tried before it are not there; empty when the first one opened
     uint32_t present_mode;
@@ -494,7 +494,7 @@ bool sg_gpu_resize_headless(SgGpu *g, uint32_t width, uint32_t height) {
 
 // --- device ---
 
-SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask, g->driver, g->shader_format }; }
+SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask, g->driver, g->shader_format, g->packed_sample_mask }; }
 
 uint64_t sg_gpu_passed(const SgGpu *g, uint8_t *out, size_t len) {
     const size_t n = SDL_min(SDL_strlen(g->passed), len);
@@ -592,6 +592,11 @@ SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height, uint32
         return NULL;
     }
     start_workers(g);
+    const SDL_GPUTextureFormat packed = SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT;
+    if (SDL_GPUTextureSupportsFormat(g->dev, packed, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
+        for (uint32_t n = 1; n <= 8; n *= 2)
+            if (SDL_GPUTextureSupportsSampleCount(g->dev, packed, sample_count(n))) g->packed_sample_mask |= n;
+    }
     g->sample_mask = 1;
     for (uint32_t n = 2; n <= 8; n *= 2)
         if (SDL_GPUTextureSupportsSampleCount(g->dev, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, sample_count(n))
@@ -873,6 +878,8 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
         return sg_fail("texture.bad_size", "%ux%u is not a texture size", d->width, d->height);
     if (d->format == SG_FMT_NONE || d->format >= SG_FMT_SCREEN) return sg_fail("texture.bad_format", "a texture cannot be %s", format_name(d->format));
     if (!has_samples(g, d->samples)) return sg_fail("texture.bad_format", "%u samples are not supported here", d->samples);
+    if (d->format == SG_FMT_RG11B10F && (d->usage & SG_TEX_TARGET) && !(g->packed_sample_mask & d->samples))
+        return sg_fail("texture.bad_format", "Rg11b10Float targets do not support %u samples", d->samples);
     if (multisampled && (d->usage & SG_TEX_SAMPLED || d->mipmaps || len)) return sg_fail("texture.bad_format", "a multisampled texture can only be drawn to");
     if (!(d->usage & (SG_TEX_SAMPLED | SG_TEX_TARGET))) return sg_fail("texture.bad_format", "the texture has no usage");
     if (d->format == SG_FMT_DEPTH_STENCIL && (multisampled || d->usage & SG_TEX_SAMPLED)) return sg_fail("texture.bad_format", "a stencil has one sample per pixel and cannot be sampled");
@@ -1191,6 +1198,8 @@ uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *
     if (is_depth(d->color) || d->color >= SG_FMT_COUNT || (d->depth != SG_FMT_NONE && !is_depth(d->depth)))
         return sg_fail("pipeline.bad_target", "it cannot draw color to %s with depth in %s", format_name(d->color), format_name(d->depth));
     if (d->color == SG_FMT_NONE && d->depth == SG_FMT_NONE) return sg_fail("pipeline.bad_target", "it draws to nothing");
+    if (d->color == SG_FMT_RG11B10F && !(g->packed_sample_mask & d->samples))
+        return sg_fail("pipeline.bad_target", "Rg11b10Float targets do not support %u samples", d->samples);
     if (!has_samples(g, d->samples)) return sg_fail("pipeline.bad_target", "%u samples are not supported here", d->samples);
     if (d->topology > 1 || d->cull > 2 || d->blend >= SG_BLEND_COUNT || d->stencil >= SG_STENCIL_COUNT || d->depth_compare >= SG_COMPARE_COUNT) return sg_fail("pipeline.bad_state", "an unknown topology, cull, blend, stencil or compare mode");
     if (d->depth == SG_FMT_DEPTH_STENCIL ? d->samples != 1 || !g->stencil_format : d->stencil != SG_STENCIL_OFF)
@@ -1520,6 +1529,9 @@ static const char *pass_fault(SgGpu *g, const SgFrame *f, const SgPassDesc *p) {
 // Lets SDL give the pass fresh memory instead of waiting for the last frame's use of the texture. Once a frame is
 // enough: later passes follow in order.
 static bool may_cycle(SgGpu *g, Texture *t, bool overwritten) {
+    // The graph orders all transient accesses on the GPU. Leave those and
+    // attachment-only images in place, including the large MSAA color/depth pair.
+    if (t->desc.samples > 1 || !(t->desc.usage & SG_TEX_SAMPLED) || (t->desc.usage & SG_TEX_TRANSIENT)) return false;
     if (!overwritten || t == &g->screen || t->cycled_in == g->stats.frames) return false;
     t->cycled_in = g->stats.frames;
     return true;
@@ -1532,6 +1544,15 @@ static SDL_GPULoadOp load_op(uint32_t op) {
 // The smaller copies of a target follow whatever was drawn into it.
 static void refresh_mipmaps(SDL_GPUCommandBuffer *cmd, const Texture *t) {
     if (t && t->desc.mipmaps && t->desc.usage & SG_TEX_SAMPLED && (t->desc.width > 1 || t->desc.height > 1)) SDL_GenerateMipmapsForGPUTexture(cmd, t->gpu);
+}
+
+static void set_view(SDL_GPURenderPass *pass, Targets *t, const float *v) {
+    if (v[2] > 0.0f && v[3] > 0.0f) {
+        SDL_SetGPUViewport(pass, &(SDL_GPUViewport){ v[0], v[1], v[2], v[3], 0.0f, 1.0f });
+        int x0 = (int)SDL_max(v[0], 0.0f), y0 = (int)SDL_max(v[1], 0.0f);
+        int x1 = (int)SDL_min(v[0] + v[2], (float)t->width), y1 = (int)SDL_min(v[1] + v[3], (float)t->height);
+        t->clip = (SDL_Rect){ x0, y0, SDL_max(x1 - x0, 0), SDL_max(y1 - y0, 0) };
+    }
 }
 
 static bool run_pass(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f, size_t index) {
@@ -1566,17 +1587,22 @@ static bool run_pass(SgGpu *g, SDL_GPUCommandBuffer *cmd, const SgFrame *f, size
 
     const Texture *size = ct ? ct : dt;
     Targets t = { ct, dt, size->desc.width, size->desc.height, { 0, 0, (int)size->desc.width, (int)size->desc.height } };
-    const float *v = p->view;
-    if (v[2] > 0.0f && v[3] > 0.0f) {
-        SDL_SetGPUViewport(pass, &(SDL_GPUViewport){ v[0], v[1], v[2], v[3], 0.0f, 1.0f });
-        int x0 = (int)SDL_max(v[0], 0.0f), y0 = (int)SDL_max(v[1], 0.0f);
-        int x1 = (int)SDL_min(v[0] + v[2], (float)t.width), y1 = (int)SDL_min(v[1] + v[3], (float)t.height);
-        t.clip = (SDL_Rect){ x0, y0, SDL_max(x1 - x0, 0), SDL_max(y1 - y0, 0) };
-    }
+    const float full[4] = { 0, 0, (float)t.width, (float)t.height };
+    const float *base = p->view[2] > 0 && p->view[3] > 0 ? p->view : full;
+    const float *current = full;
     bool ok = true;
     for (uint32_t i = 0; i < p->draw_count; ++i) {
         const SgDrawCall *d = &f->draws[p->first_draw + i];
         fault = draw_fault(g, f, &t, d);
+        const float *view = d->view[2] > 0 && d->view[3] > 0 ? d->view : base;
+        if (view != current && memcmp(view, current, sizeof full) != 0) {
+            for (int j = 0; j < 4; ++j)
+                if (!(view[j] >= -32768.0f && view[j] <= 32768.0f)) fault = "the view is out of range";
+            if (!fault) {
+                set_view(pass, &t, view);
+                current = view;
+            }
+        }
         if (!fault) {
             draw(g, cmd, pass, f, &t, d);
             continue;

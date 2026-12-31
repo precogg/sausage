@@ -15,7 +15,7 @@ struct Frame {
     eye: vec4f,       // xyz: camera position; w: near plane (m)
     viewport: vec4f,  // xy: size of the pane in px; zw: where it begins
     sun_dir: vec4f,   // xyz: toward the sun
-    sun_color: vec4f, // rgb: linear, times energy
+    sun_color: vec4f, // rgb: linear, times energy; w: how many cascades have a soft edge, from the first on
     ambient: vec4f,   // rgb: linear, times energy; w: how much of the ambient light is the sky's instead
     sky: vec4f,       // rgb: linear background, faintly reflected by every surface
     ahead: vec4f,     // xyz: where the camera looks; w: far plane (m)

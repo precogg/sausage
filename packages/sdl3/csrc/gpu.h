@@ -16,7 +16,7 @@
 #define SG_SCREEN 0x7fffffffu
 
 enum { SG_FMT_NONE, SG_FMT_RGBA8, SG_FMT_RGBA8_SRGB, SG_FMT_RGBA16F, SG_FMT_DEPTH32, SG_FMT_R8, SG_FMT_RG8, SG_FMT_RG11B10F, SG_FMT_DEPTH_STENCIL, SG_FMT_SCREEN, SG_FMT_COUNT };
-enum { SG_TEX_SAMPLED = 1, SG_TEX_TARGET = 2 };
+enum { SG_TEX_SAMPLED = 1, SG_TEX_TARGET = 2, SG_TEX_TRANSIENT = 4 };
 enum { SG_BUF_VERTEX = 1, SG_BUF_INDEX = 2, SG_BUF_STORAGE = 4 };
 enum { SG_BLEND_NONE, SG_BLEND_PREMULTIPLIED, SG_BLEND_ALPHA, SG_BLEND_ADDITIVE, SG_BLEND_MULTIPLY, SG_BLEND_PREMULTIPLIED_ADDITIVE, SG_BLEND_COUNT };
 enum { SG_STENCIL_OFF, SG_STENCIL_INSIDE, SG_STENCIL_PUSH, SG_STENCIL_POP, SG_STENCIL_COUNT };
@@ -69,10 +69,11 @@ typedef struct SgDrawCall {
     uint32_t count, instances, first, first_instance;
     uint32_t clip[4];
     uint32_t stencil_ref;
+    float view[4];
 } SgDrawCall;
 // `driver` is platform.GpuDriver's.
 enum { SG_DRIVER_NONE, SG_DRIVER_VULKAN, SG_DRIVER_D3D12, SG_DRIVER_METAL };
-typedef struct SgGpuCaps { uint32_t samples, sample_mask, driver, shader_format; } SgGpuCaps;
+typedef struct SgGpuCaps { uint32_t samples, sample_mask, driver, shader_format, packed_sample_mask; } SgGpuCaps;
 typedef struct SgScreenSize { uint32_t width, height, ready, failed; } SgScreenSize;
 
 typedef struct SgGpuStats {
