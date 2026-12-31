@@ -1,0 +1,212 @@
+namespace net
+
+/// What the runner does for the links in every frame.
+priv extern service Meanwhile {
+    fn keep_alive() = "sausage_net_keep_alive"
+    fn service(ctx: u64) = "sausage_net_service"
+    fn limits(ctx: u64, after_ms: u32, peer_bytes: u64, all_bytes: u64) = "sausage_net_hold_limits"
+    fn leave_limit(ctx: u64, leave_ms: u32) = "sausage_net_leave_limit"
+    fn waiting(ctx: u64, mut out: [u64]) = "sausage_net_waiting"
+}
+
+/// Polls both links until each has seen something, or too many polls passed.
+priv fn both(a: platform.LinkId, b: platform.LinkId) -> (platform.NetEvent, platform.NetEvent) needs { platform.Sockets, Meanwhile } {
+    let (at_a, at_b) = (platform.NetEvent {}, platform.NetEvent {})
+    for _ in 0..200000 {
+        // An answer that the other waits for goes out only with the next service.
+        Meanwhile.keep_alive()
+        if at_a.kind == .None { at_a = platform.Sockets.poll(a) }
+        if at_b.kind == .None { at_b = platform.Sockets.poll(b) }
+        if at_a.kind != .None && at_b.kind != .None { break }
+    }
+    (at_a, at_b)
+}
+priv fn code_of_host(port: u16, max_peers: u32) -> str needs { platform.Sockets } {
+    try { platform.Sockets.close(platform.Sockets.host(port, max_peers, 2u32)?); "opened" } catch { d => d.code }
+}
+
+/// Links are of the whole process, so this is one test and not several.
+test "links open, talk, are found again by number, and close for good" {
+    provide { Raw, Sockets, Meanwhile } {
+        let host = platform.Sockets.host(0u16, 4u32, 2u32)?
+        let info = platform.Sockets.info(host)
+        assert host.valid() && info.open == 1u32 && info.port != 0u32 && info.max_peers == 4u32 && info.peers == 0u32
+        let client = platform.Sockets.connect("127.0.0.1", info.port.to_u16(), 2u32)?
+        assert platform.Sockets.links() == [host, client].to_vec()
+        let (h, c) = both(host, client)
+        assert h.kind == .Connected && c.kind == .Connected
+
+        provide { platform.NetOver(client) } { platform.Net.send_reliable(0u32, 1u8, [1u8, 2u8]) }
+        provide { platform.NetOver(host) } { platform.Net.send_reliable(h.peer_id, 0u8, [3u8]); assert platform.Net.peer_count() == 1u32 }
+        // What arrives while nobody polls is kept, as while a trap holds the game.
+        for _ in 0..2000 { Meanwhile.keep_alive() }
+        let (h, c) = both(host, client)
+        assert h.kind == .Packet && h.channel == 1u8 && h.data == [1u8, 2u8].to_vec() && c.data == [3u8].to_vec()
+        // The other three calls of `Net`, over links.
+        let into = [0u8; 8]
+        provide { platform.NetOver(client) } { platform.Net.send_unordered(0u32, 1u8, [4u8, 5u8, 6u8]) }
+        let a = platform.NetArrival {}
+        for _ in 0..200000 {
+            Meanwhile.keep_alive()
+            a = provide { platform.NetOver(host) } { platform.Net.receive(mut into) }
+            if a.kind != .None { break }
+        }
+        assert a.kind == .Packet && a.channel == 1u8 && a.length == 3u32 && into[0] == 4u8 && into[2] == 6u8 && into[3] == 0u8
+        platform.Sockets.send(host, 77u32, 0u8, [1u8], true)
+        assert platform.Sockets.info(host).failed_sends == 1u32
+
+        assert code_of_host(info.port.to_u16(), 4u32) == "net.bind_failed" && code_of_host(0u16, 5000u32) == "net.bad_limit"
+        let why = try { let _ = platform.Sockets.connect("not a host name", 1u16, 2u32)?; "opened" } catch { d => d.code }
+        assert why == "net.bad_address"
+
+        provide { platform.NetOver(host) } { platform.Net.drop_peer(a.peer_id); assert platform.Net.peer_count() == 0u32 }
+        let (h, c) = both(host, client)
+        assert h.kind == .Disconnected && h.peer_id == a.peer_id && c.kind == .Disconnected && platform.Sockets.info(host).open == 1u32
+
+        platform.Sockets.close(host)
+        platform.Sockets.close(host)
+        platform.Sockets.close(client)
+        assert platform.Sockets.links().is_empty() && platform.Sockets.info(host) == platform.LinkInfo {} && platform.Sockets.poll(host).kind == .None
+        // Nobody who kept an old number meets another's link.
+        let next = platform.Sockets.host(0u16, 1u32, 2u32)?
+        assert next.raw > client.raw
+        platform.Sockets.close(next)
+
+        let made: Vec<platform.LinkId> = []
+        for _ in 0..64 { made.push(platform.Sockets.host(0u16, 1u32, 1u32)?) }
+        assert code_of_host(0u16, 1u32) == "net.too_many_links"
+        for l in made { platform.Sockets.close(l) }
+        assert code_of_host(0u16, 1u32) == "opened"
+    }
+}
+
+/// Events and bytes that wait in a host's queue.
+priv fn waits(e: Endpoint) -> (u64, u64) needs { Meanwhile } { let out = [0u64; 2]; Meanwhile.waiting(e.handle, mut out); (out[0], out[1]) }
+/// The peer's side goes on, and the host's is only kept alive, as while the game stands still.
+priv fn stands_still(host: Endpoint, clients: [u64], rounds: u64) needs { Raw, Meanwhile } {
+    for _ in 0u64..rounds {
+        Meanwhile.service(host.handle)
+        for c in clients { provide { Live(c) } { let _ = platform.Net.poll() } }
+    }
+}
+priv fn next_of(host: Endpoint) -> platform.NetEvent needs { Raw } { provide { Live(host.handle) } { platform.Net.poll() } }
+/// Polls until something comes.
+priv fn wait_for(host: Endpoint, clients: [u64]) -> platform.NetEvent needs { Raw, Meanwhile } {
+    for _ in 0..200000 {
+        let e = next_of(host)
+        if e.kind != .None { return e }
+        for c in clients { provide { Live(c) } { let _ = platform.Net.poll() } }
+    }
+    platform.NetEvent {}
+}
+priv const ROUNDS: u64 = 4000u64
+
+test "while nobody polls the queue keeps joins, ends and reliable packets in order, and drops the others" {
+    provide { Raw, Meanwhile } {
+        let host = Endpoint.host(0u16, 4u32, 2u32)?
+        defer host.close()
+        let port = host.stats().port.to_u16()
+        let a = Endpoint.connect("127.0.0.1", port, 2u32)?
+        defer a.close()
+        let first = wait_for(host, [a.handle])
+        assert first.kind == .Connected
+        Meanwhile.limits(host.handle, 0u32, 1_000_000u64, 2_000_000u64)
+        provide { Live(a.handle) } {
+            for i in 0u32..20u32 { platform.Net.send_reliable(0u32, 0u8, [i.to_u8()]); platform.Net.send_unreliable(0u32, 1u8, [200u8]) }
+        }
+        stands_still(host, [a.handle], ROUNDS)
+        let b = Endpoint.connect("127.0.0.1", port, 2u32)?
+        stands_still(host, [a.handle, b.handle], ROUNDS)
+        provide { Live(b.handle) } { platform.Net.send_reliable(0u32, 0u8, [77u8]) }
+        stands_still(host, [a.handle, b.handle], ROUNDS)
+        b.close()
+        stands_still(host, [a.handle], ROUNDS)
+        // 21 packets of a byte, a join and an end, with 64 for each.
+        assert waits(host) == (23u64, 23u64 * 64u64 + 21u64)
+        for i in 0u32..20u32 { let e = next_of(host); assert e.kind == .Packet && e.peer_id == first.peer_id && e.data == [i.to_u8()].to_vec() }
+        let joined = next_of(host)
+        assert joined.kind == .Connected && joined.peer_id != first.peer_id
+        let said = next_of(host)
+        assert said.kind == .Packet && said.peer_id == joined.peer_id && said.data == [77u8].to_vec()
+        let left = next_of(host)
+        assert left.kind == .Disconnected && left.peer_id == joined.peer_id
+        assert next_of(host).kind == .None && waits(host) == (0u64, 0u64)
+        // Whom the game drops says nothing more, also what waits already.
+        provide { Live(a.handle) } { platform.Net.send_reliable(0u32, 0u8, [1u8]) }
+        stands_still(host, [a.handle], ROUNDS)
+        assert waits(host).0 == 1u64
+        provide { Live(host.handle) } { platform.Net.drop_peer(first.peer_id) }
+        assert waits(host) == (0u64, 0u64) && next_of(host).kind == .Disconnected && next_of(host).kind == .None
+    }
+}
+
+test "when all together say too much while nobody polls, the one that said the most ends, not the one that speaks last" {
+    provide { Raw, Meanwhile } {
+        let host = Endpoint.host(0u16, 8u32, 2u32)?
+        defer host.close()
+        let port = host.stats().port.to_u16()
+        let (a, b, friend) = (Endpoint.connect("127.0.0.1", port, 2u32)?, Endpoint.connect("127.0.0.1", port, 2u32)?, Endpoint.connect("127.0.0.1", port, 2u32)?)
+        defer a.close()
+        defer b.close()
+        defer friend.close()
+        let _ = wait_for(host, [a.handle])
+        let most = wait_for(host, [b.handle])
+        let quiet = wait_for(host, [friend.handle])
+        assert quiet.kind == .Connected
+        Meanwhile.limits(host.handle, 0u32, 10_000u64, 15_000u64)
+        // Each of the two is below its own limit, and both are just below that for all.
+        provide { Live(a.handle) } { for _ in 0..6 { platform.Net.send_reliable(0u32, 0u8, [5u8; 1000]) } }
+        stands_still(host, [a.handle, b.handle, friend.handle], ROUNDS)
+        provide { Live(b.handle) } { for _ in 0..8 { platform.Net.send_reliable(0u32, 0u8, [6u8; 1000]) } }
+        stands_still(host, [a.handle, b.handle, friend.handle], ROUNDS)
+        assert waits(host).1 == 14u64 * 1064u64 && host.stats().peers == 3u32
+        provide { Live(friend.handle) } { platform.Net.send_reliable(0u32, 0u8, [7u8; 100]) }
+        stands_still(host, [a.handle, b.handle, friend.handle], ROUNDS)
+        assert host.stats().peers == 2u32
+        let (heard, ended) = (0u32, 0u32)
+        loop {
+            let e = next_of(host)
+            if e.kind == .None { break }
+            if e.kind == .Packet && e.peer_id == quiet.peer_id { heard += 1u32 }
+            if e.kind == .Disconnected { ended = e.peer_id }
+        }
+        assert heard == 1u32 && ended == most.peer_id
+    }
+}
+
+test "the queue is bounded for each peer and in all, and a peer that goes beyond ends" {
+    provide { Raw, Meanwhile } {
+        let host = Endpoint.host(0u16, 8u32, 2u32)?
+        defer host.close()
+        let port = host.stats().port.to_u16()
+        let (a, b) = (Endpoint.connect("127.0.0.1", port, 2u32)?, Endpoint.connect("127.0.0.1", port, 2u32)?)
+        defer a.close()
+        defer b.close()
+        let one = wait_for(host, [a.handle])
+        let two = wait_for(host, [b.handle])
+        assert one.kind == .Connected && two.kind == .Connected
+        Meanwhile.limits(host.handle, 0u32, 10_000u64, 15_000u64)
+        // One that stays below keeps its place; the other says 40 times 1000 bytes.
+        provide { Live(b.handle) } { for _ in 0..4 { platform.Net.send_reliable(0u32, 0u8, [5u8; 1000]) } }
+        stands_still(host, [a.handle, b.handle], ROUNDS)
+        provide { Live(a.handle) } { for _ in 0..40 { platform.Net.send_reliable(0u32, 0u8, [6u8; 1000]) } }
+        let most = 0u64
+        for _ in 0u64..ROUNDS { stands_still(host, [a.handle, b.handle], 1u64); most = std.num.max(most, waits(host).1) }
+        assert most <= 15_000u64 && most > 4u64 * 1064u64 && host.stats().peers == 1u32
+        for _ in 0..4 { let e = next_of(host); assert e.kind == .Packet && e.peer_id == two.peer_id && e.data.len() == 1000u64 }
+        let gone = next_of(host)
+        assert gone.kind == .Disconnected && gone.peer_id == one.peer_id && next_of(host).kind == .None
+
+        // In all: four more peers, each below its own limit.
+        let more = [Raw.connect(std.bytes.of_str("127.0.0.1"), port, 2u32) for _ in 0..3]
+        for _ in 0..3 { assert wait_for(host, more).kind == .Connected }
+        for c in more { provide { Live(c) } { for _ in 0..7 { platform.Net.send_reliable(0u32, 0u8, [7u8; 1000]) } } }
+        most = 0u64
+        for _ in 0u64..ROUNDS { stands_still(host, more, 1u64); most = std.num.max(most, waits(host).1) }
+        assert most <= 15_000u64 + 3u64 * 64u64 && most > 10_000u64 && host.stats().peers < 4u32
+        let ends = 0u32
+        loop { let e = next_of(host); if e.kind == .None { break }; if e.kind == .Disconnected { ends += 1u32 } }
+        assert ends + host.stats().peers == 4u32 && waits(host) == (0u64, 0u64)
+        for c in more { Raw.destroy(c) }
+    }
+}

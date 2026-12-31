@@ -1,0 +1,827 @@
+/// The host's side of a session (ADR 0079): it runs the only simulation, tells its guests what became of it, and hears what
+/// they want to do. `guest.blood` is the other side.
+///
+/// The smallest host. `Schema` is the same on both sides, and `State` is the game's own, with a `netcode.Seats` in it:
+///
+///     // Once, beside the state and not in it. The transport is whatever provides `platform.Net`, with two channels at least.
+///     let host = netcode.Host.open(my_schema(), netcode.HostOptions { content: BUILD, files: platform.sim_files(), code: "ABCD", max_members: 4u32 })?
+///     let state = State { seats: netcode.Seats.new(16u32) }
+///     let (net, row, command) = (host.tick_input(), host.row(0u32), host.command_row())    // made once, used for ever
+///     let message = netcode.Message {}
+///
+///     // Every tick, 60 times a second, also in menus and pauses, with the services `Net`, `Telemetry`, `Random`, `Assets` and `Keeper`,
+///     // which is `platform.NoKeeper` in a game that ships and in tests:
+///     my_pad(mut command); host.command(0u32, command)              // the players of this machine are member 0
+///     host.hear(tick, state.seats, mut net)                         // the network, into plain data
+///     while host.heard(mut message) { .. }                          // what guests said; gone at the next `hear`
+///     host.watch_files()                                            // ends the session, `host.problem()`, when a mod broke meanwhile
+///
+///     // The game's tick. Of the network it reads `net` and nothing else, so it can be run again from the same `net`.
+///     state.seats.follow(net.news, net.tick)                        // who is away, back, or has left
+///     for n in net.news { if n.change == .Asked { .. } }            // who wants to play: see `Seats.sit`, `Seats.give`
+///     for seat in 0u32..16u32 {
+///         if net.command(seat, mut row_of_commands) is .Some(info) { .. }      // `info.repeated`: how stale it is
+///     }
+///
+///     // What came of it, for the guests. A row that is not put again stays as it is.
+///     row.clear(); row.put_v3(place); row.put_quat(turn)            // in the order of the kind's fields
+///     host.put(0u32, slot, row)
+///     host.send(state.seats)                                        // each tick; state goes out on every second
+///
+///     // At the end. Then go on with `hear` for half a second, or the transport cannot deliver it.
+///     host.close("good night")
+///
+/// **More of it:**
+/// - `host.remove(kind, slot)` empties a slot. `host.cut(kind, slot)` says that the thing jumped, so that nobody draws the way.
+/// - `host.want(member, kind, slot, every, weight)`: how often a guest needs a row. `host.guests(mut members)` lists them,
+///   also those that only watch. The host keeps what was wanted while a member is away.
+/// - `host.say(member, bytes)`: up to 32 KiB, reliable. Who is away does not hear it: say it again at the news `Back`.
+/// - `host.refuse` and `host.kick` remove a member; its seats open with the news `Left` of the next tick.
+///
+/// **What a tick may count on:**
+/// - The commands of `net` are those of the seats as they were given to `hear`, in the order of the seats. A seat whose member
+///   is away has its last command again, with `repeated` going up: let something else play it, or let it stand.
+/// - `Seats` may go back with the state, as when a game loads or rewinds. The news of the next tick then says again who is away,
+///   back or gone, so `follow` brings the table in line.
+/// - `tick` is the game's, and may go back too. Guests see a count of the session's own, which only goes up and is the same as
+///   `tick` until then. When `tick` is not the one after the last, and not the last again, all rows are cut, so that none is
+///   seen to slide, and the news has `Back` for everyone who is here: say again what they have to know.
+/// - Who had asked for a seat, and has none in the table after such a jump, asks again by itself; who had given one up, and has
+///   it in the table, gives it up again.
+/// - Counters of presses that the state keeps go back with it, and those of the commands do not. Let the first command of each
+///   seat after the jump only say where its counters are, or everyone does again what was pressed since.
+///
+/// **Under `sausage dev`** (ADR 0086): name the transport's link in the options. The session then outlives a reload of the code: a
+/// new `Host` with the same link goes on where the last one ended, and the members see nothing of it. And a tick that runs again,
+/// in a loop, on the timeline or from a take, is given what it was given then, and says nothing to anybody. What the game has to
+/// know of it:
+/// - The new one has no row. Put every row in every tick: one that is not put any more is gone, and what is put while a tick runs
+///   again does not count. The same is true of `want`, which a new one does not know either.
+/// - What a guest said, and what was to be said to one, in a tick that trapped is lost. Who asked for a seat then asks again.
+/// - The first tick of new code is on trial. It has the commands of the tick before again, and no news. `say` is false in it: say it
+///   in the next one.
+/// - What guests say is on takes, as it was said. So let nobody say a secret.
+/// - A tick that runs again has all that `hear` gave, and `heard`, `guests` and `say` answer as they did then. `view` tells of now:
+///   rules that read it go another way.
+///
+/// After the first seconds nothing here uses the heap, but for joining, leaving, seats, messages, mistakes and views.
+namespace netcode
+
+/// Of one message, from the host and from a guest.
+pub const MAX_SAY_HOST: u64 = 32768u64
+pub const MAX_SAY_GUEST: u64 = 4096u64
+/// Input packets of one guest that are read in one tick. A guest sends one.
+pub const MAX_INPUT_PACKETS: u32 = 8u32
+/// What a member may say in one tick, with 64 bytes more for each packet. `Guest.say` keeps a guest far below it, even when all
+/// it said in ten seconds comes at once. As a reliable message may not get lost unseen, a member that says more is removed.
+pub const MAX_TALK: u64 = 131072u64
+/// The same for a host under `sausage dev`. It may have stood still for an hour, in which a guest may say 15 MB, and it has no
+/// clock to tell. So what one tick finds may be all of that.
+priv const MAX_PILED_TALK: u64 = 16777216u64
+priv const TALK_COST: u64 = 64u64
+/// No flood keeps `hear` in its loop for longer than this many packets. The rest waits for the next tick.
+priv const MAX_ARRIVALS: u32 = 4096u32
+/// The share that each member has in that. A guest sends one packet a tick, and a few more when it talks.
+priv const PACKET_SHARE: u32 = 64u32
+/// Packets beyond its share, over many ticks, after which a member is removed. All that a guest sends in half a minute without a
+/// connection may come at once, and is less.
+priv const MAX_PILED: u32 = 4096u32
+pub const MAX_SEATS: u32 = 256u32
+
+/// It has the code, so it does not go into JSON.
+pub struct HostOptions {
+    /// One number for the game's build. A guest's has to be the same.
+    pub content: u64 = 0u64
+    /// What the game reads, with the mods: `platform.sim_files()`. A guest's have to be the same, but for what the game calls
+    /// `cosmetic_only`, and one that has others hears which. Without it nobody compares them. See files.blood.
+    pub files: platform.SimFiles = platform.SimFiles {}
+    /// What a guest has to know to join. "" for nothing. Take 5 letters or more, drawn by chance: see `Members` on guessing.
+    pub code: str = ""
+    /// Machines, this one with them. Open the transport for more: `platform.Sockets.host(port, netcode.places(8u32), 2u32)`.
+    pub max_members: u32 = 8u32
+    /// How many seats the game's `Seats` has, so that `tick_input` has room for them.
+    pub seats: u32 = 32u32
+    /// State for each guest in a second.
+    pub budget_bytes: u32 = 72000u32
+    /// How long the seats of a member that is away are kept, and after how long without a packet it is away.
+    pub hold_s: f32 = 60.0f32
+    pub silence_s: f32 = 5.0f32
+    /// The link that the session runs over, so that `sausage dev` can keep what it needs to outlive the code around it, and what
+    /// each tick was given. Over a transport without links any number but 0, the same after each reload. With 0 nothing is kept.
+    pub link: platform.LinkId = platform.LinkId {}
+}
+
+/// Something that the game says: bytes of its own making.
+@derive(Eq)
+pub struct Message {
+    /// Who said it. 0 is the host.
+    pub member: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// What the host has for the guest in each place, which is `Members.slot`.
+@derive(Copy)
+priv struct HostLink {
+    /// 0 for nobody.
+    member: u32 = 0u32
+    /// Bit 0 for `local` 0: who had a seat at the last tick.
+    players: u32 = 0u32
+    /// In this tick.
+    input_packets: u32 = 0u32
+    talk: u64 = 0u64
+    over_limit: u64 = 0u64
+    /// Packets of any sort, less `PACKET_SHARE` for each tick.
+    piled: u32 = 0u32
+    input: PerSecond = PerSecond {}
+}
+
+/// Sums that only go up, to tell what one tick added.
+@derive(Copy)
+priv struct HostSums { state_bytes: u64 = 0u64, rows_whole: u64 = 0u64, rows_delta: u64 = 0u64, starved: u64 = 0u64, late: u64 = 0u64 }
+
+/// The tickets of all members and the code are in it: `view` is what a log may have.
+pub struct Host {
+    priv plan: Plan
+    priv seats: u32
+    priv members: Members
+    priv state: StateSender
+    /// Member 0 is the host, and the guest in place 0 is 1.
+    priv inbox: CommandInbox
+    priv links: Vec<HostLink>
+    /// The players of this machine that had a seat at the last tick, and what they do next.
+    priv players: u32 = 0u32
+    priv own: OwnCommands
+    /// The session's tick: the one that `hear` was called for last. `.None` before the first.
+    priv now: Option<u32> = .None
+    /// The game's own tick then.
+    priv game_tick: Option<u32> = .None
+    /// Calls of `hear`.
+    priv steps: u64 = 0u64
+    priv closed: bool = false
+    /// Why it closed by itself.
+    priv problem: Option<core.Diagnostic> = .None
+    priv watch: FilesWatch = FilesWatch {}
+    /// What `platform.Keeper` calls the session, whether it was asked, and whether it keeps anything.
+    priv key: u32
+    priv asked_keeper: bool = false
+    priv kept: bool = false
+    /// The note has the tickets of everybody in it.
+    priv note: BitWriter
+    priv resumed: bool = false
+    priv note_problem: Option<core.Diagnostic> = .None
+    /// How this tick runs: one that is not live says nothing to the network. And the game's tick in which this host was on trial,
+    /// before its first live one.
+    priv source: platform.TickSource = .Live
+    priv tape: Tape
+    priv then: HostThen = HostThen {}
+    priv trial: Option<u32> = .None
+    priv out: Outbox = Outbox {}
+    priv into: Vec<u8>
+    priv w: BitWriter
+    priv messages: Vec<Message> = []
+    priv next_message: u64 = 0u64
+    priv unheard: u64 = 0u64
+    priv mistakes: Mistakes
+    /// For the counters: in this tick, and the sums at the last one that was told.
+    priv input_bytes: u64 = 0u64
+    priv repeated: u32 = 0u32
+    priv sums: HostSums = HostSums {}
+    priv told_at: u64 = 0u64
+}
+
+/// Refuses a schema that cannot be used (see `Schema.check`), an option (`netcode.bad_option`, with the option as `path`), and
+/// a budget that could never pay for the largest row (`netcode.low_budget`). Makes every buffer.
+pub fn Host.open(move schema: Schema, move options: HostOptions) -> Host fails { core.Diagnostic } {
+    let plan = Plan.open(move schema)?
+    if options.seats > MAX_SEATS { fail bad_option("seats", "0 to ${MAX_SEATS} seats", "${options.seats}") }
+    let (seats, budget, places) = (options.seats, options.budget_bytes, std.num.max(options.max_members, 1u32) - 1u32)
+    let members = Members.open(plan, MembersOptions { content: options.content, files: options.files.clone(), code: options.code.clone(), max_members: options.max_members, hold_s: options.hold_s, silence_s: options.silence_s })?
+    let state = StateSender.open(plan, places, budget)?
+    let (inbox, own, tape) = (CommandInbox.open(plan, places + 1u32), own_commands(plan), tape_for(plan))
+    Host {
+        plan, seats, members, state, inbox, own, tape, key: options.link.raw, note: BitWriter.sized(0u64), links: Vec.filled<HostLink>(places.to_u64(), HostLink {}),
+        into: Vec.filled<u8>(MAX_SAY_GUEST + 1u64, 0u8), w: BitWriter.sized(PACKET_BYTES.to_u64()), mistakes: mistakes(),
+    }
+}
+
+/// For `hear`, with room for all seats.
+pub fn Host.tick_input(h: Host) -> TickInput { TickInput.sized(h.plan, h.seats) }
+/// An empty row of a kind, for `put`, and one for commands. A kind that there is not has no fields.
+pub fn Host.row(h: Host, kind: u32) -> Row { if kind.to_u64() < h.plan.kinds.len() { h.plan.kinds[kind.to_u64()].row() } else { Row {} } }
+pub fn Host.command_row(h: Host) -> Row { h.plan.command.row() }
+
+// -------- a tick: what comes in --------
+
+/// What a player of this machine does in the tick to come. Before `hear`; the last one given counts. Without it the tick gets
+/// the player's last command again.
+pub fn Host.command(mut h: Host, local: u32, row: Row) { give_command(mut h.own, local, row) }
+
+/// Reads all that came, and makes `out` for the tick `tick`: the news of members, and a command for each seat of `seats` that
+/// somebody holds. Once for each tick of the host, before the game's own; `seats` is the table as that tick finds it.
+///
+/// Under `sausage dev` the host may stand still for as long as a person looks at a trap: its guests wait for an hour and not for
+/// 10 s, and none is removed for being silent, or for what it said meanwhile. A tick that is not live is given what the tape has.
+pub fn Host.hear(mut h: Host, tick: u32, seats: Seats, mut out: TickInput) needs { platform.Net, platform.Telemetry, std.sys.Random, platform.Keeper } {
+    let how = tape_ask(mut h.tape, h.key, h.source)
+    h.source = how.source
+    if h.source != .Live { h.hear_again(tick, seats, how.length.to_u64(), mut out); return }
+    let resumed = h.go_on()
+    let now = if h.now is .Some(last) { std.num.max(tick, tick_plus(last, 1u32)) } else { tick }
+    h.now = .Some(now)
+    h.steps += 1u64
+    if h.game_tick is .Some(last) {
+        // The first tick of this host may have been one on trial, and that went on from the last one's.
+        let from = h.trial ?? tick
+        let goes_on = from == tick_plus(last, 1u32) && (h.trial.is_none() || tick == tick_plus(from, 1u32))
+        // A menu may stand on one tick. After a reload it means that the last host's tick never ended.
+        if !goes_on && !(tick == last && !resumed) { h.jumped(seats) }
+    } else { skip_numbers(mut h.members, seats) }
+    h.game_tick = .Some(tick)
+    h.trial = .None
+    h.start_tick(seats, now)
+    h.receive_all(now)
+    h.let_wait(now)
+    out.clear(now)
+    h.members.step(mut out.news, mut h.out)
+    h.log_news(out.news)
+    h.mend_news(seats, mut out.news)
+    h.tidy()
+    h.post()
+    log_mistakes(mut h.mistakes)
+
+    // All packets are in, so what is taken now is the best there is.
+    h.repeated = 0u32
+    for i in 0u64..seats.seats.len() {
+        let seat = seats.seats[i]
+        if seat.use == .Open || seat.local >= MAX_LOCALS { continue }
+        // One whose member left in this very tick has no command any more.
+        let .Some(place) = h.place_of(seat.member) else { continue }
+        h.inbox.take(i.to_u32(), place, seat.local, mut out)
+    }
+    // The game's own count from here on.
+    out.tick = tick
+    let ahead = now - tick
+    for c in mut out.commands {
+        if c.repeated > 0u32 { h.repeated += 1u32 }
+        c.tick -= std.num.min(c.tick, ahead)
+    }
+    if h.tape.on { h.keep_tick(seats, out) }
+    h.keep_note()
+}
+
+/// For the tape, before the game's rules run.
+priv fn Host.keep_tick(mut h: Host, seats: Seats, net: TickInput) needs { platform.Keeper, platform.Telemetry } {
+    h.then.closed = h.closed
+    h.then.members.clear()
+    for m in h.members.all { h.then.members.push(TapedMember { number: m.number, here: m.peer.is_some() }) }
+    begin_tape(mut h.tape.w, TAPE_OF_HOST)
+    put_then(mut h.tape.w, h.then)
+    put_news(mut h.tape.w, net.news)
+    put_command_head(mut h.tape.w, net.commands.len(), h.tape.fields)
+    for c in net.commands {
+        let seat = seats.seats[c.seat.to_u64()]
+        let player = ((h.place_of(seat.member) ?? 0u32) * MAX_LOCALS + seat.local).to_u64()
+        put_command(mut h.tape.w, h.plan.command, net.tick, c, h.inbox.used[player * h.inbox.ring.size..(player + 1u64) * h.inbox.ring.size])
+    }
+    put_messages(mut h.tape.w, h.messages)
+    tape_keep(mut h.tape, h.key)
+}
+
+/// A tick that is not live: from the tape, and nothing of the session moves. One on trial gets the commands of the tick before.
+priv fn Host.hear_again(mut h: Host, tick: u32, seats: Seats, length: u64, mut out: TickInput) needs { platform.Keeper, platform.Telemetry } {
+    h.start_quiet()
+    // They were for a tick that was played before.
+    h.own.given = [false; 4]
+    let trial = h.source == .Takeover
+    if trial { h.trial = .Some(tick) }
+    out.clear(if trial { tick - std.num.min(tick, 1u32) } else { tick })
+    h.then.known = h.read_tape(length, mut out)
+    if !trial { return }
+    if h.key == 0u32 { out.clear(tick); return }
+    h.then.known = true
+    // Nothing that is said now goes out, and the rules must not think that it does: `say` is false, also when the tick runs again.
+    h.then.closed = true
+    h.messages.clear()
+    tape_start(mut h.tape)
+    let (before, count) = (out.tick, 0u64)
+    for c in out.commands { if goes_on(seats, c.seat, before) { count += 1u64 } }
+    begin_tape(mut h.tape.w, TAPE_OF_HOST)
+    put_then(mut h.tape.w, h.then)
+    put_news(mut h.tape.w, [])
+    put_command_head(mut h.tape.w, count, h.tape.fields)
+    for c in out.commands {
+        if !goes_on(seats, c.seat, before) { continue }
+        let _ = out.command(c.seat, mut h.tape.row)
+        let _ = h.plan.command.pack(h.tape.row, mut h.tape.steps)
+        put_command(mut h.tape.w, h.plan.command, tick, CommandInfo { repeated: tick_plus(c.repeated, 1u32), ..c }, h.tape.steps)
+    }
+    put_messages(mut h.tape.w, [])
+    tape_keep(mut h.tape, h.key)
+    // From its own bytes, so that it runs again with the same values.
+    out.clear(tick)
+    let _ = read_host_tape(h.plan.command, h.tape.w.bytes(), h.tape.fields, mut h.tape.steps, mut h.tape.row, mut out, mut h.messages, mut h.then) ?? ()
+}
+
+/// Whether a seat is still that of who had a command in it in tick `before`. One that sat down there in that very tick has none yet.
+priv fn goes_on(seats: Seats, seat: u32, before: u32) -> bool {
+    if seat.to_u64() >= seats.seats.len() { return false }
+    let s = seats.seats[seat.to_u64()]
+    s.use == .Absent || (s.use == .Held && (s.since < before || before == 0u32))
+}
+
+/// False when there is nothing, or nothing that can be read: `out` is then empty.
+priv fn Host.read_tape(mut h: Host, length: u64, mut out: TickInput) -> bool needs { platform.Keeper, platform.Telemetry } {
+    h.then.closed = false
+    h.then.members.clear()
+    if length == 0u64 { return false }
+    try { read_host_tape(h.plan.command, h.tape.into[0u64..length], h.tape.fields, mut h.tape.steps, mut h.tape.row, mut out, mut h.messages, mut h.then)?; true } catch { d => {
+        out.clear(out.tick)
+        h.messages.clear()
+        h.then.closed = false
+        h.then.members.clear()
+        tape_tell(mut h.tape, d)
+        // So that whoever plays the ticks again knows which one went wrong.
+        if h.source == .Kept { platform.Keeper.keep_tick(h.key, []) }
+        false
+    } }
+}
+
+/// What was wrong with the tape: `netcode.tape_differs` when a tick that ran again could not be given what it was given then, and
+/// `netcode.tape_too_long` when a tick had more than can be kept. `.None` while all is well.
+pub fn Host.tape_problem(h: Host) -> Option<core.Diagnostic> { h.tape.problem.clone() }
+
+/// Before the first live tick: goes on from the note of the host before this one, if there is one. True when it does.
+priv fn Host.go_on(mut h: Host) -> bool needs { platform.Telemetry, platform.Keeper } {
+    if h.asked_keeper || h.closed { return false }
+    h.asked_keeper = true
+    if h.key == 0u32 {
+        if platform.Keeper.note(0u32, []) { h.watch.lenient = true; let d = no_link("HostOptions"); log_net(.Warn, LOG_NOTE, brief(d)); h.note_problem = .Some(d) }
+        return false
+    }
+    let bytes: Vec<u8> = try { kept_note(h.key)? } catch { d => { h.note_problem = .Some(d); [] } }
+    if !bytes.is_empty() {
+        let note: Option<HostNote> = try { .Some(read_host_note(h.plan, bytes)?) } catch { d => { h.note_problem = .Some(d); .None } }
+        if note is .Some(n) { h.resume(n); h.resumed = true }
+    }
+    if h.note_problem is .Some(d) { log_net(.Warn, LOG_NOTE, brief(d)) }
+    // The same bytes again, or none: only to hear whether anybody keeps them.
+    if !h.resumed { bytes.clear() }
+    h.kept = platform.Keeper.note(h.key, bytes)
+    if h.kept { h.watch.lenient = true; h.note = BitWriter.sized(MAX_NOTE_BYTES); tape_start(mut h.tape) }
+    h.members.wait_for_all(h.kept)
+    h.resumed
+}
+
+priv fn Host.resume(mut h: Host, n: HostNote) needs { platform.Telemetry } {
+    let same = n.edition.schema == h.plan.hash && n.rows.len() == h.state.rows.len()
+    let there = n.members.len()
+    resume_members(mut h.members, n.members.clone(), n.edition, n.steps, n.next, mut h.out)
+    h.members.kept_out = n.kept_out.clone()
+    resume_strangers(mut h.members, n.strangers, mut h.out)
+    h.now = .Some(n.now)
+    h.game_tick = .Some(n.game_tick)
+    for x in n.members {
+        let i = x.member.slot.to_u64()
+        if h.members.slot(x.member.number).is_none() { continue }
+        h.links[i] = HostLink { member: x.member.number }
+        resume_guest(mut h.state, x.member.slot, x.state)
+        if x.input is .Some(newest) { h.inbox.flows[i + 1u64].came = Ack { newest: .Some(newest) } }
+    }
+    for c in n.commands {
+        let i = c.place.to_u64()
+        if i > h.links.len() || (i > 0u64 && h.links[i - 1u64].member == 0u32) { continue }
+        resume_commands(mut h.inbox, c)
+        // So that whoever has no seat in the next table leaves nothing behind.
+        if i == 0u64 { h.players = h.players | 1u32 << c.local } else { h.links[i - 1u64].players = h.links[i - 1u64].players | 1u32 << c.local }
+    }
+    // With another schema the rows are others, and nobody is left who has the old ones.
+    if same { for i in 0u64..n.rows.len() { resume_row(mut h.state, i, n.rows[i]) } }
+    log_net(.Info, LOG_NOTE, "goes on after a reload with ${there} members at tick ${n.now}")
+    if there > 0u64 && n.edition.files.digest != h.members.edition.files.digest { log_net(.Info, LOG_FILES, "the files changed with the reload; guests may have others until their games have reloaded too") }
+}
+
+/// What the next host needs, at the end of each live `hear` and `send`. No heap.
+priv fn Host.keep_note(mut h: Host) needs { platform.Keeper } {
+    if !h.kept { return }
+    if h.closed { h.wipe_note(); return }
+    write_host_note(h.members, h.state, h.inbox, h.now ?? 0u32, h.game_tick ?? 0u32, mut h.note)
+    let _ = platform.Keeper.note(h.key, h.note.bytes())
+}
+priv fn Host.wipe_note(mut h: Host) needs { platform.Keeper } {
+    if !h.kept { return }
+    h.kept = false
+    h.note = BitWriter.sized(0u64)
+    let _ = platform.Keeper.note(h.key, [])
+}
+/// Why the session could not go on after a reload: `netcode.note_differs`, or `netcode.no_link` for one that `sausage dev` cannot
+/// keep, as the options name no link. `.None` when it could, or had no need to.
+pub fn Host.note_problem(h: Host) -> Option<core.Diagnostic> { h.note_problem.clone() }
+
+/// The game went to another time. Nobody blends from what was before, and it hears again who is here.
+priv fn Host.jumped(mut h: Host, seats: Seats) {
+    h.state.cut_all()
+    h.members.tell_again(seats)
+}
+
+/// In the inbox.
+priv fn Host.place_of(h: Host, member: u32) -> Option<u32> {
+    if member == 0u32 { return .Some(0u32) }
+    if h.members.slot(member) is .Some(slot) { .Some(slot + 1u32) } else { .None }
+}
+
+priv fn players_of(seats: Seats, member: u32) -> u32 {
+    let mask = 0u32
+    for s in seats.seats { if s.use != .Open && s.member == member && s.local < MAX_LOCALS { mask = mask | 1u32 << s.local } }
+    mask
+}
+
+/// The messages of the last tick are gone.
+priv fn Host.start_quiet(mut h: Host) {
+    if h.next_message < h.messages.len() { h.unheard += h.messages.len() - h.next_message }
+    h.messages.clear()
+    h.next_message = 0u64
+}
+
+priv fn Host.start_tick(mut h: Host, seats: Seats, now: u32) {
+    h.start_quiet()
+    h.input_bytes = 0u64
+    let mine = players_of(seats, 0u32)
+    for local in 0u32..MAX_LOCALS { if (h.players & ~mine) >> local & 1u32 == 1u32 { h.inbox.leave(0u32, local) } }
+    h.players = mine
+    for i in 0u64..h.links.len() {
+        h.links[i].input_packets = 0u32
+        h.links[i].talk = 0u64
+        h.links[i].piled -= std.num.min(h.links[i].piled, PACKET_SHARE)
+        if h.steps % h.plan.schema.hz.to_u64() == 0u64 { turn_second(mut h.links[i].input) }
+        if h.links[i].member == 0u32 { continue }
+        let players = players_of(seats, h.links[i].member)
+        // Whoever has that place next does not start with the last one's command.
+        for local in 0u32..MAX_LOCALS { if (h.links[i].players & ~players) >> local & 1u32 == 1u32 { h.inbox.leave(i.to_u32() + 1u32, local) } }
+        h.links[i].players = players
+    }
+    for local in 0u32..MAX_LOCALS {
+        let k = local.to_u64()
+        if !h.own.given[k] { continue }
+        h.own.given[k] = false
+        let packed = h.inbox.put(0u32, local, now, h.own.rows[k])
+        if !(packed is .Fine) && mistake_due(mut h.mistakes, ABOUT_COMMAND, h.steps, h.plan.schema.hz) {
+            if h.plan.command.problem(local, h.own.rows[k], packed) is .Some(d) { tell_mistake(mut h.mistakes, ABOUT_COMMAND, LOG_MISTAKE, brief(d)) }
+        }
+    }
+}
+
+priv fn Host.receive_all(mut h: Host, now: u32) needs { platform.Net, platform.Telemetry, std.sys.Random } {
+    for _ in 0u32..MAX_ARRIVALS {
+        let a = platform.Net.receive(mut h.into)
+        match a.kind {
+            .None => return,
+            .Connected => { if h.closed { h.out.drops.push(a.peer_id) } else { h.members.connected(a.peer_id, mut h.out, platform.Net.account_of(a.peer_id)) } },
+            .Disconnected => h.members.disconnected(a.peer_id),
+            .Packet => { if !h.closed { h.take_packet(a, now) } },
+        }
+    }
+}
+
+priv fn Host.take_packet(mut h: Host, a: platform.NetArrival, now: u32) needs { platform.Net, platform.Telemetry, std.sys.Random } {
+    let length = a.length.to_u64()
+    // One that did not fit is not in `into`. Empty, it is nothing that anybody can read.
+    let whole = length <= h.into.len()
+    let size = if whole { length } else { 0u64 }
+    if !knows_peer(h.members, a.peer_id) {
+        // It was sent away in this very tick. Whatever it had said behind that is nobody's, also a good hello.
+        if h.out.drops.contains(a.peer_id) { return }
+        // It connected before this host was there, and is new here, or was a member of a session that is no more.
+        h.members.connected(a.peer_id, mut h.out, platform.Net.account_of(a.peer_id))
+        if a.channel != CHANNEL_TALK || size == 0u64 || h.into[0] != 83u8 { end_old_session(mut h.members, a.peer_id, mut h.out); return }
+    }
+    let link: Option<u64> = if h.members.member_of(a.peer_id) is .Some(m) { if h.members.slot(m) is .Some(s) { .Some(s.to_u64()) } else { .None } } else { .None }
+    if link is .Some(i) {
+        h.links[i].piled += 1u32
+        // Under `sausage dev` a host may have stood still for an hour.
+        if h.links[i].piled > MAX_PILED && !h.members.patient { h.remove_for(i, "it sent far more packets than a guest does"); return }
+    }
+    if a.channel == CHANNEL_TALK {
+        let inputs_from = if link is .Some(i) { h.inbox.later(i.to_u32() + 1u32) } else { 0u32 }
+        if link is .Some(i) {
+            h.links[i].talk += length + TALK_COST
+            if h.links[i].talk > if h.members.patient { MAX_PILED_TALK } else { MAX_TALK } { h.remove_for(i, "it said too much at once"); return }
+        }
+        let seen = h.members.take(a.peer_id, h.into[0u64..size], now, mut h.out, inputs_from)
+        match seen {
+            .Welcomed | .Returned | .Refused | .Waiting => h.after_hello(seen, inputs_from),
+            .Other { member } => {
+                if h.into[0] == TALK_SAY.to_u8() { h.messages.push(Message { member, data: h.into[1u64..size].to_vec() }) } else { h.count_broken(a.peer_id) }
+            },
+            .Broken => h.look_after(link),
+            .Asked | .Ignored => {},
+        }
+        return
+    }
+    // Of a peer that is no member this says nothing, and only `take` may read what it says.
+    if h.members.heard(a.peer_id).is_none() { stray_packet(mut h.members, a.peer_id, mut h.out); return }
+    let .Some(i) = link else { return }
+    if h.links[i].input_packets >= MAX_INPUT_PACKETS { h.links[i].over_limit += 1u64; return }
+    h.links[i].input_packets += 1u32
+    add_packet(mut h.links[i].input, length)
+    h.input_bytes += length
+    if !whole || a.channel != CHANNEL_FLOW { h.count_broken(a.peer_id); return }
+    match h.inbox.read(i.to_u32() + 1u32, now, h.links[i].players, h.state.last_sequence(i.to_u32()), h.into[0u64..size]) {
+        .Fresh { ack } => h.state.heard(i.to_u32(), ack),
+        .Copy => {},
+        .Broken => h.count_broken(a.peer_id),
+    }
+}
+
+priv fn Host.remove_for(mut h: Host, i: u64, why: str) needs { platform.Telemetry } {
+    let member = h.links[i].member
+    let _ = h.members.send_away(member, .Kicked, why, mut h.out)
+    log_net(.Warn, LOG_REMOVED, "member ${member} was removed: ${why}")
+}
+
+priv fn Host.after_hello(mut h: Host, seen: MemberHeard, inputs_from: u32) needs { platform.Telemetry } {
+    let what = match seen {
+        .Welcomed { member } => { h.let_in(member, false, 0u32); return },
+        .Returned { member } => { h.let_in(member, true, inputs_from); return },
+        .Refused { code } => "was not let in: ${code.name()}",
+        .Waiting => "has to wait, as too many wrong codes came",
+        _ => return,
+    }
+    if mistake_due(mut h.mistakes, ABOUT_JOINING, h.steps, h.plan.schema.hz) { tell_mistake(mut h.mistakes, ABOUT_JOINING, LOG_REFUSED, "a machine ${what}") }
+}
+/// Those whose code nobody has looked at yet, as far as the wrong ones of late allow.
+priv fn Host.let_wait(mut h: Host, now: u32) needs { platform.Telemetry, std.sys.Random } {
+    while h.members.next_waiting(now, mut h.out) is .Some(seen) { h.after_hello(seen, 0u32) }
+}
+
+priv fn Host.count_broken(mut h: Host, peer: u32) needs { platform.Telemetry } {
+    let link: Option<u64> = if h.members.member_of(peer) is .Some(m) { if h.members.slot(m) is .Some(s) { .Some(s.to_u64()) } else { .None } } else { .None }
+    h.members.broken(peer, mut h.out)
+    h.look_after(link)
+}
+/// It had a member before a broken packet. If that was one too many, says so.
+priv fn Host.look_after(h: Host, link: Option<u64>) needs { platform.Telemetry } {
+    let .Some(i) = link else { return }
+    let member = h.links[i].member
+    if member != 0u32 && h.members.slot(member).is_none() { log_net(.Warn, LOG_REMOVED, "member ${member} was removed: it sent too many broken packets") }
+}
+
+/// Its packets and ours count from the start, whatever was there before. One that is back keeps its players' last commands, and
+/// what the game wanted for it.
+priv fn Host.let_in(mut h: Host, member: u32, back: bool, inputs_from: u32) needs { platform.Telemetry } {
+    let .Some(slot) = h.members.slot(member) else { return }
+    let i = slot.to_u64()
+    h.state.join(slot, back)
+    if back {
+        h.inbox.reconnect(slot + 1u32, inputs_from)
+        if member_index(h.members, member) is .Some(m) && h.members.all[m].other_files { log_net(.Info, LOG_FILES, "member ${member} is back with other files than the host's") }
+    } else {
+        h.inbox.forget(slot + 1u32)
+        h.links[i] = HostLink { member }
+        let name = if member_index(h.members, member) is .Some(m) { h.members.all[m].name.clone() } else { "" }
+        log_net(.Info, LOG_JOINED, "member ${member} '${name}' joined")
+    }
+}
+
+/// Members that are gone for good leave nothing behind.
+priv fn Host.tidy(mut h: Host) {
+    for i in 0u64..h.links.len() {
+        let member = h.links[i].member
+        if member == 0u32 || h.members.slot(member) == .Some(i.to_u32()) { continue }
+        h.state.leave(i.to_u32())
+        h.inbox.forget(i.to_u32() + 1u32)
+        h.links[i] = HostLink {}
+    }
+}
+
+/// The letters first: what a peer was sent before it is dropped still goes out.
+priv fn Host.post(mut h: Host) needs { platform.Net } {
+    for x in h.out.letters { platform.Net.send_reliable(x.peer, CHANNEL_TALK, x.data) }
+    for peer in h.out.drops { platform.Net.drop_peer(peer) }
+    h.out.clear()
+}
+
+priv fn Host.log_news(h: Host, news: [MemberNews]) needs { platform.Telemetry } {
+    for n in news {
+        if !n.all { continue }
+        match n.change {
+            .Absent => log_net(.Info, LOG_ABSENT, "member ${n.member} is away"),
+            .Back => log_net(.Info, LOG_BACK, "member ${n.member} is back"),
+            .Left => log_net(.Info, LOG_LEFT, "member ${n.member} left"),
+            .Asked => {},
+        }
+    }
+}
+
+/// The table is the game's and may be an old one, of before some news. What it says of a member that is not so is news again.
+priv fn Host.mend_news(h: Host, seats: Seats, mut news: Vec<MemberNews>) {
+    for s in seats.seats {
+        if s.use == .Open || s.member == 0u32 { continue }
+        let change: MemberChange = if member_index(h.members, s.member) is .Some(i) {
+            let away = h.members.all[i].away_since.is_some()
+            if away == (s.use == .Absent) { continue }
+            if away { .Absent } else { .Back }
+        } else { .Left }
+        let told = false
+        for n in news { if n.member == s.member && n.all { told = true } }
+        if !told { news.push(MemberNews { change, member: s.member, all: true }) }
+    }
+}
+
+/// The next message of a guest, in the order they came. False when there is none. Those that are not taken before the next
+/// `hear` are gone.
+pub fn Host.heard(mut h: Host, mut out: Message) -> bool { next_message(mut h.messages, mut h.next_message, mut out) }
+priv fn next_message(mut all: Vec<Message>, mut next: u64, mut out: Message) -> bool {
+    if next >= all.len() { return false }
+    out = std.Vec.replace(mut all, next, Message {}) ?? Message {}
+    next += 1u64
+    true
+}
+
+// -------- a tick: what goes out --------
+
+/// Gives a row its values, which guests get with the next `send`. One that cannot be used leaves the row as it was, is counted
+/// in `KindFlow.not_finite`, and is told in the log: the first, and then at most one of its kind in 10 s.
+pub fn Host.put(mut h: Host, kind: u32, slot: u32, row: Row) {
+    if h.source == .Kept { return }
+    let refused: Option<core.Diagnostic> = try { h.state.put(kind, slot, row)?; .None } catch { d => .Some(d) }
+    if refused is .Some(d) { h.mistake(kind, d) }
+}
+/// Empties a slot. The next `put` into it is something new.
+pub fn Host.remove(mut h: Host, kind: u32, slot: u32) {
+    if h.source == .Kept { return }
+    let refused: Option<core.Diagnostic> = try { h.state.remove(kind, slot)?; .None } catch { d => .Some(d) }
+    if refused is .Some(d) { h.mistake(kind, d) }
+}
+/// The row jumps in this tick, or is another thing: nobody blends across it.
+pub fn Host.cut(mut h: Host, kind: u32, slot: u32) {
+    if h.source == .Kept { return }
+    let refused: Option<core.Diagnostic> = try { h.state.cut(kind, slot)?; .None } catch { d => .Some(d) }
+    if refused is .Some(d) { h.mistake(kind, d) }
+}
+/// How much a guest needs a row: at every so many sends (0 for never), and how heavy it is when not all fit. 1 and 1 until this
+/// is called. It is kept until the member has left, also over a new connection. Nothing for a member that there is not.
+pub fn Host.want(mut h: Host, member: u32, kind: u32, slot: u32, every: u32, weight: f32) {
+    if h.source == .Kept { return }
+    let .Some(place) = h.members.slot(member) else { return }
+    let refused: Option<core.Diagnostic> = try { h.state.want(place, kind, slot, every, weight)?; .None } catch { d => .Some(d) }
+    if refused is .Some(d) { h.mistake(kind, d) }
+}
+
+priv fn Host.mistake(mut h: Host, kind: u32, d: core.Diagnostic) {
+    let about = if kind.to_u64() < h.plan.kinds.len() { kind.to_u64() } else { ABOUT_ROW }
+    if mistake_due(mut h.mistakes, about, h.steps, h.plan.schema.hz) { tell_mistake(mut h.mistakes, about, LOG_MISTAKE, brief(d)) }
+}
+
+/// The members that are guests, also those that are away or only watch. `out` is cleared first.
+pub fn Host.guests(h: Host, mut out: Vec<u32>) {
+    out.clear()
+    if h.source != .Live && h.then.known { for m in h.then.members { out.push(m.number) }; return }
+    for m in h.members.all { out.push(m.number) }
+}
+
+/// What the transport calls a member now: for what else goes over the same link, such as voice. `.None` for one that is away, for
+/// the host itself, and for a member that there is not. It tells of now also in a tick that runs again.
+pub fn Host.peer_of(h: Host, member: u32) -> Option<u32> { h.members.peer_of(member) }
+
+/// After the game's tick: tells guests of their seats, and on every `send_every`th tick what the rows are now.
+/// In a tick that is not live it does nothing.
+pub fn Host.send(mut h: Host, seats: Seats) needs { platform.Net, platform.Telemetry, platform.Keeper } {
+    if h.source != .Live { return }
+    let .Some(now) = h.now else { return }
+    h.members.tell(seats, mut h.out)
+    h.post()
+    log_mistakes(mut h.mistakes)
+    if h.state.begin(now) {
+        for i in 0u64..h.links.len() {
+            if h.links[i].member == 0u32 { continue }
+            let .Some(peer) = h.members.peer_of(h.links[i].member) else { continue }
+            let report = h.inbox.report(i.to_u32() + 1u32)
+            while h.state.next(i.to_u32(), report.tick, early_to_bits(report.early).to_u8(), mut h.w) { platform.Net.send_unordered(peer, CHANNEL_FLOW, h.w.bytes()) }
+        }
+    }
+    if platform.Telemetry.channel_enabled(platform.CHAN_NET) { h.count_tick() }
+    h.keep_note()
+}
+
+/// What one tick added. A sum that fell, as a guest joined, adds nothing.
+@inline
+priv fn added(now: u64, before: u64) -> f32 { (now - std.num.min(now, before)).to_f32() }
+
+priv fn Host.count_tick(mut h: Host) needs { platform.Telemetry } {
+    let (sum, lost, age) = (HostSums {}, 0.0f32, 0.0f32)
+    for i in 0u64..h.links.len() {
+        if h.links[i].member == 0u32 { continue }
+        let s = h.state.sent(i.to_u32())
+        sum.state_bytes += s.bytes
+        sum.rows_whole += s.rows_whole
+        sum.rows_delta += s.rows_delta
+        sum.starved += s.starved
+        sum.late += h.inbox.flows[i + 1u64].view.late
+        lost = std.num.max(lost, s.lost_pct)
+        age = std.num.max(age, s.mean_base)
+    }
+    // Nobody listened at the last tick: what came before is not this one's.
+    let last = if h.told_at + 1u64 == h.steps { h.sums } else { sum }
+    count_net(METRIC_STATE_BYTES, added(sum.state_bytes, last.state_bytes))
+    count_net(METRIC_INPUT_BYTES, h.input_bytes.to_f32())
+    count_net(METRIC_LOST_PCT, lost)
+    count_net(METRIC_BASELINE_AGE, age)
+    count_net(METRIC_ROWS_WHOLE, added(sum.rows_whole, last.rows_whole))
+    count_net(METRIC_ROWS_DELTA, added(sum.rows_delta, last.rows_delta))
+    count_net(METRIC_STARVED, added(sum.starved, last.starved))
+    count_net(METRIC_LATE, added(sum.late, last.late))
+    count_net(METRIC_REPEATED, h.repeated.to_f32())
+    h.sums = sum
+    h.told_at = h.steps
+}
+
+// -------- now and then --------
+
+/// The bytes with a tag in front, that the other side's `heard` gives back.
+priv fn said(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len() + 1u64)
+    out.push(TALK_SAY.to_u8())
+    for b in data { out.push(b) }
+    out
+}
+
+/// Something of the game's own for one member, or for all with 0: reliable, and in order. False when it is longer than
+/// `MAX_SAY_HOST`, when that member is not connected, and in the first tick of new code under `sausage dev`. Who is not connected
+/// now never hears it.
+pub fn Host.say(mut h: Host, member: u32, data: [u8]) -> bool needs { platform.Net } {
+    if data.len() > MAX_SAY_HOST || (h.source == .Live && h.closed) { return false }
+    if h.source != .Live {
+        // Nobody hears it, and the rules are told what they were told then.
+        if !h.then.known { return h.source == .Kept }
+        return !h.then.closed && (member == 0u32 || h.then.members.any({ m => m.number == member && m.here }))
+    }
+    let text = said(data)
+    if member != 0u32 {
+        let .Some(peer) = h.members.peer_of(member) else { return false }
+        platform.Net.send_reliable(peer, CHANNEL_TALK, text)
+        return true
+    }
+    for m in h.members.all { if m.peer is .Some(peer) { platform.Net.send_reliable(peer, CHANNEL_TALK, text) } }
+    true
+}
+
+/// The game does not want this member. It is told why, and its ticket is worth nothing. The next `hear` has the news `Left`.
+pub fn Host.refuse(mut h: Host, member: u32, reason: str) needs { platform.Net, platform.Telemetry } { h.send_away(member, .Refused, reason) }
+/// The same, for what it did, and its account cannot join this session again. That needs a transport that vouches for accounts,
+/// as Steam's relay does. Over ENet nobody does, and it can come back as a new member if it knows the code: `view` shows `account`
+/// 0 for such a member. See `Members.keep_out`.
+pub fn Host.kick(mut h: Host, member: u32, reason: str) needs { platform.Net, platform.Telemetry } {
+    if h.source == .Live { let _ = h.members.keep_out(member) }
+    h.send_away(member, .Kicked, reason)
+}
+priv fn Host.send_away(mut h: Host, member: u32, code: RefusalCode, reason: str) needs { platform.Net, platform.Telemetry } {
+    if h.source != .Live { h.then.members.retain({ m => m.number != member }); return }
+    if !h.members.send_away(member, code, reason, mut h.out) { return }
+    log_net(.Info, LOG_REMOVED, "member ${member} was removed by the game: ${tame(reason, MAX_WORDS_BYTES)}")
+    h.tidy()
+    h.post()
+}
+
+/// Ends the session and tells all guests why. Nobody can join any more. Go on with `hear` for half a second, so that the
+/// transport can deliver it, and then close the transport.
+///
+/// What `sausage dev` keeps of the session is wiped at once, with the tickets in it.
+pub fn Host.close(mut h: Host, reason: str) needs { platform.Net, platform.Telemetry, platform.Keeper } {
+    if h.source != .Live { h.then.closed = true; return }
+    if h.closed { return }
+    h.closed = true
+    h.members.close(reason, mut h.out)
+    log_net(.Info, LOG_CLOSED, "the session is closed: ${tame(reason, MAX_WORDS_BYTES)}")
+    h.tidy()
+    h.post()
+    h.wipe_note()
+}
+
+/// Once a tick, after `hear`: whether the files are still those that the session began with. No heap.
+///
+/// When they are not, as a mod broke while the game runs, the session is closed and the guests hear why, and `problem` is
+/// `netcode.files_changed`: this host would go on with other rules than its guests. Under `sausage dev`, where files change all the
+/// time, it goes on, the log says so, and whoever joins has to have the new ones.
+pub fn Host.watch_files(mut h: Host) needs { platform.Assets, platform.Net, platform.Telemetry, platform.Keeper } {
+    if h.source != .Live || h.now.is_none() || h.closed { return }
+    let .Some(changed) = look_at_files(mut h.watch, mut h.members.edition) else { return }
+    log_net(.Warn, LOG_FILES, brief(changed))
+    h.problem = .Some(changed)
+    h.close("the host's files changed, so the session is over")
+}
+/// Why it closed by itself: `netcode.files_changed`. `.None` while it did not. It tells of now also in a tick that runs again.
+pub fn Host.problem(h: Host) -> Option<core.Diagnostic> { h.problem.clone() }
+
+pub fn Host.view(h: Host) -> HostView {
+    let v = HostView { tick: h.now ?? 0u32, closed: h.closed, files: view_files(h.members.edition, h.watch.changed), problem: h.problem.clone(), members: h.members.view(), unheard: h.unheard, note: NoteView { kept: h.kept, bytes: h.note.bytes().len().to_u32(), resumed: h.resumed, tick_bytes: h.tape.w.bytes().len().to_u32() } }
+    for i in 0u64..h.links.len() {
+        let l = h.links[i]
+        if l.member == 0u32 { continue }
+        v.guests.push(HostGuestView {
+            member: l.member, state: h.state.sent(i.to_u32()), input: InputView { member: l.member, ..h.inbox.view(i.to_u32() + 1u32) },
+            input_bytes_a_second: l.input.last_bytes, input_packets_a_second: l.input.last_packets, over_limit: l.over_limit,
+        })
+    }
+    for k in 0u64..h.plan.kinds.len() { v.kinds.push(KindLine { name: h.plan.kinds[k].name.clone(), flow: h.state.flow(k.to_u32()) }) }
+    v
+}

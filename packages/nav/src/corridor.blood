@@ -1,0 +1,1228 @@
+/// Ways over a mesh for bodies of any width, and following them. See ADR 0082.
+///
+/// The mesh has the ground as it is, not made smaller for some body. So here a body is a circle, and every piece of a way is
+/// checked against the walls near to it: the middle of the body stays a whole radius away from them.
+namespace nav
+
+/// Turns of a way are this much further from a wall than they need to be, in metres, so that rounding never brings them too near.
+priv const SLACK: f64 = 0.002f64
+/// Walls that `local_boundary` gives, at most.
+pub const MOST_WALLS: u64 = 16u64
+
+// -------- one piece of a way --------
+
+/// Whether a straight piece is free, or what is nearest to it of all that is too near.
+@derive(Copy)
+priv enum Look {
+    /// The polygon that it ends in.
+    Clear { poly: u32 }
+    /// The end of a wall that it could go around.
+    Post { at: P2 }
+    /// It goes through a wall, or an end of it is too near to one.
+    Shut
+}
+
+/// The polygon of these that a point is in, or the one that it is least outside of.
+priv fn poly_with(m: NavMesh, seen: Seen, at: P2) -> (u32, f64) {
+    let (best, found) = (1.0e30f64, seen.poly[0])
+    for i in 0..seen.n {
+        let d = apart2(at, nearest_in(m, m.polys[seen.poly[i].to_u64()], at))
+        if d < best { best = d; found = seen.poly[i] }
+        if d == 0.0f64 { break }
+    }
+    (found, best)
+}
+/// The least distance, squared, of the piece from a to b to a wall of these polygons, and that wall. What this walker may not
+/// enter is a wall too.
+priv fn nearest_wall(m: NavMesh, w: Walker, seen: Seen, a: P2, b: P2) -> (f64, P2, P2) {
+    let (best, one, two, floor) = (1.0e30f64, P2 {}, P2 {}, floor_apart(w, w.radius))
+    for i in 0..seen.n {
+        let p = m.polys[seen.poly[i].to_u64()]
+        for k in p.first_wall.to_u64()..(p.first_wall + p.walls).to_u64() {
+            let (c, d) = (flat(m.walls[k].a), flat(m.walls[k].b))
+            let far = line_apart(a, b, c, d)
+            if far < best && !(is_off(m.walls[k].a.y, m.walls[k].b.y, seen.y, floor) && is_of_other_floor(m, seen, a, b, m.walls[k].a, m.walls[k].b, floor)) { best = far; one = c; two = d }
+        }
+        if !w.look { continue }
+        for k in p.first_portal.to_u64()..(p.first_portal + p.portals).to_u64() {
+            if may_pass(m, w, m.portals[k]) { continue }
+            // As a wall it has the ground on its left.
+            let (c, d) = (flat(m.portals[k].right), flat(m.portals[k].left))
+            let far = line_apart(a, b, c, d)
+            if far < best && !(is_off(m.portals[k].left.y, m.portals[k].right.y, seen.y, floor) && is_of_other_floor(m, seen, a, b, m.portals[k].right, m.portals[k].left, floor)) { best = far; one = c; two = d }
+        }
+    }
+    (best, one, two)
+}
+/// Whether a wall is further than `floor` above or below the ground on the line from a to b, where that is nearest to it. The line may go
+/// up a stair, so the height at its start does not say it.
+priv fn is_of_other_floor(m: NavMesh, seen: Seen, a: P2, b: P2, one: core.V3, two: core.V3, floor: f64) -> bool {
+    let (c, d) = (flat(one), flat(two))
+    // One of the four ends is nearest to the other line, or they cross.
+    let (best, at) = (1.0e30f64, a)
+    let (p, q) = (left_of(c, d, a), left_of(c, d, b))
+    if line_apart(a, b, c, d) == 0.0f64 && p != q { at = mix(a, b, std.num.clamp(p / (p - q), 0.0f64, 1.0f64)) } else {
+        for x in [mix(a, b, nearest_on(a, b, c)), mix(a, b, nearest_on(a, b, d)), a, b] {
+            let far = apart2(x, mix(c, d, nearest_on(c, d, x)))
+            if far < best { best = far; at = x }
+        }
+    }
+    // The first in the list is the one that is reached soonest.
+    for i in 0..seen.n {
+        let g = m.polys[seen.poly[i].to_u64()]
+        if apart2(at, nearest_in(m, g, at)) <= WELD * WELD { return is_off(one.y, two.y, height_at(g, at), floor) }
+    }
+    false
+}
+/// Looks along a straight piece that begins in polygon `start`, for a body of the walker's radius.
+priv fn look_along(m: NavMesh, w: Walker, start: u32, a: P2, b: P2, mut seen: Seen) -> Look {
+    let p = m.polys[start.to_u64()]
+    let far = w.radius * w.radius
+    // Within one polygon and with nothing else near, only its own corners can be in the way.
+    if !w.look && w.radius + WELD <= p.quiet.to_f64() && apart2(nearest_in(m, p, a), a) <= WELD * WELD && apart2(nearest_in(m, p, b), b) <= WELD * WELD {
+        let (best, post) = (far, a)
+        for k in 0u32..p.corners {
+            if (p.posts >> k) & 1u32 == 0u32 { continue }
+            let c = point_of(m, p, k)
+            let d = apart2(c, mix(a, b, nearest_on(a, b, c)))
+            if d < best { best = d; post = c }
+        }
+        return if best < far { .Post { at: post } } else { .Clear { poly: start } }
+    }
+    // A long piece in parts, each short enough that what is near to it can be remembered.
+    let (from, poly, part) = (0.0f64, start, 1.0f64)
+    while from < 1.0f64 {
+        let to = std.num.min(from + part, 1.0f64)
+        let (c, d) = (mix(a, b, from), mix(a, b, to))
+        if !gather(m, w, poly, c, d, w.radius, mut seen) {
+            part *= 0.5f64
+            // So much in so little space is not a place to walk.
+            if part < 0.0001f64 { return .Shut }
+            continue
+        }
+        let (near, one, two) = nearest_wall(m, w, seen, c, d)
+        if near < far {
+            let (x, y) = (apart2(one, mix(a, b, nearest_on(a, b, one))), apart2(two, mix(a, b, nearest_on(a, b, two))))
+            if std.num.min(x, y) >= far { return .Shut }
+            return .Post { at: if x <= y { one } else { two } }
+        }
+        let (next, out) = poly_with(m, seen, d)
+        if out > WELD * WELD { return .Shut }
+        poly = next
+        from = to
+    }
+    .Clear { poly }
+}
+
+/// Whether the body has room at a place.
+priv fn is_free(m: NavMesh, w: Walker, poly: u32, at: P2, mut seen: Seen) -> bool {
+    if !gather(m, w, poly, at, at, w.radius, mut seen) { return false }
+    let (near, _, _) = nearest_wall(m, w, seen, at, at)
+    near >= w.radius * w.radius
+}
+/// A way between two places that are free, with few turns.
+@derive(Copy)
+priv struct Route {
+    n: u64 = 0
+    at: [P2; 16] = [P2 {}; 16]
+    poly: [u32; 16] = [0u32; 16]
+}
+priv fn route_length(r: Route) -> f64 {
+    let sum = 0.0f64
+    for i in 1..r.n { sum += between(r.at[i - 1], r.at[i]) }
+    sum
+}
+/// Pulls a line from a to b tight around the ends of walls that are in the way. `.None` when that does not work out, as when it
+/// is too narrow. Everything it gives has been looked along.
+priv fn pull(m: NavMesh, w: Walker, start: u32, a: P2, b: P2, mut seen: Seen) -> Option<Route> {
+    let r = Route { n: 2 }
+    r.at[0] = a
+    r.at[1] = b
+    r.poly[0] = start
+    let (i, tries) = (0u64, 0u32)
+    while i + 1 < r.n {
+        match look_along(m, w, r.poly[i], r.at[i], r.at[i + 1], mut seen) {
+            .Clear { poly } => {
+                // A turn was put there by what it goes around alone, so something else may be too near to it.
+                if i + 2 < r.n { if !is_free(m, w, poly, r.at[i + 1], mut seen) { return .None } }
+                r.poly[i + 1] = poly
+                i += 1
+            }
+            .Shut => { return .None }
+            .Post { at } => {
+                tries += 1u32
+                if tries > 8u32 { return .None }
+                let turns = around_post(r.at[i], r.at[i + 1], at, w.radius + SLACK, middle_of(m, m.polys[r.poly[i].to_u64()]))
+                if turns.n == 0 || r.n + turns.n > 16 { return .None }
+                let k = r.n
+                while k > i + 1 { k -= 1; r.at[k + turns.n] = r.at[k] }
+                for j in 0..turns.n { r.at[i + 1 + j] = turns.at[j] }
+                r.n += turns.n
+            }
+        }
+    }
+    // What the first turns went around may not be in the way of the last ones.
+    let k = 1u64
+    while tries > 1u32 && k + 1 < r.n {
+        if look_along(m, w, r.poly[k - 1], r.at[k - 1], r.at[k + 1], mut seen) is .Clear { poly } {
+            r.n -= 1
+            for j in k..r.n { r.at[j] = r.at[j + 1]; r.poly[j] = r.poly[j + 1] }
+            r.poly[k] = poly
+        } else { k += 1 }
+    }
+    .Some(r)
+}
+/// The turns that lead from a to b around a circle, on the side where the line between them passes its middle. Each lies a
+/// little outside of the circle, so that the line from one to the next touches it.
+///
+/// When the line goes right through the middle, as along the edge that the wall is on, it is the side of `ground`.
+priv fn around_post(a: P2, b: P2, post: P2, radius: f64, ground: P2) -> Route {
+    let (out, near) = (Route {}, mix(a, b, nearest_on(a, b, post)))
+    let away = P2 { x: near.x - post.x, z: near.z - post.z }
+    let (da, db, size) = (between(a, post), between(b, post), between(near, post))
+    if size < 0.00001f64 {
+        let sign = if left_of(a, b, ground) >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+        away = P2 { x: (b.z - a.z) * sign, z: (a.x - b.x) * sign }
+        size = between(a, b)
+    }
+    if size < 1.0e-9f64 { return out }
+    away = P2 { x: away.x / size, z: away.z / size }
+    let r = std.num.min(radius, std.num.min(da, db))
+    if r <= 0.0f64 { return out }
+    let (first, last) = (tangent(a, post, da, r, away), tangent(b, post, db, r, away))
+    // By halves, until each turn is by 30 degrees or less.
+    let (dirs, n) = ([first; 9], 2u64)
+    dirs[1] = last
+    while n < 9 && dirs[0].x * dirs[1].x + dirs[0].z * dirs[1].z < 0.8660254f64 {
+        let i = n
+        while i > 1 {
+            i -= 1
+            let (p, q) = (dirs[i - 1], dirs[i])
+            let (x, z) = (p.x + q.x, p.z + q.z)
+            let long = std.f64.sqrt(x * x + z * z)
+            dirs[i * 2] = q
+            dirs[i * 2 - 1] = if long < 0.01f64 { away } else { P2 { x: x / long, z: z / long } }
+        }
+        n = n * 2 - 1
+    }
+    for i in 1..n {
+        let (p, q) = (dirs[i - 1], dirs[i])
+        let k = r / (1.0f64 + p.x * q.x + p.z * q.z)
+        out.at[out.n] = P2 { x: post.x + (p.x + q.x) * k, z: post.z + (p.z + q.z) * k }
+        out.n += 1
+    }
+    out
+}
+priv fn middle_of(m: NavMesh, p: Poly) -> P2 {
+    let sum = P2 {}
+    for k in 0u32..p.corners { let c = point_of(m, p, k); sum = P2 { x: sum.x + c.x / p.corners.to_f64(), z: sum.z + c.z / p.corners.to_f64() } }
+    sum
+}
+/// The direction from the middle of a circle to where a line from p touches it, on the side of `away`.
+priv fn tangent(p: P2, middle: P2, d: f64, r: f64, away: P2) -> P2 {
+    let (x, z, c) = ((p.x - middle.x) / d, (p.z - middle.z) / d, r / d)
+    let s = std.f64.sqrt(std.num.max(1.0f64 - c * c, 0.0f64))
+    let (sx, sz) = if -z * away.x + x * away.z >= 0.0f64 { (-z, x) } else { (z, -x) }
+    P2 { x: x * c + sx * s, z: z * c + sz * s }
+}
+
+/// The place nearest to `at`, more or less, where the body has room, going no further than its own width. The polygon has to be one
+/// that it may be on.
+priv fn make_room(m: NavMesh, w: Walker, start: u32, at: P2, mut seen: Seen) -> Option<(u32, P2)> {
+    let (p, poly, keep) = (at, start, w.radius + SLACK)
+    for _ in 0..48 {
+        if !gather(m, w, poly, p, p, keep, mut seen) { return .None }
+        let (d, a, b) = nearest_wall(m, w, seen, p, p)
+        if d >= w.radius * w.radius {
+            let (found, out) = poly_with(m, seen, p)
+            return if out <= WELD * WELD { .Some((found, p)) } else { .None }
+        }
+        let near = mix(a, b, nearest_on(a, b, p))
+        let far = between(near, p)
+        // The ground is on the left. On the wall, or behind it, that is the way.
+        let long = between(a, b)
+        let (x, z) = if far > 1.0e-6f64 && left_of(a, b, p) > 0.0f64 || far > 1.0e-6f64 && nearest_on(a, b, p) % 1.0f64 == 0.0f64 { ((p.x - near.x) / far, (p.z - near.z) / far) } else { ((b.z - a.z) / long, (a.x - b.x) / long) }
+        p = P2 { x: near.x + x * (keep + SLACK * 0.5f64), z: near.z + z * (keep + SLACK * 0.5f64) }
+        if between(p, at) > keep * 2.0f64 { return .None }
+        let (found, _) = poly_with(m, seen, p)
+        poly = found
+    }
+    .None
+}
+/// Where somebody at this position is on the mesh: the polygon, and the nearest place where their body has room.
+priv fn stand(m: NavMesh, w: Walker, pos: core.V3, mut seen: Seen) -> Option<(u32, P2)> {
+    let reach = w.radius.to_f32() + 0.1f32
+    let .Some(hit) = nearest_ground(m, pos, core.V3.new(reach, std.num.max(std.num.min(w.height, FARTHEST), w.climb) + 0.1f32, reach), w) else { return .None }
+    make_room(m, w, hit.poly, flat(hit.pos), mut seen)
+}
+
+// -------- where a body gets through a portal --------
+
+/// The parts of a portal where the middle of the body can be, from 0 at its left end to 1.
+@derive(Copy)
+priv struct Gaps {
+    n: u64 = 0
+    from: [f64; 8] = [0.0f64; 8]
+    to: [f64; 8] = [0.0f64; 8]
+}
+priv fn gaps_in(m: NavMesh, w: Walker, g: NavPortal, mut seen: Seen) -> Gaps {
+    let out = Gaps {}
+    if g.clearance.to_f64() < w.radius { return out }
+    let (l, r, keep) = (flat(g.left), flat(g.right), w.radius + SLACK)
+    // Walls of another floor do not count.
+    let (y, floor) = ((g.left.y.to_f64() + g.right.y.to_f64()) * 0.5f64, floor_apart(w, w.radius) + std.f64.abs(g.left.y.to_f64() - g.right.y.to_f64()) * 0.5f64)
+    // Closed parts in order, joined where they overlap.
+    let (n, lows, highs) = (0u64, [0.0f64; 24], [0.0f64; 24])
+    let (from, part) = (0.0f64, 1.0f64)
+    while from < 1.0f64 {
+        let to = std.num.min(from + part, 1.0f64)
+        if !gather(m, w, g.from, l, r, keep, mut seen) && !gather(m, w, g.from, mix(l, r, from), mix(l, r, to), keep, mut seen) {
+            part *= 0.5f64
+            if part < 0.001f64 { return out }
+            continue
+        }
+        for i in 0..seen.n {
+            let p = m.polys[seen.poly[i].to_u64()]
+            for k in p.first_wall..p.first_wall + p.walls {
+                let s = m.walls[k.to_u64()]
+                if !is_off(s.a.y, s.b.y, y, floor) { close_part(l, r, flat(s.a), flat(s.b), keep, mut n, mut lows, mut highs) }
+            }
+            if !w.look { continue }
+            for k in p.first_portal..p.first_portal + p.portals {
+                let h = m.portals[k.to_u64()]
+                if !may_pass(m, w, h) && !is_off(h.left.y, h.right.y, y, floor) { close_part(l, r, flat(h.right), flat(h.left), keep, mut n, mut lows, mut highs) }
+            }
+        }
+        from = to
+    }
+    let free = 0.0f64
+    for i in 0..n {
+        if lows[i] >= free && out.n < 8 { out.from[out.n] = free; out.to[out.n] = lows[i]; out.n += 1 }
+        free = std.num.max(free, highs[i])
+    }
+    if free <= 1.0f64 && out.n < 8 { out.from[out.n] = free; out.to[out.n] = 1.0f64; out.n += 1 }
+    out
+}
+/// Adds the part of the line from l to r that is nearer than `keep` to a wall.
+priv fn close_part(l: P2, r: P2, a: P2, b: P2, keep: f64, mut n: u64, mut lows: [f64; 24], mut highs: [f64; 24]) {
+    let (long, low, high) = (between(l, r), 1.0e30f64, -1.0e30f64)
+    if long <= 0.0f64 { return }
+    let (dx, dz) = ((r.x - l.x) / long, (r.z - l.z) / long)
+    // What is too near is a round shape around the wall: a circle at each end and a box between them.
+    for c in [a, b] {
+        let (t, d) = ((c.x - l.x) * dx + (c.z - l.z) * dz, (c.x - l.x) * dz - (c.z - l.z) * dx)
+        if std.f64.abs(d) >= keep { continue }
+        let half = std.f64.sqrt(keep * keep - d * d)
+        low = std.num.min(low, t - half)
+        high = std.num.max(high, t + half)
+    }
+    let size = between(a, b)
+    if size > 0.0f64 {
+        let (ux, uz, x, z) = ((b.x - a.x) / size, (b.z - a.z) / size, l.x - a.x, l.z - a.z)
+        let (t0, t1) = (-1.0e30f64, 1.0e30f64)
+        for (at, way, from, to) in [(x * ux + z * uz, dx * ux + dz * uz, 0.0f64, size), (x * uz - z * ux, dx * uz - dz * ux, -keep, keep)] {
+            if std.f64.abs(way) < 1.0e-12f64 { if at <= from || at >= to { t0 = 1.0f64; t1 = 0.0f64 } } else {
+                let (p, q) = ((from - at) / way, (to - at) / way)
+                t0 = std.num.max(t0, std.num.min(p, q))
+                t1 = std.num.min(t1, std.num.max(p, q))
+            }
+        }
+        if t0 < t1 { low = std.num.min(low, t0); high = std.num.max(high, t1) }
+    }
+    if !(low < high) || high <= 0.0f64 || low >= long { return }
+    low = low / long
+    high = high / long
+    // Into its place, taking in those that it touches.
+    let (i, m) = (0u64, 0u64)
+    while i < n {
+        if highs[i] < low || lows[i] > high { lows[m] = lows[i]; highs[m] = highs[i]; m += 1 } else { low = std.num.min(low, lows[i]); high = std.num.max(high, highs[i]) }
+        i += 1
+    }
+    // No room for more: then the last one becomes wider, which closes too much and never too little.
+    if m == 24 { m -= 1; low = std.num.min(low, lows[m]); high = std.num.max(high, highs[m]) }
+    let at = m
+    while at > 0 && lows[at - 1] > low { lows[at] = lows[at - 1]; highs[at] = highs[at - 1]; at -= 1 }
+    lows[at] = low
+    highs[at] = high
+    n = m + 1
+}
+/// Which gap has this place, or is nearest to it.
+priv fn gap_with(g: Gaps, t: f64) -> u64 {
+    let (best, found) = (1.0e30f64, 0u64)
+    for i in 0..g.n {
+        let d = std.num.max(std.num.max(g.from[i] - t, t - g.to[i]), 0.0f64)
+        if d < best { best = d; found = i }
+    }
+    found
+}
+
+// -------- the corridor --------
+
+/// A polygon of a corridor, and how it is entered from the one before.
+@derive(Copy, std.Json, core.HotState)
+priv struct Stage {
+    pub poly: u32 = 0u32
+    pub born: NavVersion = NavVersion {}
+    /// The ends of the part of the portal where the body has room, and a place there from which the way on is known to be free.
+    /// For a link the first two are where it is entered, and the place is where it is left.
+    pub left: core.V2 = core.V2 {}
+    pub right: core.V2 = core.V2 {}
+    pub cross: core.V2 = core.V2 {}
+    /// The link that leads here, or 0, and whether it is taken from its end to its start.
+    pub link: u32 = 0u32
+    pub back: bool = false
+}
+
+/// The polygons from one body to its goal, and where on the way it is. One for each body; `NavMesh.find_corridor` fills it.
+/// In each tick call `advance`, and then `funnel_corners` for where to walk.
+///
+/// It is of one version of the mesh. After any change of that, nothing is read from it until `advance` has looked at all that is
+/// left of it, and it is empty when that no longer holds.
+@derive(std.Json, core.HotState)
+pub struct NavCorridor {
+    priv room: u32 = 0u32
+    priv stages: Vec<Stage> = []
+    /// Which of them the body is on.
+    priv at: u32 = 0u32
+    priv goal: core.V3 = core.V3 {}
+    priv profile: AgentProfile = AgentProfile {}
+    priv version: NavVersion = NavVersion {}
+}
+/// Room for ways through so many polygons. A longer way is cut: the body goes to where it was cut and asks again there.
+pub fn NavCorridor.with_capacity(max_polys: u32) -> NavCorridor {
+    let c = NavCorridor { room: std.num.max(max_polys, 2u32) }
+    c.stages.reserve(c.room.to_u64())
+    c
+}
+/// Forgets the way and keeps the memory.
+pub fn NavCorridor.clear(mut c: NavCorridor) { c.stages.clear(); c.at = 0u32 }
+pub fn NavCorridor.is_empty(c: NavCorridor) -> bool { c.stages.is_empty() }
+/// How many polygons are left, with the one that the body is on.
+pub fn NavCorridor.remaining(c: NavCorridor) -> u32 { c.stages.len().to_u32() - c.at }
+/// The `nth` polygon from the one that the body is on, which is 0.
+pub fn NavCorridor.poly(c: NavCorridor, nth: u32) -> Option<u32> { if nth < c.remaining() { .Some(c.stages[(c.at + nth).to_u64()].poly) } else { .None } }
+/// Where it leads: the goal, or as near to it as the body can stand or get.
+pub fn NavCorridor.goal(c: NavCorridor) -> core.V3 { c.goal }
+
+/// Makes `to` the same way, in its own memory.
+priv fn copy_way(from: NavCorridor, mut to: NavCorridor) {
+    to.room = from.room
+    room_for(mut to)
+    to.stages.clear()
+    for s in from.stages { to.stages.push(s) }
+    to.at = from.at
+    to.goal = from.goal
+    to.profile = from.profile
+    to.version = from.version
+}
+priv fn flat_v2(p: P2) -> core.V2 { core.V2.new(p.x.to_f32(), p.z.to_f32()) }
+priv fn room_for(mut c: NavCorridor) { let n = c.stages.len(); if c.room.to_u64() > n { c.stages.reserve(c.room.to_u64() - n) } }
+
+// -------- the search --------
+
+/// The numbers of nodes: portals first, each for who has gone through it, then each link forward and back, the start and the goal.
+priv fn link_node(m: NavMesh, i: u64, back: bool) -> u32 { m.portals.len().to_u32() + i.to_u32() * 2u32 + (if back { 1u32 } else { 0u32 }) }
+/// Where who takes a link comes to stand, and where they have to stand before it.
+priv fn link_foot(m: NavMesh, w: Walker, l: PlacedLink, end: bool, mut seen: Seen) -> Option<(u32, P2)> {
+    let (poly, at) = if end { (l.end_poly, l.link.end) } else { (l.start_poly, l.link.start) }
+    if poly == NO_NODE { return .None }
+    let p = m.polys[poly.to_u64()]
+    if !may_stand(w, p) { return .None }
+    make_room(m, w, poly, nearest_in(m, p, flat(at)), mut seen)
+}
+/// The place on a portal that a node stands for. `via` is a part of its width in 2^30ths, from the left.
+priv fn place_on(g: NavPortal, via: u32) -> P2 { mix(flat(g.left), flat(g.right), via.to_f64() * 9.313225746154785e-10f64) }
+
+/// One search, and what it needs all the time.
+@derive(Copy)
+priv struct Ends {
+    start_poly: u32
+    start: P2
+    goal_poly: u32
+    goal: P2
+    /// How high both are.
+    start_y: f64
+    goal_y: f64
+}
+/// The polygon that a node is in, where in it, and how high that is.
+priv fn node_place(m: NavMesh, w: Walker, e: Ends, s: QueryScratch, node: u32, mut seen: Seen) -> (u32, P2, f64) {
+    let n = m.portals.len().to_u32()
+    if node < n {
+        let g = m.portals[node.to_u64()]
+        let at = place_on(g, s.via(node))
+        return (g.to, at, height_at(m.polys[g.to.to_u64()], at))
+    }
+    if node < n + m.links.len().to_u32() * 2u32 {
+        let l = m.links[((node - n) / 2u32).to_u64()]
+        if link_foot(m, w, l, (node - n) % 2u32 == 0u32, mut seen) is .Some((poly, at)) { return (poly, at, height_at(m.polys[poly.to_u64()], at)) }
+    }
+    if node == n + m.links.len().to_u32() * 2u32 { (e.start_poly, e.start, e.start_y) } else { (e.goal_poly, e.goal, e.goal_y) }
+}
+priv fn far3(a: P2, ay: f64, b: P2, by: f64) -> f64 { std.f64.sqrt(apart2(a, b) + (by - ay) * (by - ay)) }
+
+/// The cheapest way for this body, as polygons in `out`. A* over the portals. Each step of it is a piece that the body has room
+/// on, around corners if need be, and costs its length times the cost of the area it is in. `out.funnel_corners` then pulls it
+/// tight. That is near to the shortest way there is, and not always it: see ADR 0082 for by how much.
+///
+/// When the goal cannot be reached, when the search ended at `scratch.max_nodes`, or when `out` is too small, it is `.Partial`,
+/// and `out.goal()` is the end of the way there is. When nothing nearer than the start can be reached, it is `.Unreachable`, or
+/// `.Partial` if the search was cut short, with only the start. The other answers leave `out` empty.
+///
+/// Start and goal are at the feet. They count as the nearest place where the body has room, if that is not much more than its
+/// radius away. For a goal deeper in a wall ask `find_nearest` first.
+pub fn NavMesh.find_corridor(m: NavMesh, start: core.V3, goal: core.V3, profile: AgentProfile, mut scratch: QueryScratch, mut out: NavCorridor) -> QueryStatus { find_corridor_without(m, start, goal, profile, 0u32, mut scratch, mut out) }
+/// The same, for who does not want to take the link `avoid`. 0 is none.
+priv fn find_corridor_without(m: NavMesh, start: core.V3, goal: core.V3, profile: AgentProfile, avoid: u32, mut scratch: QueryScratch, mut out: NavCorridor) -> QueryStatus {
+    out.clear()
+    if !scratch.begin(m.nodes()) { return .OutOfScratch }
+    let .Some(w) = walker_of(m, profile) else { return .InvalidProfile }
+    w.avoid = avoid
+    let seen = Seen {}
+    let e = match ends_of(m, w, start, goal, mut seen) { .Ok(e) => e, .Err(s) => return s }
+    if set_out(m, w, e, profile, mut seen, mut out) { return .Found }
+    let last = m.nodes() - 1u32
+    let found = search(m, w, e, last, mut scratch, mut seen)
+    settle_way(m, w, e, if found { last } else { scratch.nearest() }, scratch, mut seen, mut out)
+}
+/// Where the body and its goal stand, or which of them does not.
+priv fn ends_of(m: NavMesh, w: Walker, start: core.V3, goal: core.V3, mut seen: Seen) -> Result<Ends, QueryStatus> {
+    let .Some((start_poly, from)) = stand(m, w, start, mut seen) else { return .Err(.InvalidStart) }
+    let .Some((goal_poly, to)) = stand(m, w, goal, mut seen) else { return .Err(.InvalidGoal) }
+    .Ok(Ends { start_poly, start: from, goal_poly, goal: to, start_y: height_at(m.polys[start_poly.to_u64()], from), goal_y: height_at(m.polys[goal_poly.to_u64()], to) })
+}
+/// What comes before a search. True when none is needed, as the goal is in sight.
+priv fn set_out(m: NavMesh, w: Walker, e: Ends, profile: AgentProfile, mut seen: Seen, mut out: NavCorridor) -> bool {
+    out.clear()
+    room_for(mut out)
+    out.profile = profile
+    out.version = m.version
+    if see_goal(m, w, e, mut seen, mut out) { return true }
+    out.stages.clear()
+    false
+}
+/// The way to the node `end`, which is the goal, or the nearest one to it that a search has taken.
+priv fn settle_way(m: NavMesh, w: Walker, e: Ends, end: u32, scratch: QueryScratch, mut seen: Seen, mut out: NavCorridor) -> QueryStatus {
+    let (found, to, from) = (end + 1u32 == m.nodes(), e.goal, e.start)
+    let _ = trace_corridor(m, w, e, scratch, end, mut seen, mut out)
+    let (poly, at, _) = node_place(m, w, e, scratch, end, mut seen)
+    let whole = out.stages.len() > 0 && out.stages[out.stages.len() - 1].poly == poly && kept_all(m, scratch, end, out)
+    if found && whole { out.goal = on_ground(m.polys[e.goal_poly.to_u64()], to); return .Found }
+    if !whole {
+        // Cut short by the room in `out`: to where the last polygon that fits was entered.
+        let s = out.stages[out.stages.len() - 1]
+        out.goal = on_ground(m.polys[s.poly.to_u64()], flat2(s.cross))
+        return .Partial
+    }
+    // From where the last polygon was entered, as near to the goal as goes in it.
+    let (p, best) = (m.polys[poly.to_u64()], at)
+    if make_room(m, w, poly, nearest_in(m, p, to), mut seen) is .Some((q, near)) {
+        if q == poly && far3(near, height_at(p, near), to, e.goal_y) < far3(at, height_at(p, at), to, e.goal_y) { if pull(m, w, poly, at, near, mut seen).is_some() { best = near } }
+    }
+    out.goal = on_ground(p, best)
+    if far3(best, height_at(p, best), to, e.goal_y) + 0.01f64 >= far3(from, e.start_y, to, e.goal_y) && !scratch.stats().limited {
+        out.stages.truncate(1)
+        out.goal = on_ground(m.polys[e.start_poly.to_u64()], from)
+        return .Unreachable
+    }
+    .Partial
+}
+priv fn kept_all(m: NavMesh, s: QueryScratch, end: u32, out: NavCorridor) -> bool {
+    let (n, at) = (0u64, end)
+    while at != NO_NODE { if at + 1u32 != m.nodes() { n += 1 }; at = s.parent(at) }
+    n == out.stages.len()
+}
+
+/// A* from the start to the goal. True when it got there.
+priv fn search(m: NavMesh, w: Walker, e: Ends, last: u32, mut s: QueryScratch, mut seen: Seen) -> bool {
+    offer_start(m, w, e, last, mut s)
+    search_on(m, w, e, last, mut s, mut seen)
+}
+priv fn offer_start(m: NavMesh, w: Walker, e: Ends, last: u32, mut s: QueryScratch) {
+    let _ = s.offer(last - 1u32, 0u64, whole_cost(far3(e.start, e.start_y, e.goal, e.goal_y) * w.least * m.link_ratio), NO_NODE, 0u32)
+}
+/// The search from where it is. When it ended at `max_nodes`, a higher one and another call go on as if it had never stopped, as long as
+/// the mesh is the same.
+priv fn search_on(m: NavMesh, w: Walker, e: Ends, last: u32, mut s: QueryScratch, mut seen: Seen) -> bool {
+    let (n, least) = (m.portals.len().to_u32(), w.least * m.link_ratio)
+    while s.take() is .Some(node) {
+        if node == last { return true }
+        let ((poly, at, y), cost) = (node_place(m, w, e, s, node, mut seen), s.cost(node))
+        let p = m.polys[poly.to_u64()]
+        let metre = w.costs[p.area.to_u64()]
+        if poly == e.goal_poly {
+            if pull(m, w, poly, at, e.goal, mut seen) is .Some(r) { let _ = s.offer(last, cost + step_price(r, y, e.goal_y, metre), 0u64, node, 0u32) }
+        }
+        let came = if node < n { m.portals[node.to_u64()].from } else { NO_NODE }
+        for k in p.first_portal..p.first_portal + p.portals {
+            let g = m.portals[k.to_u64()]
+            if g.to == came || g.clearance.to_f64() < w.radius || !may_pass(m, w, g) { continue }
+            let (l, r) = (flat(g.left), flat(g.right))
+            // Not even straight there would it be a better way.
+            if s.has_seen(k) { if s.cost(k) <= cost + whole_cost(between(at, mix(l, r, nearest_on(l, r, at))) * metre) { continue } }
+            let (gaps, best) = (gaps_in(m, w, g, mut seen), crossing(l, r, at, e.goal))
+            for _ in 0..std.num.min(gaps.n, 3) {
+                let i = gap_with(gaps, best)
+                let (first, middle, done) = (std.num.clamp(best, gaps.from[i], gaps.to[i]), (gaps.from[i] + gaps.to[i]) * 0.5f64, false)
+                // The best place is mostly right beside a wall. Where two posts are a few centimetres from each other no line can be pulled
+                // around both, though there is room. So then the middle, and as far on the other side of it.
+                for place in [first, middle, middle * 2.0f64 - first] {
+                    let via = (place * 1073741824.0f64 + 0.5f64).to_u32()
+                    let to = place_on(g, via)
+                    let .Some(route) = pull(m, w, poly, at, to, mut seen) else { continue }
+                    let up = height_at(m.polys[g.to.to_u64()], to)
+                    let _ = s.offer(k, cost + step_price(route, y, up, metre), whole_cost(far3(to, up, e.goal, e.goal_y) * least), node, via)
+                    done = true
+                    break
+                }
+                if done { break }
+                // Not through this gap, but perhaps through the next one.
+                gaps.from[i] = 1.0e9f64
+                gaps.to[i] = 1.0e9f64
+            }
+        }
+        if !p.linked { continue }
+        for i in 0..m.links.len() {
+            let l = m.links[i]
+            if !l.link.enabled || l.link.id == w.avoid || l.link.capability_bit & w.skills != l.link.capability_bit { continue }
+            for back in [false, true] {
+                if (if back { l.end_poly } else { l.start_poly }) != poly || back && !l.link.bidirectional { continue }
+                let .Some((foot, stand_at)) = link_foot(m, w, l, back, mut seen) else { continue }
+                let .Some(route) = pull(m, w, poly, at, stand_at, mut seen) else { continue }
+                let .Some((there, to)) = link_foot(m, w, l, !back, mut seen) else { continue }
+                let up = height_at(m.polys[there.to_u64()], to)
+                let price = step_price(route, y, height_at(m.polys[foot.to_u64()], stand_at), metre) + whole_cost(l.link.cost.to_f64())
+                let _ = s.offer(link_node(m, i, back), cost + price, whole_cost(far3(to, up, e.goal, e.goal_y) * least), node, 0u32)
+            }
+        }
+    }
+    false
+}
+priv fn step_price(r: Route, y0: f64, y1: f64, metre: f64) -> u64 {
+    let long = route_length(r)
+    whole_cost(std.f64.sqrt(long * long + (y1 - y0) * (y1 - y0)) * metre)
+}
+/// Where the shortest way from a over a line to b crosses it, as a part of the line. Both may be on the same side.
+priv fn crossing(l: P2, r: P2, a: P2, b: P2) -> f64 {
+    let long = apart2(l, r)
+    if long <= 0.0f64 { return 0.0f64 }
+    let (da, db) = (std.f64.abs(left_of(l, r, a)), std.f64.abs(left_of(l, r, b)))
+    let (ta, tb) = (((a.x - l.x) * (r.x - l.x) + (a.z - l.z) * (r.z - l.z)) / long, ((b.x - l.x) * (r.x - l.x) + (b.z - l.z) * (r.z - l.z)) / long)
+    std.num.clamp(if da + db > 1.0e-9f64 { (ta * db + tb * da) / (da + db) } else { ta }, 0.0f64, 1.0f64)
+}
+
+/// The stage behind a portal, entered at `via`. `.None` when the body has no room there.
+priv fn stage_of(m: NavMesh, w: Walker, g: NavPortal, cross: P2, mut seen: Seen) -> Option<Stage> {
+    let (gaps, l, r) = (gaps_in(m, w, g, mut seen), flat(g.left), flat(g.right))
+    if gaps.n == 0 { return .None }
+    let t = nearest_on(l, r, cross)
+    let i = gap_with(gaps, t)
+    let at = std.num.clamp(t, gaps.from[i], gaps.to[i])
+    .Some(Stage { poly: g.to, born: m.polys[g.to.to_u64()].born, left: flat_v2(mix(l, r, gaps.from[i])), right: flat_v2(mix(l, r, gaps.to[i])), cross: flat_v2(mix(l, r, at)) })
+}
+/// Writes the way to `end` into a corridor, or the first part of it when it is too long.
+priv fn trace_corridor(m: NavMesh, w: Walker, e: Ends, s: QueryScratch, end: u32, mut seen: Seen, mut out: NavCorridor) -> bool {
+    let (n, total, at) = (m.portals.len().to_u32(), 0u64, end)
+    while at != NO_NODE { if at + 1u32 != m.nodes() { total += 1 }; at = s.parent(at) }
+    let kept = std.num.min(total, out.room.to_u64())
+    out.stages.clear()
+    for _ in 0..kept { out.stages.push(Stage {}) }
+    let i = total
+    at = end
+    while at != NO_NODE {
+        let node = at
+        at = s.parent(at)
+        if node + 1u32 == m.nodes() { continue }
+        i -= 1
+        if i >= kept { continue }
+        let (poly, here, _) = node_place(m, w, e, s, node, mut seen)
+        let stage = Stage { poly, born: m.polys[poly.to_u64()].born, cross: flat_v2(here) }
+        if node < n { if stage_of(m, w, m.portals[node.to_u64()], here, mut seen) is .Some(x) { stage = x } } else if at != NO_NODE {
+            let (k, back) = (((node - n) / 2u32).to_u64(), (node - n) % 2u32 == 1u32)
+            stage.link = m.links[k].link.id
+            stage.back = back
+            if link_foot(m, w, m.links[k], back, mut seen) is .Some((_, foot)) { stage.left = flat_v2(foot); stage.right = stage.left }
+        }
+        out.stages[i] = stage
+    }
+    total == kept
+}
+
+/// When the body can go straight to the goal over ground that is nowhere dearer than the cheapest, that is the way.
+priv fn see_goal(m: NavMesh, w: Walker, e: Ends, mut seen: Seen, mut out: NavCorridor) -> bool {
+    if m.link_ratio < 1.0f64 { return false }
+    if !(look_along(m, w, e.start_poly, e.start, e.goal, mut seen) is .Clear { poly: _ }) { return false }
+    let (poly, before) = (e.start_poly, NO_NODE)
+    out.stages.push(Stage { poly, born: m.polys[poly.to_u64()].born, cross: flat_v2(e.start) })
+    while true {
+        let p = m.polys[poly.to_u64()]
+        if w.costs[p.area.to_u64()] > w.least { return false }
+        if poly == e.goal_poly { out.goal = on_ground(p, e.goal); return true }
+        // On through the portal that the line crosses.
+        let next = NO_NODE
+        for k in p.first_portal..p.first_portal + p.portals {
+            let g = m.portals[k.to_u64()]
+            let (l, r) = (flat(g.left), flat(g.right))
+            if g.to == before || !may_pass(m, w, g) || !(left_of(r, l, e.goal) < 0.0f64) || left_of(e.start, e.goal, l) < 0.0f64 || left_of(e.start, e.goal, r) > 0.0f64 { continue }
+            next = k
+            break
+        }
+        if next == NO_NODE || out.stages.len() == out.room.to_u64() { return false }
+        let g = m.portals[next.to_u64()]
+        let (l, r) = (flat(g.left), flat(g.right))
+        let (x, y) = (std.f64.abs(left_of(e.start, e.goal, l)), std.f64.abs(left_of(e.start, e.goal, r)))
+        let cross = mix(l, r, if x + y > 0.0f64 { x / (x + y) } else { 0.0f64 })
+        let .Some(stage) = stage_of(m, w, g, cross, mut seen) else { return false }
+        // Where it is so narrow that a hair of slack makes a difference, the search finds how it goes.
+        if apart2(flat2(stage.cross), cross) > 4.0f64 * SLACK * SLACK { return false }
+        out.stages.push(stage)
+        before = poly
+        poly = g.to
+    }
+    false
+}
+
+// -------- following --------
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum CorridorState {
+    /// The body is on its way.
+    Following,
+    /// There is no way in it. Ask `find_corridor`, as for all below.
+    Empty,
+    /// The body is not on the way, nor near to it.
+    Left,
+    /// The body is not on the mesh, or where it may not be. `find_nearest` says where that would be.
+    OffMesh,
+    /// The mesh is another one now, and the rest of the way does not hold there, or the profile is another one.
+    Changed,
+}
+/// What `advance` found out.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct CorridorStep {
+    pub state: CorridorState = .Empty
+    /// The polygon that the body is on, and the ground below it.
+    pub poly: u32 = 0xffff_ffffu32
+    pub pos: core.V3 = core.V3 {}
+}
+/// Whether another way has to be found. The corridor is empty then.
+pub fn CorridorStep.needs_way(s: CorridorStep) -> bool { s.state != .Following }
+
+/// How far from its corridor a body may be pushed and still find back, in polygons.
+priv const MOST_BACK: u64 = 6u64
+
+/// Brings the corridor up to date with where the body is now and with the mesh. It goes on along the way, takes back what it is
+/// pushed back over, and goes a few polygons to the side if it was pushed there. In every state but `.Following` it is empty
+/// afterwards, so that nobody walks on by a way that is no more.
+///
+/// Each body can ask for its next way when the game has time for it. A change that only makes another way better, such as a door
+/// that opens, is not told.
+pub fn NavCorridor.advance(mut c: NavCorridor, m: NavMesh, pos: core.V3, profile: AgentProfile) -> CorridorStep {
+    advance_or_wait(mut c, m, pos, profile, false)
+}
+/// With `wait`, a way over ground that was only shut, by its flags or its area, is kept and leads up to there: `shut_at` says where. It goes on as
+/// soon as that is open again.
+priv fn advance_or_wait(mut c: NavCorridor, m: NavMesh, pos: core.V3, profile: AgentProfile, wait: bool) -> CorridorStep {
+    if c.stages.is_empty() { return CorridorStep {} }
+    let step = moved_on(mut c, m, pos, profile, wait)
+    if step.state != .Following { c.clear() }
+    step
+}
+/// The first stage ahead that the body may not enter now, or how many stages there are.
+priv fn shut_at(c: NavCorridor, m: NavMesh, w: Walker) -> u64 {
+    if w.look { for i in c.at.to_u64() + 1..std.num.max(c.stages.len(), c.at.to_u64() + 1) { if !may_stand(w, m.polys[c.stages[i].poly.to_u64()]) { return i } } }
+    c.stages.len()
+}
+/// Whether the way ends at ground that is shut.
+priv fn ends_shut(c: NavCorridor, m: NavMesh) -> bool {
+    if c.stages.is_empty() || c.version != m.version { return false }
+    let .Some(w) = walker_of(m, c.profile) else { return false }
+    shut_at(c, m, w) < c.stages.len()
+}
+priv fn moved_on(mut c: NavCorridor, m: NavMesh, pos: core.V3, profile: AgentProfile, wait: bool) -> CorridorStep {
+    let (.Some(w), seen) = (walker_of(m, profile), Seen {}) else { return CorridorStep { state: .Changed } }
+    if c.profile != profile { return CorridorStep { state: .Changed } }
+    if c.version != m.version {
+        if !still_holds(mut c, m, w, wait, mut seen) { return CorridorStep { state: .Changed } }
+        // What is behind has not been looked at, so nobody goes back over it.
+        let (gone, left) = (c.at.to_u64(), c.stages.len() - c.at.to_u64())
+        for i in 0..left { c.stages[i] = c.stages[i + gone] }
+        c.stages.truncate(left)
+        c.at = 0u32
+        c.version = m.version
+    }
+    if !pos.is_finite() { return CorridorStep { state: .OffMesh } }
+    // Most of the time it is where it was, or in the next one.
+    let (at, here) = (flat(pos), c.stages[c.at.to_u64()].poly)
+    for i in c.at..std.num.min(c.at + 3u32, c.stages.len().to_u32()) {
+        if i > c.at && c.stages[i.to_u64()].link != 0u32 { break }
+        let p = m.polys[c.stages[i.to_u64()].poly.to_u64()]
+        if is_on(w, p, pos) && nearest_in(m, p, at) == at { c.at = i; return CorridorStep { state: .Following, poly: c.stages[i.to_u64()].poly, pos: on_ground(p, at) } }
+    }
+    // Somewhere near then: from where it was, over all ground up to where it is now.
+    let p = m.polys[here.to_u64()]
+    let near = nearest_in(m, p, at)
+    let _ = gather(m, w, here, near, at, w.radius + 0.1f64, mut seen)
+    let (best, found) = (1.0e30f64, seen.n)
+    for i in 0..seen.n {
+        let q = m.polys[seen.poly[i].to_u64()]
+        let d = apart2(at, nearest_in(m, q, at))
+        if d < best && is_on(w, q, pos) { best = d; found = i }
+    }
+    if found == seen.n || best > (w.radius + 0.1f64) * (w.radius + 0.1f64) {
+        // Not over ground that hangs together with it, so perhaps on the other side of a link, or on none.
+        let .Some((poly, _)) = stand(m, w, pos, mut seen) else { return CorridorStep { state: .OffMesh } }
+        for i in 0..c.stages.len() { if c.stages[i].poly == poly { c.at = i.to_u32(); return CorridorStep { state: .Following, poly, pos: on_ground(m.polys[poly.to_u64()], nearest_in(m, m.polys[poly.to_u64()], at)) } } }
+        return CorridorStep { state: .Left }
+    }
+    let poly = seen.poly[found]
+    let ground = on_ground(m.polys[poly.to_u64()], nearest_in(m, m.polys[poly.to_u64()], at))
+    // The first polygon of the way, going back to where it came from. It was reached from there, so there is one.
+    let (chain, n, i) = ([0u32; 6], 0u64, found)
+    loop {
+        for k in 0..c.stages.len() {
+            // The furthest one on.
+            let j = c.stages.len() - 1 - k
+            if c.stages[j].poly == seen.poly[i] {
+                if join_back(mut c, m, w, j, chain[0..n], mut seen) { return CorridorStep { state: .Following, poly, pos: ground } }
+                // No room to go back that way. Who is only too near to a wall gets room beside it, perhaps on the way already.
+                if make_room(m, w, poly, flat(ground), mut seen) is .Some((free, _)) {
+                    for l in 0..c.stages.len() - c.at.to_u64() { if c.stages[c.at.to_u64() + l].poly == free { c.at += l.to_u32(); return CorridorStep { state: .Following, poly, pos: ground } } }
+                }
+                return CorridorStep { state: .Left }
+            }
+        }
+        if n == MOST_BACK || i == 0 { return CorridorStep { state: .Left } }
+        chain[n] = seen.poly[i]
+        n += 1
+        i = seen.from[i].to_u64()
+    }
+    CorridorStep { state: .Left }
+}
+/// Whether the feet are at the height of this polygon: on it, or above it by less than a body.
+priv fn is_on(w: Walker, p: Poly, pos: core.V3) -> bool {
+    let up = pos.y - on_ground(p, flat(pos)).y
+    may_stand(w, p) && up >= -w.climb - 0.1f32 && up <= std.num.max(w.height, 0.1f32)
+}
+/// Puts the polygons of `chain`, where the body is on the first, before stage `j`.
+priv fn join_back(mut c: NavCorridor, m: NavMesh, w: Walker, j: u64, chain: [u32], mut seen: Seen) -> bool {
+    let n = chain.len()
+    if n == 0 { c.at = j.to_u32(); return true }
+    let ways = [Stage {}; 7]
+    ways[0] = Stage { poly: chain[0], born: m.polys[chain[0].to_u64()].born }
+    for i in 0..n {
+        let to = if i + 1 < n { chain[i + 1] } else { c.stages[j].poly }
+        let .Some(g) = portal_to(m, chain[i], to) else { return false }
+        // Where it goes on is known only from here, so the nearest place to that will do.
+        let aim = if i + 1 == n && j + 1 < c.stages.len() { flat2(c.stages[j + 1].cross) } else { mix(flat(g.left), flat(g.right), 0.5f64) }
+        let .Some(stage) = stage_of(m, w, g, mix(flat(g.left), flat(g.right), crossing(flat(g.left), flat(g.right), aim, aim)), mut seen) else { return false }
+        ways[i + 1] = stage
+    }
+    // What is behind the body is not needed any more, and there has to be room.
+    let left = c.stages.len() - j
+    if left + n > c.room.to_u64() { return false }
+    let had = c.stages.len()
+    let total = left + n
+    if total > had {
+        for _ in had..total { c.stages.push(Stage {}) }
+        for k in 0..left { c.stages[total - 1 - k] = c.stages[had - 1 - k] }
+    } else {
+        for k in 0..left { c.stages[n + k] = c.stages[j + k] }
+        c.stages.truncate(total)
+    }
+    for k in 0..n + 1 { c.stages[k] = ways[k] }
+    c.at = 0u32
+    true
+}
+priv fn portal_to(m: NavMesh, from: u32, to: u32) -> Option<NavPortal> {
+    let p = m.polys[from.to_u64()]
+    for k in p.first_portal..p.first_portal + p.portals { if m.portals[k.to_u64()].to == to { return .Some(m.portals[k.to_u64()]) } }
+    .None
+}
+/// Looks at all that is left of a way after the mesh has changed: that each polygon is still the same one and open, and that the
+/// body still has room all along.
+///
+/// With `wait` what is shut is no fault. It and what is behind it is looked at when it opens.
+priv fn still_holds(mut c: NavCorridor, m: NavMesh, w: Walker, wait: bool, mut seen: Seen) -> bool { held(mut c, m, w, wait, mut seen).1 }
+/// Before which stage it holds no more, and whether it holds as a whole.
+priv fn held(mut c: NavCorridor, m: NavMesh, w: Walker, wait: bool, mut seen: Seen) -> (u64, bool) {
+    for i in c.at.to_u64()..c.stages.len() {
+        let s = c.stages[i]
+        if s.poly.to_u64() >= m.polys.len() { return (i, false) }
+        let p = m.polys[s.poly.to_u64()]
+        if p.corners == 0u32 || p.born != s.born { return (i, false) }
+        if !may_stand(w, p) { return (i, wait && i > c.at.to_u64()) }
+        if i == c.at.to_u64() { continue }
+        let before = c.stages[i - 1]
+        let from = if i - 1 == c.at.to_u64() { Option.None<P2> } else { Option.Some(flat2(before.cross)) }
+        if s.link != 0u32 {
+            let .Some(k) = index_of_link(m, s.link) else { return (i, false) }
+            let l = m.links[k]
+            if !l.link.enabled || l.link.capability_bit & w.skills != l.link.capability_bit { return (i, false) }
+            let (.Some((_, foot)), .Some((there, to))) = (link_foot(m, w, l, s.back, mut seen), link_foot(m, w, l, !s.back, mut seen)) else { return (i, false) }
+            if there != s.poly || from.is_some() && pull(m, w, before.poly, from ?? foot, foot, mut seen).is_none() { return (i, false) }
+            c.stages[i].left = flat_v2(foot)
+            c.stages[i].right = flat_v2(foot)
+            c.stages[i].cross = flat_v2(to)
+            continue
+        }
+        let .Some(g) = portal_to(m, before.poly, s.poly) else { return (i, false) }
+        if !may_pass(m, w, g) { return (i, false) }
+        let .Some(now) = stage_of(m, w, g, flat2(s.cross), mut seen) else { return (i, false) }
+        if from.is_some() && pull(m, w, before.poly, from ?? P2 {}, flat2(now.cross), mut seen).is_none() { return (i, false) }
+        c.stages[i] = now
+    }
+    // The goal, from where its polygon is entered.
+    let last = c.stages[c.stages.len() - 1]
+    if c.at.to_u64() + 1 == c.stages.len() { return (c.stages.len(), make_room(m, w, last.poly, flat(c.goal), mut seen).is_some()) }
+    (c.stages.len(), pull(m, w, last.poly, flat2(last.cross), flat(c.goal), mut seen).is_some())
+}
+
+/// The goal has moved: keeps the way if it now ends in one of its polygons, or in one beside the last. False when another way has
+/// to be found; the corridor still leads to the old goal then.
+pub fn NavCorridor.move_goal(mut c: NavCorridor, m: NavMesh, goal: core.V3) -> bool {
+    if c.stages.is_empty() || c.version != m.version { return false }
+    let (.Some(w), seen) = (walker_of(m, c.profile), Seen {}) else { return false }
+    let .Some((poly, to)) = stand(m, w, goal, mut seen) else { return false }
+    for k in c.at.to_u64()..c.stages.len() {
+        if c.stages[k].poly != poly { continue }
+        if k > c.at.to_u64() && pull(m, w, poly, flat2(c.stages[k].cross), to, mut seen).is_none() { return false }
+        c.stages.truncate(k + 1)
+        c.goal = on_ground(m.polys[poly.to_u64()], to)
+        return true
+    }
+    let last = c.stages[c.stages.len() - 1]
+    let .Some(g) = portal_to(m, last.poly, poly) else { return false }
+    if !may_pass(m, w, g) || c.stages.len() >= c.room.to_u64() { return false }
+    let .Some(stage) = stage_of(m, w, g, mix(flat(g.left), flat(g.right), crossing(flat(g.left), flat(g.right), flat(c.goal), to)), mut seen) else { return false }
+    if pull(m, w, last.poly, flat(c.goal), flat2(stage.cross), mut seen).is_none() || pull(m, w, poly, flat2(stage.cross), to, mut seen).is_none() { return false }
+    c.stages.push(stage)
+    c.goal = on_ground(m.polys[poly.to_u64()], to)
+    true
+}
+
+/// A link that is ahead.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct LinkAhead {
+    pub link_id: u32 = 0u32
+    /// From its end to its start.
+    pub back: bool = false
+    /// Where to stand before it, and where one comes to stand after it.
+    pub enter: core.V3 = core.V3 {}
+    pub leave: core.V3 = core.V3 {}
+}
+/// The next link on the way. `funnel_corners` goes only up to `enter`, as what is behind it is not walked.
+pub fn NavCorridor.next_link(c: NavCorridor, m: NavMesh) -> Option<LinkAhead> {
+    if c.version != m.version || c.stages.is_empty() { return .None }
+    let .Some(w) = walker_of(m, c.profile) else { return .None }
+    for i in c.at.to_u64() + 1..std.num.max(shut_at(c, m, w), c.at.to_u64() + 1) {
+        let s = c.stages[i]
+        if s.link != 0u32 { return .Some(LinkAhead { link_id: s.link, back: s.back, enter: on_ground(m.polys[c.stages[i - 1].poly.to_u64()], flat2(s.left)), leave: on_ground(m.polys[s.poly.to_u64()], flat2(s.cross)) }) }
+    }
+    .None
+}
+/// Goes on behind this link, for who has just taken it. Its ends may be on one polygon, so where the body is does not say that. False when
+/// the way does not lead over it.
+priv fn pass_link(mut c: NavCorridor, link_id: u32) -> bool {
+    for i in c.at.to_u64() + 1..std.num.max(c.stages.len(), c.at.to_u64() + 1) { if c.stages[i].link == link_id { c.at = i.to_u32(); return true } }
+    false
+}
+
+/// Where to walk from `pos`: the next turns of the way pulled tight, up to its goal or to its next link, as many as `out` has
+/// room for. Between two of them the body goes straight and has room all along. Returns how many there are.
+///
+/// Who is too near to a wall is led away from it first. 0 when there is no way, when the mesh has changed since the last
+/// `advance`, or when the body cannot get from where it is into its corridor: then find another way.
+pub fn NavCorridor.funnel_corners(c: NavCorridor, m: NavMesh, pos: core.V3, mut out: [core.V3]) -> u32 { corners_by(c, m, pos, .None, mut out) }
+/// `lane` is where to stand before the next link, for who does not take it in the middle.
+priv fn corners_by(c: NavCorridor, m: NavMesh, pos: core.V3, lane: Option<core.V3>, mut out: [core.V3]) -> u32 {
+    if c.stages.is_empty() || c.version != m.version || out.is_empty() || !pos.is_finite() { return 0u32 }
+    let (.Some(w), seen) = (walker_of(m, c.profile), Seen {}) else { return 0u32 }
+    let (poly, near) = under(m, w, c.stages[c.at.to_u64()].poly, flat(pos), mut seen)
+    let .Some((first, from)) = make_room(m, w, poly, near, mut seen) else { return 0u32 }
+    let begin = 0u32
+    if between(from, flat(pos)) > 0.02f64 { out[0] = on_ground(m.polys[first.to_u64()], from); begin = 1u32 }
+    let (last, target) = (c.stages.len(), flat(c.goal))
+    let shut = shut_at(c, m, w)
+    for i in c.at.to_u64() + 1..std.num.max(shut, c.at.to_u64() + 1) { if c.stages[i].link != 0u32 { last = i; target = if lane is .Some(to) { flat(to) } else { flat2(c.stages[i].left) }; break } }
+    if shut < c.stages.len() && last == c.stages.len() {
+        // Up to the ground that is shut, and with room before it.
+        let .Some((_, before)) = make_room(m, w, c.stages[shut - 1].poly, if c.stages[shut].link != 0u32 { flat2(c.stages[shut].left) } else { flat2(c.stages[shut].cross) }, mut seen) else { return 0u32 }
+        last = shut
+        target = before
+    }
+    let n = corners_from(c, m, w, first, from, begin, last, target, false, mut seen, mut out)
+    if n > 0u32 { return n }
+    corners_from(c, m, w, first, from, begin, last, target, true, mut seen, mut out)
+}
+/// The polygon that the body is on, near to the one that it was on last.
+priv fn under(m: NavMesh, w: Walker, last: u32, at: P2, mut seen: Seen) -> (u32, P2) {
+    let near = nearest_in(m, m.polys[last.to_u64()], at)
+    if near == at { return (last, at) }
+    let _ = gather(m, w, last, near, at, WELD, mut seen)
+    let (poly, _) = poly_with(m, seen, at)
+    (poly, nearest_in(m, m.polys[poly.to_u64()], at))
+}
+/// To `target`, before the stage `last`. `safe` goes over the places that the search has gone over, and does not pull tight.
+priv fn corners_from(c: NavCorridor, m: NavMesh, w: Walker, start: u32, from: P2, begin: u32, last: u64, target: P2, safe: bool, mut seen: Seen, mut out: [core.V3]) -> u32 {
+    let (n, at, poly, stage) = (begin.to_u64(), from, start, c.at.to_u64())
+    while n < out.len() {
+        // Who stands in a gap is through it already: the way on begins on the far side, which is where it has to turn.
+        while stage + 1 < last && poly == c.stages[stage].poly {
+            let (l, r) = (flat2(c.stages[stage + 1].left), flat2(c.stages[stage + 1].right))
+            let over = nearest_in(m, m.polys[c.stages[stage + 1].poly.to_u64()], at)
+            if apart2(at, mix(l, r, nearest_on(l, r, at))) > 1.0e-6f64 || apart2(at, over) > 1.0e-6f64 { break }
+            stage += 1
+            poly = c.stages[stage].poly
+            at = over
+        }
+        let (to, next) = if safe { if stage + 1 < last { (flat2(c.stages[stage + 1].cross), stage + 1) } else { (target, last) } } else { next_corner(c, at, stage, last, target) }
+        let route = pull(m, w, poly, at, to, mut seen)
+        if route.is_none() && !safe && stage + 1 < last {
+            // Around too much. The next place that the search went over is nearer.
+            to = flat2(c.stages[stage + 1].cross)
+            next = stage + 1
+            route = pull(m, w, poly, at, to, mut seen)
+        }
+        let .Some(r) = route else { return 0u32 }
+        // The last corner may only have been there for what is now gone around.
+        if n > begin.to_u64() && r.n > 2 && n > 1 {
+            let before = flat(out[n - 2])
+            let (q, _) = under(m, w, poly, before, mut seen)
+            if apart2(nearest_in(m, m.polys[q.to_u64()], before), before) < WELD * WELD { if look_along(m, w, q, before, r.at[1], mut seen) is .Clear { poly: _ } { n -= 1 } }
+        }
+        for i in 1..r.n {
+            if n == out.len() { return n.to_u32() }
+            // Not where it is already, unless that is the end.
+            let before = if n == 0 { from } else { flat(out[n - 1]) }
+            if i + 1 == r.n && next == last || between(before, r.at[i]) > 0.0001f64 { out[n] = on_ground(m.polys[r.poly[i].to_u64()], r.at[i]); n += 1 }
+        }
+        at = to
+        if next == last { return n.to_u32() }
+        // It is on the line between two, and goes on over this one.
+        poly = c.stages[next].poly
+        stage = next
+    }
+    n.to_u32()
+}
+/// The funnel: the next corner of the shortest line from `at` on `stage` through the gaps of the stages up to `last`, to `target`.
+/// Returns it, and the stage that is entered there, or `last` for the target.
+priv fn next_corner(c: NavCorridor, at: P2, stage: u64, last: u64, target: P2) -> (P2, u64) {
+    let (left, right, left_at, right_at) = (target, target, last, last)
+    if stage + 1 >= last { return (target, last) }
+    left = flat2(c.stages[stage + 1].left)
+    right = flat2(c.stages[stage + 1].right)
+    left_at = stage + 1
+    right_at = stage + 1
+    for i in stage + 2..last + 1 {
+        let (l, r) = if i == last { (target, target) } else { (flat2(c.stages[i].left), flat2(c.stages[i].right)) }
+        // Who stands on an end of a gap has all directions through it, so that side does not hold yet.
+        if apart2(at, right) < 1.0e-8f64 || left_of(at, right, r) >= 0.0f64 {
+            if apart2(at, left) >= 1.0e-8f64 && left_of(at, left, r) > 0.0f64 { return (left, left_at) }
+            right = r
+            right_at = i
+        }
+        if apart2(at, left) < 1.0e-8f64 || left_of(at, left, l) <= 0.0f64 {
+            if apart2(at, right) >= 1.0e-8f64 && left_of(at, right, l) < 0.0f64 { return (right, right_at) }
+            left = l
+            left_at = i
+        }
+    }
+    (target, last)
+}
+
+// -------- walls near the body --------
+
+/// The walls less than `radius` from the body, the nearest first, up to `MOST_WALLS`. Ground that it may not enter has a wall too.
+/// Returns how many there are. None of another floor, or behind another wall.
+pub fn NavCorridor.local_boundary(c: NavCorridor, m: NavMesh, pos: core.V3, radius: f32, mut out: [WallSegment]) -> u32 {
+    if c.stages.is_empty() || c.version != m.version || !pos.is_finite() || !(radius > 0.0f32) { return 0u32 }
+    let (.Some(w), seen) = (walker_of(m, c.profile), Seen {}) else { return 0u32 }
+    let (poly, at) = under(m, w, c.stages[c.at.to_u64()].poly, flat(pos), mut seen)
+    let reach = std.num.min(radius, FARTHEST).to_f64()
+    while !gather(m, w, poly, at, at, reach, mut seen) { reach *= 0.5f64 }
+    let (n, far, most) = (0u64, [0.0f64; 16], std.num.min(out.len(), MOST_WALLS))
+    let floor = floor_apart(w, reach)
+    for i in 0..seen.n {
+        let p = m.polys[seen.poly[i].to_u64()]
+        for k in 0u32..p.walls + p.portals {
+            let wall = if k < p.walls { m.walls[(p.first_wall + k).to_u64()] } else {
+                let g = m.portals[(p.first_portal + k - p.walls).to_u64()]
+                if may_pass(m, w, g) { continue }
+                WallSegment { a: g.right, b: g.left }
+            }
+            if is_off(wall.a.y, wall.b.y, seen.y, floor) { continue }
+            let d = apart2(at, mix(flat(wall.a), flat(wall.b), nearest_on(flat(wall.a), flat(wall.b), at)))
+            if d >= reach * reach { continue }
+            let j = n
+            if n == most { if n == 0 || d >= far[n - 1] { continue }; j -= 1 } else { n += 1 }
+            while j > 0 && far[j - 1] > d { far[j] = far[j - 1]; out[j] = out[j - 1]; j -= 1 }
+            far[j] = d
+            out[j] = wall
+        }
+    }
+    n.to_u32()
+}
+
+/// The part of a velocity that keeps the body on the mesh for the next `dt` seconds: what would bring it nearer than `radius` to a
+/// wall is taken away, so that it slides along. Who is nearer already is not brought nearer still. When nothing else works it is 0.
+pub fn NavCorridor.clamp_velocity(c: NavCorridor, m: NavMesh, pos: core.V3, vel: core.V2, radius: f32, dt: f32) -> core.V2 {
+    if c.stages.is_empty() || c.version != m.version || !pos.is_finite() || !vel.is_finite() || !(radius >= 0.0f32 && dt > 0.0f32) { return core.V2 {} }
+    let .Some(w) = walker_of(m, c.profile) else { return core.V2 {} }
+    clamp_on_mesh(m, w, c.stages[c.at.to_u64()].poly, pos, vel, radius, dt)
+}
+/// The same for a body without a way, such as one that a player moves. The radius is that of `profile`. 0 when it is not on ground that the
+/// profile may be on.
+pub fn NavMesh.clamp_velocity(m: NavMesh, pos: core.V3, vel: core.V2, profile: AgentProfile, dt: f32) -> core.V2 {
+    if !pos.is_finite() || !vel.is_finite() || !(dt > 0.0f32) { return core.V2 {} }
+    let .Some(w) = walker_of(m, profile) else { return core.V2 {} }
+    let far = at_most_limit(profile.radius) + 0.5f32
+    let .Some(hit) = nearest_ground(m, pos, core.V3.new(far, std.num.max(at_most_limit(profile.max_climb), 0.5f32), far), w) else { return core.V2 {} }
+    clamp_on_mesh(m, w, hit.poly, pos, vel, profile.radius, dt)
+}
+priv fn clamp_on_mesh(m: NavMesh, w: Walker, from: u32, pos: core.V3, vel: core.V2, radius: f32, dt: f32) -> core.V2 {
+    let seen = Seen {}
+    let (poly, at) = under(m, w, from, flat(pos), mut seen)
+    let (time, keep) = (dt.to_f64(), std.num.min(std.num.max(radius, THINNEST), FARTHEST).to_f64())
+    let go = P2 { x: vel.x.to_f64() * time, z: vel.y.to_f64() * time }
+    let wanted = go
+    if !(std.f64.abs(go.x) < 1.0e4f64 && std.f64.abs(go.z) < 1.0e4f64) { return core.V2 {} }
+    // Once with all that is near; to go on, a wall it slides along may bring it to the next one.
+    let long = std.f64.sqrt(go.x * go.x + go.z * go.z)
+    if !gather(m, w, poly, at, at, keep + long, mut seen) { return core.V2 {} }
+    let floor = floor_apart(w, keep + long)
+    for _ in 0..8 {
+        let end = P2 { x: at.x + go.x, z: at.z + go.z }
+        let (worst, nx, nz) = (1.0e-7f64, 0.0f64, 0.0f64)
+        for i in 0..seen.n {
+            let p = m.polys[seen.poly[i].to_u64()]
+            for k in 0u32..p.walls + p.portals {
+                let (from, to) = if k < p.walls { (m.walls[(p.first_wall + k).to_u64()].a, m.walls[(p.first_wall + k).to_u64()].b) } else {
+                    let g = m.portals[(p.first_portal + k - p.walls).to_u64()]
+                    if may_pass(m, w, g) { continue }
+                    (g.right, g.left)
+                }
+                if is_off(from.y, to.y, seen.y, floor) { continue }
+                let (a, b) = (flat(from), flat(to))
+                let near = mix(a, b, nearest_on(a, b, at))
+                let far = between(near, at)
+                // Away from the nearest place of the wall. What is on the far side of this line is free, so staying there is enough.
+                let (x, z) = if far > 1.0e-6f64 { ((at.x - near.x) / far, (at.z - near.z) / far) } else { ((b.z - a.z) / between(a, b), (a.x - b.x) / between(a, b)) }
+                let lack = std.num.min(far, keep) - ((end.x - near.x) * x + (end.z - near.z) * z)
+                // Unless it never comes near, as when it passes beside the end of the wall.
+                if lack > worst && line_apart(at, end, a, b) < std.num.min(far, keep) * std.num.min(far, keep) - 1.0e-9f64 || lack > worst && far <= 1.0e-6f64 { worst = lack; nx = x; nz = z }
+            }
+        }
+        if worst <= 1.0e-7f64 {
+            if go == wanted { return vel }
+            return core.V2.new((go.x / time).to_f32(), (go.z / time).to_f32())
+        }
+        go = P2 { x: go.x + nx * (worst + 1.0e-6f64), z: go.z + nz * (worst + 1.0e-6f64) }
+        // Never faster than it wanted to be.
+        let now = std.f64.sqrt(go.x * go.x + go.z * go.z)
+        if now > long { go = P2 { x: go.x * long / now, z: go.z * long / now } }
+    }
+    core.V2 {}
+}
+
+/// Looks whether there is a shorter way over the next polygons than the one that is left, as after a push to the side, and takes
+/// it. It takes no more than 32 nodes, so call it now and then and not in every tick. True when the way is another one.
+pub fn NavCorridor.optimize_topology(mut c: NavCorridor, m: NavMesh, pos: core.V3, profile: AgentProfile, mut scratch: QueryScratch) -> bool {
+    if c.remaining() < 3u32 || c.version != m.version || c.profile != profile || !scratch.begin(m.nodes()) { return false }
+    let (.Some(w), seen) = (walker_of(m, profile), Seen {}) else { return false }
+    let .Some((start_poly, from)) = stand(m, w, pos, mut seen) else { return false }
+    // Up to where the search went into some polygon further on, before the next link.
+    let (first, last) = (c.at.to_u64(), std.num.min(c.at.to_u64() + 16, c.stages.len() - 1))
+    for i in first + 1..last + 1 { if c.stages[i].link != 0u32 { last = i - 1; break } }
+    if last < first + 2 || c.stages[first].poly != start_poly { return false }
+    let to = flat2(c.stages[last].cross)
+    let e = Ends { start_poly, start: from, goal_poly: c.stages[last].poly, goal: to, start_y: height_at(m.polys[start_poly.to_u64()], from), goal_y: height_at(m.polys[c.stages[last].poly.to_u64()], to) }
+    // What the way costs as it is, over the same kind of steps.
+    let (now, at, y) = (0u64, from, e.start_y)
+    for i in first..last {
+        let (p, q, next) = (m.polys[c.stages[i].poly.to_u64()], m.polys[c.stages[i + 1].poly.to_u64()], flat2(c.stages[i + 1].cross))
+        let .Some(r) = pull(m, w, c.stages[i].poly, at, next, mut seen) else { now = 0xffff_ffff_ffffu64; break }
+        let up = height_at(q, next)
+        now += step_price(r, y, up, w.costs[p.area.to_u64()])
+        at = next
+        y = up
+    }
+    let (goal, limit) = (m.nodes() - 1u32, scratch.max_nodes)
+    scratch.max_nodes = std.num.min(limit, 32u32)
+    let found = search(m, w, e, goal, mut scratch, mut seen)
+    scratch.max_nodes = limit
+    // By more than a hundredth, or it could go to and fro between two that are the same.
+    if !found || scratch.cost(goal) + scratch.cost(goal) / 100 >= now { return false }
+    let (n, node, nodes) = (0u64, scratch.parent(goal), m.nodes())
+    while node != NO_NODE { n += 1; node = scratch.parent(node) }
+    let left = c.stages.len() - last - 1
+    if n + left > c.room.to_u64() { return false }
+    // The rest moves to behind the new part, which ends in the same polygon.
+    let had = c.stages.len()
+    if n + left > had {
+        for _ in had..n + left { c.stages.push(Stage {}) }
+        for k in 0..left { c.stages[n + left - 1 - k] = c.stages[had - 1 - k] }
+    } else {
+        for k in 0..left { c.stages[n + k] = c.stages[last + 1 + k] }
+        c.stages.truncate(n + left)
+    }
+    let i = n
+    node = scratch.parent(goal)
+    while node != NO_NODE {
+        i -= 1
+        let (poly, here, _) = node_place(m, w, e, scratch, node, mut seen)
+        c.stages[i] = Stage { poly, born: m.polys[poly.to_u64()].born, cross: flat_v2(here) }
+        if node.to_u64() < m.portals.len() { if stage_of(m, w, m.portals[node.to_u64()], here, mut seen) is .Some(x) { c.stages[i] = x } } else if node + 2u32 != nodes {
+            let (k, back) = ((node.to_u64() - m.portals.len()) / 2, (node.to_u64() - m.portals.len()) % 2 == 1)
+            c.stages[i].link = m.links[k].link.id
+            c.stages[i].back = back
+            if link_foot(m, w, m.links[k], back, mut seen) is .Some((_, foot)) { c.stages[i].left = flat_v2(foot); c.stages[i].right = flat_v2(foot) }
+        }
+        node = scratch.parent(node)
+    }
+    c.at = 0u32
+    true
+}
+
+// -------- to look at --------
+
+@derive(std.Json)
+pub struct CorridorView {
+    pub version: u32 = 0u32
+    pub goal: core.V3 = core.V3 {}
+    pub radius: f32 = 0.0f32
+    /// How many are behind the body.
+    pub passed: u32 = 0u32
+    /// From the one that it is on.
+    pub polys: Vec<u32> = []
+    /// The links on the way.
+    pub links: Vec<u32> = []
+}
+pub fn NavCorridor.view(c: NavCorridor) -> CorridorView {
+    let rest = c.stages[c.at.to_u64()..c.stages.len()]
+    CorridorView { version: c.version.n, goal: c.goal, radius: c.profile.radius, passed: c.at, polys: [s.poly for s in rest], links: [s.link for s in rest if s.link != 0u32] }
+}
+/// As JSON.
+pub fn NavCorridor.inspect(c: NavCorridor) -> str { std.json.encode(c.view()) }
+/// One line.
+pub fn NavCorridor.inspect_text(c: NavCorridor) -> str {
+    if c.stages.is_empty() { return "no way" }
+    let v = c.view()
+    "${v.polys.len()} polygons to ${v.goal.x}, ${v.goal.y}, ${v.goal.z}, ${v.passed} behind, ${v.links.len()} links, radius ${v.radius}, version ${v.version}"
+}
+/// Lines `lift` above the ground, added to `out`: the way from `pos` in lime, and in cobalt the part of each portal ahead where the
+/// body has room.
+pub fn corridor_debug_lines(c: NavCorridor, m: NavMesh, pos: core.V3, lift: f32, mut out: Vec<geo.LineSegment>) {
+    if c.stages.is_empty() || c.version != m.version { return }
+    let up = core.V3.new(0.0f32, lift, 0.0f32)
+    for i in c.at.to_u64() + 1..std.num.max(c.stages.len(), c.at.to_u64() + 1) {
+        let s = c.stages[i]
+        if s.link != 0u32 { continue }
+        let p = m.polys[s.poly.to_u64()]
+        out.push(geo.LineSegment { a: on_ground(p, flat2(s.left)).add(up), b: on_ground(p, flat2(s.right)).add(up), color: core.Color.cobalt() })
+    }
+    let (corners, at) = ([core.V3 {}; 64], pos)
+    for i in 0..c.funnel_corners(m, pos, mut corners).to_u64() {
+        out.push(geo.LineSegment { a: at.add(up), b: corners[i].add(up), color: core.Color.lime() })
+        at = corners[i]
+    }
+}

@@ -1,0 +1,251 @@
+/// A way over a mesh that is looked for in many ticks, with a few nodes in each. See ADR 0100.
+///
+/// The state holds a `PathCursor`: from where to where, and how many nodes were taken. What a search knows of them is large, so it is in a
+/// `ScratchPool`, which need not be saved. When a cursor does not find its search there, as after a load, the search is done again up to
+/// where it was. So the pool changes how long a step takes, and never what it answers or in which tick.
+///
+///     let c = nav.PathCursor.new(64u32)
+///     c.begin(pos, goal, profile)
+///     // In each tick, with at most 64 nodes:
+///     let _ = c.step(mesh, mut pool, 64u32)
+///     if c.state() is .Ended(.Found) { walk(c.way) }
+namespace nav
+
+/// So often does a search begin while the mesh changes under it. When it takes as long as it is on average from one change to the next, 3 starts
+/// bring 75 of 100 searches to their end, and 94 when it takes half as long. A fourth would make 84 of the 75, and whoever asked would wait a
+/// third longer; where doors move all the time, no number is enough.
+pub const MOST_STARTS: u32 = 3u32
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum PathState {
+    /// Nobody asked for a way.
+    Idle,
+    /// Call `step` again.
+    Searching,
+    /// With the answer that `NavMesh.find_corridor` gives, and its way in `way`.
+    Ended(QueryStatus),
+}
+
+/// One search at a time. `begin` starts another one, whatever the last came to.
+@derive(std.Json, core.HotState)
+pub struct PathCursor {
+    /// Yours once the search has ended, to follow it or to copy it. Until then leave it alone. A way that is not `.Found` leads as near to the
+    /// goal as the search came.
+    pub way: NavCorridor = NavCorridor {}
+    priv start: core.V3 = core.V3 {}
+    priv goal: core.V3 = core.V3 {}
+    priv profile: AgentProfile = AgentProfile {}
+    priv max_nodes: u32 = 0xffff_ffffu32
+    priv state: PathState = .Idle
+    /// `NavMesh.trail` when the search began, and how many nodes it has taken since.
+    priv mesh: u64 = 0u64
+    priv taken: u32 = 0u32
+    priv starts: u32 = 0u32
+    priv cut_short: bool = false
+}
+
+/// Room for a way through so many polygons, as in `NavCorridor.with_capacity`.
+pub fn PathCursor.new(max_polys: u32) -> PathCursor { PathCursor { way: NavCorridor.with_capacity(max_polys) } }
+
+/// Asks for a way, as `NavMesh.find_corridor` does, and forgets the last one. The first `step` looks for it. The search ends after `max_nodes`
+/// with the way to the nearest place that it reached.
+pub fn PathCursor.begin(mut c: PathCursor, start: core.V3, goal: core.V3, profile: AgentProfile, max_nodes: u32 = 0xffff_ffffu32) {
+    c.clear()
+    // What is no number is not kept, since JSON has none for it.
+    c.state = if !profile.is_valid() { .Ended(.InvalidProfile) } else if !start.is_finite() { .Ended(.InvalidStart) } else if !goal.is_finite() { .Ended(.InvalidGoal) } else { .Searching }
+    if c.state != .Searching { return }
+    c.start = start
+    c.goal = goal
+    c.profile = profile
+    c.max_nodes = std.num.max(max_nodes, 1u32)
+    c.starts = 1u32
+}
+/// Asks for nothing any more, and keeps the memory of the way.
+pub fn PathCursor.clear(mut c: PathCursor) {
+    c.way.clear()
+    c.state = .Idle
+    c.taken = 0u32
+    c.starts = 0u32
+    c.cut_short = false
+}
+pub fn PathCursor.state(c: PathCursor) -> PathState { c.state }
+pub fn PathCursor.is_searching(c: PathCursor) -> bool { c.state == .Searching }
+/// How many nodes the search has taken. It counts anew when the search does.
+pub fn PathCursor.taken(c: PathCursor) -> u32 { c.taken }
+/// How often it began: more than once when the mesh changed.
+pub fn PathCursor.starts(c: PathCursor) -> u32 { c.starts }
+/// Whether the last change of the mesh ended it, and not the search itself.
+pub fn PathCursor.is_cut_short(c: PathCursor) -> bool { c.cut_short }
+/// Memory for the way, which a load leaves out. Without it the next step takes that memory.
+pub fn PathCursor.ensure_room(mut c: PathCursor) { room_for(mut c.way) }
+
+/// Goes on by up to `quantum` nodes, on the same mesh. Returns how many units of work that counts as: the nodes, and 1 for a step that needed
+/// none. It is the same number when the pool has lost the search, though the step takes longer then. 0 when there was nothing to do.
+///
+/// Any change of the mesh makes the search begin anew, since what it knows was measured on another one. The third change under it ends it: the
+/// answer is `.Partial`, with the way to the nearest place it had reached, as far as that still holds.
+pub fn PathCursor.step(mut c: PathCursor, m: NavMesh, mut pool: ScratchPool, quantum: u32) -> u32 {
+    if c.state != .Searching || quantum == 0u32 { return 0u32 }
+    let (.Some(w), seen) = (walker_of(m, c.profile), Seen {}) else { return c.end(.InvalidProfile, 1u32) }
+    if c.taken > 0u32 && c.mesh != m.trail {
+        pool.let_go(c)
+        if c.starts >= MOST_STARTS {
+            c.cut_short = true
+            return c.end(what_holds(c.start, mut c.way, m, w, mut seen), 1u32)
+        }
+        c.starts += 1u32
+        c.taken = 0u32
+    }
+    let e = match ends_of(m, w, c.start, c.goal, mut seen) { .Ok(e) => e, .Err(s) => return c.end(s, 1u32) }
+    c.mesh = m.trail
+    if c.taken == 0u32 && set_out(m, w, e, c.profile, mut seen, mut c.way) { return c.end(.Found, 1u32) }
+
+    let (last, before) = (m.nodes() - 1u32, c.taken)
+    let until = if quantum < c.max_nodes - before { before + quantum } else { c.max_nodes }
+    let (i, warm) = pool.place_for(c)
+    if !warm {
+        pool.slots[i].scratch.reserve(m.nodes(), 0u32)
+        let _ = pool.slots[i].scratch.begin(m.nodes())
+        offer_start(m, w, e, last, mut pool.slots[i].scratch)
+    }
+    pool.slots[i].scratch.max_nodes = until
+    pool.slots[i].scratch.stats.limited = false
+    let found = search_on(m, w, e, last, mut pool.slots[i].scratch, mut seen)
+    c.taken = pool.slots[i].scratch.stats.taken
+    let work = c.taken - before
+    if found || !pool.slots[i].scratch.stats.limited || until == c.max_nodes {
+        pool.slots[i].busy = false
+        return c.end(settle_way(m, w, e, if found { last } else { pool.slots[i].scratch.nearest }, pool.slots[i].scratch, mut seen, mut c.way), work)
+    }
+    // After the next change nobody could work out any more how far it came on this mesh.
+    if c.starts >= MOST_STARTS { let _ = settle_way(m, w, e, pool.slots[i].scratch.nearest, pool.slots[i].scratch, mut seen, mut c.way) }
+    work
+}
+priv fn PathCursor.end(mut c: PathCursor, s: QueryStatus, work: u32) -> u32 {
+    if !(s is .Found | .Partial | .Unreachable) { c.way.clear() }
+    c.state = .Ended(s)
+    work
+}
+
+/// Cuts a way that was found on another mesh to what of it holds on this one: at least the place where the body starts, if it has one.
+priv fn what_holds(start: core.V3, mut way: NavCorridor, m: NavMesh, w: Walker, mut seen: Seen) -> QueryStatus {
+    let .Some((poly, at)) = stand(m, w, start, mut seen) else { return .InvalidStart }
+    way.at = 0u32
+    let (n, whole) = if way.stages.is_empty() || way.stages[0].poly != poly { (0u64, false) } else { held(mut way, m, w, false, mut seen) }
+    if !whole {
+        way.stages.truncate(n)
+        if n <= 1u64 {
+            way.stages.clear()
+            way.stages.push(Stage { poly, born: m.polys[poly.to_u64()].born, cross: flat_v2(at) })
+        }
+        let s = way.stages[way.stages.len() - 1u64]
+        way.goal = on_ground(m.polys[s.poly.to_u64()], flat2(s.cross))
+    }
+    way.version = m.version
+    .Partial
+}
+
+// -------- the memory --------
+
+@derive(std.Json, core.HotState)
+priv struct PoolSlot {
+    pub scratch: QueryScratch = QueryScratch {}
+    /// Whether a search is under way in it, and which: the same mesh, ends, body and number of nodes are the same search, whoever asks.
+    pub busy: bool = false
+    pub mesh: u64 = 0u64
+    pub start: core.V3 = core.V3 {}
+    pub goal: core.V3 = core.V3 {}
+    pub profile: AgentProfile = AgentProfile {}
+    pub used_at: u64 = 0u64
+}
+
+/// How often a search was not found and done again, and how many nodes that took.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct PoolStats { pub steps: u64 = 0u64, pub redone: u64 = 0u64, pub redone_nodes: u64 = 0u64 }
+
+/// The memory of searches under way: 48 bytes for each node of the mesh and each search. Keep it with what is only seen, or anywhere else
+/// that no checkpoint saves.
+///
+/// Make it for as many searches as are under way at once. With more of them than places they push each other out, and each step begins again from
+/// the start: the answers are the same, but `stats().redone_nodes` goes up fast. So finish one search before the next begins, or make more places.
+@derive(std.Json, core.HotState)
+pub struct ScratchPool {
+    priv slots: Vec<PoolSlot> = []
+    priv stats: PoolStats = PoolStats {}
+}
+
+/// For so many searches at once, 1 at least, over a mesh with so many `nodes()`. A larger mesh makes it take more memory by itself.
+pub fn ScratchPool.new(searches: u32, nodes: u32) -> ScratchPool {
+    let p = ScratchPool {}
+    for _ in 0u32..std.num.max(searches, 1u32) {
+        let s = QueryScratch {}
+        s.reserve(nodes, 0u32)
+        p.slots.push(PoolSlot { scratch: move s })
+    }
+    p
+}
+/// Forgets all searches, which are then done again up to where they were, and keeps the memory.
+pub fn ScratchPool.clear(mut p: ScratchPool) { for s in mut p.slots { s.busy = false } }
+pub fn ScratchPool.stats(p: ScratchPool) -> PoolStats { p.stats }
+
+priv fn ScratchPool.find(p: ScratchPool, c: PathCursor) -> Option<u64> {
+    if c.taken == 0u32 { return .None }
+    p.slots.find_index({ s => s.busy && s.mesh == c.mesh && s.scratch.stats.taken == c.taken && s.start == c.start && s.goal == c.goal && s.profile == c.profile })
+}
+priv fn ScratchPool.let_go(mut p: ScratchPool, c: PathCursor) { if p.find(c) is .Some(i) { p.slots[i].busy = false } }
+/// Where its search is, or where to do it again: in one that is free, or in the one that was not used for the longest time.
+priv fn ScratchPool.place_for(mut p: ScratchPool, c: PathCursor) -> (u64, bool) {
+    if p.slots.is_empty() { p.slots.push(PoolSlot {}) }
+    p.stats.steps += 1u64
+    let found = p.find(c)
+    let i = found ?? 0u64
+    if found is .None {
+        for k in 1u64..p.slots.len() {
+            let (a, b) = (p.slots[k].busy, p.slots[i].busy)
+            if !a && b || a == b && p.slots[k].used_at < p.slots[i].used_at { i = k }
+        }
+        if c.taken > 0u32 { p.stats.redone += 1u64; p.stats.redone_nodes += c.taken.to_u64() }
+        p.slots[i].busy = true
+        p.slots[i].mesh = c.mesh
+        p.slots[i].start = c.start
+        p.slots[i].goal = c.goal
+        p.slots[i].profile = c.profile
+    }
+    p.slots[i].used_at = p.stats.steps
+    (i, found.is_some())
+}
+
+// -------- to look at --------
+
+@derive(std.Json)
+pub struct CursorView {
+    pub state: PathState = .Idle
+    pub start: core.V3 = core.V3 {}
+    pub goal: core.V3 = core.V3 {}
+    pub taken: u32 = 0u32
+    pub max_nodes: u32 = 0u32
+    pub starts: u32 = 0u32
+    pub cut_short: bool = false
+    pub way: CorridorView = CorridorView {}
+}
+pub fn PathCursor.view(c: PathCursor) -> CursorView { CursorView { state: c.state, start: c.start, goal: c.goal, taken: c.taken, max_nodes: c.max_nodes, starts: c.starts, cut_short: c.cut_short, way: c.way.view() } }
+/// As JSON.
+pub fn PathCursor.inspect(c: PathCursor) -> str { std.json.encode(c.view()) }
+/// One line. `corridor_debug_lines` draws the way.
+pub fn PathCursor.inspect_text(c: PathCursor) -> str {
+    let what = match c.state { .Idle => return "no search", .Searching => "searching", .Ended(s) => std.json.encode(s).replace("\"", "") }
+    let from = if c.starts > 1u32 { ", start ${c.starts} of ${MOST_STARTS}" } else { "" }
+    "${what}, ${c.taken} nodes taken${from}${if c.cut_short { ", cut short as the mesh changed" } else { "" }}; ${c.way.inspect_text()}"
+}
+@derive(std.Json)
+pub struct PoolView { pub places: u64 = 0u64, pub under_way: u64 = 0u64, pub nodes: u64 = 0u64, pub stats: PoolStats = PoolStats {} }
+pub fn ScratchPool.view(p: ScratchPool) -> PoolView {
+    let v = PoolView { places: p.slots.len(), stats: p.stats }
+    for s in p.slots { v.nodes += s.scratch.room.to_u64(); if s.busy { v.under_way += 1u64 } }
+    v
+}
+pub fn ScratchPool.inspect(p: ScratchPool) -> str { std.json.encode(p.view()) }
+pub fn ScratchPool.inspect_text(p: ScratchPool) -> str {
+    let v = p.view()
+    "${v.under_way} searches in ${v.places} places, room for ${v.nodes} nodes; ${v.stats.steps} steps, ${v.stats.redone} of them began again, for ${v.stats.redone_nodes} nodes"
+}

@@ -1,0 +1,729 @@
+/// Keeps the slots of a profile in step with a cloud (ADR 0094):
+///
+///     let sync = save.CloudSync.new()
+///     sync.start<Progress>(mut saves, "default")?     // before the first menu
+///     ...
+///     saves.poll(dt)
+///     sync.poll(mut saves, dt)                        // each tick
+///     for row in sync.rows { if row.state == .Conflict { /* ask the player: sync.sides, sync.settle, sync.keep_both */ } }
+///
+/// Without a cloud all of it does nothing, and the saves stay on this computer.
+namespace save
+
+/// Where the notes of what was last in step are: a profile of its own, with a slot for each of the game's.
+pub const NOTE_PROFILE: str = "_cloud"
+
+/// Seconds after a write that failed; twice as long after each more, up to ten minutes.
+priv const RETRY_S: f32 = 30.0f32
+priv const LONGEST_S: f32 = 600.0f32
+
+@derive(Copy, Eq, std.Json)
+pub enum SlotState {
+    InStep
+    /// Goes to the cloud by itself.
+    ToSend
+    /// Comes from the cloud, and is being written here.
+    Fetching
+    /// Another computer saved it while this game runs. `settle(slot, .Cloud)` fetches it, when the player is not in it.
+    NewerInCloud
+    /// Both changed. The player decides: `sides`, then `settle` or `keep_both`.
+    Conflict
+    /// It is not in the cloud any more. It stays here, and is sent when it is saved again.
+    GoneFromCloud
+    /// Nothing moves: `problem` says why.
+    Stuck
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Side { Here, Cloud }
+
+/// What one side of a slot is.
+@derive(Copy, Eq, std.Json)
+pub enum Kind {
+    None
+    Sound
+    /// Of a newer build. This one neither reads it nor writes over it.
+    Newer
+    /// Here also: only the backup is left. The hash and the stamp are then the backup's, when that is sound: what `load` gives.
+    Damaged
+    /// Something is there, but it cannot be read now. It is looked at again.
+    Unreadable
+}
+
+/// The cloud's save on its way into a slot of its own, for `keep_both`.
+@derive(Eq, std.Json)
+priv struct Copying { slot: str = "", hash: u64 = 0u64 }
+
+/// One slot, here and in the cloud.
+@derive(std.Json)
+pub struct CloudRow {
+    pub slot: str = ""
+    pub state: SlotState = .InStep
+    pub here: Option<SlotStamp> = .None
+    pub there: Option<SlotStamp> = .None
+    /// `here` is the slot's backup, as the save itself is damaged or gone.
+    pub from_backup: bool = false
+    pub problem: Option<core.Diagnostic> = .None
+    pub here_kind: Kind = .None
+    pub there_kind: Kind = .None
+    pub here_problem: Option<core.Diagnostic> = .None
+    pub there_problem: Option<core.Diagnostic> = .None
+    pub here_hash: Option<u64> = .None
+    pub there_hash: Option<u64> = .None
+    /// What both were when they were last the same.
+    pub base: Option<u64> = .None
+    /// Set until the copy is on the disk. Only then is the slot settled.
+    pub copying: Option<Copying> = .None
+    /// The player kept what is here, and its backup is being put back in the place of the damaged save.
+    pub restoring: bool = false
+}
+
+/// Both sides of a slot for the question to the player, with the game's own `meta`. None: not there, or not readable.
+pub struct Sides<M> {
+    pub here: Option<SlotSummary<M>>
+    pub there: Option<SlotSummary<M>>
+    /// `here` is the backup, as the save itself is damaged or gone: something newer was lost. Say so.
+    pub from_backup: bool
+}
+
+@derive(std.Json)
+priv struct NoteRow { slot: str = "", hash: u64 = 0u64 }
+@derive(std.Json)
+priv struct Note { account: u64 = 0u64, rows: Vec<NoteRow> = [] }
+
+/// One side of a slot as it was read.
+priv struct Seen { kind: Kind = .Sound, stamp: SlotStamp = SlotStamp {}, hash: u64 = 0u64, problem: Option<core.Diagnostic> = .None }
+
+/// A write to the cloud that is under way.
+priv struct Sending { slot: str = "", hash: u64 = 0u64, stamp: Option<SlotStamp> = .None }
+
+pub struct CloudSync {
+    pub status: CloudStatus = CloudStatus {}
+    pub rows: Vec<CloudRow> = []
+    /// The last thing that went wrong, for a log.
+    pub last_diagnostic: Option<core.Diagnostic> = .None
+    priv on: bool = false
+    priv profile: str = ""
+    priv version: u32 = 0u32
+    priv sending: Option<Sending> = .None
+    priv note_due: bool = false
+    /// The note says too much, and must be right before anything else is saved.
+    priv note_first: bool = false
+    /// The note is on its way to the disk. If it does not get there it is written again after a while.
+    pub note_sent: bool = false
+    priv note_in_s: f32 = 0.0f32
+    /// Until what could not be read is looked at again.
+    priv look_in_s: f32 = RETRY_S
+    priv retry_in_s: f32 = 0.0f32
+    priv fails: u32 = 0u32
+    /// Where to look first for the next slot to send, so that one that fails does not keep the others waiting.
+    priv next: u64 = 0u64
+}
+
+/// What the game shows of its cloud, as JSON or `text()`.
+@derive(std.Json)
+pub struct CloudView {
+    pub status: CloudStatus = CloudStatus {}
+    pub on: bool = false
+    pub profile: str = ""
+    pub sending: Option<str> = .None
+    pub rows: Vec<CloudRow> = []
+    pub last_diagnostic: Option<core.Diagnostic> = .None
+}
+
+pub fn CloudSync.new() -> CloudSync { CloudSync {} }
+
+/// Whether nothing waits: for a sign in a menu, and before the game ends.
+pub fn CloudSync.is_idle(s: CloudSync) -> bool {
+    if !s.on { return true }
+    if s.sending is .Some(_) { return false }
+    // The player turned the cloud off while the game ran: nothing goes up until it is on again.
+    if s.status.state != .On { return true }
+    if s.note_due { return false }
+    for i in 0u64..s.rows.len() { if s.rows[i].state == .ToSend || s.rows[i].state == .Fetching { return false } }
+    true
+}
+
+pub fn cloud_name(profile: str, slot: str) -> str { "${profile}/${slot}.sav" }
+
+/// Compares every slot of the profile with the cloud, and fetches what only the cloud has or only the cloud changed: a menu
+/// shows it at once. Reads all of those saves, so call it where the game may stop for a moment, before a slot is loaded.
+///
+/// Without a cloud it does nothing. Fails with `cloud.dev_saves` under `sausage dev`, with `cloud.other_account` when the saves
+/// were in step with another account's (`adopt` goes on with this one), with `cloud.unreadable_note` when nobody can say whose they
+/// are, and with `save.busy` while a save is being written.
+pub fn CloudSync.start<P: SaveSchema>(mut s: CloudSync, mut m: SaveManager, raw_profile: str, adopt: bool = false) -> () needs { platform.SaveStore, Cloud } fails { core.Diagnostic } {
+    let profile = profile_name(raw_profile)?
+    if profile == NOTE_PROFILE {
+        fail core.Diagnostic { code: "save.bad_profile_name", field: "profile", message: "the engine keeps its notes in '${NOTE_PROFILE}'", expected: "another name", actual: raw_profile.clone(), did_you_mean: DEFAULT_PROFILE, fix: "name the profile after the player" }
+    }
+    if !m.is_idle() || s.sending is .Some(_) {
+        fail core.Diagnostic { code: "save.busy", path: profile, message: "a save is being written", expected: "no write under way", actual: "one under way", fix: "poll until SaveManager.is_idle and CloudSync.is_idle, then start" }
+    }
+    s = CloudSync { status: Cloud.status(), profile, version: SaveSchema.current_version<P>() }
+    m.written.clear()
+    m.tells_written = false
+    if s.status.state != .On { return }
+    if platform.SaveStore.paths().mode == .Dev {
+        fail core.Diagnostic {
+            code: "cloud.dev_saves", path: s.profile.clone(), message: "saves of `sausage dev` do not go to the player's cloud", expected: "a game that ships", actual: "StorageMode.Dev",
+            fix: "try the cloud with the built game and a --save-dir of its own, or with save.MemoryCloud",
+        }
+    }
+    // Without it nobody knows whose saves these are, nor what was in step. A player who says that they are theirs may go on.
+    if !adopt && is_shut(NOTE_PROFILE, s.profile) {
+        fail core.Diagnostic {
+            code: "cloud.unreadable_note", path: "${NOTE_PROFILE}/${s.profile}", field: "profile", message: "what this computer noted of the cloud is there, but it cannot be read", expected: "a file that the game may read",
+            actual: "one that the system does not let it read", fix: "close whatever else has the file open, let the player's account read it, and start the cloud again; until then the saves stay on this computer",
+        }
+    }
+    let note = read_note(s.profile)
+    if note.account != 0u64 && note.account != s.status.account {
+        if !adopt {
+            fail core.Diagnostic {
+                code: "cloud.other_account", path: s.profile.clone(), field: "account", message: "these saves are another account's", expected: "${note.account}", actual: "${s.status.account}",
+                fix: "give each account a profile of its own, such as 'p${s.status.account}', or start with `adopt` when the player says that they are theirs",
+            }
+        }
+        note = Note {}
+    }
+    s.on = true
+    m.tells_written = true
+    // Also when nothing was in step yet: whose saves these are.
+    s.note_due = note.account != s.status.account
+    for r in note.rows { let _ = s.row_of(r.slot); s.rows[s.rows.len() - 1u64].base = .Some(r.hash) }
+    s.compare(mut m, true)
+}
+
+/// The place of a slot's row, which is made when there is none.
+priv fn CloudSync.row_of(mut s: CloudSync, slot: str) -> u64 {
+    if s.place(slot) is .Some(i) { return i }
+    s.rows.push(CloudRow { slot: slot.clone() })
+    s.rows.len() - 1u64
+}
+
+pub fn CloudSync.place(s: CloudSync, slot: str) -> Option<u64> {
+    for i in 0u64..s.rows.len() { if s.rows[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+/// Reads both sides of every slot and says what is to be done.
+priv fn CloudSync.compare(mut s: CloudSync, mut m: SaveManager, starting: bool) needs { platform.SaveStore, Cloud } {
+    for info in platform.SaveStore.list_slots(s.profile) { let _ = s.row_of(info.slot) }
+    let (front, back) = ("${s.profile}/", ".sav")
+    for f in Cloud.files() {
+        if !f.name.starts_with(front) || !f.name.ends_with(back) || f.name.len() <= front.len() + back.len() { continue }
+        let name = f.name[front.len()..f.name.len() - back.len()].clone()
+        // What is not a name of ours, no game of ours wrote.
+        if is_slot_name(name) { let _ = s.row_of(name) }
+    }
+    for i in 0u64..s.rows.len() {
+        s.see_here(i)
+        let bytes = s.see_there(i)
+        s.decide(i, starting)
+        if s.rows[i].state == .Fetching { m.put(s.profile, s.rows[i].slot, bytes) }
+    }
+    s.rows.retain { r => r.here_kind != .None || r.there_kind != .None }
+    if s.note_first { s.write_note(mut m) }
+}
+
+priv fn is_slot_name(name: str) -> bool { try { slot_name(name)? == name } catch { core.Diagnostic { .. } => false } }
+
+priv fn listed(profile: str, slot: str) -> platform.SlotInfo needs { platform.SaveStore } {
+    for info in platform.SaveStore.list_slots(profile) { if info.slot == slot { return info.clone() } }
+    platform.SlotInfo {}
+}
+
+/// Reads what is on this computer: what `SaveManager.load` would give, so the backup when the save itself is damaged or gone.
+priv fn CloudSync.see_here(mut s: CloudSync, i: u64) needs { platform.SaveStore } {
+    let slot = s.rows[i].slot.clone()
+    s.rows[i].here = .None
+    s.rows[i].from_backup = false
+    s.rows[i].here_hash = .None
+    s.rows[i].here_problem = .None
+    s.rows[i].here_kind = .None
+    let main = platform.SaveStore.read_slot(s.profile, slot)
+    let info = if main is .None { listed(s.profile, slot) } else { platform.SlotInfo {} }
+    if main is .None && info.bytes == 0u64 && !info.has_backup { return }
+    if info.bytes > 0u64 { s.rows[i].here_kind = .Unreadable; s.rows[i].here_problem = .Some(unreadable_here(s.profile, slot, "the save")); return }
+    let seen = look_at(s.profile, slot, main ?? [], s.version)
+    if seen.kind == .Damaged {
+        // The save is lost, but there may be the one before it.
+        s.rows[i].here_problem = seen.problem.clone()
+        s.rows[i].here_kind = .Damaged
+        let Some(old) = platform.SaveStore.read_backup(s.profile, slot) else {
+            if listed(s.profile, slot).has_backup { s.rows[i].here_kind = .Unreadable; s.rows[i].here_problem = .Some(unreadable_here(s.profile, slot, "the backup of a damaged save")) }
+            return
+        }
+        seen = look_at(s.profile, slot, old, s.version)
+        if seen.kind == .Damaged { return }
+        s.rows[i].from_backup = true
+    }
+    if seen.kind == .Newer { s.rows[i].here_kind = .Newer; s.rows[i].here_problem = seen.problem.clone() }
+    else { s.rows[i].here = .Some(seen.stamp.clone()); if !s.rows[i].from_backup { s.rows[i].here_kind = .Sound } }
+    s.rows[i].here_hash = .Some(seen.hash)
+}
+
+/// Reads what is in the cloud, and gives its bytes.
+priv fn CloudSync.see_there(mut s: CloudSync, i: u64) -> Vec<u8> needs { Cloud } {
+    let slot = s.rows[i].slot.clone()
+    s.rows[i].there = .None
+    s.rows[i].there_hash = .None
+    s.rows[i].there_problem = .None
+    s.rows[i].there_kind = .None
+    match read_cloud(cloud_name(s.profile, slot)) {
+        .Absent => [],
+        .Unreadable => { s.rows[i].there_kind = .Unreadable; s.rows[i].there_problem = .Some(unreadable_there(s.profile, slot)); [] },
+        .Data(bytes) => {
+            let seen = look_at(s.profile, slot, bytes, s.version)
+            s.rows[i].there_kind = seen.kind
+            if seen.kind != .Damaged { s.rows[i].there_hash = .Some(seen.hash) }
+            if seen.kind == .Sound { s.rows[i].there = .Some(seen.stamp.clone()) }
+            if seen.problem.clone() is .Some(d) {
+                if seen.kind == .Damaged { d.code = "cloud.damaged" }
+                s.rows[i].there_problem = .Some(d)
+            }
+            bytes.clone()
+        },
+    }
+}
+
+/// A file that the store lists but says is not there cannot be read either.
+priv fn read_cloud(name: str) -> CloudRead needs { Cloud } {
+    let got = Cloud.read(name)
+    if got is .Absent { for f in Cloud.files() { if f.name == name { return .Unreadable } } }
+    got
+}
+
+priv fn unreadable_there(profile: str, slot: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "cloud.unreadable", severity: "warning", path: "${profile}/${slot}", message: "there is a save in the cloud, but it cannot be read", expected: "the whole file", actual: "none of it, or a part",
+        fix: "nothing is sent over it, and it is looked at again by itself; the save on this computer is fine",
+    }
+}
+
+priv fn unreadable_here(profile: str, slot: str, what: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "save.unreadable_slot", severity: "warning", path: "${profile}/${slot}", message: "${what} is on this computer, but it cannot be read", expected: "the whole file", actual: "none of it",
+        fix: "look at the file's permissions, and for a program that keeps it open; nothing is fetched over it, and it is looked at again by itself",
+    }
+}
+
+/// The table of ADR 0094. `h` and `t` are the hashes of the two sides, and `base` what both were when they were last the same.
+pub fn verdict(here: Kind, h: Option<u64>, there: Kind, t: Option<u64>, base: Option<u64>, starting: bool) -> SlotState {
+    let theirs = if starting { SlotState.Fetching } else { SlotState.NewerInCloud }
+    if here == .Unreadable || there == .Unreadable { return .Stuck }
+    if h is .Some(_) && h == t && here != .Damaged { return .InStep }
+    if here == .Newer || there == .Newer { return .Stuck }
+    if here == .None { return if there == .Sound { theirs } else { .Stuck } }
+    if here == .Damaged {
+        if there != .Sound { return .Stuck }
+        // Nobody can say whether the backup is older or newer than what the cloud has.
+        if h is .Some(_) && h != t && h != base { return .Conflict }
+        return if !starting && t == base { .Stuck } else { theirs }
+    }
+    if there == .None { return if base == h { .GoneFromCloud } else { .ToSend } }
+    // A sound save takes the place of a damaged one.
+    if there == .Damaged || base == t { return .ToSend }
+    if base == h { return theirs }
+    .Conflict
+}
+
+priv fn CloudSync.decide(mut s: CloudSync, i: u64, starting: bool) {
+    let (here, there) = (s.rows[i].here_kind, s.rows[i].there_kind)
+    // What the game saves next does not come from what was last in step, so it may not go over the cloud's without a question.
+    if (here == .None || here == .Damaged) && there == .Sound && s.rows[i].base is .Some(_) && s.rows[i].base != s.rows[i].here_hash {
+        s.rows[i].base = .None
+        s.note_first = true
+    }
+    let state = verdict(here, s.rows[i].here_hash, there, s.rows[i].there_hash, s.rows[i].base, starting)
+    if state == .InStep && s.rows[i].base != s.rows[i].here_hash {
+        s.rows[i].base = s.rows[i].here_hash
+        s.note_due = true
+    }
+    if s.rows[i].copying is .Some(_) { state = .Fetching }
+    s.rows[i].state = state
+    s.rows[i].problem = match state {
+        .InStep | .ToSend | .GoneFromCloud => .None,
+        _ => if there == .Unreadable || there == .Newer || s.rows[i].here_problem is .None { s.rows[i].there_problem.clone() } else { s.rows[i].here_problem.clone() },
+    }
+    if s.rows[i].problem.clone() is .Some(d) { s.last_diagnostic = .Some(d) }
+}
+
+priv fn look_at(profile: str, slot: str, bytes: [u8], version: u32) -> Seen {
+    let hash = std.hash.xxh64(bytes, 0u64)
+    try { let o = open_file(bytes, version)?; Seen { stamp: o.stamp, hash } } catch {
+        BadFrame.Newer(found) => Seen { kind: .Newer, hash, problem: .Some(future_version(profile, slot, found, version)) },
+        BadFrame.Damaged(reason) => Seen { kind: .Damaged, hash, problem: .Some(core.Diagnostic {
+            code: "save.damaged_slot", path: "${profile}/${slot}", message: "the save file is damaged: ${reason}", expected: "a sound save file", actual: reason.clone(),
+            fix: "load the slot: its backup is tried; it is sent once it is saved again",
+        }) },
+    }
+}
+
+/// Moves saves on by one tick. Call it after `SaveManager.poll`. While all is in step it takes nothing from the heap.
+pub fn CloudSync.poll(mut s: CloudSync, mut m: SaveManager, dt_s: f32) -> () needs { platform.SaveStore, Cloud } {
+    if !s.on { return }
+    let now = Cloud.status()
+    let changed = now.changes != s.status.changes
+    // Another account cannot come while a store runs; were it to, nothing may be sent to it.
+    if now.account != s.status.account && now.state == .On { s.on = false; m.tells_written = false; return }
+    if s.sending is .Some(_) { s.finish_send() }
+    if !m.written.is_empty() { s.hear_written(mut m) }
+    // What was to be written here and is not, and is not waiting either, failed.
+    if m.is_idle() { for i in 0u64..s.rows.len() { if s.rows[i].state == .Fetching { s.give_up(i, why_failed(m)) } } }
+    if m.is_idle() && s.note_sent { s.note_sent = false; s.note_due = true; s.note_in_s = RETRY_S }
+    if s.note_in_s > 0.0f32 && dt_s > 0.0f32 { s.note_in_s -= dt_s }
+    if now.state != .On { s.status.state = now.state; return }
+    // Files are read only while nobody writes them.
+    if changed && (s.sending is .Some(_) || !m.is_idle()) { return }
+    s.status = now
+    if changed { s.compare(mut m, false) }
+    if m.is_idle() && s.sending is .None { s.look_again(dt_s) }
+    if s.retry_in_s > 0.0f32 { if dt_s > 0.0f32 { s.retry_in_s -= dt_s }; if s.retry_in_s > 0.0f32 { return } }
+    if s.sending is .None && m.is_idle() {
+        for k in 0u64..s.rows.len() {
+            let i = (s.next + k) % s.rows.len()
+            if s.rows[i].state == .ToSend { s.send(i); break }
+        }
+        if s.sending is .None && s.note_due && s.note_in_s <= 0.0f32 { s.write_note(mut m) }
+    }
+}
+
+/// Looks at what could not be read, now and then.
+priv fn CloudSync.look_again(mut s: CloudSync, dt_s: f32) needs { platform.SaveStore, Cloud } {
+    let any = false
+    for i in 0u64..s.rows.len() { if s.rows[i].here_kind == .Unreadable || s.rows[i].there_kind == .Unreadable { any = true } }
+    if !any { return }
+    if dt_s > 0.0f32 { s.look_in_s -= dt_s }
+    if s.look_in_s > 0.0f32 { return }
+    s.look_in_s = RETRY_S
+    for i in 0u64..s.rows.len() { if s.rows[i].here_kind == .Unreadable || s.rows[i].there_kind == .Unreadable { s.examine(i) } }
+}
+
+/// Looks at both sides of a slot while the game runs. Gives the cloud's bytes.
+priv fn CloudSync.examine(mut s: CloudSync, i: u64) -> Vec<u8> needs { platform.SaveStore, Cloud } {
+    s.see_here(i)
+    let bytes = s.see_there(i)
+    s.decide(i, false)
+    bytes
+}
+
+/// The saves that the manager has written since the last call: the game's, those that were fetched, and copies.
+priv fn CloudSync.hear_written(mut s: CloudSync, mut m: SaveManager) needs { platform.SaveStore } {
+    for w in std.mem.replace(mut m.written, []) {
+        if w.profile == NOTE_PROFILE && w.slot == s.profile { s.note_sent = false }
+        if w.profile != s.profile { continue }
+        let i = s.row_of(w.slot)
+        // Not what is under the pen now: the next write is told of too.
+        s.see_here(i)
+        if s.rows[i].restoring {
+            s.rows[i].restoring = false
+            if s.rows[i].here_kind == .Sound { s.rows[i].base = s.rows[i].there_hash; s.note_due = true }
+        }
+        s.decide(i, false)
+        for j in 0u64..s.rows.len() {
+            let Some(c) = s.rows[j].copying.clone() else { continue }
+            if c.slot != w.slot { continue }
+            s.rows[j].copying = .None
+            if s.rows[i].here_kind == .Sound && s.rows[i].here_hash == .Some(c.hash) { s.take_here(j, mut m) } else { s.give_up(j, "the copy is not whole on the disk") }
+        }
+    }
+    if s.note_first { s.write_note(mut m) }
+}
+
+/// The player keeps what is here: from now on it is the newer one, and is sent. Never call it before the cloud's save is safe or
+/// given up, as the note says so too.
+priv fn CloudSync.take_here(mut s: CloudSync, i: u64, mut m: SaveManager) needs { platform.SaveStore } {
+    if s.rows[i].here_kind == .Sound {
+        s.rows[i].base = s.rows[i].there_hash
+        s.note_due = true
+        s.decide(i, false)
+        return
+    }
+    // The backup first takes the place of the damaged save, which is what gets sent.
+    let bytes = platform.SaveStore.read_backup(s.profile, s.rows[i].slot) ?? []
+    if s.rows[i].here_hash != .Some(std.hash.xxh64(bytes, 0u64)) { s.give_up(i, "the backup cannot be read any more"); return }
+    s.rows[i].restoring = true
+    s.rows[i].state = .Fetching
+    m.put(s.profile, s.rows[i].slot, bytes)
+}
+
+/// A write on this computer that `sync` waited for did not take place. The row is again what it was, and nothing was settled.
+priv fn CloudSync.give_up(mut s: CloudSync, i: u64, why: str) needs { platform.SaveStore } {
+    s.rows[i].copying = .None
+    s.rows[i].restoring = false
+    s.see_here(i)
+    s.decide(i, false)
+    let d = core.Diagnostic {
+        code: "cloud.not_fetched", severity: "warning", path: "${s.profile}/${s.rows[i].slot}", message: "the save was not written on this computer: ${why}", expected: "a finished write", actual: why.clone(),
+        fix: "check free space and folder permissions, then settle the slot again; the save in the cloud is untouched",
+    }
+    s.last_diagnostic = .Some(d.clone())
+    s.rows[i].problem = .Some(d)
+}
+
+priv fn why_failed(m: SaveManager) -> str {
+    if m.last_diagnostic is .Some(d) { if d.code == "save.write_failed" { return d.actual.clone() } }
+    "the write was dropped"
+}
+
+priv fn CloudSync.send(mut s: CloudSync, i: u64) needs { platform.SaveStore, Cloud } {
+    let slot = s.rows[i].slot.clone()
+    // Both sides again: what goes up is what the disk has, and what it replaces is what was compared.
+    let before = s.rows[i].problem.clone()
+    let there = s.examine(i).len()
+    if s.rows[i].state != .ToSend { return }
+    s.rows[i].problem = before
+    let bytes = platform.SaveStore.read_slot(s.profile, slot) ?? []
+    let hash = std.hash.xxh64(bytes, 0u64)
+    if s.rows[i].here_hash != .Some(hash) { return }
+    if s.status.total > 0u64 && bytes.len() > s.status.left + there {
+        s.failed(i, core.Diagnostic {
+            code: "cloud.full", severity: "warning", path: "${s.profile}/${slot}", message: "the save does not fit in the player's cloud", expected: "at most ${s.status.left + there} bytes", actual: "${bytes.len()}",
+            fix: "the save on this computer is fine; delete a slot with CloudSync.delete, or raise the quota on the store's page",
+        })
+        return
+    }
+    if !Cloud.write(cloud_name(s.profile, slot), bytes) { s.failed(i, not_sent(s.profile, slot, "the store refused it at once")); return }
+    s.sending = .Some(Sending { slot, hash, stamp: s.rows[i].here.clone() })
+}
+
+priv fn not_sent(profile: str, slot: str, why: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "cloud.not_sent", severity: "warning", path: "${profile}/${slot}", message: "the save did not go to the cloud: ${why}", expected: "a finished write", actual: why.clone(),
+        fix: "the save on this computer is fine; it is tried again by itself, and at the next start",
+    }
+}
+
+priv fn CloudSync.finish_send(mut s: CloudSync) needs { Cloud } {
+    let problem = match Cloud.poll_write() {
+        .Pending => { return },
+        .Ok => "",
+        .Err(msg) => msg,
+        .Idle => "the store has no record of the write",
+    }
+    let sent = std.mem.replace(mut s.sending, .None) ?? Sending {}
+    let Some(i) = s.place(sent.slot) else { return }
+    if !problem.is_empty() { s.failed(i, not_sent(s.profile, sent.slot, problem)); return }
+    s.fails = 0u32
+    s.retry_in_s = 0.0f32
+    s.rows[i].there = sent.stamp.clone()
+    s.rows[i].there_kind = .Sound
+    s.rows[i].there_hash = .Some(sent.hash)
+    s.rows[i].there_problem = .None
+    s.rows[i].base = .Some(sent.hash)
+    s.note_due = true
+    // It may have been saved again meanwhile.
+    s.decide(i, false)
+}
+
+priv fn CloudSync.failed(mut s: CloudSync, i: u64, move d: core.Diagnostic) {
+    let wait = RETRY_S
+    for _ in 0u32..std.num.min(s.fails, 8u32) { wait = std.num.min(wait * 2.0f32, LONGEST_S) }
+    s.fails += 1u32
+    s.next = i + 1u64
+    s.retry_in_s = wait
+    s.last_diagnostic = .Some(d.clone())
+    s.rows[i].problem = .Some(d)
+}
+
+// -------- what the player says --------
+
+priv fn CloudSync.waiting(s: CloudSync, raw_slot: str) -> u64 fails { core.Diagnostic } {
+    let slot = slot_name(raw_slot)?
+    if s.place(slot) is .Some(i) { if s.rows[i].state == .Conflict || s.rows[i].state == .NewerInCloud { return i } }
+    let open = [r.slot.clone() for r in s.rows if r.state == .Conflict || r.state == .NewerInCloud]
+    fail core.Diagnostic {
+        code: "cloud.nothing_to_settle", path: "${s.profile}/${slot}", field: "slot", message: "there is nothing to decide for this slot", expected: if open.is_empty() { "a slot in conflict; there is none" } else { "one of: ${std.text.join(open, ", ")}" },
+        actual: slot, did_you_mean: if open.len() == 1u64 { open[0].clone() } else { "" }, fix: "ask only for rows whose state is Conflict or NewerInCloud",
+    }
+}
+
+/// Both saves of a slot, to show to the player. Fails with `cloud.unreadable` when the cloud's cannot be read now, and with
+/// `save.unreadable_slot` when the one here cannot: that is no save that was lost.
+pub fn CloudSync.sides<M: std.Json>(s: CloudSync, raw_slot: str) -> Sides<M> needs { platform.SaveStore, Cloud } fails { core.Diagnostic } {
+    let slot = slot_name(raw_slot)?
+    let there = match read_cloud(cloud_name(s.profile, slot)) { .Data(b) => b.clone(), .Absent => [], .Unreadable => fail unreadable_there(s.profile, slot) }
+    let here = platform.SaveStore.read_slot(s.profile, slot) ?? []
+    if here.is_empty() && is_shut(s.profile, slot) { fail unreadable_here(s.profile, slot, "the save") }
+    let from_backup = false
+    if look_at(s.profile, slot, here, s.version).kind == .Damaged {
+        let old = platform.SaveStore.read_backup(s.profile, slot) ?? []
+        if look_at(s.profile, slot, old, s.version).kind == .Sound { here = old; from_backup = true }
+    }
+    Sides { here: summary_in<M>(here, s.version), there: summary_in<M>(there, s.version), from_backup }
+}
+
+priv fn summary_in<M: std.Json>(bytes: [u8], version: u32) -> Option<SlotSummary<M>> {
+    try { let (h, _) = read_stamp(bytes, version)?; .Some(std.json.decode<SlotSummary<M>>(decode_summary(h, bytes)?)?) } catch { BadFrame.Damaged(_) | BadFrame.Newer(_) | std.json.Bad { .. } => .None }
+}
+
+/// What the player chose for a slot in conflict, or that a newer save may be fetched now. The other save goes: the one here
+/// becomes its slot's backup, and the one in the cloud is written over. Load the slot anew after `.Cloud`.
+pub fn CloudSync.settle(mut s: CloudSync, mut m: SaveManager, raw_slot: str, keep: Side) -> () needs { platform.SaveStore, Cloud } fails { core.Diagnostic } {
+    let i = s.may_settle(m, raw_slot)?
+    if keep == .Here { s.has_here(i)?; s.take_here(i, mut m); return }
+    let bytes = s.fetch(i)?
+    s.rows[i].state = .Fetching
+    m.put(s.profile, s.rows[i].slot, bytes)
+}
+
+/// A save that waits to be written is newer than what the player was shown, and settling would drop it.
+priv fn CloudSync.may_settle(s: CloudSync, m: SaveManager, raw_slot: str) -> u64 fails { core.Diagnostic } {
+    let i = s.waiting(raw_slot)?
+    if m.queued(s.profile, s.rows[i].slot) is .None { return i }
+    fail core.Diagnostic {
+        code: "save.busy", path: "${s.profile}/${s.rows[i].slot}", message: "the slot is being saved", expected: "no write under way for the slot", actual: "one under way",
+        fix: "poll until SaveManager.is_idle, look at both sides again, then settle",
+    }
+}
+
+priv fn CloudSync.has_here(s: CloudSync, i: u64) fails { core.Diagnostic } {
+    if s.rows[i].here_hash is .Some(_) { return }
+    fail core.Diagnostic {
+        code: "cloud.nothing_here", path: "${s.profile}/${s.rows[i].slot}", field: "keep", message: "there is no save on this computer to keep", expected: "Side.Cloud", actual: "Side.Here",
+        did_you_mean: "Side.Cloud", fix: "settle with .Cloud, or save in the slot first: that makes it a conflict",
+    }
+}
+
+/// The cloud's bytes of a row, if they are still those that the player was shown.
+priv fn CloudSync.fetch(s: CloudSync, i: u64) -> Vec<u8> needs { Cloud } fails { core.Diagnostic } {
+    let bytes = match read_cloud(cloud_name(s.profile, s.rows[i].slot)) { .Data(b) => b.clone(), .Absent => [], .Unreadable => fail unreadable_there(s.profile, s.rows[i].slot) }
+    if s.rows[i].there_hash == .Some(std.hash.xxh64(bytes, 0u64)) { return bytes }
+    fail core.Diagnostic {
+        code: "cloud.changed_again", path: "${s.profile}/${s.rows[i].slot}", message: "the save in the cloud is another one by now", expected: "the save that was compared", actual: "another",
+        fix: "poll, look at the row again, and ask the player again",
+    }
+}
+
+/// Keeps both: the cloud's save goes into a free slot, whose name it gives, and the one here stays. That one is sent only when the
+/// copy is on the disk. If the copy cannot be written, the row is a `Conflict` again, with `cloud.not_fetched`.
+pub fn CloudSync.keep_both<M: std.Json>(mut s: CloudSync, mut m: SaveManager, raw_slot: str) -> str needs { platform.SaveStore, Cloud } fails { core.Diagnostic } {
+    let i = s.may_settle(m, raw_slot)?
+    s.has_here(i)?
+    let bytes = s.fetch(i)?
+    let taken = [x.slot.clone() for x in platform.SaveStore.list_slots(s.profile)]
+    let from = s.rows[i].slot.clone()
+    let name = ""
+    for n in 2u32..100u32 {
+        let end = "-${n}"
+        name = "${from[0u64..std.num.min(from.len(), MAX_NAME_LEN - end.len())]}${end}"
+        if s.place(name) is .None && !taken.contains(name) && m.queued(s.profile, name) is .None { break }
+        name = ""
+    }
+    if name.is_empty() {
+        fail core.Diagnostic { code: "cloud.no_free_slot", path: "${s.profile}/${from}", message: "there is no free name for a second save", expected: "a free slot from ${from}-2 to ${from}-99", actual: "none", fix: "let the player delete one" }
+    }
+    // The summary says which slot it is in.
+    let copy = try {
+        let (h, _) = read_stamp(bytes, s.version)?
+        let summary = std.json.decode<SlotSummary<M>>(decode_summary(h, bytes)?)?
+        summary.slot = name.clone()
+        encode_container(h.schema_version, std.json.encode(summary), decode_payload(h, bytes)?)?
+    } catch {
+        core.Diagnostic { .. } | BadFrame.Damaged(_) | BadFrame.Newer(_) | std.json.Bad { .. } => fail core.Diagnostic {
+            code: "save.bad_summary", path: "${s.profile}/${from}", message: "the summary of the cloud's save does not fit this version of the game", expected: "the game's SlotSummary", actual: "another shape",
+            fix: "give every field of the summary's meta a default",
+        },
+    }
+    s.rows[i].copying = .Some(Copying { slot: name.clone(), hash: std.hash.xxh64(copy, 0u64) })
+    s.rows[i].state = .Fetching
+    m.put(s.profile, name, copy)
+    name
+}
+
+/// Deletes a slot here and in the cloud. `SaveManager.delete` alone deletes it here, and the next `start` fetches it again. So it
+/// does when the cloud does not let go of its file: then `last_diagnostic` is `cloud.not_deleted`.
+pub fn CloudSync.delete(mut s: CloudSync, mut m: SaveManager, raw_slot: str) -> bool needs { platform.SaveStore, Cloud } fails { core.Diagnostic } {
+    let slot = slot_name(raw_slot)?
+    if s.sending is .Some(busy) && busy.slot == slot {
+        fail core.Diagnostic { code: "save.busy", path: "${s.profile}/${slot}", message: "the slot is on its way to the cloud", expected: "no write under way", actual: "one under way", fix: "poll until CloudSync.is_idle, then delete" }
+    }
+    let had = m.delete(if s.profile.is_empty() { DEFAULT_PROFILE } else { s.profile }, slot)?
+    if !s.on { return had }
+    let name = cloud_name(s.profile, slot)
+    let there = Cloud.delete(name)
+    if !there && Cloud.files().any({ f => f.name == name }) {
+        s.last_diagnostic = .Some(core.Diagnostic {
+            code: "cloud.not_deleted", severity: "warning", path: "${s.profile}/${slot}", field: "slot", message: "this save is gone from this computer, but the cloud keeps its copy", expected: "a cloud that deletes the file",
+            actual: "one that refused to", fix: "delete it again after the next start, which fetches the cloud's copy",
+        })
+    }
+    s.rows.retain { r => r.slot != slot }
+    s.note_due = true
+    had || there
+}
+
+/// Finishes what is on its way before the game ends, with at most `max_polls` tries: the saves first, then the cloud. `wait`
+/// sleeps for a moment. False: something is left, and the next start goes on with it.
+pub fn CloudSync.drain(mut s: CloudSync, mut m: SaveManager, max_polls: u32, wait: () -> ()) -> bool needs { platform.SaveStore, Cloud } {
+    for n in 0u32..max_polls {
+        m.poll(0.0f32)
+        s.poll(mut m, 0.0f32)
+        if m.is_idle() && (s.is_idle() || s.retry_in_s > 0.0f32 || s.note_in_s > 0.0f32) { return s.is_idle() }
+        if n + 1u32 < max_polls { wait() }
+    }
+    m.is_idle() && s.is_idle()
+}
+
+// -------- the note --------
+
+priv fn read_note(profile: str) -> Note needs { platform.SaveStore } {
+    for bytes in [platform.SaveStore.read_slot(NOTE_PROFILE, profile) ?? [], platform.SaveStore.read_backup(NOTE_PROFILE, profile) ?? []] {
+        let note: Option<Note> = try { .Some(std.json.decode<Note>(open_file(bytes, 1u32)?.text)?) } catch { BadFrame.Damaged(_) | BadFrame.Newer(_) | std.json.Bad { .. } => .None }
+        if note is .Some(n) { return n }
+    }
+    Note {}
+}
+
+priv fn CloudSync.write_note(mut s: CloudSync, mut m: SaveManager) {
+    s.note_due = false
+    s.note_first = false
+    let note = Note { account: s.status.account }
+    for r in s.rows { if r.base is .Some(hash) { note.rows.push(NoteRow { slot: r.slot.clone(), hash }) } }
+    let head = std.json.encode(SlotStamp { slot: s.profile.clone(), schema_version: 1u32 })
+    let bytes = try { encode_container(1u32, head, std.json.encode(note))? } catch { core.Diagnostic { .. } => { return } }
+    s.note_sent = true
+    m.put(NOTE_PROFILE, s.profile, bytes)
+}
+
+// -------- looking at it --------
+
+pub fn CloudSync.view(s: CloudSync) -> CloudView {
+    CloudView {
+        status: s.status, on: s.on, profile: s.profile.clone(), sending: if s.sending is .Some(x) { .Some(x.slot.clone()) } else { .None },
+        rows: [copy_row(r) for r in s.rows], last_diagnostic: s.last_diagnostic.clone(),
+    }
+}
+
+priv fn copy_row(r: CloudRow) -> CloudRow {
+    CloudRow {
+        slot: r.slot.clone(), state: r.state, here: r.here.clone(), there: r.there.clone(), from_backup: r.from_backup, problem: r.problem.clone(), here_kind: r.here_kind, there_kind: r.there_kind,
+        here_hash: r.here_hash, there_hash: r.there_hash, base: r.base, copying: r.copying.clone(), restoring: r.restoring,
+    }
+}
+
+priv fn told(s: Option<SlotStamp>) -> str {
+    let Some(x) = s else { return "none" }
+    "played ${x.playtime_secs} s, saved at ${x.saved_at_unix_ms} ms, version ${x.schema_version}"
+}
+
+priv fn cloud_word(s: CloudState) -> str { match s { .Off => "none", .PlayerOff => "turned off by the player", .On => "on" } }
+
+priv fn state_word(s: SlotState) -> str {
+    match s {
+        .InStep => "in step", .ToSend => "to send", .Fetching => "fetching", .NewerInCloud => "newer in the cloud", .Conflict => "conflict", .GoneFromCloud => "gone from the cloud", .Stuck => "stuck",
+    }
+}
+
+/// One line for each slot, and one for each problem.
+pub fn CloudView.text(v: CloudView) -> str {
+    let out = "cloud: ${cloud_word(v.status.state)}${if v.on { ", profile ${v.profile}, ${v.status.left} of ${v.status.total} bytes left" } else { "" }}\n"
+    let sending = v.sending.clone() ?? ""
+    for r in v.rows {
+        out.push("${r.slot}  ${state_word(r.state)}  here: ${told(r.here)}${if r.from_backup { " (the backup)" } else { "" }}  cloud: ${told(r.there)}${if sending == r.slot { "  on its way" } else { "" }}\n")
+        if r.problem is .Some(d) { out.push("  ${d.format_human()}\n") }
+    }
+    out
+}

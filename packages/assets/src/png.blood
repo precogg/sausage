@@ -1,0 +1,142 @@
+/// Whether a PNG can be shown. packages/cook looks at each picture of a game, as the cooked file has the same bytes, and a game that
+/// ships looks at each picture of a mod, before SDL's decoder sees any of it (ADR 0089).
+namespace assets
+
+/// The bytes that the pixels of one picture of a mod may take, unpacked: 8192 by 8192 of them. A file of 2 megabytes can ask for a
+/// thousand times as many.
+pub const MOD_PIXEL_BYTES: u64 = 268435456u64
+
+pub fn bad_png(message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: "texture.bad_png", message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: "export the image again as PNG" }
+}
+
+priv fn u32_be(b: [u8], i: u64) -> u64 { (b[i].to_u64() << 24u64) | (b[i + 1].to_u64() << 16u64) | (b[i + 2].to_u64() << 8u64) | b[i + 3].to_u64() }
+
+/// Whether the whole image is there and sound, so that no player finds out first. `most` is how many bytes its pixels may take, with
+/// four for each: that is looked at before anything is unpacked.
+pub fn check_png(b: [u8], most: u64 = std.u64.MAX) fails { core.Diagnostic } {
+    let magic = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if b.len() < 8 || b[0..8] != magic[0..8] { fail bad_png("this is not a PNG file", "a file that starts with the PNG signature", "${b.len()} other bytes") }
+    let at = 8u64
+    let packed = std.bytes.Bytes.new()
+    let passes: Vec<Pass> = []
+    // Colors by number, and how many of them the palette has.
+    let numbered = false
+    let colors: Option<u64> = .None
+    let depth = 0u64
+    // How many numbers a pixel has.
+    let channels = 0u64
+    loop {
+        if at + 12 > b.len() || u32_be(b, at) > b.len() - at - 12 { fail bad_png("the file ends too early", "an IEND block at the end", "${b.len()} bytes") }
+        let len = u32_be(b, at)
+        let name = std.text.from_utf8_lossy(b[at + 4..at + 8])
+        let body = b[at + 8..at + 8 + len]
+        if std.hash.crc32(b[at + 4..at + 8 + len]).to_u64() != u32_be(b, at + 8 + len) { fail bad_png("the block ${name} at byte ${at} is damaged", "the checksum stored with it", "another one") }
+        if at == 8 {
+            if name != "IHDR" || len != 13 { fail bad_png("the first block is not a header", "IHDR", name) }
+            passes = passes_of(body)?
+            let (w, tall) = (u32_be(body, 0), u32_be(body, 4))
+            let deep = std.num.max(body[8].to_u64() / 8, 1u64) * 4
+            if w * tall * deep > most { fail core.Diagnostic { fix: "make the picture smaller", ..bad_png("the image has too many pixels", "at most ${most} bytes of them", "${w}x${tall}, ${w * tall * deep} bytes") } }
+            depth = body[8].to_u64()
+            numbered = body[9] == 3u8
+            channels = match body[9] { 0u8 => 1u64, 2u8 => 3u64, 4u8 => 2u64, 6u8 => 4u64, _ => 0u64 }
+        } else if name == "PLTE" {
+            if len == 0 || len > 768 || len % 3 != 0 || !packed.is_empty() { fail bad_png("the palette makes no sense", "1 to 256 colors of 3 bytes, before the pixels", "${len} bytes") }
+            colors = .Some(len / 3)
+        } else if name == "tRNS" {
+            // Which colors are clear. SDL, which reads the images of a game, refuses the whole file for a wrong one.
+            if !packed.is_empty() { fail bad_png("the clear colors (tRNS) come after the pixels", "the block before them", "tRNS after IDAT") }
+            if numbered {
+                let most = colors ?? fail bad_png("the clear colors (tRNS) come before the palette", "PLTE, then tRNS", "tRNS first")
+                if len > most { fail bad_png("more colors are clear (tRNS) than the palette has", "at most ${most} bytes", "${len} bytes") }
+            } else if channels % 2 == 0 { fail bad_png("a color is named as clear (tRNS) in an image that has an alpha channel", "no such block", "${len} bytes") }
+            else if len != channels * 2 { fail bad_png("the clear color (tRNS) makes no sense", "${channels * 2} bytes", "${len} bytes") }
+        } else if name == "IDAT" { packed.push_bytes(body) } else if name != "IEND" && b[at + 4] & 32u8 == 0u8 {
+            // A capital first: whoever does not know the block cannot show the image.
+            fail bad_png("the block ${name} at byte ${at} is not one PNG has", "IHDR, PLTE, IDAT and IEND", name)
+        }
+        at += 12 + len
+        if name == "IEND" { break }
+    }
+    if numbered && colors is .None { fail bad_png("the palette is missing", "a PLTE block before the pixels", "colors by number, and no list of them") }
+    let size = 0u64
+    for p in passes { size += p.row * p.rows }
+    let options = std.compress.deflate.Options { max_out: size + 1, max_blocks: 1_000_000_000u64, size_hint: size, ..std.compress.deflate.Options.default() }
+    let raw = try { std.compress.deflate.inflate_zlib(packed.view_of(), options)? } catch { _ => fail bad_png("the pixels cannot be unpacked", "${size} bytes of rows", "damaged data") }
+    if raw.len() != size { fail bad_png("pixels are missing", "${size} bytes of rows", "${raw.len()} bytes") }
+    check_rows(raw.view_of(), passes.view_of(), depth, if numbered { colors } else { .None })?
+}
+
+/// One of the images a PNG is made of: the bytes in a row, with the first that says how it is packed.
+@derive(Copy)
+priv struct Pass { width: u64, rows: u64, row: u64 }
+
+priv fn pass(width: u64, rows: u64, bits: u64) -> Pass { Pass { width, rows, row: 1 + (width * bits + 7) / 8 } }
+
+/// One image, or seven smaller ones in an interlaced file, for a file with this header.
+priv fn passes_of(h: [u8]) -> Vec<Pass> fails { core.Diagnostic } {
+    let (w, tall) = (u32_be(h, 0), u32_be(h, 4))
+    if w == 0 || tall == 0 || w > 16384 || tall > 16384 { fail bad_png("the image is too large or empty", "1 to 16384 pixels each way", "${w}x${tall}") }
+    let depth = h[8].to_u64()
+    let (channels, fits) = match h[9] {
+        0u8 => (1u64, depth is 1 | 2 | 4 | 8 | 16),
+        3u8 => (1u64, depth is 1 | 2 | 4 | 8),
+        2u8 => (3u64, depth is 8 | 16),
+        4u8 => (2u64, depth is 8 | 16),
+        6u8 => (4u64, depth is 8 | 16),
+        _ => (0u64, false),
+    }
+    if !fits || h[10] != 0u8 || h[11] != 0u8 || h[12] > 1u8 { fail bad_png("the header makes no sense", "a color type and depth PNG knows", "type ${h[9]}, ${depth} bits, packing ${h[10]}, filter ${h[11]}, interlacing ${h[12]}") }
+    let bits = depth * channels
+    if h[12] == 0u8 { return [pass(w, tall, bits)] }
+    let out: Vec<Pass> = []
+    for (x0, y0, dx, dy) in [(0u64, 0u64, 8u64, 8u64), (4u64, 0u64, 8u64, 8u64), (0u64, 4u64, 4u64, 8u64), (2u64, 0u64, 4u64, 4u64), (0u64, 2u64, 2u64, 4u64), (1u64, 0u64, 2u64, 2u64), (0u64, 1u64, 1u64, 2u64)] {
+        if w > x0 && tall > y0 { out.push(pass((w - x0 + dx - 1) / dx, (tall - y0 + dy - 1) / dy, bits)) }
+    }
+    out
+}
+
+/// Whether every row is packed in a way there is, and every number of a color is one the palette has.
+priv fn check_rows(raw: [u8], passes: [Pass], depth: u64, colors: Option<u64>) fails { core.Diagnostic } {
+    let (at, y) = (0u64, 0u64)
+    for p in passes {
+        // The row above, as it was before it was packed. Only a palette needs it.
+        let line = Vec.filled<u8>(if colors is .Some(_) { p.row } else { 0u64 }, 0u8)
+        for _ in 0u64..p.rows {
+            y += 1
+            let filter = raw[at]
+            if filter > 4u8 { fail bad_png("row ${y} is packed in no known way", "a filter from 0 to 4", "${filter}") }
+            if colors is .Some(count) {
+                unpack_row(mut line, raw[at..at + p.row])
+                for x in 0u64..p.width {
+                    let bit = x * depth
+                    let n = (line[1 + bit / 8].to_u64() >> (8 - depth - bit % 8)) & ((1u64 << depth) - 1)
+                    if n >= count { fail bad_png("a pixel has a color that the palette does not have", "a color from 0 to ${count - 1}", "${n}, in row ${y}") }
+                }
+            }
+            at += p.row
+        }
+    }
+}
+
+/// `line` is the row above, and becomes this one. A pixel takes at most one byte.
+priv fn unpack_row(mut line: Vec<u8>, packed: [u8]) {
+    let (left, corner) = (0i64, 0i64)
+    for x in 1u64..packed.len() {
+        let above = line[x].to_i64()
+        let guess = match packed[0] {
+            1u8 => left,
+            2u8 => above,
+            3u8 => (left + above) / 2i64,
+            4u8 => {
+                let (a, b, c) = ((above - corner).abs(), (left - corner).abs(), (left + above - 2i64 * corner).abs())
+                if a <= b && a <= c { left } else if b <= c { above } else { corner }
+            },
+            _ => 0i64,
+        }
+        line[x] = packed[x].wrapping_add(guess.to_u8())
+        corner = above
+        left = line[x].to_i64()
+    }
+}

@@ -1,0 +1,409 @@
+/// The loader over packs that are not what they should be, that change while they are read, and that there is no memory for (ADR 0099).
+/// tests/loader.c does the same to the C side alone.
+namespace sdl3
+
+/// The game of `moddable`: "the hero", and over it the mod's "another hero", and a file of the mod's own.
+priv fn with_mod(dir: str) needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } { moddable(dir, [("hero.data.txt", "another hero"), ("mods/aa.xx/own.data.txt", "mine")])? }
+
+/// What comes for one name.
+priv fn get(name: str) -> platform.LoadReady needs { Raw, platform.AssetLoader } { let _ = ask(name); collect(1u64)[0].clone() }
+
+/// Other bytes in a file that is open. False on Windows, where nobody can do that.
+priv fn write_over(path: str, was: str, now: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.host_flavor() is .Windows { return false }
+    let whole = std.sys.Fs.read(path)?
+    let at = std.bytes.find(whole, 0u64, whole.len(), was)
+    assert at < whole.len() && was.len() == now.len()
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    assert std.sys.Fs.write_at(file, at, now)? == now.len()
+    true
+}
+
+/// Where the loader takes the file `name` from.
+priv fn move_to(l: Loader, name: str, to: assets.PackPlace) {
+    std.hot.with_box_mut<Shelf, ()>(l.handle) { mut s => { let i = s.now.find(name) ?? 0u64; s.now.at[i] = to } }
+}
+priv fn place_of(l: Loader, name: str) -> assets.PackPlace { std.hot.with_box<Shelf, assets.PackPlace>(l.handle) { s => s.now.at[s.now.find(name) ?? 0u64] } }
+priv fn waiting_for(l: Loader) -> u64 { std.hot.with_box<Shelf, u64>(l.handle) { s => s.asked.len() } }
+
+/// The pack with a table that names another SHA-256 for each piece, and is right in all else.
+priv fn with_wrong_sha(good: Vec<u8>) -> Vec<u8> {
+    let b = good.clone()
+    let toc = place_of_table(b)
+    let (pieces, count) = (toc + std.bytes.load_u32_le(b, toc + 24).to_u64(), std.bytes.load_u32_le(b, toc + 28).to_u64())
+    assert b[12] == 0u8 && count > 0u64
+    for i in 0..count { let at = pieces + i * 56 + 24; b[at] = b[at] ^ 1u8 }
+    mend(mut b)
+    b
+}
+priv fn plain_pack(path: str, id: str, files: [(str, Vec<u8>)]) -> Vec<u8> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let all = [assets.PackFile { name: f.0.clone(), source: .Bytes { bytes: f.1.clone() } } for f in files]
+    let _ = assets.write_pack(path, assets.PackMeta { id: id.clone() }, all, assets.PackOptions { bucket_align: 0u64, toc_codec: .Plain, codec: .Plain })?
+    std.sys.Fs.read(path)?
+}
+
+test "packs: an entry that is not there, a tombstone and an unknown pack give no pieces, and what is asked for fails alone" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        moddable(dir, [("hero.data.txt", "another hero"), ("mods/aa.xx/one.data.txt", "as long as"), ("mods/aa.xx/two.data.txt", "the other ")])?
+        // The same mod, with a file of the game that it hides.
+        let all = [assets.PackFile { name: f.0.clone(), source: .Bytes { bytes: bytes(f.1) } } for f in [("mods/aa.xx/one.data.txt", "as long as"), ("mods/aa.xx/two.data.txt", "the other ")]]
+        all.push(assets.PackFile { name: "hero.data.txt", source: .Tombstone })
+        let _ = assets.write_pack("${dir}/mods/aa.xx.patty", assets.PackMeta { id: "aa.xx", version: "1.0.0", kind_versions: assets.kind_versions() }, all)?
+        let files = open_moddable(dir)?
+        defer files.close()
+        let l = Loader.open_for(files)?
+        defer l.close()
+        let (one, two) = ("mods/aa.xx/one.data.txt", "mods/aa.xx/two.data.txt")
+        let was = place_of(l, one)
+        provide { AssetLoader(l.handle) } {
+            assert get(one).bytes == bytes("as long as")
+            let pack = assets.read_pack("${dir}/mods/aa.xx.patty")?
+            let table = pack.table()
+            let hidden = pack.find("hero.data.txt") ?? 99u64
+            assert pack.entry(hidden).tombstone && table.pieces_of(hidden) is .None && table.pieces_of(was.entry) is .Some(_)
+            // The entry of the other one is as long, and fits with itself.
+            for entry in [hidden, pack.len(), std.u64.MAX, place_of(l, two).entry] {
+                move_to(l, one, assets.PackPlace { pack: was.pack, entry })
+                let r = get(one)
+                assert !r.ok && r.error.contains("not where") && r.pack_id.is_empty()
+            }
+            move_to(l, one, was)
+            let mount = files.now().mounts[was.pack].id
+            let held = std.hot.with_box_mut<Shelf, Option<assets.PackTable>>(l.handle) { mut s => s.tables.remove(mount) }
+            assert held is .Some(_) && !get(one).ok
+            if held is .Some(h) { std.hot.with_box_mut<Shelf, ()>(l.handle) { mut s => s.tables.insert(mount, h.clone()) } }
+            // None of that was the fault of the mod.
+            assert get(one).bytes == bytes("as long as") && get(two).bytes == bytes("the other ") && files.mod_problems().is_empty() && waiting_for(l) == 0u64
+
+            // Its pieces are those of the other, and all else is its own: the threads see that, and the pack is one that gives something else.
+            let (a, b) = (table.pieces_of(was.entry) ?? assets.AssetPieces {}, table.pieces_of(place_of(l, two).entry) ?? assets.AssetPieces {})
+            assert a.content.bytes == b.content.bytes && a.pieces != b.pieces
+            let token = Raw.loader_enqueue(loader_of(l.handle), [], [], mount, a.content.bytes, a.content.hash, a.sha256, b.pieces, 0u32)
+            let next = [RawLoaded {}]
+            for _ in 0..5000 { if Raw.loader_try_next(loader_of(l.handle), std.u64.MAX, 1u32, mut next) != 0u32 { break }; delay_ms(1u32) }
+            assert token != 0u64 && next[0].token == token && next[0].ok == 0u32 && next[0].pack_fault == 1u32
+        }
+    }
+}
+
+test "packs: what gets no token leaves nothing behind" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        with_mod(dir)?
+        let files = open_moddable(dir)?
+        defer files.close()
+        let l = Loader.open_for(files)?
+        defer l.close()
+        provide { AssetLoader(l.handle) } {
+            // There is no memory for it.
+            Raw.loader_starve(0u32, 1u32, 0u32)
+            assert !ask("hero.data.txt").valid()
+            // The table says that its piece is where this pack has its table already.
+            let long = "${dir}/long.patty"
+            let _ = assets.write_pack(long, assets.PackMeta { id: "long" }, [assets.PackFile { name: "a.data.bin", bucket: "a", source: .Bytes { bytes: Vec.filled<u8>(1_200_000u64, 7u8) } }, assets.PackFile { name: "hero.data.txt", bucket: "b", source: .Bytes { bytes: bytes("another hero") } }], assets.PackOptions { codec: .Plain })?
+            let other = assets.read_pack(long)?
+            let was = place_of(l, "hero.data.txt")
+            let mount = files.now().mounts[was.pack].id
+            let own = assets.read_pack("${dir}/mods/aa.xx.patty")?.table()
+            std.hot.with_box_mut<Shelf, ()>(l.handle) { mut s => s.tables.insert(mount, other.table()) }
+            move_to(l, "hero.data.txt", assets.PackPlace { pack: was.pack, entry: other.find("hero.data.txt") ?? 99u64 })
+            assert !ask("hero.data.txt").valid()
+            assert waiting_for(l) == 0u64 && platform.AssetLoader.poll(std.u32.MAX, std.u64.MAX, true).is_empty() && l.stats() == LoaderStats { generation: 1u64, mounts: 2u32 }
+
+            std.hot.with_box_mut<Shelf, ()>(l.handle) { mut s => s.tables.insert(mount, own.clone()) }
+            move_to(l, "hero.data.txt", was)
+            assert get("hero.data.txt").bytes == bytes("another hero") && files.mod_problems().is_empty()
+        }
+    }
+}
+
+/// `base` with "the hero", and `winter`, which may come later.
+priv fn small_game(dir: str) -> content_dev.SmallGame needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let g = content_dev.SmallGame.ship([
+        content_dev.SmallPack { id: "base", install: .Required, files: [("hero.data.txt", "the hero")] },
+        content_dev.SmallPack { id: "winter", files: [("winter/hall.data.txt", "a cold hall"), ("winter/ice.data.txt", "ice")] },
+    ], "0f", dir)?
+    std.sys.Fs.make_dir_all(g.to)?
+    g
+}
+
+test "packs: a loader takes only the packs of its own session, and changes nothing for another" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let (g, h) = (small_game("${t.path()}/one")?, small_game("${t.path()}/two")?)
+        let mine = g.open()?
+        defer mine.close()
+        let other = h.open()?
+        defer other.close()
+        let l = Loader.open_for(mine)?
+        defer l.close()
+        // They count their packs from the same number.
+        assert [m.id for m in mine.now().mounts] == [m.id for m in other.now().mounts]
+        bring(h, "winter", std.sys.Fs.read("${h.from}/winter.patty")?)?
+        assert other.stage()?
+        let before = l.stats()
+        assert (try { let _ = l.publish(other)?; "" } catch { d => d.code }) == "assets.wrong_session"
+        assert other.waiting() is .Some(_) && other.now().id == 1 && l.stats() == before
+        // It does not even look at the folder: what waits there goes on waiting.
+        assert !l.follow(other) && other.waiting() is .Some(_) && other.now().id == 1 && l.stats() == before
+        let told = other.take_pack_problems()
+        assert told.len() == 1 && told[0].what.code == "assets.wrong_session" && mine.pack_problems().is_empty()
+        provide { AssetLoader(l.handle) } { assert get("hero.data.txt").ok && platform.AssetLoader.generation() == 1u64 }
+        // Its own is taken as before, and packs without a session are not.
+        bring(g, "winter", std.sys.Fs.read("${g.from}/winter.patty")?)?
+        assert l.follow(mine) && mine.now().id == 2
+        assert (try { let x = Loader.open(mine.now())?; x.close(); "" } catch { d => d.code }) == "assets.no_session"
+    }
+}
+
+/// A loader whose session is closed already.
+priv fn open_and_leave(move files: assets.Session) -> Loader needs { Raw, std.sys.Fs } fails { core.Diagnostic } {
+    defer files.close()
+    Loader.open_for(files)?
+}
+
+test "packs: a loader reads on when its session was closed first, and then a pack that fails ends nothing" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = "${t.path()}/mod"
+        with_mod(dir)?
+        {
+            let l = open_and_leave(open_moddable(dir)?)?
+            defer l.close()
+            provide { AssetLoader(l.handle) } {
+                assert get("hero.data.txt").bytes == bytes("another hero")
+                if write_over("${dir}/mods/aa.xx.patty", "another hero", "aNOTHER hero")? {
+                    // Nobody can read the file below it. From now on the loader asks its own copy of the list, which has that one too.
+                    let r = get("hero.data.txt")
+                    assert !r.ok && r.error.contains("damaged") && r.pack_id.is_empty() && get("hero.data.txt").bytes == bytes("the hero") && !get("mods/aa.xx/own.data.txt").ok
+                }
+            }
+        }
+        // A pack that can come again is still named.
+        let g = small_game("${t.path()}/later")?
+        bring(g, "winter", std.sys.Fs.read("${g.from}/winter.patty")?)?
+        let l = open_and_leave(g.open()?)?
+        defer l.close()
+        provide { AssetLoader(l.handle) } {
+            assert get("winter/ice.data.txt").bytes == bytes("ice")
+            if write_over(g.place("winter"), "a cold hall", "A COLD hall")? { assert get("winter/hall.data.txt").pack_id == "winter" && get("winter/ice.data.txt").pack_id == "winter" && get("hero.data.txt").ok }
+        }
+    }
+}
+
+test "packs: a table that names a wrong SHA-256 costs the game the pack that came later, and none of its own" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        let (packs, later) = ("${dir}/game.packs", "${dir}/later")
+        std.sys.Fs.make_dir_all(packs)?
+        std.sys.Fs.make_dir_all(later)?
+        // The catalog names the pack as it is, so nobody but whoever reads its pieces sees the fault.
+        let bad = with_wrong_sha(plain_pack("${dir}/made.patty", "extra", [("extra.data.txt", bytes("from the extra pack"))])?)
+        let whole = assets.Pack.decode(bad)?
+        let catalog = assets.Catalog { game_id: "g", build_id: "0f".repeat(16u64), packs: [assets.CatalogPack { id: "extra", install: .Optional, total_bytes: whole.bytes, pack_digest: assets.digest_text(whole.digest), optional_assets: ["extra.data.txt"] }] }
+        let boot = with_wrong_sha(plain_pack("${packs}/boot.patty", "boot", [("hero.data.txt", bytes("the hero")), (assets.CATALOG, catalog.encode())])?)
+        std.sys.Fs.write_atomic("${packs}/boot.patty", boot)?
+        let p = catalog.later_packs()[0].clone()
+        std.sys.Fs.write_atomic("${later}/${p.file}", bad.clone())?
+        // Without this note the game would look at all of it, and refuse it before the loader has it.
+        p.mark_whole(later, std.sys.Fs.stat("${later}/${p.file}")?)
+        let files = assets.Session.open_shipped(assets.OwnBuild { game_id: "g", build_id: catalog.build_id.clone(), packs: "game.packs" }, "${dir}/game", assets.ModSource {}, assets.LaterPacks { folder: later.clone() })?
+        defer files.close()
+        let l = Loader.open_for(files)?
+        defer l.close()
+        provide { AssetLoader(l.handle) } {
+            assert files.has_pack("extra") && l.stats().mounts == 2u32
+            let r = get("extra.data.txt")
+            assert !r.ok && r.pack_id == "extra" && !files.has_pack("extra") && files.take_pack_problems()[0].what.code == "content.gone_bad"
+            assert get("hero.data.txt").bytes == bytes("the hero") && l.follow(files) && l.stats().mounts == 1u32 && files.last_error() is .None
+        }
+
+        // A mod is looked at as a whole when the game starts, and its file with the fault is left out there. So here only the loader's
+        // copy of the table has it, for the mod and for the game.
+        with_mod("${dir}/mod")?
+        let files = open_moddable("${dir}/mod")?
+        defer files.close()
+        let l = Loader.open_for(files)?
+        defer l.close()
+        for m in files.now().mounts {
+            let table = assets.Pack.decode(with_wrong_sha(std.sys.Fs.read(m.path)?))?.table()
+            std.hot.with_box_mut<Shelf, ()>(l.handle) { mut s => s.tables.insert(m.id, table.clone()) }
+        }
+        provide { AssetLoader(l.handle) } {
+            let r = get("hero.data.txt")
+            assert r.ok && r.bytes == bytes("the hero") && files.take_mod_problems()[0].what.code == "mod.gone_bad"
+            // This time the threads read it from the game's own pack.
+            assert get("hero.data.txt").bytes == bytes("the hero") && !get("mods/aa.xx/own.data.txt").ok
+        }
+    }
+}
+
+/// The last pack is the first that a loader opens now.
+priv fn turn_mounts(files: assets.Session) { std.hot.with_box_mut<assets.Library, ()>(files.handle) { mut l => l.now.mounts.reverse() } }
+
+test "packs: a lack of memory is no fault of a pack: it is there for whoever asks again" {
+    provide { Raw, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = "${t.path()}/mod"
+        with_mod(dir)?
+        let files = open_moddable(dir)?
+        defer files.close()
+        // For the pack of the game, and for the mod, which is opened first the second time. A start that fails can be tried again, and one
+        // without the mod would be another game.
+        for n in 0..2 {
+            Raw.loader_starve(1u32, 0u32, 0u32)
+            if n == 1 { turn_mounts(files) }
+            let d = try { let l = Loader.open_for(files)?; l.close(); core.Diagnostic {} } catch { d => d }
+            if n == 1 { turn_mounts(files) }
+            assert d.code == "assets.no_memory" && d.message.contains("pack.no_memory") && files.mod_problems().is_empty()
+        }
+        let l = Loader.open_for(files)?
+        defer l.close()
+        provide { AssetLoader(l.handle) } {
+            assert l.stats().mounts == 2u32
+            // While it is read: the answer fails, and nobody looks for the file below.
+            Raw.loader_starve(0u32, 0u32, 1u32)
+            assert !get("hero.data.txt").ok && files.mod_problems().is_empty()
+            assert get("hero.data.txt").bytes == bytes("another hero") && get("mods/aa.xx/own.data.txt").bytes == bytes("mine")
+        }
+
+        // While the game runs: nothing comes, and the next look brings it.
+        let g = small_game("${t.path()}/later")?
+        let files = g.open()?
+        defer files.close()
+        let l = Loader.open_for(files)?
+        defer l.close()
+        provide { AssetLoader(l.handle) } {
+            bring(g, "winter", std.sys.Fs.read("${g.from}/winter.patty")?)?
+            for follows in [false, true] {
+                let before = l.stats()
+                Raw.loader_starve(1u32, 0u32, 0u32)
+                if follows {
+                    assert !l.follow(files) && files.take_pack_problems()[0].what.code == "assets.no_memory"
+                } else {
+                    assert files.stage()? && (try { let _ = l.publish(files)?; "" } catch { d => d.code }) == "assets.no_memory"
+                }
+                assert files.waiting() is .None && files.now().id == 1 && l.stats() == before && !files.has_pack("winter") && get("hero.data.txt").ok
+            }
+            assert l.follow(files) && files.has_pack("winter")
+            Raw.loader_starve(0u32, 0u32, 1u32)
+            let r = get("winter/ice.data.txt")
+            assert !r.ok && r.pack_id.is_empty() && files.has_pack("winter") && get("winter/ice.data.txt").bytes == bytes("ice")
+        }
+    }
+}
+
+test "packs: what changes on the disk makes an asset fail, and never another one" {
+    provide { Raw, std.sys.Host } {
+        // Windows lets nobody write to a pack that is open. There tests/patty.c changes one all the same.
+        if std.path.host_flavor() is .Windows { return }
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = "${t.path()}/mod"
+        let path = "${dir}/mods/aa.xx.patty"
+        with_mod(dir)?
+        {
+            let files = open_moddable(dir)?
+            defer files.close()
+            // The table, once it was looked at: before the loader opens the pack, and after. Nobody reads it a second time.
+            assert write_over(path, "mods/aa.xx/own.data.txt", "mods/aa.xx/OWN.data.txt")?
+            let l = Loader.open_for(files)?
+            defer l.close()
+            assert write_over(path, "PTOC", "nope")?
+            provide { AssetLoader(l.handle) } {
+                assert get("mods/aa.xx/own.data.txt").bytes == bytes("mine") && get("hero.data.txt").bytes == bytes("another hero")
+                // A piece, once it was asked for, and then the whole file.
+                l.hold(true)
+                let _ = [ask("hero.data.txt"), ask("mods/aa.xx/own.data.txt")]
+                std.sys.Fs.write_atomic(path, bytes("something else"))?
+                l.hold(false)
+                let r = collect(2u64)
+                assert r[0].bytes == bytes("another hero") && r[1].bytes == bytes("mine") && files.mod_problems().is_empty()
+            }
+        }
+        with_mod(dir)?
+        {
+            let files = open_moddable(dir)?
+            defer files.close()
+            let l = Loader.open_for(files)?
+            defer l.close()
+            provide { AssetLoader(l.handle) } {
+                l.hold(true)
+                let _ = [ask("hero.data.txt"), ask("mods/aa.xx/own.data.txt")]
+                assert write_over(path, "another hero", "aNOTHER hero")?
+                l.hold(false)
+                let r = collect(2u64)
+                assert r[0].ok && r[0].bytes == bytes("the hero") && r[1].bytes == bytes("mine") && files.take_mod_problems()[0].what.code == "mod.gone_bad"
+            }
+        }
+
+        // Between `stage` and `publish`: another pack under its name, one that lost its end, and one with another piece.
+        let g = small_game("${t.path()}/later")?
+        let good = std.sys.Fs.read("${g.from}/winter.patty")?
+        for n in 0..3 {
+            let files = g.open()?
+            defer files.close()
+            let l = Loader.open_for(files)?
+            defer l.close()
+            bring(g, "winter", good)?
+            assert files.stage()?
+            if n == 0 { let _ = std.sys.Fs.copy_file("${g.from}/../game/game.packs/base.patty", "${g.to}/other")?; std.sys.Fs.rename("${g.to}/other", g.place("winter"))? }
+            if n == 1 { let cut = good.clone(); cut.truncate(40u64); std.sys.Fs.write_atomic(g.place("winter"), cut)? }
+            if n == 2 { assert write_over(g.place("winter"), "a cold hall", "A COLD hall")? }
+            assert l.publish(files)? && files.now().id == 2 && l.stats().mounts == (if n == 2 { 3u32 } else { 2u32 }) && files.has_pack("winter") == (n == 2)
+            provide { AssetLoader(l.handle) } {
+                assert get("winter/hall.data.txt").pack_id == "winter" && !files.has_pack("winter") && get("hero.data.txt").bytes == bytes("the hero")
+                assert files.take_pack_problems()[0].what.code == "content.gone_bad" && files.last_error() is .None
+            }
+            let _ = assets.remove_later(g.place("winter"))
+        }
+    }
+}
+
+test "packs: a picture that changes after the look at its first bytes is not taken" {
+    provide { Raw, std.sys.Host } {
+        if std.path.host_flavor() is .Windows { return }
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let dir = t.path().clone()
+        // It claims 8192 by 8192 pixels. That is all the room there is, so its thread waits while anything else is ready.
+        let png = picture()
+        for i in [18u64, 22u64] { png[i] = 32u8; png[i + 1] = 0u8 }
+        let whole = plain_pack("${dir}/made.patty", "extra", [("large.png", png.clone())])?
+        let p = assets.Pack.decode(whole)?
+        let catalog = assets.Catalog { game_id: "g", build_id: "0f".repeat(16u64), packs: [assets.CatalogPack { id: "extra", install: .Optional, total_bytes: p.bytes, pack_digest: assets.digest_text(p.digest), optional_assets: ["large.png"] }] }
+        std.sys.Fs.make_dir_all("${dir}/game.packs")?
+        std.sys.Fs.make_dir_all("${dir}/later")?
+        let _ = plain_pack("${dir}/game.packs/boot.patty", "boot", [("small.data.txt", bytes("small")), (assets.CATALOG, catalog.encode())])?
+        let path = "${dir}/later/${catalog.later_packs()[0].file}"
+        std.sys.Fs.write_atomic(path, whole.clone())?
+        let files = assets.Session.open_shipped(assets.OwnBuild { game_id: "g", build_id: catalog.build_id.clone(), packs: "game.packs" }, "${dir}/game", assets.ModSource {}, assets.LaterPacks { folder: "${dir}/later" })?
+        defer files.close()
+        let l = Loader.open_for(files)?
+        defer l.close()
+        provide { AssetLoader(l.handle) } {
+            let small = ask("small.data.txt")
+            for _ in 0..5000 { if l.stats().ready == 1u32 { break }; delay_ms(1u32) }
+            let large = platform.AssetLoader.enqueue(platform.LoadReq { name: "large.png", kind: .Rgba8FromPng, srgb: true })
+            for _ in 0..5000 { if l.stats().reading == 1u32 { break }; delay_ms(1u32) }
+            // It has looked by now. Had it not, the change would fail it as well.
+            delay_ms(50u32)
+            assert l.stats().reading == 1u32 && l.stats().ready == 1u32 && l.stats().reserved_bytes == 0u64
+            assert write_over(path, "IHDR\u{0}\u{0}\u{20}\u{0}", "IHDR\u{0}\u{0}\u{20}\u{1}")?
+            let r = collect(2u64)
+            assert r[0].token == small && r[0].ok && r[1].token == large && !r[1].ok && r[1].width == 0u32 && r[1].pack_id == "extra" && !files.has_pack("extra")
+            assert l.stats().reserved_bytes == 0u64
+        }
+    }
+}

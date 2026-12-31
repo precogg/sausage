@@ -1,0 +1,276 @@
+/// Makes a player's `InputOptions` hold in the game: keys go to `platform.Input`, and pads, sticks and rumble are changed
+/// on their way through.
+///
+///     // Once at the start, and when Session.apply, tick or revert_pending changed something:
+///     opts.input.apply_keys()?
+///     // Every tick, if the engine seats the pads:
+///     let input = opts.input.apply_frame(platform.Input.poll())
+///     // Or, if the game has an input.SeatManager, before its step, and then no apply_frame:
+///     let pads = opts.input.apply_raw_pads(polls.pads, seat_of)
+///     // And on the way out:
+///     let rumble = opts.input.scale_rumble(rumble)
+///
+/// Change an input once only: a second time would swap the buttons back and cut the sticks again.
+namespace options
+
+/// How far a stick goes before it counts as a button, as packages/sdl3 has it for menus.
+priv const STICK_PRESSED: f32 = 0.5f32
+priv const MOST_DEADZONE: u32 = 90u32
+
+// Each list is in the order of the bits it stands for: `BTN_*`, `STICK_*` of `platform.KeyBinding.sticks`, and `UI_*`.
+priv const BUTTON_ACTIONS: [str; 16] = ["south", "east", "west", "north", "l1", "r1", "l2", "r2", "l3", "r3", "select", "start", "up", "down", "left", "right"]
+priv const STICK_ACTIONS: [str; 8] = ["move_left", "move_right", "move_up", "move_down", "look_left", "look_right", "look_up", "look_down"]
+priv const UI_ACTIONS: [str; 7] = ["ui_up", "ui_down", "ui_left", "ui_right", "ui_confirm", "ui_cancel", "ui_pause"]
+
+priv fn Controls.buttons(c: Controls) -> [Binding; 16] {
+    [c.south, c.east, c.west, c.north, c.l1, c.r1, c.l2, c.r2, c.l3, c.r3, c.select, c.start, c.up, c.down, c.left, c.right]
+}
+priv fn Controls.sticks(c: Controls) -> [Binding; 8] {
+    [c.move_left, c.move_right, c.move_up, c.move_down, c.look_left, c.look_right, c.look_up, c.look_down]
+}
+priv fn Controls.menu(c: Controls) -> [Binding; 7] { [c.ui_up, c.ui_down, c.ui_left, c.ui_right, c.ui_confirm, c.ui_cancel, c.ui_pause] }
+
+// -------- keyboard and mouse --------
+
+/// What `platform.Input.bind_keys` takes. A key on more than one control becomes one binding that presses them all, and
+/// what is on a pad or on nothing is left out. A code that no key or mouse button has stays in, for `check_key_bindings`
+/// to refuse; `apply_keys` says which control it is on.
+pub fn Controls.to_key_bindings(c: Controls) -> Vec<platform.KeyBinding> {
+    let out: Vec<platform.KeyBinding> = []
+    let (buttons, sticks, menu) = (c.buttons(), c.sticks(), c.menu())
+    for i in 0..buttons.len() { join_key(mut out, buttons[i], platform.KeyBinding { buttons: 1u32 << i.to_u32() }) }
+    for i in 0..sticks.len() { join_key(mut out, sticks[i], platform.KeyBinding { sticks: 1u32 << i.to_u32() }) }
+    for i in 0..menu.len() { join_key(mut out, menu[i], platform.KeyBinding { ui_buttons: 1u32 << i.to_u32() }) }
+    out
+}
+
+priv fn join_key(mut out: Vec<platform.KeyBinding>, b: Binding, does: platform.KeyBinding) {
+    // A code too large for its field becomes the largest, which is no key either, and never wraps around to a real one.
+    let (scancode, mouse) = match b.device {
+        .Key => (std.num.min(b.code, 0xFFFFu32).to_u16(), 0u32),
+        .Mouse => (0u16, if b.code < 32u32 { 1u32 << b.code } else { 0xFFFF_FFFFu32 }),
+        .None | .Pad => return,
+    }
+    for k in mut out {
+        if k.scancode == scancode && k.mouse == mouse {
+            k.buttons |= does.buttons
+            k.sticks |= does.sticks
+            k.ui_buttons |= does.ui_buttons
+            return
+        }
+    }
+    out.push(platform.KeyBinding { scancode, mouse, ..does })
+}
+
+priv fn check_keys(actions: [str], bindings: [Binding]) fails { core.Diagnostic } {
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        let exists = match b.device {
+            .Key => b.code >= 4u32 && b.code < platform.SCANCODE_COUNT,
+            .Mouse => b.code < 5u32,
+            .None | .Pad => true,
+        }
+        if exists { continue }
+        fail core.Diagnostic {
+            code: "options.bad_binding", path: "input.seat_0.keys.${actions[i]}", field: actions[i].clone(), message: "no key or mouse button has this code",
+            expected: "a key from 4 to ${platform.SCANCODE_COUNT - 1u32}, or a mouse button from 0 to 4", actual: b.text(),
+            fix: "write \"Key:Space\", \"Mouse:Left\" or \"None\"",
+        }
+    }
+}
+
+/// Gives the first seat its keys and mouse buttons, in place of `platform.DEFAULT_KEYS`. When one is refused, all stay as
+/// they were. Call it in `on_reload` too: `sausage dev` goes back to the default keys for a build that does not.
+pub fn InputOptions.apply_keys(opts: InputOptions) needs { platform.Input } fails { core.Diagnostic } {
+    let keys = opts.seat_0.keys
+    check_keys(BUTTON_ACTIONS, keys.buttons())?
+    check_keys(STICK_ACTIONS, keys.sticks())?
+    check_keys(UI_ACTIONS, keys.menu())?
+    platform.Input.bind_keys(keys.to_key_bindings().view_of())?
+}
+
+// -------- gamepads --------
+
+priv fn usable(x: f32) -> f32 { if std.f32.is_finite(x) { std.num.clamp(x, -1.0f32, 1.0f32) } else { 0.0f32 } }
+
+/// How far a stick is pushed the way that `code`, a `STICK_*`, means: 0 to 1.
+priv fn pushed(raw: platform.RawPadState, code: u32) -> f32 {
+    let x = match code {
+        32u32 => -usable(raw.move_x), 33u32 => usable(raw.move_x), 34u32 => -usable(raw.move_y), 35u32 => usable(raw.move_y),
+        36u32 => -usable(raw.look_x), 37u32 => usable(raw.look_x), 38u32 => -usable(raw.look_y), 39u32 => usable(raw.look_y),
+        _ => 0.0f32,
+    }
+    if x > 0.0f32 { x } else { 0.0f32 }
+}
+
+priv fn is_held(raw: platform.RawPadState, b: Binding) -> bool {
+    if b.device != .Pad { return false }
+    if b.code < 16u32 { raw.buttons & (1u32 << b.code) != 0u32 } else { pushed(raw, b.code) > STICK_PRESSED }
+}
+
+/// One axis of a stick. A button goes all the way, whatever a stick on the other end says; two buttons cancel out.
+priv fn axis(raw: platform.RawPadState, less: Binding, more: Binding) -> f32 {
+    let (down, up) = (less.code < 16u32 && is_held(raw, less), more.code < 16u32 && is_held(raw, more))
+    if down || up { return (if up { 1.0f32 } else { 0.0f32 }) - (if down { 1.0f32 } else { 0.0f32 }) }
+    (if more.device == .Pad { pushed(raw, more.code) } else { 0.0f32 }) - (if less.device == .Pad { pushed(raw, less.code) } else { 0.0f32 })
+}
+
+/// Nothing inside the dead zone, and from its edge on smoothly from 0 to 1. Round, so that slants are not cut off.
+priv fn past_deadzone(x: f32, y: f32, percent: u32) -> (f32, f32) {
+    let zone = std.num.min(percent, MOST_DEADZONE).to_f32() / 100.0f32
+    let len = std.f32.sqrt(x * x + y * y)
+    if len <= zone || len == 0.0f32 { return (0.0f32, 0.0f32) }
+    let k = std.num.min((len - zone) / (1.0f32 - zone), 1.0f32) / len
+    (x * k, y * k)
+}
+
+/// What the left stick itself chooses in a menu, wherever moving is bound to.
+priv fn stick_menu(raw: platform.RawPadState) -> u32 {
+    let ui = 0u32
+    if pushed(raw, STICK_LEFT + 2u32) > STICK_PRESSED { ui |= platform.UI_UP }
+    if pushed(raw, STICK_LEFT + 3u32) > STICK_PRESSED { ui |= platform.UI_DOWN }
+    if pushed(raw, STICK_LEFT) > STICK_PRESSED { ui |= platform.UI_LEFT }
+    if pushed(raw, STICK_LEFT + 1u32) > STICK_PRESSED { ui |= platform.UI_RIGHT }
+    ui
+}
+
+/// A pad as this seat has it bound, with its dead zones and `invert_y`. A stick bound to a stick keeps how far it is
+/// pushed; a button on a stick direction pushes it all the way, and a stick on a button presses it from halfway.
+/// The left stick always chooses in menus too, so that no binding can lock a player out of them. Which pad it is stays,
+/// and an empty slot comes back as it was. NaN is a stick at rest.
+pub fn SeatOptions.remap_pad(s: SeatOptions, raw: platform.RawPadState) -> platform.RawPadState {
+    if raw.connected == 0u32 { return raw }
+    let (buttons, menu) = (s.pad.buttons(), s.pad.menu())
+    let out = raw
+    out.buttons = 0u32
+    out.ui_buttons = stick_menu(raw)
+    for i in 0..buttons.len() { if is_held(raw, buttons[i]) { out.buttons |= 1u32 << i.to_u32() } }
+    for i in 0..menu.len() { if is_held(raw, menu[i]) { out.ui_buttons |= 1u32 << i.to_u32() } }
+    let (move_x, move_y) = past_deadzone(axis(raw, s.pad.move_left, s.pad.move_right), axis(raw, s.pad.move_up, s.pad.move_down), s.move_deadzone)
+    let (look_x, look_y) = past_deadzone(axis(raw, s.pad.look_left, s.pad.look_right), axis(raw, s.pad.look_up, s.pad.look_down), s.look_deadzone)
+    out.move_x = move_x
+    out.move_y = move_y
+    out.look_x = look_x
+    out.look_y = s.turned(look_y)
+    out
+}
+
+/// `look_y`, upside down if the player wants it so.
+priv fn SeatOptions.turned(s: SeatOptions, y: f32) -> f32 { if s.invert_y && y != 0.0f32 { -y } else { y } }
+
+/// The menu keys that packages/sdl3 presses for these buttons and this stick of a pad.
+priv fn usual_menu(raw: platform.RawPadState) -> u32 {
+    let ui = stick_menu(raw)
+    for (button, key) in [
+        (platform.BTN_UP, platform.UI_UP), (platform.BTN_DOWN, platform.UI_DOWN), (platform.BTN_LEFT, platform.UI_LEFT), (platform.BTN_RIGHT, platform.UI_RIGHT),
+        (platform.BTN_SOUTH, platform.UI_CONFIRM), (platform.BTN_EAST, platform.UI_CANCEL), (platform.BTN_START, platform.UI_PAUSE),
+    ] { if raw.buttons & button != 0u32 { ui |= key } }
+    ui
+}
+
+/// `remap_pad` for a seat that has a pad.
+///
+/// A seat on the keyboard has its bindings from `apply_keys`, so only `invert_y` is left to do, for keys that look around.
+/// The mouse is never changed on any seat: a game that looks with it turns `mouse_dy` round itself, by `invert_y`. A seat
+/// without a device stays as it is.
+///
+/// The first seat has the keyboard beside its pad, in the same buttons. Menu keys that no button of the pad explains, such as
+/// Enter, stay. Other keys count as the pad's button that they press, and go where that is bound. `apply_raw_pads` tells
+/// them apart.
+pub fn SeatOptions.apply_seat(s: SeatOptions, seat: platform.SeatInput) -> platform.SeatInput {
+    let out = seat
+    if seat.family == .None { return out }
+    if seat.family == .KeyboardMouse {
+        out.look_y = s.turned(seat.look_y)
+        return out
+    }
+    let raw = platform.RawPadState {
+        family: seat.family, connected: 1u32, buttons: seat.buttons, ui_buttons: seat.ui_buttons,
+        move_x: seat.move_x, move_y: seat.move_y, look_x: seat.look_x, look_y: seat.look_y,
+    }
+    let pad = s.remap_pad(raw)
+    out.buttons = pad.buttons
+    out.ui_buttons = pad.ui_buttons | (seat.ui_buttons & (usual_menu(raw) ^ 0xFFFF_FFFFu32))
+    out.move_x = pad.move_x
+    out.move_y = pad.move_y
+    out.look_x = pad.look_x
+    out.look_y = pad.look_y
+    out
+}
+
+/// `apply_seat` for all four, each with its own options. Keys, text and the window stay.
+pub fn InputOptions.apply_frame(opts: InputOptions, frame: platform.InputFrame) -> platform.InputFrame {
+    let out = frame
+    out.seats[0] = opts.seat_0.apply_seat(frame.seats[0])
+    out.seats[1] = opts.seat_1.apply_seat(frame.seats[1])
+    out.seats[2] = opts.seat_2.apply_seat(frame.seats[2])
+    out.seats[3] = opts.seat_3.apply_seat(frame.seats[3])
+    out
+}
+
+/// `remap_pad` for a game that seats its pads itself: `seat_of[i]` is the seat, 0 to 3, whose options `raw[i]` gets. Any
+/// other number, such as -1, is a pad without a seat. It stays as it is, so that whoever holds it joins with the usual
+/// button, whatever others have bound. Give the result to `SeatManager.step`, and do not call `apply_frame` after it.
+pub fn InputOptions.apply_raw_pads(opts: InputOptions, raw: [platform.RawPadState; 8], seat_of: [i32; 8]) -> [platform.RawPadState; 8] {
+    let out = raw
+    for i in 0..8 {
+        out[i] = match seat_of[i] {
+            0i32 => opts.seat_0.remap_pad(raw[i]),
+            1i32 => opts.seat_1.remap_pad(raw[i]),
+            2i32 => opts.seat_2.remap_pad(raw[i]),
+            3i32 => opts.seat_3.remap_pad(raw[i]),
+            _ => raw[i],
+        }
+    }
+    out
+}
+
+// -------- rumble --------
+
+/// As strong as the player wants it. The result is always 0 to 1, and what is not a number is 0.
+pub fn SeatOptions.scale_rumble(s: SeatOptions, r: platform.RumbleState) -> platform.RumbleState {
+    let k = std.num.min(s.rumble, 100u32).to_f32() / 100.0f32
+    platform.RumbleState { low: strength(r.low) * k, high: strength(r.high) * k, trig_l: strength(r.trig_l) * k, trig_r: strength(r.trig_r) * k }
+}
+priv fn strength(x: f32) -> f32 { std.num.max(usable(x), 0.0f32) }
+
+pub fn InputOptions.scale_rumble(opts: InputOptions, seats: [platform.RumbleState; 4]) -> [platform.RumbleState; 4] {
+    [opts.seat_0.scale_rumble(seats[0]), opts.seat_1.scale_rumble(seats[1]), opts.seat_2.scale_rumble(seats[2]), opts.seat_3.scale_rumble(seats[3])]
+}
+
+// -------- prompts --------
+
+/// What each control is on, as `(action, token)`, for `text.SeatPrompts`: `("south", "Key:Space")`, `("south", "Pad:South")`.
+///
+///     for (action, token) in opts.input.seat_0.prompt_bindings() {
+///         try { prompts.bind(action, token)? } catch { d => problems.push(d) }
+///     }
+///
+/// Tokens are those of `Binding.text`, but for the few things that packages/text calls something else: a stick is one
+/// picture whichever way it goes, so `move_left` and `move_up` both have `Pad:LeftStick`, and there is one Alt and one Gui.
+/// So do not read them back with `Binding.parse`. packages/text has no name for some keys, such as those of the number
+/// pad, and refuses their tokens.
+pub fn SeatOptions.prompt_bindings(s: SeatOptions) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    add_prompts(mut out, BUTTON_ACTIONS, s.keys.buttons(), s.pad.buttons())
+    add_prompts(mut out, STICK_ACTIONS, s.keys.sticks(), s.pad.sticks())
+    add_prompts(mut out, UI_ACTIONS, s.keys.menu(), s.pad.menu())
+    out
+}
+
+priv fn add_prompts(mut out: Vec<(str, str)>, actions: [str], keys: [Binding], pad: [Binding]) {
+    for i in 0..actions.len() {
+        for b in [keys[i], pad[i]] { if !b.is_none() { out.push((actions[i].clone(), prompt_token(b))) } }
+    }
+}
+
+priv fn prompt_token(b: Binding) -> str {
+    match (b.device, b.code) {
+        (.Pad, 32u32 | 33u32 | 34u32 | 35u32) => "Pad:LeftStick",
+        (.Pad, 36u32 | 37u32 | 38u32 | 39u32) => "Pad:RightStick",
+        (.Key, 52u32) => "Key:Quote",
+        (.Key, 226u32 | 230u32) => "Key:Alt",
+        (.Key, 227u32 | 231u32) => "Key:Gui",
+        _ => b.text(),
+    }
+}

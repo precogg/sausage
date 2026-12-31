@@ -1,0 +1,1078 @@
+/// The last metre: a body goes along its way, around others and off walls. See ADR 0082, section 5.
+///
+/// A way says where to go. Here each body looks at who is near, and says how fast to go in which direction in this tick. It moves
+/// nobody: what the body really did comes back with the next `NavAgentFeedback`.
+///
+///     let intent = corridor.steer(mesh, me, near[0..n], opts, dt, mut memory, mut ring)
+///
+/// Nothing here depends on the order in which neighbours are given or bodies are asked.
+namespace nav
+
+/// Neighbours that count for one body, at most: the nearest ones.
+pub const MOST_NEIGHBORS: u64 = 32u64
+/// Walls that count for one body, at most.
+priv const MOST_STEER_WALLS: u64 = 16u64
+/// Nobody is wider, faster or further away than this, in metres and seconds. What is more counts as this much.
+priv const STEER_LIMIT: f32 = 1000.0f32
+
+/// The 16 directions, by turns of 22.5 degrees from +x to +z.
+priv const SPOKE_X: [f32; 16] = [1.0f32, 0.9238795f32, 0.70710677f32, 0.38268343f32, 0.0f32, -0.38268343f32, -0.70710677f32, -0.9238795f32, -1.0f32, -0.9238795f32, -0.70710677f32, -0.38268343f32, 0.0f32, 0.38268343f32, 0.70710677f32, 0.9238795f32]
+priv const SPOKE_Y: [f32; 16] = [0.0f32, 0.38268343f32, 0.70710677f32, 0.9238795f32, 1.0f32, 0.9238795f32, 0.70710677f32, 0.38268343f32, 0.0f32, -0.38268343f32, -0.70710677f32, -0.9238795f32, -1.0f32, -0.9238795f32, -0.70710677f32, -0.38268343f32]
+/// No direction.
+pub const NO_SLOT: u8 = 255u8
+/// The direction of a slot, 1 long.
+pub fn slot_dir(slot: u8) -> core.V2 { if slot < 16u8 { spoke(slot.to_u64()) } else { core.V2 {} } }
+@inline
+priv fn spoke(i: u64) -> core.V2 { core.V2 { x: SPOKE_X[i], y: SPOKE_Y[i] } }
+
+// -------- what goes in and what comes out --------
+
+/// What a body is to the others, and whether it is steered.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum AgentRole {
+    /// By this package. Two of these share the work of passing each other.
+    Steered,
+    /// It moves by itself on a fixed course, as a lift or a train does. The others keep out of its way.
+    Kinematic,
+    /// It stands and will not make room.
+    Locked,
+    /// Somebody else steers it, such as a player. The others do all of the work of not running into it.
+    External,
+    /// It cannot steer now: it fell, or it is held. The others go around it.
+    Suspended,
+}
+
+/// The ground that a body is about to need, for others to leave it free. Who stands in the way of someone who goes first makes room, and
+/// asks for that on their behalf: so a request gets through to the last one in a crowd.
+///
+/// Give it back as it is, from `NavIntent.claim` to the next `NavAgentFeedback.claim`.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct NavClaim {
+    /// From the feet to there. 0 for who needs nothing.
+    pub ahead: core.V3 = core.V3 {}
+    /// Whose errand it is: the lower goes first. And over how many it came.
+    pub errand: u64 = 0u64
+    pub steps: u8 = 0u8
+}
+
+/// What is told of a body in each tick, to itself and to its neighbours.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct NavAgentFeedback {
+    /// Different for each. Of two who want the same place, the lower goes first.
+    pub id: u64 = 0u64
+    /// The middle of its feet.
+    pub pos: core.V3 = core.V3 {}
+    /// How it really moves, not how it was told to.
+    pub actual_velocity: core.V3 = core.V3 {}
+    /// Where it faces. Only for who looks at it: steering goes by `actual_velocity`.
+    pub heading: core.V3 = core.V3 {}
+    /// From its last intent. Without it nobody makes room for it, and two who meet in a narrow place can stay there.
+    pub claim: NavClaim = NavClaim {}
+    pub radius: f32 = 0.35f32
+    /// Two bodies are neighbours only where their heights overlap.
+    pub height: f32 = 1.8f32
+    pub max_speed: f32 = 5.0f32
+    pub role: AgentRole = .Steered
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum NavStatus {
+    /// It has nowhere to go, or nobody steers it here.
+    Idle,
+    Moving,
+    Arrived,
+    /// At a link: the controller takes over.
+    OffMeshHandoff,
+    /// It wants to go on and stands, for longer than `SteerOptions.patience_s`.
+    Blocked,
+    /// The same for so long that something has to be done.
+    Stuck,
+    /// It is not on the map, or its way does not hold any more.
+    OffNav,
+}
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum TraceReason {
+    /// Nothing is in the way.
+    Clear,
+    /// A wall turned or slowed it.
+    CorridorWall,
+    /// It goes around somebody, waits for them or makes room: `blocker` says for whom.
+    NeighborYield,
+    LinkWait,
+    LinkTimeout,
+    StuckReplan,
+    OffNav,
+    /// Its way goes through ground that is shut now, such as a door. It waits there for that to open.
+    WayShut,
+}
+
+/// Why a body goes the way it does. Plain values: a game that wants it in its trace gives `word()` of the status and the reason to
+/// `observe.decide` when `is_news` says so.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct NavDecisionTrace {
+    pub status: NavStatus = .Idle
+    pub reason: TraceReason = .Clear
+    /// Who is most in the way.
+    pub blocker: Option<u64> = .None
+    /// For so many ticks it has wanted to go on and stood.
+    pub stall_ticks: u32 = 0u32
+    /// What it was told in the last tick against what it did: the angle in radians, and how much slower it was.
+    pub lag_angle: f32 = 0.0f32
+    pub lag_speed: f32 = 0.0f32
+    /// Metres to the goal, at least, and -1 where nobody knows.
+    pub remaining: f32 = -1.0f32
+    /// The direction of `ContextSteer16` that won, or `NO_SLOT`.
+    pub slot: u8 = 255u8
+}
+
+/// A link to be taken now.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct LinkHandoff {
+    pub ahead: LinkAhead = LinkAhead {}
+    pub kind: LinkKind = .Step
+}
+
+/// What the controller of a body is asked to do in this tick.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct NavIntent {
+    /// In the XZ plane.
+    pub desired_velocity: core.V3 = core.V3 {}
+    /// Where its way goes on, 1 long, also while it stands. 0 is to stay as it is.
+    pub desired_facing: core.V3 = core.V3 {}
+    pub claim: NavClaim = NavClaim {}
+    /// Of its highest speed.
+    pub speed_ratio: f32 = 0.0f32
+    /// 0 to go on as now, 1 to stop as fast as it can.
+    pub brake_hint: f32 = 0.0f32
+    /// How far to move to get out of others that it overlaps. Only a hint: nothing here moves a body.
+    pub push_out: core.V2 = core.V2 {}
+    pub active_link: Option<LinkHandoff> = .None
+    /// The slot that it has of the link ahead, or of the one that it is on. Nobody else has it meanwhile. With a `width` it is a lane, from 0 on the
+    /// left of who looks from the link's `start` to its `end`; who is wider than a lane has the ones after it too.
+    pub link_slot: Option<u16> = .None
+    pub status: NavStatus = .Idle
+    pub trace: NavDecisionTrace = NavDecisionTrace {}
+}
+
+// -------- how --------
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum SteerSolver {
+    /// `ContextSteer16`: looks in 16 directions and takes the best.
+    Context,
+    /// `ttc_separate`: is pushed off course by what it would run into. Cheaper, and less clever in a corner.
+    Separate,
+}
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct SteerOptions {
+    pub solver: SteerSolver = .Context
+    /// Collisions so many seconds ahead count.
+    pub horizon_s: f32 = 2.0f32
+    /// Radians in a second, at full speed. Who goes slower turns faster.
+    pub turn_rate: f32 = 6.0f32
+    /// Metres per second, in a second.
+    pub accel: f32 = 25.0f32
+    /// It slows down so that the last piece takes about this long.
+    pub arrive_s: f32 = 0.25f32
+    /// As near to the goal as this is there.
+    pub arrive_radius: f32 = 0.1f32
+    /// Room that it leaves to others when there is enough.
+    pub margin: f32 = 0.08f32
+    /// How long somebody stands before it is `.Blocked`.
+    pub patience_s: f32 = 1.0f32
+}
+/// Whether a query can use them. `check` says what is wrong.
+pub fn SteerOptions.is_valid(o: SteerOptions) -> bool { steer_fault(o).is_none() }
+pub fn SteerOptions.check(o: SteerOptions) fails { core.Diagnostic } {
+    if steer_fault(o) is .Some((field, x, low, high)) {
+        fail core.Diagnostic {
+            code: "nav.bad_steering", field: field.clone(), message: "nobody can be steered with a ${field} of ${x}", expected: "${low} to ${high}", actual: "${x}",
+            fix: "leave it out for the usual value",
+        }
+    }
+}
+priv fn steer_fault(o: SteerOptions) -> Option<(str, f32, f32, f32)> {
+    if !(o.horizon_s >= 0.1f32 && o.horizon_s <= 60.0f32) { return .Some(("horizon_s", o.horizon_s, 0.1f32, 60.0f32)) }
+    if !(o.turn_rate >= 0.01f32 && o.turn_rate <= STEER_LIMIT) { return .Some(("turn_rate", o.turn_rate, 0.01f32, STEER_LIMIT)) }
+    if !(o.accel >= 0.01f32 && o.accel <= 100000.0f32) { return .Some(("accel", o.accel, 0.01f32, 100000.0f32)) }
+    if !(o.arrive_s >= 0.01f32 && o.arrive_s <= 60.0f32) { return .Some(("arrive_s", o.arrive_s, 0.01f32, 60.0f32)) }
+    if !(o.arrive_radius >= 0.0f32 && o.arrive_radius <= STEER_LIMIT) { return .Some(("arrive_radius", o.arrive_radius, 0.0f32, STEER_LIMIT)) }
+    if !(o.margin >= 0.0f32 && o.margin <= STEER_LIMIT) { return .Some(("margin", o.margin, 0.0f32, STEER_LIMIT)) }
+    if !(o.patience_s >= 0.0f32 && o.patience_s <= 3600.0f32) { return .Some(("patience_s", o.patience_s, 0.0f32, 3600.0f32)) }
+    .None
+}
+
+/// Where to: the direction of the next turn, and how far it is to the goal.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct SteerTarget {
+    /// Of any length. 0 is nowhere.
+    pub dir: core.V2 = core.V2 {}
+    /// Along the way. Infinite when it does not stop there, or nobody knows: then it does not notice that it stands in a queue.
+    pub left: f32 = std.f32.INFINITY
+    /// Where the way is `CLAIM` further on, or its end, seen from here. 0 is straight on.
+    pub ahead: core.V2 = core.V2 {}
+}
+/// How far ahead a body asks for room, in metres.
+pub const CLAIM: f32 = 1.0f32
+/// Straight to a place, and to stop there.
+pub fn SteerTarget.to(from: core.V3, goal: core.V3) -> SteerTarget {
+    let d = core.V2.new(goal.x - from.x, goal.z - from.z)
+    if d.is_finite() { SteerTarget { dir: d, left: d.len() } } else { SteerTarget {} }
+}
+/// This way, without an end.
+pub fn SteerTarget.along(dir: core.V2) -> SteerTarget { SteerTarget { dir, left: std.f32.INFINITY } }
+
+/// What a body keeps from tick to tick, so that it neither flickers nor turns at once. One for each, in the game's state.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct SteerMemory {
+    /// What it was told last.
+    pub velocity: core.V2 = core.V2 {}
+    pub slot: u8 = 255u8
+    /// It has arrived, until its goal is well away from it again.
+    pub there: bool = false
+    pub moving: bool = false
+    pub stall_ticks: u32 = 0u32
+    /// The least that was left of its way so far, or -1, and for how many ticks it has got no nearer.
+    pub best: f32 = -1.0f32
+    pub idle_ticks: u32 = 0u32
+}
+
+// -------- one body and those around it --------
+
+/// A body with numbers that can be worked with.
+@derive(Copy)
+priv struct SteerBody {
+    id: u64 = 0u64
+    at: core.V2 = core.V2 {}
+    vel: core.V2 = core.V2 {}
+    /// The ground it needs: a direction, or 0, and how far.
+    course: core.V2 = core.V2 {}
+    needs: f32 = 0.0f32
+    errand: u64 = 0u64
+    steps: u32 = 0u32
+    radius: f32 = 0.0f32
+    speed: f32 = 0.0f32
+    role: AgentRole = .Steered
+    low: f32 = 0.0f32
+    high: f32 = 0.0f32
+    /// From the body that looks: how far, squared; the direction, and the room between both.
+    far_sq: f32 = 0.0f32
+    to: core.V2 = core.V2 {}
+    gap: f32 = 0.0f32
+}
+priv fn at_most_limit(x: f32) -> f32 { if x > 0.0f32 { std.num.min(x, STEER_LIMIT) } else { 0.0f32 } }
+priv fn sane_flat(p: core.V3) -> core.V2 { if std.f32.is_finite(p.x) && std.f32.is_finite(p.z) { core.V2.new(std.num.clamp(p.x, -STEER_LIMIT, STEER_LIMIT), std.num.clamp(p.z, -STEER_LIMIT, STEER_LIMIT)) } else { core.V2 {} } }
+/// `.None` when it is nowhere.
+priv fn steer_body(f: NavAgentFeedback) -> Option<SteerBody> {
+    if !f.pos.is_finite() { return .None }
+    let (vel, ask) = (sane_flat(f.actual_velocity), sane_flat(f.claim.ahead))
+    // Of who does not ask, it is where it goes.
+    if f.role == .External || f.role == .Kinematic { ask = if vel.len_sq() < 0.04f32 { core.V2 {} } else { vel.scale(0.5f32) } } else if f.role != .Steered { ask = core.V2 {} }
+    .Some(SteerBody {
+        course: ask.normalized(), needs: ask.len(), errand: f.claim.errand, steps: f.claim.steps.to_u32(), id: f.id, at: core.V2.new(f.pos.x, f.pos.z), vel, radius: at_most_limit(f.radius),
+        speed: at_most_limit(f.max_speed), role: f.role, low: f.pos.y, high: f.pos.y + at_most_limit(f.height),
+    })
+}
+/// The nearest neighbours of a body in order: by how far they are, and then by id.
+priv fn steer_others(me: SteerBody, all: [NavAgentFeedback], reach: f32, mut out: [SteerBody; 32]) -> u64 {
+    let n = 0u64
+    for f in all {
+        if f.id == me.id { continue }
+        let d = core.V2.new(f.pos.x - me.at.x, f.pos.z - me.at.y)
+        let far = reach + at_most_limit(f.radius)
+        // Not for what is no number either.
+        if !(d.x < far && d.x > -far && d.y < far && d.y > -far) { continue }
+        let far_sq = d.len_sq()
+        if n == MOST_NEIGHBORS && far_sq > out[31].far_sq { continue }
+        let .Some(o) = steer_body(f) else { continue }
+        if !(o.low < me.high && me.low < o.high) && o.low != me.low { continue }
+        let long = std.f32.sqrt(far_sq)
+        o.far_sq = far_sq
+        // At the same place both go apart along x, the lower id to the left.
+        o.to = if long > 0.0001f32 { d.scale(1.0f32 / long) } else { core.V2.new(if me.id < o.id { 1.0f32 } else { -1.0f32 }, 0.0f32) }
+        o.gap = long - me.radius - o.radius
+        let i = n
+        if n == MOST_NEIGHBORS { if !is_nearer_body(o, out[31]) { continue }; i = 31 } else { n += 1 }
+        while i > 0 && is_nearer_body(o, out[i - 1]) { out[i] = out[i - 1]; i -= 1 }
+        out[i] = o
+    }
+    n
+}
+priv fn is_nearer_body(a: SteerBody, b: SteerBody) -> bool {
+    if a.far_sq != b.far_sq { return a.far_sq < b.far_sq }
+    if a.id != b.id { return a.id < b.id }
+    // The same id twice.
+    if a.to.x != b.to.x { a.to.x < b.to.x } else { a.to.y < b.to.y }
+}
+/// How much of the work of not running into this one is mine.
+priv fn share_of(o: SteerBody) -> f32 { if o.role == .Steered { 0.5f32 } else { 1.0f32 } }
+/// Whether it goes before me where only one can. Who needs to get somewhere goes before who does not, then the lower errand.
+priv fn goes_first(o: SteerBody, me: SteerBody) -> bool {
+    if o.role != .Steered { return true }
+    let (theirs, mine) = (o.needs > 0.0f32, me.needs > 0.0f32)
+    if theirs != mine { return theirs }
+    if theirs && o.errand != me.errand { return o.errand < me.errand }
+    if theirs && o.steps != me.steps { return o.steps < me.steps }
+    o.id < me.id
+}
+
+/// Seconds until two circles touch, `apart` between their middles, when the first moves with `vel` as seen from the second.
+/// Infinite when they never do, and 0 when they overlap and come nearer still.
+@inline
+priv fn time_to_touch(apart: core.V2, far_sq: f32, sum: f32, vel: core.V2) -> f32 {
+    let b = apart.dot(vel)
+    if b <= 0.0f32 { return std.f32.INFINITY }
+    let c = far_sq - sum * sum
+    if c <= 0.0f32 { return 0.0f32 }
+    let a = vel.len_sq()
+    let disc = b * b - a * c
+    if disc <= 0.0f32 { return std.f32.INFINITY }
+    c / (b + std.f32.sqrt(disc))
+}
+/// How far a circle gets in this direction before it touches the wall. Infinite when it never does.
+priv fn way_to_wall(at: core.V2, radius: f32, dir: core.V2, w: WallSegment) -> f32 {
+    let (a, b) = (core.V2.new(w.a.x, w.a.z), core.V2.new(w.b.x, w.b.z))
+    let ab = b.sub(a)
+    let (long, ap) = (ab.len(), at.sub(a))
+    if long < 0.0001f32 { return time_to_touch(a.sub(at), ap.len_sq(), radius, dir) }
+    let u = ab.scale(1.0f32 / long)
+    // Its ground is on this side.
+    let n = core.V2.new(u.y, -u.x)
+    let (h, along, toward) = (ap.dot(n), ap.dot(u), -dir.dot(n))
+    if toward > 0.0001f32 && h > -radius {
+        let t = std.num.max((h - radius) / toward, 0.0f32)
+        let hit = along + dir.dot(u) * t
+        if hit >= 0.0f32 && hit <= long { return t }
+    }
+    let bp = b.sub(at)
+    std.num.min(time_to_touch(a.sub(at), ap.len_sq(), radius, dir), time_to_touch(bp, bp.len_sq(), radius, dir))
+}
+
+// -------- ContextSteer16 --------
+
+/// 16 directions, and for each how good it would be to go there and how bad. Usual interest is up to 1, and danger is 0 to 1. A game can
+/// write into both before `solve`, and into `bias` before `steer`: more where it would like a body to go, less than 0 where not.
+///
+/// It is worked out anew in each tick: one can serve all bodies in turn.
+@derive(Copy)
+pub struct ContextSteer16 {
+    pub interest: [f32; 16] = [0.0f32; 16]
+    pub danger: [f32; 16] = [0.0f32; 16]
+    /// The game's own part of the interest. Nothing here changes it, so set it for each body, or for none.
+    pub bias: [f32; 16] = [0.0f32; 16]
+    /// What was chosen last time, which is preferred a little.
+    pub prev_slot: u8 = 255u8
+}
+/// Danger counts so much more than interest.
+priv const DANGER_WEIGHT: f32 = 1.5f32
+/// Another direction has to be better by this.
+priv const KEEP_SLOT: f32 = 0.06f32
+/// Those on the left of somebody look so much worse than those on the right, so that two who meet do not dodge to the same side.
+priv const LEFT_IS_WORSE: f32 = 1.25f32
+
+/// Forgets interest and danger, and keeps `bias` and `prev_slot`.
+pub fn ContextSteer16.clear(mut cs: ContextSteer16) {
+    for i in 0..16 { cs.interest[i] = 0.0f32; cs.danger[i] = 0.0f32 }
+}
+/// The way to go. `dir` can be up to 1 long: who is to go slowly has less interest all around.
+pub fn ContextSteer16.add_goal(mut cs: ContextSteer16, dir: core.V2, weight: f32) {
+    if !dir.is_finite() || !std.f32.is_finite(weight) { return }
+    let (d, k) = (dir.clamp_len(1.0f32), weight * 0.5f32)
+    let long = d.len()
+    for i in 0..16 { cs.interest[i] += k * (long + d.dot(spoke(i))) }
+}
+/// How it moves already, in parts of its highest speed.
+pub fn ContextSteer16.add_inertia(mut cs: ContextSteer16, heading: core.V2, weight: f32) {
+    if !heading.is_finite() || !std.f32.is_finite(weight) { return }
+    let (d, k) = (heading.clamp_len(1.0f32), weight * 0.5f32)
+    for i in 0..16 { cs.interest[i] += k * d.dot(spoke(i)) }
+}
+/// Walls less than a body's width ahead, from `local_boundary`.
+pub fn ContextSteer16.add_walls(mut cs: ContextSteer16, pos: core.V2, radius: f32, walls: [WallSegment]) { danger_of_walls(mut cs, pos, radius, walls, STEER_LIMIT) }
+/// Only of those less than `most` ahead: beyond its goal a wall is in nobody's way.
+priv fn danger_of_walls(mut cs: ContextSteer16, pos: core.V2, radius: f32, walls: [WallSegment], most: f32) {
+    if !pos.is_finite() { return }
+    // A little thinner, as a way goes right beside the ends of walls.
+    let thin = at_most_limit(radius) * 0.9f32
+    let look = std.num.min(thin * 2.0f32 + 0.1f32, most)
+    for w in walls {
+        if !(w.a.is_finite() && w.b.is_finite()) { continue }
+        for i in 0..16 {
+            let free = way_to_wall(pos, thin, spoke(i), w)
+            if free < look { let near = 1.0f32 - free / look; cs.danger[i] = std.num.max(cs.danger[i], near * near) }
+        }
+    }
+}
+/// Whom it would run into within `horizon_s` if it went at its highest speed. In any order, and it may be among them itself.
+pub fn ContextSteer16.add_neighbors_ttc(mut cs: ContextSteer16, self_fb: NavAgentFeedback, neighbors: [NavAgentFeedback], horizon_s: f32) {
+    let .Some(me) = steer_body(self_fb) else { return }
+    if !(horizon_s > 0.0f32) { return }
+    let time = std.num.min(horizon_s, 60.0f32)
+    let others = [SteerBody {}; 32]
+    let n = steer_others(me, neighbors, me.radius + (me.speed + me.vel.len()) * time * 2.0f32, mut others)
+    let _ = danger_of_bodies(mut cs, me, others, n, me.course, me.speed, 0.0f32, time)
+}
+/// Returns who is most in the way of `wish`, and how much.
+priv fn danger_of_bodies(mut cs: ContextSteer16, me: SteerBody, others: [SteerBody; 32], n: u64, wish: core.V2, speed: f32, margin: f32, horizon: f32) -> (u64, f32) {
+    let (worst, most, right) = (n, 0.0f32, wish.perp())
+    for k in 0..n {
+        let o = others[k]
+        let sum = me.radius + o.radius + margin
+        // Too far away for any direction.
+        if o.gap - margin > (speed + o.vel.len()) * horizon { continue }
+        let ahead = o.to.dot(wish)
+        // One who goes after me makes room for me, so I need not do it. One who goes my way is followed, or follows.
+        let weight = if !goes_first(o, me) || o.role == .Steered && o.course.dot(wish) > SAME_WAY { 0.35f32 } else { 1.0f32 }
+        for i in 0..16 {
+            let d = spoke(i)
+            let t = time_to_touch(o.to.scale(std.f32.sqrt(o.far_sq)), o.far_sq, sum, d.scale(speed).sub(o.vel))
+            if t >= horizon { continue }
+            let near = 1.0f32 - t / horizon
+            let x = near * near * weight
+            if d.dot(right) < -0.1f32 && ahead > 0.0f32 { x = std.num.min(x * LEFT_IS_WORSE, 1.0f32) }
+            if x > cs.danger[i] { cs.danger[i] = x }
+            let toward = x * std.num.max(d.dot(wish), 0.0f32)
+            if toward > most { most = toward; worst = k }
+        }
+    }
+    (worst, most)
+}
+
+/// The best direction, and its slot. It is as long as that direction is good: 1 at full speed, 0 to stay. Between the slots it is
+/// exact: with nothing dangerous near it, it is right where the interest is highest.
+///
+/// `self_id` decides when two directions are equally good.
+pub fn ContextSteer16.solve(mut cs: ContextSteer16, self_id: u64) -> (core.V2, u8) {
+    let (score, best, top) = ([0.0f32; 16], 0u64, -1.0e30f32)
+    for i in 0..16 { let s = cs.interest[i] + cs.bias[i] - cs.danger[i] * DANGER_WEIGHT; score[i] = if std.f32.is_finite(s) { s } else { -1.0e9f32 } }
+    for k in 0..16 {
+        let i = (k + self_id % 16u64) % 16
+        let s = if i == cs.prev_slot.to_u64() { score[i] + KEEP_SLOT } else { score[i] }
+        if s > top { top = s; best = i }
+    }
+    if !(score[best] > 0.0f32) { cs.prev_slot = NO_SLOT; return (core.V2 {}, NO_SLOT) }
+    // With no danger anywhere, up to the top from there: it is not to go beside its way because it went there before.
+    let free = true
+    for d in cs.danger { if d != 0.0f32 { free = false } }
+    while free {
+        let (l, r) = ((best + 15) % 16, (best + 1) % 16)
+        let up = if score[r] > score[l] { r } else { l }
+        if !(score[up] > score[best]) { break }
+        best = up
+    }
+    cs.prev_slot = best.to_u8()
+    // Interest is a cosine around its best direction, and three points of a cosine say where its top is.
+    let (l, m, r, d) = (score[(best + 15) % 16], score[best], score[(best + 1) % 16], spoke(best))
+    let bend = 2.0f32 * m - l - r
+    let (up, side) = (bend / 0.15224093f32, (r - l) / 0.76536686f32)
+    // No further than half way to the next.
+    let off = if up > 0.000001f32 { std.num.clamp(side / up, -0.19891237f32, 0.19891237f32) } else if side > 0.0f32 { 0.19891237f32 } else if side < 0.0f32 { -0.19891237f32 } else { 0.0f32 }
+    let dir = d.add(d.perp().scale(off)).normalized()
+    // Up to the top between the slots.
+    let long = std.num.min(m + std.num.max(side * off, 0.0f32) * 0.5f32, 1.0f32)
+    (dir.scale(std.num.max(long, 0.0f32)), cs.prev_slot)
+}
+
+// -------- separation for crowds --------
+
+/// Pushes for one body, for a crowd that is not worth 16 directions each. First what to add to its velocity so that it does not run
+/// into anybody within `horizon_s`: a force that grows fast as the time to that gets shorter. It is never more than `max_speed`,
+/// and never leads into one of the walls. Then how far to move out of those that it overlaps already.
+///
+/// Both do not depend on the order of the neighbours.
+pub fn ttc_separate(self_fb: NavAgentFeedback, neighbors: [NavAgentFeedback], walls: [WallSegment], horizon_s: f32) -> (core.V2, core.V2) {
+    let .Some(me) = steer_body(self_fb) else { return (core.V2 {}, core.V2 {}) }
+    if !(horizon_s > 0.0f32) { return (core.V2 {}, core.V2 {}) }
+    let time = std.num.min(horizon_s, 60.0f32)
+    let others = [SteerBody {}; 32]
+    let n = steer_others(me, neighbors, me.radius + (me.speed + me.vel.len()) * time * 2.0f32, mut others)
+    let (push, _, _) = separation(me, others, n, me.vel, me.course, time)
+    // Off the walls, whatever it is added to.
+    let out = push
+    for w in walls {
+        let .Some((toward, far)) = toward_wall(me.at, w) else { continue }
+        let into = out.dot(toward)
+        if into > 0.0f32 && far < me.radius + into * 0.1f32 { out = out.sub(toward.scale(into)) }
+    }
+    (out, overlap_hint(me, others, n))
+}
+/// The push, who gives most of it, and how much that is.
+priv fn separation(me: SteerBody, others: [SteerBody; 32], n: u64, vel: core.V2, wish: core.V2, horizon: f32) -> (core.V2, u64, f32) {
+    let (sum, worst, most) = (core.V2 {}, n, 0.0f32)
+    for k in 0..n {
+        let o = others[k]
+        let (r, rel) = (me.radius + o.radius, vel.sub(o.vel))
+        let t = time_to_touch(o.to.scale(std.f32.sqrt(o.far_sq)), o.far_sq, r, rel)
+        if t >= horizon { continue }
+        // Away from where it will be when they touch.
+        let hit = o.to.scale(std.f32.sqrt(o.far_sq)).sub(rel.scale(t))
+        let away = hit.scale(-1.0f32).normalized()
+        // Right at each other: to the right.
+        let side = away.sub(vel.normalized().scale(away.dot(vel.normalized())))
+        if side.len_sq() < 0.04f32 { away = away.add(vel.normalized().perp().scale(0.35f32)).normalized() }
+        // As two people do it, the force goes with 1 / t^2 and falls off towards the horizon.
+        let near = 1.0f32 - t / horizon
+        let force = std.num.min(near * near * 0.6f32 / std.num.max(t, 0.05f32), 6.0f32) * share_of(o)
+        if o.role == .Steered && o.course.dot(wish) > 0.5f32 { force *= 0.4f32 }
+        sum = sum.add(away.scale(force))
+        if force > most { most = force; worst = k }
+    }
+    (sum.clamp_len(me.speed), worst, most)
+}
+/// How far to move to be out of all that it overlaps, at most its own radius.
+priv fn overlap_hint(me: SteerBody, others: [SteerBody; 32], n: u64) -> core.V2 {
+    let sum = core.V2 {}
+    for k in 0..n { if others[k].gap < 0.0f32 { sum = sum.add(others[k].to.scale(others[k].gap * share_of(others[k]))) } }
+    sum.clamp_len(me.radius)
+}
+/// The direction to the nearest place of a wall, and how far that is. `.None` for who is behind it.
+priv fn toward_wall(at: core.V2, w: WallSegment) -> Option<(core.V2, f32)> {
+    if !(w.a.is_finite() && w.b.is_finite()) { return .None }
+    let (a, b) = (core.V2.new(w.a.x, w.a.z), core.V2.new(w.b.x, w.b.z))
+    let ab = b.sub(a)
+    let n = core.V2.new(ab.y, -ab.x)
+    if at.sub(a).dot(n) < 0.0f32 { return .None }
+    let long = ab.len_sq()
+    let t = if long > 0.0f32 { std.num.clamp(at.sub(a).dot(ab) / long, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let d = a.add(ab.scale(t)).sub(at)
+    let far = d.len()
+    if far > 0.0001f32 { .Some((d.scale(1.0f32 / far), far)) } else if long > 0.0f32 { .Some((n.scale(-1.0f32).normalized(), 0.0f32)) } else { .None }
+}
+
+// -------- all of it --------
+
+/// Not to go faster than `most` in the direction of `to`, and faster than `hard` never.
+@derive(Copy)
+priv struct SpeedCap { to: core.V2 = core.V2 {}, most: f32 = 0.0f32, hard: f32 = 0.0f32, who: u64 = 0u64 }
+
+/// So much further than it has to, somebody goes out of another one's way. In between, that and its own way hold each other.
+priv const ASIDE: f32 = 0.2f32
+/// The cosine from which on two go the same way.
+priv const SAME_WAY: f32 = 0.3f32
+/// What the others ask of a body.
+@derive(Copy)
+priv struct Asked {
+    /// Where to go to be out of the way: a direction, up to 1 long, and for whom.
+    aside: core.V2 = core.V2 {}
+    who: u64 = 32
+    /// Who is held up behind it, wants to go the same way, and goes before all that it has to make room for.
+    behind: u64 = 32
+}
+/// Requests are not passed on over more than this.
+priv const MOST_STEPS: u32 = 16u32
+/// `me` is on its own errand here. When two ask for about as much, it is done for who goes first.
+priv fn make_way(me: SteerBody, others: [SteerBody; 32], n: u64, walls: [WallSegment], wish: core.V2, margin: f32) -> Asked {
+    let (out, much) = (Asked {}, 0.0f32)
+    for k in 0..n {
+        let o = others[k]
+        if o.needs <= 0.0f32 || o.steps >= MOST_STEPS || !goes_first(o, me) { continue }
+        // Where I am, seen from it.
+        let (from, c) = (o.to.scale(-std.f32.sqrt(o.far_sq)), o.course)
+        let (along, across, sum) = (from.dot(c), from.dot(c.perp()), me.radius + o.radius + margin)
+        let (beyond, off) = (along - o.needs - sum, std.f32.abs(across))
+        if along <= 0.0f32 || beyond >= 0.0f32 || off >= sum + ASIDE { continue }
+        if c.dot(wish) > SAME_WAY {
+            if off < sum && (out.behind == 32 || goes_first(o, others[out.behind])) { out.behind = k }
+            continue
+        }
+        let (beside, nearly) = (if across > 0.02f32 || across > -0.02f32 && o.id % 2u64 == 0u64 { c.perp() } else { c.perp().scale(-1.0f32) }, std.num.min(-beyond / ASIDE, 1.0f32))
+        let aside = if room_along_side(me, walls, beside) >= sum - off { beside.scale(std.num.min((sum + ASIDE - off) / ASIDE, 1.0f32) * nearly) } else {
+            // There is no room for me on this side. On the other one, or else back.
+            let other = beside.scale(-1.0f32)
+            if room_along_side(me, walls, other) >= sum + off { other.scale(nearly) } else { c.scale(nearly) }
+        }
+        let long = aside.len()
+        if out.who < 32 && !(long > much + 0.3f32 || long > much - 0.3f32 && goes_first(o, others[out.who])) { continue }
+        out.who = k
+        out.aside = aside
+        much = long
+    }
+    if out.behind < 32 && out.who < 32 { if goes_first(others[out.behind], others[out.who]) { out.who = 32; out.aside = core.V2 {} } else { out.behind = 32 } }
+    out
+}
+priv fn room_along_side(me: SteerBody, walls: [WallSegment], dir: core.V2) -> f32 {
+    let best = std.f32.INFINITY
+    for w in walls { best = std.num.min(best, way_to_wall(me.at, me.radius * 0.95f32, dir, w)) }
+    best
+}
+
+/// How a body goes on in this tick. `walls` are those near it, from `local_boundary`, and `ring` is any one: what it was made of can be
+/// read there afterwards. `NavCorridor.steer`, `NavGrid.steer` and `LayeredNavGrid.steer` do this with the walls of their map, and
+/// clamp what comes out: use one of them where there is a map.
+///
+/// With a `dt`, a position or options that are none, it stands.
+pub fn steer(self_fb: NavAgentFeedback, target: SteerTarget, neighbors: [NavAgentFeedback], walls: [WallSegment], opts: SteerOptions, dt: f32, mut memory: SteerMemory, mut ring: ContextSteer16) -> NavIntent { steer_as(self_fb.id, self_fb, target, neighbors, walls, opts, dt, mut memory, mut ring) }
+/// The same, for whose turn is not decided by its own id but by `errand`: the lower goes first.
+priv fn steer_as(errand: u64, self_fb: NavAgentFeedback, target: SteerTarget, neighbors: [NavAgentFeedback], walls: [WallSegment], opts: SteerOptions, dt: f32, mut memory: SteerMemory, mut ring: ContextSteer16) -> NavIntent {
+    ring.clear()
+    ring.prev_slot = memory.slot
+    if !memory.velocity.is_finite() || !std.f32.is_finite(memory.best) { memory = SteerMemory {} }
+    let .Some(me) = steer_body(self_fb) else { memory = SteerMemory {}; return standing(.OffNav, .OffNav) }
+    if me.role != .Steered { memory = SteerMemory {}; return NavIntent {} }
+    if !(dt > 0.0f32 && dt <= STEER_LIMIT) || !opts.is_valid() { return standing(.Idle, .Clear) }
+    let trace = NavDecisionTrace { remaining: if std.f32.is_finite(target.left) { std.num.max(target.left, 0.0f32) } else { -1.0f32 } }
+    lag_of(memory.velocity, me.vel, mut trace)
+    let walled = walls[0..std.num.min(walls.len(), MOST_STEER_WALLS)]
+    let others = [SteerBody {}; 32]
+    let n = steer_others(me, neighbors, me.radius + opts.margin + me.speed * opts.horizon_s * 2.0f32, mut others)
+
+    // Where to, and how much of its speed.
+    let (way, wish) = (if target.dir.is_finite() { target.dir.scale(1.0f32 / std.num.max(std.num.max(std.f32.abs(target.dir.x), std.f32.abs(target.dir.y)), 1.0e-30f32)).normalized() } else { core.V2 {} }, core.V2 {})
+    let left = if target.left >= 0.0f32 { target.left } else if target.left < 0.0f32 { 0.0f32 } else { std.f32.INFINITY }
+    // Who was there and made room for somebody goes back when it can, and nobody has to make room for that, unless it cannot for long.
+    memory.there = left <= opts.arrive_radius + (if memory.there { me.radius * 4.0f32 } else { 0.0f32 })
+    let near = left <= opts.arrive_radius * (if memory.there { 2.0f32 } else { 1.0f32 })
+    let part = if near || !(me.speed > 0.0f32) { 0.0f32 } else { std.num.min(left / (opts.arrive_s * me.speed), 1.0f32) }
+    wish = way.scale(part)
+    let going = wish != core.V2.zero()
+    let (claim, mine) = (NavClaim { errand }, core.V2 {})
+    if going && (!memory.there || memory.stall_ticks.to_f32() * dt > opts.patience_s) {
+        let to = if target.ahead != core.V2.zero() && std.f32.is_finite(target.ahead.len_sq()) { target.ahead.clamp_len(CLAIM) } else { way.scale(std.num.min(left, CLAIM)) }
+        claim.ahead = core.V3.new(to.x, 0.0f32, to.y)
+        mine = to
+    }
+    let alone = SteerBody { course: core.V2 {}, needs: if claim.ahead == core.V3.zero() { 0.0f32 } else { 1.0f32 }, errand, steps: 0u32, ..me }
+    let blocker = n
+    let asked = make_way(alone, others, n, walled, way.scale(if going { 1.0f32 } else { 0.0f32 }), opts.margin)
+    if asked.who < n {
+        let (o, k) = (others[asked.who], std.num.min(asked.aside.len(), 1.0f32))
+        blocker = asked.who
+        wish = wish.scale(1.0f32 - k).add(asked.aside)
+        // Whoever is there has to know that it is not for me. Who goes ahead for the same one goes before me.
+        if k > 0.1f32 { claim = NavClaim { ahead: core.V3.new(asked.aside.x, 0.0f32, asked.aside.y).scale(me.radius), errand: if o.role == .Steered { o.errand } else { 0u64 }, steps: (o.steps + 2u32).to_u8() } }
+    } else if asked.behind < n && claim.ahead != core.V3.zero() {
+        // Whoever comes first waits behind me, so I go on for them.
+        claim.errand = others[asked.behind].errand
+        claim.steps = (others[asked.behind].steps + 1u32).to_u8()
+    }
+    let yields = blocker < n
+
+    if !going || left > 1.0e6f32 || !(memory.best >= 0.0f32) || left < memory.best - PROGRESS { memory.best = if going && left <= 1.0e6f32 { left } else { -1.0f32 }; memory.idle_ticks = 0u32 } else { memory.idle_ticks = std.num.min(memory.idle_ticks, 0xffff_fffeu32) + 1u32 }
+    // In a queue: it goes on when there is room ahead, and does not look for a way around those who wait as it does.
+    let waits = (asked.who >= n || asked.aside.len_sq() < 0.01f32) && memory.idle_ticks.to_f32() * dt > QUEUE_S && is_in_queue(me, others, n, way, mine)
+    let want = core.V2 {}
+    if waits { want = wish.scale(me.speed) } else if wish != core.V2.zero() {
+        // Only what is between here and the goal can be in the way.
+        let (speed, horizon) = (me.speed * std.num.min(wish.len(), 1.0f32), std.num.clamp(left / me.speed + 0.1f32, 0.1f32, opts.horizon_s))
+        if opts.solver == .Context {
+            ring.add_goal(wish.normalized(), 1.0f32)
+            ring.add_inertia(me.vel.scale(1.0f32 / std.num.max(me.speed, 0.001f32)), 0.2f32)
+            danger_of_walls(mut ring, me.at, me.radius, walled, left)
+            let (who, much) = danger_of_bodies(mut ring, me, others, n, wish.normalized(), speed, opts.margin, horizon)
+            if !yields && much > 0.05f32 { blocker = who }
+            let (dir, slot) = ring.solve(me.id)
+            trace.slot = slot
+            want = dir.scale(speed)
+        } else {
+            let (push, who, much) = separation(me, others, n, me.vel, wish.normalized(), horizon)
+            if !yields && much > 0.05f32 { blocker = who }
+            want = wish.scale(me.speed).add(push).clamp_len(me.speed)
+        }
+    }
+    memory.slot = ring.prev_slot
+    // Nobody goes faster towards anybody than the room between them allows.
+    // Two who hold each other in a door both stand for long: then now and then who goes ahead goes nearer.
+    let stood = memory.stall_ticks.to_f32() * dt
+    let nudges = stood > NUDGE_S && stood - std.f32.floor(stood / NUDGE_S) * NUDGE_S < 0.5f32
+    let (caps, m) = ([SpeedCap {}; 48], 0u64)
+    for k in 0..n { caps[m] = cap_for(me, others[k], !nudges || asked.behind >= n || others[k].errand != claim.errand, dt); caps[m].who = k; m += 1 }
+    for w in walled {
+        let .Some((toward, far)) = toward_wall(me.at, w) else { continue }
+        let most = std.num.max(far - me.radius, 0.0f32) / dt
+        caps[m] = SpeedCap { to: toward, most, hard: most, who: 255u64 }
+        m += 1
+    }
+    let (able, held) = under_caps(want, caps, m, me.speed)
+    if held < m && !yields { blocker = caps[held].who }
+    // And not to where it is only just out of somebody's way.
+    if waits && (asked.who < n || able.dot(way) < std.num.max(able.len() * 0.7f32, me.speed * 0.04f32)) { able = core.V2 {} }
+    // Who stands does not begin to creep, and who creeps comes to stand. Who has to go back does so.
+    let must = false
+    for i in 0..m { if caps[i].most < me.speed * -0.01f32 { must = true } }
+    if able.len() < me.speed * (if memory.moving { 0.03f32 } else { std.num.min(part * 0.5f32, 0.1f32) }) && !must { able = core.V2 {} }
+    let (kept, _) = under_caps(eased(memory.velocity, able, me.speed, opts, dt), caps, m, me.speed)
+    memory.moving = kept != core.V2.zero()
+    memory.velocity = kept
+    memory.stall_ticks = if going && kept.len() < me.speed * 0.1f32 && left > opts.arrive_radius * 2.0f32 { std.num.min(memory.stall_ticks, 0xffff_fffeu32) + 1u32 } else { 0u32 }
+
+    trace.stall_ticks = memory.stall_ticks
+    trace.status = if near { .Arrived } else if !going { .Idle } else if memory.stall_ticks.to_f32() * dt > opts.patience_s { .Blocked } else { .Moving }
+    if blocker < n { trace.reason = .NeighborYield; trace.blocker = .Some(others[blocker].id) } else if blocker == 255 { trace.reason = .CorridorWall }
+    NavIntent {
+        desired_velocity: core.V3.new(kept.x, 0.0f32, kept.y), desired_facing: if going { core.V3.new(way.x, 0.0f32, way.y) } else { core.V3 {} }, claim,
+        speed_ratio: if me.speed > 0.0f32 { std.num.min(kept.len() / me.speed, 1.0f32) } else { 0.0f32 }, brake_hint: brake_for(me.vel, kept, me.speed), push_out: overlap_hint(me, others, n), status: trace.status, trace,
+    }
+}
+/// Nearer to its goal by this is on its way, and who has not been for so many seconds may be in a queue.
+priv const PROGRESS: f32 = 0.1f32
+priv const QUEUE_S: f32 = 0.5f32
+/// It stays so far behind those who go before it, or it would be asked to make room for them again and again.
+priv const ROOM_FOR_FIRST: f32 = 1.0f32
+/// Whether somebody is right ahead who wants to go there too, and nobody comes from there: then it takes more than to wait.
+priv fn is_in_queue(me: SteerBody, others: [SteerBody; 32], n: u64, way: core.V2, ahead: core.V2) -> bool {
+    let found = false
+    for k in 0..n {
+        let o = others[k]
+        if o.role != .Steered || o.needs <= 0.0f32 { continue }
+        // When each has got as far as it asks for, one is past the other.
+        let apart = o.to.scale(std.f32.sqrt(o.far_sq))
+        if o.needs > o.radius && apart.add(o.course.scale(o.needs)).sub(ahead).dot(apart) < 0.0f32 { return false }
+        if o.gap < (if goes_first(o, me) { ROOM_FOR_FIRST } else if o.errand == me.errand { me.radius } else { -STEER_LIMIT }) && o.to.dot(way) > 0.5f32 { found = true }
+    }
+    found
+}
+priv fn standing(status: NavStatus, reason: TraceReason) -> NavIntent { NavIntent { status, trace: NavDecisionTrace { status, reason } } }
+priv fn brake_for(now: core.V2, to: core.V2, speed: f32) -> f32 {
+    let was = now.len()
+    if !(speed > 0.0f32) || was <= speed * 0.02f32 { return 0.0f32 }
+    std.num.clamp((was - to.dot(now.scale(1.0f32 / was))) / speed, 0.0f32, 1.0f32)
+}
+priv fn lag_of(told: core.V2, did: core.V2, mut t: NavDecisionTrace) {
+    let (a, b) = (told.len(), did.len())
+    t.lag_speed = std.num.max(a - b, 0.0f32)
+    if a > 0.05f32 && b > 0.05f32 { t.lag_angle = std.f32.abs(std.f32.atan2(told.x * did.y - told.y * did.x, told.dot(did))) }
+}
+/// From one velocity towards another, as fast as a body can turn and get going.
+priv fn eased(from: core.V2, to: core.V2, speed: f32, opts: SteerOptions, dt: f32) -> core.V2 {
+    let (d, step) = (to.sub(from), opts.accel * dt)
+    let long = d.len()
+    let out = if long <= step { to } else { from.add(d.scale(step / long)) }
+    // The turn, by what of the change goes across.
+    let was = from.len()
+    if was < 0.05f32 || !(speed > 0.0f32) { return out }
+    let u = from.scale(1.0f32 / was)
+    let across = out.dot(u.perp())
+    let most = opts.turn_rate * dt * speed
+    if std.f32.abs(across) <= most { out } else { u.scale(out.dot(u)).add(u.perp().scale(if across > 0.0f32 { most } else { -most })) }
+}
+/// Seconds in which the room between two is used up.
+priv const CLOSE_S: f32 = 0.2f32
+/// Who goes after somebody stays this much further away from them, or two who want through one door hold each other in it.
+priv const BEHIND: f32 = 0.15f32
+priv const NUDGE_S: f32 = 3.0f32
+priv fn cap_for(me: SteerBody, o: SteerBody, polite: bool, dt: f32) -> SpeedCap {
+    // Each of two steered ones uses at most its half of the room, so whatever both do they do not meet.
+    let (share, away) = (share_of(o), if o.role == .Steered { std.num.max(o.vel.dot(o.to), 0.0f32) } else { o.vel.dot(o.to) })
+    let hard = room_speed(o.gap, share, away, dt)
+    SpeedCap { to: o.to, hard, most: if polite && o.role == .Steered && o.needs > 0.0f32 && goes_first(o, me) { room_speed(o.gap - BEHIND, share, away, dt) } else { hard } }
+}
+priv fn room_speed(gap: f32, share: f32, away: f32, dt: f32) -> f32 {
+    let slow = std.num.max(CLOSE_S, dt)
+    std.num.min(gap * share / slow + away, gap * share / (if gap > 0.0f32 { dt } else { slow }))
+}
+/// The velocity nearest to `want` that keeps to all caps, more or less, and the cap that changed it first, or `m`.
+priv fn under_caps(want: core.V2, caps: [SpeedCap; 48], m: u64, speed: f32) -> (core.V2, u64) {
+    let (v, first) = (want, m)
+    for _ in 0..12 {
+        let any = false
+        for i in 0..m {
+            let over = v.dot(caps[i].to) - caps[i].most
+            if over > 0.00001f32 { v = v.sub(caps[i].to.scale(over)); any = true; if first == m { first = i } }
+        }
+        if !any { break }
+    }
+    v = v.clamp_len(speed)
+    // What is left over is taken off all of it. To stand is within every cap but those of who has to go back.
+    let part = 1.0f32
+    for i in 0..m { part = std.num.min(part, part_within(v, caps[i])) }
+    (if part < 1.0f32 { v.scale(part) } else { v }, first)
+}
+
+priv fn part_within(v: core.V2, cap: SpeedCap) -> f32 {
+    let toward = v.dot(cap.to)
+    if cap.hard >= 0.0f32 && toward > cap.hard + 0.00001f32 { cap.hard / toward } else { 1.0f32 }
+}
+
+// -------- with a map --------
+
+/// Along a corridor. Call `advance` first; when that asks for another way, this is `.OffNav`.
+///
+/// The velocity is the last word of `clamp_velocity`, so the body stays on the mesh for `dt`.
+pub fn NavCorridor.steer(c: NavCorridor, m: NavMesh, self_fb: NavAgentFeedback, neighbors: [NavAgentFeedback], opts: SteerOptions, dt: f32, mut memory: SteerMemory, mut ring: ContextSteer16) -> NavIntent {
+    let .Some((target, _)) = corridor_target(c, m, self_fb.pos) else { memory = SteerMemory {}; return standing(.OffNav, .OffNav) }
+    steer_in_corridor(c, m, self_fb.id, self_fb, target, neighbors, opts, dt, mut memory, mut ring)
+}
+/// Where the way goes on from here, and whether `left` goes all the way to its goal or its next link. `.None` without a way.
+priv fn corridor_target(c: NavCorridor, m: NavMesh, pos: core.V3) -> Option<(SteerTarget, bool)> { corridor_target_by(c, m, pos, .None) }
+/// The same for who has a lane of the next link, and goes to where that begins.
+priv fn corridor_target_by(c: NavCorridor, m: NavMesh, pos: core.V3, lane: Option<core.V3>) -> Option<(SteerTarget, bool)> {
+    let corners = [core.V3 {}; 8]
+    let n = corners_by(c, m, pos, lane, mut corners).to_u64()
+    if n == 0 { return .None }
+    let target = SteerTarget.to(pos, corners[0])
+    let at = core.V2.new(pos.x, pos.z)
+    target.ahead = target.dir.clamp_len(CLAIM)
+    for i in 1..n {
+        let (from, to) = (core.V2.new(corners[i - 1].x, corners[i - 1].z), core.V2.new(corners[i].x, corners[i].z))
+        let long = from.distance(to)
+        if target.left < CLAIM && long > 0.0f32 { target.ahead = from.lerp(to, std.num.min((CLAIM - target.left) / long, 1.0f32)).sub(at) }
+        target.left += long
+    }
+    // Beyond the last of them it goes on, by at least this much.
+    if n == corners.len() { target.left += corners[n - 1].distance(c.goal()) }
+    .Some((target, n < corners.len()))
+}
+/// To any target, between the walls of the corridor.
+priv fn steer_in_corridor(c: NavCorridor, m: NavMesh, errand: u64, self_fb: NavAgentFeedback, target: SteerTarget, neighbors: [NavAgentFeedback], opts: SteerOptions, dt: f32, mut memory: SteerMemory, mut ring: ContextSteer16) -> NavIntent {
+    let walls = [WallSegment {}; 16]
+    let near = c.local_boundary(m, self_fb.pos, wall_reach(self_fb), mut walls).to_u64()
+    let out = steer_as(errand, self_fb, target, neighbors, walls[0..near], opts, dt, mut memory, mut ring)
+    clamped(out, c.clamp_velocity(m, self_fb.pos, core.V2.new(out.desired_velocity.x, out.desired_velocity.z), at_most_limit(self_fb.radius), dt), self_fb, neighbors, dt, mut memory)
+}
+priv fn wall_reach(f: NavAgentFeedback) -> f32 { at_most_limit(f.radius) * 3.0f32 + 0.5f32 }
+priv fn clamped(intent: NavIntent, kept: core.V2, f: NavAgentFeedback, neighbors: [NavAgentFeedback], dt: f32, mut memory: SteerMemory) -> NavIntent {
+    let (out, to) = (intent, kept)
+    let was = core.V2.new(intent.desired_velocity.x, intent.desired_velocity.z)
+    if to == was { return out }
+    // Along the wall there may be somebody. A part of a way that touches no wall touches none either.
+    if steer_body(f) is .Some(me) {
+        let others = [SteerBody {}; 32]
+        let n = steer_others(me, neighbors, me.radius + me.speed * std.num.max(CLOSE_S, dt) * 2.0f32, mut others)
+        let part = 1.0f32
+        for k in 0..n { part = std.num.min(part, part_within(to, cap_for(me, others[k], false, dt))) }
+        if part < 1.0f32 { to = to.scale(part) }
+    }
+    out.desired_velocity = core.V3.new(to.x, 0.0f32, to.y)
+    let speed = at_most_limit(f.max_speed)
+    out.speed_ratio = if speed > 0.0f32 { std.num.min(to.len() / speed, 1.0f32) } else { 0.0f32 }
+    out.brake_hint = brake_for(sane_flat(f.actual_velocity), to, speed)
+    if out.trace.reason == .Clear { out.trace.reason = .CorridorWall }
+    memory.velocity = to
+    out
+}
+
+/// Out of a field: `opts.arrive_radius` has to be as large as the crowd that is to stand around its one goal.
+pub fn FlowField.target(f: FlowField, pos: core.V2) -> SteerTarget {
+    let s = f.sample(pos)
+    if s.dir == core.V2.zero() { return SteerTarget { left: if s.status == .Goal { 0.0f32 } else { std.f32.INFINITY } } }
+    if s.sees_goal {
+        // It is straight to one of these two.
+        for goal in [f.coming.goal, f.last.goal] { let d = goal.sub(pos); if d.normalized() == s.dir { return SteerTarget { dir: s.dir, left: d.len(), ahead: d.clamp_len(CLAIM) } } }
+    }
+    SteerTarget { dir: s.dir, left: f.distance(pos) ?? std.f32.INFINITY }
+}
+
+/// Over the cells of a grid: `target` is from `FlowField.target`, or `SteerTarget.to` the next turn of a path. The radius of `profile` is
+/// what is kept clear.
+///
+/// The velocity is the last word of `clamp_velocity`, so the body touches no cell that it may not enter for `dt`.
+pub fn NavGrid.steer(g: NavGrid, target: SteerTarget, self_fb: NavAgentFeedback, neighbors: [NavAgentFeedback], profile: AgentProfile, opts: SteerOptions, dt: f32, mut memory: SteerMemory, mut ring: ContextSteer16) -> NavIntent {
+    steer_on_cells(g, target, self_fb, neighbors, profile, opts, dt, mut memory, mut ring)
+}
+pub fn LayeredNavGrid.steer(g: LayeredNavGrid, target: SteerTarget, self_fb: NavAgentFeedback, neighbors: [NavAgentFeedback], profile: AgentProfile, opts: SteerOptions, dt: f32, mut memory: SteerMemory, mut ring: ContextSteer16) -> NavIntent {
+    steer_on_cells(g, target, self_fb, neighbors, profile, opts, dt, mut memory, mut ring)
+}
+priv fn steer_on_cells<G: SteerCells>(g: G, target: SteerTarget, self_fb: NavAgentFeedback, neighbors: [NavAgentFeedback], profile: AgentProfile, opts: SteerOptions, dt: f32, mut memory: SteerMemory, mut ring: ContextSteer16) -> NavIntent {
+    let walls = [WallSegment {}; 16]
+    let .Some(s) = standing_on(g, self_fb.pos, profile) else { memory = SteerMemory {}; return standing(.OffNav, .OffNav) }
+    let near = boundary_of_cells(g, s, self_fb.pos, wall_reach(self_fb), mut walls).to_u64()
+    let out = nav.steer(self_fb, target, neighbors, walls[0..near], opts, dt, mut memory, mut ring)
+    clamped(out, clamp_on_cells(g, s, core.V2.new(out.desired_velocity.x, out.desired_velocity.z), dt), self_fb, neighbors, dt, mut memory)
+}
+
+/// The edges of cells that the body may not enter from where it is, less than `radius` away: blocked, closed to it, too high or too
+/// low, or none. As `NavCorridor.local_boundary` gives them.
+pub fn NavGrid.local_boundary(g: NavGrid, pos: core.V3, profile: AgentProfile, radius: f32, mut out: [WallSegment]) -> u32 { if standing_on(g, pos, profile) is .Some(s) { boundary_of_cells(g, s, pos, radius, mut out) } else { 0u32 } }
+pub fn LayeredNavGrid.local_boundary(g: LayeredNavGrid, pos: core.V3, profile: AgentProfile, radius: f32, mut out: [WallSegment]) -> u32 { if standing_on(g, pos, profile) is .Some(s) { boundary_of_cells(g, s, pos, radius, mut out) } else { 0u32 } }
+/// The part of a velocity that for the next `dt` seconds brings the body no nearer than its radius to such a cell. Who is nearer
+/// already is not brought nearer still, and who is in one is only let out.
+pub fn NavGrid.clamp_velocity(g: NavGrid, pos: core.V3, vel: core.V2, profile: AgentProfile, dt: f32) -> core.V2 { if standing_on(g, pos, profile) is .Some(s) { clamp_on_cells(g, s, vel, dt) } else { core.V2 {} } }
+pub fn LayeredNavGrid.clamp_velocity(g: LayeredNavGrid, pos: core.V3, vel: core.V2, profile: AgentProfile, dt: f32) -> core.V2 { if standing_on(g, pos, profile) is .Some(s) { clamp_on_cells(g, s, vel, dt) } else { core.V2 {} } }
+
+/// A map of cells as a body sees it from where it stands.
+priv trait SteerCells {
+    fn cells_frame(g: Self) -> GridFrame
+    fn cells_walker(g: Self, p: AgentProfile) -> Option<CellWalker>
+    /// The ground of one cell for somebody at this height. No layer when it cannot be there.
+    fn footing_at(g: Self, x: u32, y: u32, height: f32, w: CellWalker) -> Footing
+    /// Whether a part of the body can be over this cell while its middle is on `mid`.
+    fn is_open_from(g: Self, x: u32, y: u32, mid: Footing, w: CellWalker) -> bool
+}
+impl SteerCells for NavGrid {
+    fn cells_frame(g: NavGrid) -> GridFrame { g.frame }
+    fn cells_walker(g: NavGrid, p: AgentProfile) -> Option<CellWalker> { if body_of(g, p) is .Some(b) { .Some(walker(b, p)) } else { .None } }
+    fn footing_at(g: NavGrid, x: u32, y: u32, height: f32, w: CellWalker) -> Footing {
+        let i = index(g.frame, x, y)
+        if g.flags[i] & FLAG_BLOCKED != 0u32 || (w.body.allowed >> g.area[i].to_u32()) & 1u32 == 0u32 { Footing {} } else { Footing { layer: 0u32, height: g.elevation[i] } }
+    }
+    fn is_open_from(g: NavGrid, x: u32, y: u32, mid: Footing, w: CellWalker) -> bool {
+        let i = index(g.frame, x, y)
+        g.flags[i] & FLAG_BLOCKED == 0u32 && (w.body.allowed >> g.area[i].to_u32()) & 1u32 == 1u32 && std.f32.abs(g.elevation[i] - mid.height) <= w.body.climb
+    }
+}
+impl SteerCells for LayeredNavGrid {
+    fn cells_frame(g: LayeredNavGrid) -> GridFrame { g.frame }
+    fn cells_walker(g: LayeredNavGrid, p: AgentProfile) -> Option<CellWalker> { if body_for(g.frame.cell, g.used, true, p) is .Some(b) { .Some(walker(b, p)) } else { .None } }
+    fn footing_at(g: LayeredNavGrid, x: u32, y: u32, height: f32, w: CellWalker) -> Footing {
+        // What it can step on from this height, and in the air what is below it.
+        let near = ground_near(g, x, y, Footing { height, ceiling: std.f32.INFINITY }, w)
+        if near.layer != NO_NODE { return near }
+        let layer = floor_under(g, x, y, height, w.body.climb)
+        if layer == NO_NODE { Footing {} } else { cell_ground_at(g, x, y, layer, w) }
+    }
+    fn is_open_from(g: LayeredNavGrid, x: u32, y: u32, mid: Footing, w: CellWalker) -> bool { ground_near(g, x, y, mid, w).layer != NO_NODE }
+}
+
+/// Where a body is on a map of cells.
+@derive(Copy)
+priv struct CellStand {
+    w: CellWalker
+    mid: Footing
+    at: P2
+    keep: f64
+    /// It is in a cell that it may not be in, and this is the way out.
+    stray: bool = false
+    exit: P2 = P2 {}
+}
+/// Also a point keeps so far away from what is shut, or rounding puts it in there.
+priv const LEAST_KEPT: f64 = 0.001f64
+priv fn standing_on<G: SteerCells>(g: G, pos: core.V3, p: AgentProfile) -> Option<CellStand> {
+    let f = g.cells_frame()
+    let .Some(w) = g.cells_walker(p) else { return .None }
+    if !pos.is_finite() || !holds(f, core.V2.new(pos.x, pos.z)) { return .None }
+    let ((px, py), at, keep) = (in_cells(f, core.V2.new(pos.x, pos.z), 0u32), flat(pos), std.num.max(p.radius.to_f64(), LEAST_KEPT))
+    let (x, y) = (std.f64.floor(px).to_u32(), std.f64.floor(py).to_u32())
+    let mid = g.footing_at(x, y, pos.y, w)
+    if mid.layer != NO_NODE { return .Some(CellStand { w, mid, at, keep }) }
+    // The nearest one beside it that it can stand in.
+    let (best, exit) = (1.0e30f64, at)
+    for cy in std.num.max(y, 1u32) - 1u32..std.num.min(y + 2u32, f.height) {
+        for cx in std.num.max(x, 1u32) - 1u32..std.num.min(x + 2u32, f.width) {
+            let ground = g.footing_at(cx, cy, pos.y, w)
+            if ground.layer == NO_NODE { continue }
+            let to = flat2(middle(f, cx, cy, 1u32))
+            if apart2(at, to) < best { best = apart2(at, to); exit = to; mid = ground }
+        }
+    }
+    if best < 1.0e30f64 { .Some(CellStand { w, mid, at, keep, stray: true, exit }) } else { .None }
+}
+/// The cells of a row or column that come within `far` of a place, and one more at each side. A cell off the map is a number too low or
+/// too high.
+priv fn cells_around(at: f64, low: f32, cell: f32, far: f64, n: u32) -> (i64, i64) {
+    let from = std.f64.floor((at - far - low.to_f64()) / cell.to_f64())
+    let to = std.f64.floor((at + far - low.to_f64()) / cell.to_f64())
+    (std.num.clamp(from, -1.0f64, n.to_f64()).to_i64(), std.num.clamp(to, -1.0f64, n.to_f64()).to_i64())
+}
+priv fn is_open_cell<G: SteerCells>(g: G, f: GridFrame, s: CellStand, x: i64, y: i64) -> bool {
+    x >= 0i64 && y >= 0i64 && x < f.width.to_i64() && y < f.height.to_i64() && g.is_open_from(x.to_u32(), y.to_u32(), s.mid, s.w)
+}
+/// So many cells each way are looked at, at most.
+priv const MOST_CELL_REACH: f64 = 48.0f64
+priv fn boundary_of_cells<G: SteerCells>(g: G, s: CellStand, pos: core.V3, radius: f32, mut out: [WallSegment]) -> u32 {
+    if !(radius > 0.0f32) || s.stray { return 0u32 }
+    let f = g.cells_frame()
+    let (reach, cell) = (std.num.min(radius.to_f64(), MOST_CELL_REACH * f.cell.to_f64()), f.cell.to_f64())
+    let ((x0, x1), (y0, y1)) = (cells_around(s.at.x, f.origin.x, f.cell, reach, f.width), cells_around(s.at.z, f.origin.y, f.cell, reach, f.height))
+    let (n, far) = (0u64, [0.0f64; 16])
+    // Lines along x and then along z. Only those that the body is on the open side of, joined as long as they go on.
+    for turned in [false, true] {
+        let ((u0, u1), (v0, v1)) = if turned { ((y0, y1), (x0, x1)) } else { ((x0, x1), (y0, y1)) }
+        let mine = if turned { s.at.x } else { s.at.z }
+        for v in v0..v1 {
+            let line = (if turned { f.origin.x } else { f.origin.y }).to_f64() + (v + 1i64).to_f64() * cell
+            let above = mine >= line
+            let begin: Option<i64> = .None
+            for u in u0..u1 + 2i64 {
+                let (low, high) = if u > u1 { (true, true) } else if turned { (is_open_cell(g, f, s, v, u), is_open_cell(g, f, s, v + 1i64, u)) } else { (is_open_cell(g, f, s, u, v), is_open_cell(g, f, s, u, v + 1i64)) }
+                let wall = if above { high && !low } else { low && !high }
+                if wall && begin.is_none() { begin = .Some(u) }
+                if wall { continue }
+                let .Some(from) = begin else { continue }
+                begin = .None
+                let start = (if turned { f.origin.y } else { f.origin.x }).to_f64()
+                let (p, q) = (start + from.to_f64() * cell, start + u.to_f64() * cell)
+                let (a, b) = if turned { (P2 { x: line, z: p }, P2 { x: line, z: q }) } else { (P2 { x: p, z: line }, P2 { x: q, z: line }) }
+                // The ground is on its left.
+                if above != turned { let c = a; a = b; b = c }
+                let d = apart2(s.at, mix(a, b, nearest_on(a, b, s.at)))
+                if d >= reach * reach { continue }
+                let most = std.num.min(out.len(), MOST_WALLS)
+                let i = n
+                if n == most { if n == 0 || d >= far[n - 1] { continue }; i -= 1 } else { n += 1 }
+                while i > 0 && far[i - 1] > d { far[i] = far[i - 1]; out[i] = out[i - 1]; i -= 1 }
+                far[i] = d
+                out[i] = WallSegment { a: core.V3.new(a.x.to_f32(), pos.y, a.z.to_f32()), b: core.V3.new(b.x.to_f32(), pos.y, b.z.to_f32()) }
+            }
+        }
+    }
+    n.to_u32()
+}
+/// The same way as the corridor does it, with squares in place of walls.
+priv fn clamp_on_cells<G: SteerCells>(g: G, s: CellStand, vel: core.V2, dt: f32) -> core.V2 {
+    if !vel.is_finite() || !(dt > 0.0f32 && dt <= STEER_LIMIT) { return core.V2 {} }
+    let (f, time) = (g.cells_frame(), dt.to_f64())
+    if s.stray {
+        let far = between(s.at, s.exit)
+        if far <= 0.0f64 { return core.V2 {} }
+        let (x, z) = ((s.exit.x - s.at.x) / far, (s.exit.z - s.at.z) / far)
+        let speed = std.num.clamp(vel.x.to_f64() * x + vel.y.to_f64() * z, 0.0f64, far / time)
+        return core.V2.new((x * speed).to_f32(), (z * speed).to_f32())
+    }
+    let (go, cell) = (P2 { x: vel.x.to_f64() * time, z: vel.y.to_f64() * time }, f.cell.to_f64())
+    let long = std.f64.sqrt(go.x * go.x + go.z * go.z)
+    // No further than can be looked at.
+    let whole = long <= MOST_CELL_REACH * cell
+    if !whole { let k = MOST_CELL_REACH * cell / long; go = P2 { x: go.x * k, z: go.z * k }; long *= k }
+    let ((x0, x1), (y0, y1)) = (cells_around(s.at.x, f.origin.x, f.cell, s.keep + long, f.width), cells_around(s.at.z, f.origin.y, f.cell, s.keep + long, f.height))
+    let changed = false
+    for _ in 0..8 {
+        let end = P2 { x: s.at.x + go.x, z: s.at.z + go.z }
+        let (worst, nx, nz) = (1.0e-7f64, 0.0f64, 0.0f64)
+        for y in y0..y1 + 1i64 {
+            for x in x0..x1 + 1i64 {
+                if is_open_cell(g, f, s, x, y) { continue }
+                let (ax, az) = (f.origin.x.to_f64() + x.to_f64() * cell, f.origin.y.to_f64() + y.to_f64() * cell)
+                let near = P2 { x: std.num.clamp(s.at.x, ax, ax + cell), z: std.num.clamp(s.at.z, az, az + cell) }
+                let far = between(near, s.at)
+                let (ox, oz) = if far > 1.0e-6f64 { ((s.at.x - near.x) / far, (s.at.z - near.z) / far) } else {
+                    // On its edge: straight out of it.
+                    let (dx, dz) = (s.at.x - ax - cell * 0.5f64, s.at.z - az - cell * 0.5f64)
+                    if std.f64.abs(dx) >= std.f64.abs(dz) { (if dx > 0.0f64 { 1.0f64 } else { -1.0f64 }, 0.0f64) } else { (0.0f64, if dz > 0.0f64 { 1.0f64 } else { -1.0f64 }) }
+                }
+                let least = std.num.min(far, s.keep)
+                let lack = least - ((end.x - near.x) * ox + (end.z - near.z) * oz)
+                if lack <= worst || far > 1.0e-6f64 && square_apart(s.at, end, ax, az, cell) >= least * least - 1.0e-9f64 { continue }
+                worst = lack
+                nx = ox
+                nz = oz
+            }
+        }
+        if worst <= 1.0e-7f64 { return if !changed && whole { vel } else { core.V2.new((go.x / time).to_f32(), (go.z / time).to_f32()) } }
+        changed = true
+        go = P2 { x: go.x + nx * (worst + 1.0e-6f64), z: go.z + nz * (worst + 1.0e-6f64) }
+        let now = std.f64.sqrt(go.x * go.x + go.z * go.z)
+        if now > long { go = P2 { x: go.x * long / now, z: go.z * long / now } }
+    }
+    core.V2 {}
+}
+/// The least distance, squared, of a piece of line to a square.
+priv fn square_apart(a: P2, b: P2, x: f64, z: f64, size: f64) -> f64 {
+    let (p, q, r, s) = (P2 { x, z }, P2 { x: x + size, z }, P2 { x: x + size, z: z + size }, P2 { x, z: z + size })
+    std.num.min(std.num.min(line_apart(a, b, p, q), line_apart(a, b, q, r)), std.num.min(line_apart(a, b, r, s), line_apart(a, b, s, p)))
+}
+
+/// Those around body `me` of `all`, for `steer`: the nearest first, as many as `out` has room for, and none on another floor. `grid` has
+/// each of `all` by its place in it, as `SpatialGrid2D.rebuild` and `add` with the index do it. `near` is memory that is used again.
+///
+/// Returns how many there are. Also when that is all there is room for, it does not matter in which order `all` is.
+pub fn neighbors_of(grid: world.SpatialGrid2D, all: [NavAgentFeedback], me: u64, reach: f32, mut near: Vec<world.Near>, mut out: [NavAgentFeedback]) -> u32 {
+    if me >= all.len() || out.is_empty() { return 0u32 }
+    let self_fb = all[me]
+    try { grid.within(core.V2.new(self_fb.pos.x, self_fb.pos.z), reach, mut near)? } catch { core.Diagnostic { .. } => return 0u32 }
+    let (n, far) = (0u64, 0.0f64)
+    for e in near {
+        if e.id >= all.len() || e.id == me { continue }
+        let o = all[e.id]
+        if o.id == self_fb.id || !(o.pos.y < self_fb.pos.y + at_most_limit(self_fb.height) && self_fb.pos.y < o.pos.y + at_most_limit(o.height)) && o.pos.y != self_fb.pos.y { continue }
+        if n == out.len() && e.dist_sq > far { break }
+        // Of those equally far away the lower id comes first.
+        let i = if n == out.len() { n - 1 } else { n }
+        if n == out.len() && !(o.id < out[i].id) { continue }
+        while i > 0 && o.id < out[i - 1].id && flat_apart(self_fb, out[i - 1]) == e.dist_sq { out[i] = out[i - 1]; i -= 1 }
+        out[i] = o
+        if n < out.len() { n += 1 }
+        far = e.dist_sq
+    }
+    n.to_u32()
+}
+priv fn flat_apart(a: NavAgentFeedback, b: NavAgentFeedback) -> f64 { apart2(flat(a.pos), flat(b.pos)) }
