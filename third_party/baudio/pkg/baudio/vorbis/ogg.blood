@@ -1,0 +1,150 @@
+/// Strict single-stream Ogg framing. See docs/vorbis-notice.md for source specifications.
+namespace baudio.vorbis
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidPage
+    BadChecksum
+    Truncated
+    UnsupportedStream
+    InvalidHeader
+    UnsupportedVersion
+    UnsupportedChannels
+    UnsupportedFloor
+    UnsupportedMapping
+    InvalidCodebook
+    InvalidSetup
+    InvalidPacket
+    InvalidGranule
+    TooLarge
+    PartialFrame
+}
+
+// Offsets always refer to the same immutable input. Between pages payload
+// points at the next header. last marks the last completed packet on a page.
+@derive(Copy)
+priv struct Stream {
+    priv payload: u64 = 0
+    priv lace: u64 = 0
+    priv end: u64 = 0
+    priv last: u64 = 0
+    priv serial: u32 = 0
+    priv sequence: u32 = 0
+    priv granule: u64 = 0
+    priv eos: bool = false
+    priv audio: bool = false
+}
+
+priv fn checksum(page: [u8]) -> u32 {
+    let crc = 0u32
+    for i in 0..page.len() {
+        if i < 22 || i >= 26 { crc ^= page[i].to_u32() << 24 }
+        for _ in 0..8 {
+            let top = crc >> 31
+            crc = (crc << 1) ^ top.wrapping_mul(0x04c11db7)
+        }
+    }
+    crc
+}
+
+priv fn read_page(data: [u8], mut s: Stream, continued: bool) fails { Error } {
+    let start = s.payload
+    let page = data[start..]
+    if page.len() < 27 { fail .Truncated }
+    if !std.bytes.eq(page[..4], "OggS") || page[4] != 0 { fail .InvalidPage }
+    let flags = page[5]
+    let serial = std.bytes.load_u32_le(page, 14)
+    if start == 0 { s.serial = serial }
+    if serial != s.serial { fail .UnsupportedStream }
+    if flags > 7 || ((flags & 1) != 0) != continued || ((flags & 2) != 0) != (start == 0) ||
+       std.bytes.load_u32_le(page, 18) != s.sequence {
+        fail .InvalidPage
+    }
+    let count = page[26].to_u64()
+    if count == 0 { fail .InvalidPage }
+    if page.len() < 27 + count { fail .Truncated }
+    s.lace = start + 27
+    s.end = s.lace + count
+    s.payload = s.end
+    s.last = 0
+    for i in s.lace..s.end {
+        s.payload += data[i].to_u64()
+        if data[i] < 255 { s.last = i + 1 }
+    }
+    if s.payload > data.len() { fail .Truncated }
+    if checksum(data[start..s.payload]) != std.bytes.load_u32_le(page, 22) { fail .BadChecksum }
+    s.granule = std.bytes.load_u64_le(page, 6)
+    // Header continuation pages may use the header position (0) or
+    // Ogg's no-completed-packet sentinel. Audio pages must use the latter.
+    if s.last == 0 {
+        if s.granule != std.u64.MAX && (s.audio || s.granule != 0) { fail .InvalidGranule }
+    } else if s.granule == std.u64.MAX { fail .InvalidGranule }
+    s.eos = (flags & 4) != 0
+    if s.eos {
+        if s.last != s.end { fail .Truncated }
+        if s.payload != data.len() { fail .UnsupportedStream }
+    }
+    s.sequence += 1
+    s.payload = s.end
+}
+
+priv fn read_packet(data: [u8], mut s: Stream, mut packet: std.bytes.Bytes) fails { Error } {
+    packet.clear()
+    while true {
+        if s.lace == s.end {
+            if s.eos { fail .Truncated }
+            read_page(data, mut s, packet.len() != 0)?
+        }
+        let size = data[s.lace].to_u64()
+        if packet.len() + size > 1048576 { fail .TooLarge }
+        packet.push_bytes(data[s.payload..s.payload + size])
+        s.payload += size
+        s.lace += 1
+        if size < 255 { return }
+    }
+}
+
+@derive(Copy)
+priv struct Identification {
+    priv format: baudio.Format
+    priv small: u64
+    priv large: u64
+}
+
+priv fn header(packet: [u8], kind: u8) fails { Error } {
+    if packet.len() < 7 { fail .Truncated }
+    if packet[0] != kind || !std.bytes.eq(packet[1..7], "vorbis") { fail .InvalidHeader }
+}
+
+priv fn identify(packet: [u8]) -> Identification fails { Error } {
+    header(packet, 1)?
+    if packet.len() != 30 || (packet[29] & 1) == 0 { fail .InvalidHeader }
+    if std.bytes.load_u32_le(packet, 7) != 0 { fail .UnsupportedVersion }
+    let rate = std.bytes.load_u32_le(packet, 12)
+    let channels = packet[11].to_u64()
+    let a = packet[28] & 15
+    let b = packet[28] >> 4
+    if channels == 0 || rate == 0 || a < 6 || b > 13 || a > b { fail .InvalidHeader }
+    if channels > 2 { fail .UnsupportedChannels }
+    Identification {
+        format: .{ channels, sample_rate: rate },
+        small: 1u64 << a.to_u64(), large: 1u64 << b.to_u64()
+    }
+}
+
+// Skip metadata in place. The packet cap also bounds the number of lengths.
+priv fn comments(packet: [u8]) fails { Error } {
+    header(packet, 3)?
+    if packet.len() < 11 { fail .Truncated }
+    let at = 11 + std.bytes.load_u32_le(packet, 7).to_u64()
+    if at + 4 > packet.len() { fail .Truncated }
+    let count = std.bytes.load_u32_le(packet, at).to_u64()
+    at += 4
+    if count > (packet.len() - at) / 4 { fail .Truncated }
+    for _ in 0..count {
+        if at + 4 > packet.len() { fail .Truncated }
+        at += 4 + std.bytes.load_u32_le(packet, at).to_u64()
+    }
+    if at >= packet.len() { fail .Truncated }
+    if (packet[at] & 1) == 0 { fail .InvalidHeader }
+}

@@ -1,0 +1,121 @@
+/// Shared-mode float playback. Keep each stream on its opening thread throughout its lifetime.
+namespace baudio.device.wasapi
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Apartment, Enumerate, Endpoint, Activate, Initialize, Capacity, Service, Start, Stop, Padding, Acquire, Submit }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Unsupported
+    InvalidFormat
+    FormatMismatch
+    InvalidBuffer
+    Native { stage: Stage, code: i32 }
+}
+
+priv fn check(stage: Stage, code: i32) fails { Error } {
+    if code < 0 { fail .Native { stage, code } }
+}
+
+priv fn wave_format(format: baudio.Format) -> WaveFormat fails { Error } {
+    if format.channels < 1 || format.channels > 2 || format.sample_rate < 8000 || format.sample_rate > 384000 {
+        fail .InvalidFormat
+    }
+    let alignment = (format.channels * 4).to_u16()
+    WaveFormat { channels: format.channels.to_u16(), rate: format.sample_rate,
+                 bytes_per_second: format.sample_rate * alignment.to_u32(), alignment }
+}
+
+pub linear struct Output {
+    priv _pin: std.Pinned = .{}
+    priv format: baudio.Format
+    priv client: u64
+    priv render: u64
+    priv capacity: u64
+    priv com_owned: bool
+    priv playing: bool = false
+}
+
+/// Open the default shared output. Request zero frames to use the engine's default period.
+/// A newly opened stream is stopped so it can be primed before starting.
+pub fn Output.open(format: baudio.Format, requested: u64) -> Output needs { std.Unsafe, Api } fails { Error } {
+    let wave = wave_format(format)?
+    if requested > 2 * format.sample_rate.to_u64() { fail .InvalidBuffer }
+    if std.os.target() is .Windows {
+        let status = Api.init(0, 0)
+        // RPC_E_CHANGED_MODE means the host already owns another apartment on this thread.
+        if status != 0x80010106u32.to_i32() { check(.Apartment, status)? }
+        let com_owned = status >= 0
+        errdefer leave_com(com_owned)
+        let audio = client()?
+        errdefer release(audio)
+        let rate = format.sample_rate.to_u64()
+        let duration = ((requested * 10000000 + rate - 1) / rate).to_i64()
+        // Shared mode, automatic PCM conversion and the system's high-quality rate converter.
+        check(.Initialize, Api.initialize(method(audio, 3), audio, 0, 0x88000000, duration, 0, wave, 0))?
+        let capacity = Count {}
+        check(.Capacity, Api.count(method(audio, 4), audio, mut capacity))?
+        if capacity.value == 0 { fail .InvalidBuffer }
+        let render = Address {}
+        check(.Service, Api.get_service(method(audio, 14), audio, IID_RENDER, mut render))?
+        return Output { format, client: audio, render: render.value, capacity: capacity.value.to_u64(), com_owned }
+    }
+    fail .Unsupported
+}
+
+pub fn Output.capacity(output: Output) -> u64 { output.capacity }
+
+pub fn Output.format(output: Output) -> baudio.Format { output.format }
+
+pub fn Output.start(mut output: Output) needs { std.Unsafe, Api } fails { Error } {
+    if !output.playing {
+        check(.Start, Api.control(method(output.client, 10), output.client))?
+        output.playing = true
+    }
+}
+
+pub fn Output.stop(mut output: Output) needs { std.Unsafe, Api } fails { Error } {
+    if output.playing {
+        check(.Stop, Api.control(method(output.client, 11), output.client))?
+        output.playing = false
+    }
+}
+
+/// The number of frames held by the endpoint, useful for draining after the final write.
+pub fn Output.pending(output: Output) -> u64 needs { std.Unsafe, Api } fails { Error } {
+    let padding = Count {}
+    check(.Padding, Api.count(method(output.client, 6), output.client, mut padding))?
+    padding.value.to_u64()
+}
+
+priv fn device_sample(x: f32) -> f32 {
+    if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+/// Submit a contiguous prefix that fits. Zero means no data or no free endpoint frames.
+pub fn Output.write(output: Output, mut queue: baudio.device.Queue) -> u64
+    needs { std.Unsafe, Api } fails { Error } {
+    if queue.format() != output.format { fail .FormatMismatch }
+    if queue.len() == 0 { return 0 }
+    let padding = output.pending()?
+    if padding > output.capacity { fail .InvalidBuffer }
+    let samples = queue.peek(output.capacity - padding)
+    let frames = samples.len() / output.format.channels
+    if frames == 0 { return 0 }
+    let address = Address {}
+    let render = output.render
+    check(.Acquire, Api.get_buffer(method(render, 3), render, frames.to_u32(), mut address))?
+    let destination = std.ffi.MutPtr.from_raw<f32>(address.value)
+    for i in 0..samples.len() { destination.write_at(i, device_sample(samples[i])) }
+    check(.Submit, Api.release_buffer(method(render, 4), render, frames.to_u32(), 0))?
+    try { queue.consume(frames)? } catch { _ => fail .InvalidBuffer }
+    frames
+}
+
+pub fn Output.close(move output: Output) needs { std.Unsafe, Api } {
+    let Output { client, render, playing, com_owned, .. } = move output
+    if playing { let _ = Api.control(method(client, 11), client) }
+    release(render)
+    release(client)
+    leave_com(com_owned)
+}

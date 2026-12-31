@@ -1,0 +1,103 @@
+/// Two `sausage dev` of one project at once, while somebody brings another engine (ADR 0104): no command may put its packages under
+/// the running games, no build goes on with another pin, and `sausage dev --stop` ends each of them whatever sausage.toml says by then.
+namespace dev_proof
+
+priv const PINNED: str = "build/dev_proof/game/sausage.toml"
+priv const STAGED: str = "build/dev_proof/game/.sausage/staged-engine.json"
+/// The same packages in another place, which makes it another engine. A copy, as Windows makes no links for everybody.
+priv const SECOND_ENGINE: str = "build/dev_proof/engine"
+
+@derive(Copy, std.Json)
+priv struct Stopped { ok: bool = false, stopped: bool = false, pid: u64 = 0u64, next: u64 = 0u64 }
+
+/// What a command says when it is refused, and its exit code; in a folder of the game.
+priv fn refused(args: [str], folder: str) -> (core.Diagnostic, i64) needs { std.sys.Process, std.sys.Fs } fails { core.Diagnostic } {
+    let cmd = in_game(args)
+    cmd.cwd = "${cmd.cwd}${folder}"
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { path, .. } => fail stop("could not run ${path}") }
+    let code = match out.status { .Code { code } => code.to_i64(), _ => -1i64 }
+    (try { std.json.decode<core.Diagnostic>(out.stdout.trim())? } catch { std.json.Bad { .. } => core.Diagnostic { message: "${out.stdout}${out.stderr}" } }, code)
+}
+
+priv fn end_one(folder: str) -> Stopped needs { std.sys.Process, std.sys.Fs } fails { core.Diagnostic } {
+    let cmd = in_game(["--json", "dev", "--stop"])
+    cmd.cwd = "${cmd.cwd}${folder}"
+    let text = said(cmd)?
+    try { std.json.decode<Stopped>(text.trim())? } catch { std.json.Bad { .. } => fail stop("not an answer: ${text}") }
+}
+
+priv fn make_second(engine: str) needs { std.sys.Fs } fails { core.Diagnostic } {
+    try {
+        for e in std.sys.Fs.list("${engine}/packages")? {
+            if !(e.kind is .Dir) { continue }
+            let from = "${engine}/packages/${e.name}"
+            for f in std.fs_ops.walk_dir(from)? {
+                let path = f.path.replace("\\", "/")
+                if path.contains("/vendor/") || path.contains("/.blood/") || path.contains("/build/") { continue }
+                let to = "${SECOND_ENGINE}/packages/${e.name}/${path[from.len() + 1..]}"
+                if f.is_dir { std.sys.Fs.make_dir_all(to)? } else { std.sys.Fs.make_dir_all(std.path.parent(to) ?? ".")?; std.sys.Fs.write_atomic(to, std.sys.Fs.read(f.path)?)? }
+            }
+        }
+        for f in ["VERSION", "workspace.blood", "package.lock"] { std.sys.Fs.write_atomic("${SECOND_ENGINE}/${f}", std.sys.Fs.read("${engine}/${f}")?)? }
+    } catch { std.sys.IoError { path, kind } => fail stop("cannot copy the engine: ${path}: ${kind}") }
+}
+
+/// What is wrong, or nothing. Both build the same package at once then, and Blood 0.0.24 lets only the newer of the two end.
+priv fn one_reloads(mut first: Dev, mut second: Dev) -> str needs { std.sys.Clock } fails { core.Diagnostic } {
+    let (a, b) = (first.wait_any(["reloaded", "build_failed"])?, second.wait_any(["reloaded", "build_failed"])?)
+    for e in [a.clone(), b.clone()] { if e.event == "build_failed" && !e.message.contains("superseded by a newer owner") { return e.message.clone() } }
+    if a.report.ok || b.report.ok { "" } else { "none reloaded: ${a.message}; ${b.message}" }
+}
+
+pub fn Proof.play_engines(mut p: Proof, engine: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    make_second(engine)?
+    let first = start(true)?
+    let failure = try {
+        let _ = first.wait("started")?
+        p.with_two(mut first)?
+        ""
+    } catch { e => e.format_human() }
+    if !failure.is_empty() { first.child.abort(); fail stop(failure) }
+    let code = code_of(move first)
+    p.check("the first one ended well", code == 0i64, "exit code ${code}")
+
+    let brought = refused(["--json", "sync", "--engine", "../engine"], "")?
+    p.check("with none left, the other engine comes", brought.1 == 0i64 && read(STAGED)?.contains("build/dev_proof/engine\""), "${brought.1}: ${brought.0.format_human()}")
+}
+
+priv fn Proof.with_two(mut p: Proof, mut first: Dev) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let second = start(true)?
+    let failure = try { p.under_both(mut first, mut second)?; "" } catch { e => e.format_human() }
+    if !failure.is_empty() { second.child.abort(); fail stop(failure) }
+    let code = code_of(move second)
+    p.check("the second one ended well", code == 0i64, "exit code ${code}")
+}
+
+priv fn Proof.under_both(mut p: Proof, mut first: Dev, mut second: Dev) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Diagnostic } {
+    let _ = second.wait("started")?
+    let staged = read(STAGED)?
+    let (sync, sync_code) = refused(["--json", "sync", "--engine", "../engine"], "")?
+    p.check("a sync with another engine is refused while they run", sync_code == 2i64 && sync.code == "sync.dev_running" && sync.expected != sync.actual && read(STAGED)? == staged, sync.format_human())
+    // From a folder below, with a path as it is from there.
+    let (check, check_code) = refused(["--json", "check", "--engine", "../../engine"], "/sim")?
+    p.check("and so is any other command that would bring it, from a folder below too", check_code == 2i64 && check.code == "sync.dev_running" && check.actual == sync.actual, check.format_human())
+    let (same, same_code) = refused(["--json", "sync"], "/sim")?
+    p.check("the same engine may sync", same_code == 0i64, same.format_human())
+
+    // Another pin, with words that only a later engine knows. The games play on.
+    let (manifest, sim) = (read(PINNED)?, read(SIM)?)
+    save(PINNED, "[engine]\nversion = \"9.8.7\"\nlater = true\n\n[teleport]\nfast = 1\n")?
+    let (one, two) = (first.wait("build_failed")?.message, second.wait("build_failed")?.message)
+    let at = see()?.tick
+    p.check("another pin stops the next build of both, and they play on", one.contains("dev.other_engine") && one.contains("restart") && two.contains("dev.other_engine") && see_after(at)?.tick > at, one)
+    save(PINNED, manifest)?
+    let back = one_reloads(mut first, mut second)?
+    save(SIM, edit(sim, COUNT, "    s.tick += 1000u64\n")?)?
+    let edited = one_reloads(mut first, mut second)?
+    p.check("with the old pin back they build again, and take an edit", back.is_empty() && edited.is_empty(), "${back}${edited}")
+
+    save(PINNED, "[engine]\nversion = \"9.8.7\"\n[teleport]\n")?
+    let (a, b) = (end_one("/sim")?, end_one("")?)
+    save(PINNED, manifest)?
+    p.check("`sausage dev --stop` ends each, though sausage.toml is of another version by now", a.stopped && b.stopped && a.pid != b.pid && end_one("")?.stopped == false, "${std.json.encode(a)}; ${std.json.encode(b)}")
+}

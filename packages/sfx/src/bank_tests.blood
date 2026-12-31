@@ -1,0 +1,549 @@
+/// Banks over `platform.AudioProbe`: what is played, when, and how.
+namespace sfx
+
+priv const TICK: time.SimTime = time.SimTime { subticks: 600i64 }
+
+priv fn probe() -> u64 { std.hot.box_new<platform.AudioProbeState>(platform.AudioProbeState {}) }
+priv fn heard(box: u64) -> Vec<platform.HeardCue> { std.hot.with_box<platform.AudioProbeState, Vec<platform.HeardCue>>(box) { s => s.cues.clone() } }
+priv fn sounds_of(box: u64) -> Vec<u32> { [h.cue.sound for h in heard(box)] }
+priv fn stops(box: u64) -> Vec<platform.HeardStop> { std.hot.with_box<platform.AudioProbeState, Vec<platform.HeardStop>>(box) { s => s.stops.clone() } }
+priv fn changes_of(box: u64) -> Vec<platform.VoiceChange> { std.hot.with_box<platform.AudioProbeState, Vec<platform.VoiceChange>>(box) { s => s.changes.clone() } }
+priv fn gains(box: u64) -> Vec<f32> { std.hot.with_box<platform.AudioProbeState, Vec<f32>>(box) { s => [s.bus_gains[i] * s.mix.buses[i].gain for i in 0..5] } }
+priv fn lowpasses(box: u64) -> Vec<f32> { std.hot.with_box<platform.AudioProbeState, Vec<f32>>(box) { s => [std.num.min(s.bus_lowpass_hz[i], s.mix.buses[i].lowpass_hz) for i in 0..5] } }
+priv fn unloaded(box: u64) -> Vec<u32> { std.hot.with_box<platform.AudioProbeState, Vec<u32>>(box) { s => s.unloaded.clone() } }
+priv fn close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 1.0e-4f32 }
+
+/// A sound of that many ticks. Each call with another `level` makes another one.
+priv fn beep(ticks: u64, level: f32) -> platform.SoundId needs { platform.Audio } { platform.Audio.load_samples(Vec.filled<f32>(ticks * 800, level), 1u32, 48_000u32) }
+
+/// A bank with the clips a to f, sounds 1 to 6, each 10 ticks long.
+priv fn bank() -> Bank needs { platform.Audio } fails { core.Diagnostic } {
+    let b = Bank.new(7u64)
+    let names = ["a", "b", "c", "d", "e", "f"]
+    for i in 0..6 { b.add_sound(names[i], beep(10u64, i.to_f32() / 10.0f32))? }
+    b
+}
+priv fn step(mut b: Bank, mut clocks: time.ClockTree, box: u64) needs { platform.Audio } {
+    clocks.step(TICK)
+    platform.next_audio_tick(box)
+    b.tick(clocks)
+}
+priv fn steps(mut b: Bank, mut clocks: time.ClockTree, box: u64, n: u64) needs { platform.Audio } { for _ in 0..n { step(mut b, mut clocks, box) } }
+
+test "a clip plays as its cue says" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let hit = b.add_cue("hit", CueDef {
+            bus: .Voice, priority: 5i32, pitch: Range.only(1.5f32), gain: Range.only(0.5f32), spatial: Spatial { near: 1.0f32, far: 20.0f32 }, fade_in: time.SimTime.ms(100i64),
+            root: Node.single("b").with_gain(0.5f32).with_pitch(2.0f32),
+        })?
+        let h = b.play(hit, PlayOpts { gain: 2.0f32, pitch: 0.5f32, pos: core.V3.new(1.0f32, 2.0f32, 3.0f32), pan: 0.25f32 }, [])
+        assert h.valid() && b.is_playing(h) && b.cue("hit")? == hit
+        assert heard(box)[0].cue == platform.AudioCue { sound: 2u32, bus: .Voice, gain: 0.5f32, pitch: 1.5f32, pan: 0.25f32, priority: 5i32, fade_in: 0.1f32, x: 1.0f32, y: 2.0f32, z: 3.0f32, near: 1.0f32, far: 20.0f32 }
+        // Ten ticks at pitch 1.5 are seven.
+        let clocks = time.ClockTree.new()
+        steps(mut b, mut clocks, box, 6u64)
+        assert b.is_playing(h)
+        step(mut b, mut clocks, box)
+        assert !b.is_playing(h) && !b.stop(h) && stops(box).is_empty() && b.view().active_voices == 0u32
+        // The next one has the same place, and not the same handle.
+        let next = b.fire(hit)
+        assert next.index == h.index && next != h && !b.is_playing(h) && b.last_problem() is .None
+    }
+}
+
+test "a shuffle plays all of its clips before one comes again, and never one twice in a row" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        for n in 1u64..=6u64 {
+            let b = bank()?
+            let clips = ["a", "b", "c", "d", "e", "f"]
+            let cue = b.add_cue("s", CueDef { root: Node.shuffle(clips[0..n]) })?
+            let from = heard(box).len()
+            for _ in 0..n * 20 { let _ = b.fire(cue); b.stop_all(time.SimTime {}) }
+            let got = sounds_of(box)
+            let orders: Set<str> = Set.new<str>()
+            for round in 0..20u64 {
+                let bag: Vec<u32> = []
+                for i in 0..n {
+                    let at = from + round * n + i
+                    assert !bag.contains(got[at]) && (n == 1 || at == from || got[at] != got[at - 1])
+                    bag.push(got[at])
+                }
+                orders.insert(std.json.encode(bag))
+            }
+            // Not always the same order.
+            assert n < 3 || orders.len() > 3
+        }
+    }
+}
+
+test "each clip of a bag comes first about as often, and rolls stay in their range" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let first = [0u32; 5]
+        let (low, high) = (9.0f32, 0.0f32)
+        for seed in 0u64..600u64 {
+            let b = Bank.new(seed)
+            for (name, x) in [("a", 0.1f32), ("b", 0.2f32), ("c", 0.3f32), ("d", 0.4f32)] { b.add_sound(name, beep(1u64, x))? }
+            let cue = b.add_cue("s", CueDef { pitch: Range.new(0.9f32, 1.1f32), root: Node.shuffle(["a", "b", "c", "d"]) })?
+            let _ = b.fire(cue)
+            let last = heard(box)[seed].cue
+            first[last.sound.to_u64()] += 1u32
+            assert last.pitch >= 0.9f32 && last.pitch <= 1.1f32
+            low = std.num.min(low, last.pitch)
+            high = std.num.max(high, last.pitch)
+        }
+        for i in 1u64..5u64 { assert first[i] > 110u32 && first[i] < 190u32 }
+        assert low < 0.905f32 && high > 1.095f32
+    }
+}
+
+test "layers sound together, each with its gain, pitch and delay" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let clocks = time.ClockTree.new()
+        let cue = b.add_cue("boom", CueDef { pitch: Range.new(0.8f32, 1.2f32), root: Node.layer([
+            Node.single("a"), Node.single("b").with_gain(0.5f32).with_pitch(2.0f32).after(TICK.times(3i64)), Node.single("c").after(time.SimTime.new(1i64)),
+        ]) })?
+        step(mut b, mut clocks, box)
+        let h = b.fire(cue)
+        assert sounds_of(box) == [1u32] && b.view().waiting_voices == 2u32
+        steps(mut b, mut clocks, box, 3u64)
+        let got = heard(box)
+        assert [(g.tick, g.cue.sound) for g in got] == [(1u64, 1u32), (2u64, 3u32), (4u64, 2u32)]
+        // One roll for all of them.
+        assert got[1].cue.pitch == got[0].cue.pitch && close(got[2].cue.pitch, got[0].cue.pitch * 2.0f32) && got[2].cue.gain == 0.5f32
+
+        // A stop takes along what waits. A world that stands still keeps it waiting, and what sounds goes on to its end.
+        assert b.stop(h) && stops(box).len() == 3
+        let again = b.fire(cue)
+        clocks.set_paused(.WORLD, true)?
+        steps(mut b, mut clocks, box, 30u64)
+        assert b.is_playing(again) && b.view().waiting_voices == 2u32 && b.view().active_voices == 2u32
+        assert b.stop(again) && stops(box).len() == 3
+        clocks.set_paused(.WORLD, false)?
+        steps(mut b, mut clocks, box, 9u64)
+        assert heard(box).len() == 4
+    }
+}
+
+test "a switch goes by its tag, and a wrong tag gets the default and a hint" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let step = b.add_cue("step", CueDef { root: Node.switch("surface", "stone", [Node.single("a").for_tag("metal"), Node.shuffle(["b", "c"]).for_tag("wood"), Node.single("d").for_tag("stone")]) })?
+        let other = b.add_cue("other", CueDef.of("e"))?
+        let hum = b.add_cue("hum", CueDef { root: Node.single("f").with_bind("speed", .Gain, time.Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 1.0f32)])?) })?
+        let _ = b.play(step, PlayOpts {}, [Param.tag("surface", "metal")])
+        let _ = b.play(step, PlayOpts {}, [Param.tag("surface", "stone")])
+        // A cue that does not read it does not mind, and neither does one that is told nothing.
+        let _ = b.play(other, PlayOpts {}, [Param.tag("surface", "metal"), Param.number("speed", 1.0f32)])
+        let _ = b.fire(step)
+        assert sounds_of(box) == [1u32, 4u32, 5u32, 4u32] && b.last_problem() is .None
+        let _ = b.play(step, PlayOpts {}, [Param.tag("surface", "wood")])
+        assert sounds_of(box)[4] == 2u32 || sounds_of(box)[4] == 3u32
+
+        assert b.play(step, PlayOpts {}, [Param.tag("surface", "metl")]).valid() && sounds_of(box)[5] == 4u32
+        let d = b.last_problem() ?? core.Diagnostic {}
+        assert d.code == "sfx.unknown_switch" && d.path == "step" && d.field == "surface" && d.did_you_mean == "metal" && d.expected == "metal, wood, stone" && d.severity == "warning" && b.last_problem() is .None
+        for (p, code, near) in [
+            (Param.tag("surfase", "metal"), "sfx.unknown_param", "surface"), (Param.number("surface", 2.0f32), "sfx.unknown_switch", ""), (Param.number("speed", 0.0f32 / 0.0f32), "sfx.not_finite", ""),
+        ] {
+            assert b.play(if p.name == "speed" { hum } else { step }, PlayOpts {}, [p.clone()]).valid()
+            let d = b.last_problem() ?? core.Diagnostic {}
+            assert d.code == code && d.did_you_mean == near && !d.fix.is_empty()
+        }
+        assert b.view().refused == 4u32
+    }
+}
+
+test "a sequence takes one step for each play, and begins again when nobody played it" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let clocks = time.ClockTree.new()
+        let combo = b.add_cue("combo", CueDef { root: Node.sequence([Node.single("a"), Node.single("b"), Node.single("c")], TICK.times(5i64)) })?
+        let endless = b.add_cue("endless", CueDef { root: Node.sequence([Node.single("d"), Node.single("e")], time.SimTime {}) })?
+        for _ in 0..4 { let _ = b.fire(combo); steps(mut b, mut clocks, box, 4u64) }
+        assert sounds_of(box) == [1u32, 2u32, 3u32, 1u32]
+        step(mut b, mut clocks, box)
+        let _ = b.fire(combo)
+        assert sounds_of(box)[4] == 1u32
+        let _ = b.fire(endless)
+        steps(mut b, mut clocks, box, 500u64)
+        let _ = b.fire(endless)
+        assert sounds_of(box)[5] == 4u32 && sounds_of(box)[6] == 5u32
+    }
+}
+
+test "a cooldown lets one through, and runs on the cue's clock" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let clocks = time.ClockTree.new()
+        let hit = b.add_cue("hit", CueDef { cooldown: time.SimTime.ms(40i64), root: Node.single("a") })?
+        let click = b.add_cue("click", CueDef { cooldown: time.SimTime.ms(40i64), clock: .REAL, root: Node.single("b") })?
+        // Ten hits in each tick: one is heard every third.
+        for _ in 0..9 {
+            step(mut b, mut clocks, box)
+            for _ in 0..10 { let _ = b.fire(hit) }
+        }
+        assert [g.tick for g in heard(box)] == [1u64, 4u64, 7u64] && b.view().cooldown_drops == 87u32 && b.view().cues[0].cooldown_drops == 87u32
+        clocks.set_paused(.WORLD, true)?
+        steps(mut b, mut clocks, box, 9u64)
+        assert !b.fire(hit).valid() && b.fire(click).valid()
+        steps(mut b, mut clocks, box, 3u64)
+        assert !b.fire(hit).valid() && b.fire(click).valid()
+    }
+}
+
+test "of too many plays the oldest, the quietest or the new one gives way" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let def = CueDef { max_polyphony: 3u32, root: Node.single("a") }
+        for (steal, gone) in [(Steal.Oldest, 0u64), (Steal.Quietest, 1u64), (Steal.Reject, 9u64)] {
+            let cue = b.add_cue("c", CueDef { steal, ..def.clone() })?
+            let other = b.add_cue("other", CueDef.of("b"))?
+            let bystander = b.fire(other)
+            let hs = [b.play(cue, PlayOpts { gain: g }, []) for g in [0.9f32, 0.2f32, 0.5f32]]
+            let before = stops(box).len()
+            let last = b.play(cue, PlayOpts { gain: 0.1f32 }, [])
+            assert last.valid() == (steal != .Reject) && b.is_playing(bystander)
+            for i in 0..3 { assert b.is_playing(hs[i]) == (i != gone) }
+            assert stops(box).len() == before + if steal == .Reject { 0u64 } else { 1u64 }
+            b.stop_all(time.SimTime {})
+        }
+        let v = b.view()
+        assert v.polyphony_steals == 2u32 && v.polyphony_rejects == 1u32 && v.active_handles == 0u32
+        // Of two as quiet, the older one.
+        let cue = b.add_cue("c", CueDef { steal: .Quietest, ..def.clone() })?
+        let hs = [b.fire(cue) for _ in 0..4]
+        assert !b.is_playing(hs[0]) && b.is_playing(hs[1])
+        // What is over does not count.
+        let clocks = time.ClockTree.new()
+        steps(mut b, mut clocks, box, 11u64)
+        let _ = b.fire(cue)
+        assert b.view().polyphony_steals == 3u32
+    }
+}
+
+test "a parameter bends gain and pitch, crossfades layers, delays and lets in" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let clocks = time.ClockTree.new()
+        let engine = b.add_cue("engine", CueDef { looping: true, fade_out: time.SimTime.ms(250i64), root: Node.layer([
+            Node.single("a").with_bind("speed", .Gain, time.Curve.through([core.V2.new(0.0f32, 1.0f32), core.V2.new(1.0f32, 0.0f32)])?),
+            Node.single("b").with_bind("speed", .Gain, time.Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 1.0f32)])?),
+            Node.single("c").with_bind("speed", .Enable, time.Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 1.0f32)])?),
+        ]).with_bind("speed", .Pitch, time.Curve.through([core.V2.new(0.0f32, 0.5f32), core.V2.new(1.0f32, 2.0f32)])?) })?
+        let h = b.play(engine, PlayOpts {}, [Param.number("speed", 0.25f32)])
+        let got = [g.cue for g in heard(box)]
+        assert close(got[0].gain, 0.75f32) && close(got[1].gain, 0.25f32) && got[2].gain == 0.0f32 && close(got[0].pitch, 0.875f32) && got[0].looping == 1u32
+        // However often it changes, the mixer hears of it once in a tick.
+        for x in [0.3f32, 0.9f32, 0.75f32] { assert b.set_param(h, "speed", x) }
+        assert changes_of(box).is_empty()
+        step(mut b, mut clocks, box)
+        let c = changes_of(box)
+        assert c.len() == 3 && close(c[0].gain, 0.25f32) && close(c[1].gain, 0.75f32) && c[2].gain == 1.0f32 && close(c[0].pitch, 1.625f32) && close(c[0].seconds, 1.0f32 / 60.0f32)
+        for x in c { assert x.flags == platform.VOICE_GAIN | platform.VOICE_PITCH }
+        // The same again is no change.
+        assert b.set_param(h, "speed", 0.75f32)
+        steps(mut b, mut clocks, box, 100u64)
+        assert changes_of(box).len() == 3 && b.is_playing(h)
+        assert !b.set_param(h, "sped", 1.0f32) && (b.last_problem() ?? core.Diagnostic {}).did_you_mean == "speed"
+        assert !b.set_param(h, "speed", 1.0f32 / 0.0f32) && (b.last_problem() ?? core.Diagnostic {}).code == "sfx.not_finite"
+        assert b.set_gain(h, 0.5f32) && b.set_pitch(h, 2.0f32) && b.move_to(h, core.V3.new(4.0f32, 0.0f32, 0.0f32))
+        step(mut b, mut clocks, box)
+        let d = changes_of(box)
+        assert d.len() == 6 && close(d[3].gain, 0.125f32) && close(d[3].pitch, 3.25f32) && d[3].x == 4.0f32 && d[3].flags == platform.VOICE_GAIN | platform.VOICE_PITCH | platform.VOICE_PLACE
+        assert b.stop(h) && stops(box).len() == 3 && stops(box)[0].fade == 0.25f32 && !b.set_param(h, "speed", 0.1f32) && b.last_problem() is .None
+
+        // In a cue that plays once, a layer that is not let in does not play at all.
+        let hit = b.add_cue("hit", CueDef { root: Node.layer([
+            Node.single("d").with_bind("force", .Delay, time.Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 0.05f32)])?),
+            Node.single("e").with_bind("force", .Enable, time.Curve.through([core.V2.new(0.0f32, 0.0f32), core.V2.new(1.0f32, 1.0f32)])?),
+        ]) })?
+        let n = heard(box).len()
+        let _ = b.play(hit, PlayOpts {}, [Param.number("force", 0.2f32)])
+        steps(mut b, mut clocks, box, 3u64)
+        assert sounds_of(box)[n..].to_vec() == [4u32]
+        let _ = b.play(hit, PlayOpts {}, [Param.number("force", 1.0f32)])
+        assert sounds_of(box)[n..].to_vec() == [4u32, 5u32]
+        steps(mut b, mut clocks, box, 3u64)
+        assert sounds_of(box)[n..].to_vec() == [4u32, 5u32, 4u32]
+    }
+}
+
+test "mixes fade, stack, and leave the player's volume alone" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let clocks = time.ClockTree.new()
+        // Whoever sets the buses otherwise is not disturbed by a bank that has no mix.
+        platform.Audio.set_bus_gain(.Music, 0.33f32)
+        step(mut b, mut clocks, box)
+        assert gains(box)[3] == 0.33f32
+        b.set_volume(.Music, 0.8f32)
+        let pause = b.add_mix("pause", Snapshot { music: BusMix { gain: 0.5f32, lowpass_hz: 1250.0f32 }, sfx: BusMix { gain: 0.0f32 }, fade_in: TICK.times(4i64), fade_out: TICK.times(8i64) })?
+        let dive = b.add_mix("dive", Snapshot { music: BusMix { gain: 0.5f32, lowpass_hz: 800.0f32 }, voice: BusMix { gain: 2.0f32 }, clock: .WORLD })?
+        assert b.mix("dive")? == dive && (try { let _ = b.mix("dvie")?; "" } catch { d => d.did_you_mean }) == "dive"
+        clocks.set_paused(.WORLD, true)?
+        b.enter(pause)
+        b.enter(pause)
+        steps(mut b, mut clocks, box, 2u64)
+        // Half way: half of the gain, and two of the four octaves down.
+        assert close(gains(box)[3], 0.6f32) && close(gains(box)[1], 0.5f32) && std.f32.abs(lowpasses(box)[3] - 5000.0f32) < 1.0f32 && lowpasses(box)[1] == 20_000.0f32
+        // Out again from there takes half of the time.
+        b.leave(pause)
+        steps(mut b, mut clocks, box, 2u64)
+        assert close(gains(box)[1], 0.75f32)
+        steps(mut b, mut clocks, box, 2u64)
+        assert gains(box)[1] == 1.0f32 && gains(box)[3] == 0.8f32 && lowpasses(box)[3] == 20_000.0f32 && b.view().active_snapshots.is_empty()
+
+        b.enter(pause)
+        steps(mut b, mut clocks, box, 4u64)
+        assert gains(box)[1] == 0.0f32 && lowpasses(box)[3] == 1250.0f32
+        // One without a fade is there at once.
+        b.enter(dive)
+        step(mut b, mut clocks, box)
+        assert close(gains(box)[3], 0.2f32) && gains(box)[4] == 2.0f32 && lowpasses(box)[3] == 800.0f32 && gains(box)[0] == 1.0f32
+        b.set_volume(.Music, 0.4f32)
+        step(mut b, mut clocks, box)
+        assert close(gains(box)[3], 0.1f32)
+        let v = b.view()
+        assert [s.name.clone() for s in v.active_snapshots] == ["pause", "dive"] && v.effective_bus_lowpass_hz[3] == 800.0f32 && close(v.effective_bus_gains[3], 0.1f32)
+        b.leave(dive)
+        b.leave(pause)
+        steps(mut b, mut clocks, box, 8u64)
+        assert gains(box) == [1.0f32, 1.0f32, 1.0f32, 0.4f32, 1.0f32]
+
+        b.enter(MixId { raw: 9u32 })
+        assert (b.last_problem() ?? core.Diagnostic {}).code == "sfx.unknown_mix"
+        b.set_volume(.Music, 0.0f32 / 0.0f32)
+        assert (b.last_problem() ?? core.Diagnostic {}).code == "sfx.not_finite"
+        assert (try { let _ = b.add_mix("bad", Snapshot { voice: BusMix { lowpass_hz: 5.0f32 } })?; "" } catch { d => "${d.path} ${d.field} ${d.code}" }) == "bad voice.lowpass_hz sfx.out_of_range"
+    }
+}
+
+test "a mix comes from a file too" {
+    let s = read_snapshot("pause.mix.toml", "fade_in = \"120ms\"\nfade_out = 0.3\nease = \"quad_out\"\nclock = \"world\"\nmusic = 0.4\nsfx = { gain = 0.5, lowpass_hz = 800 }", 60u32)?
+    assert s == Snapshot { fade_in: time.SimTime.ms(120i64), fade_out: time.SimTime.ms(300i64), ease: .QuadOut, clock: .WORLD, music: BusMix { gain: 0.4f32 }, sfx: BusMix { gain: 0.5f32, lowpass_hz: 800.0f32 } }
+    for (text, field, near) in [("musc = 0.4", "musc", "music"), ("music = -1", "music.gain", "0.0"), ("music = { lowpas_hz = 1 }", "music.lowpas_hz", "lowpass_hz"), ("ease = \"quad_uot\"", "ease", "quad_out")] {
+        let d = try { let _ = read_snapshot("pause.mix.toml", text, 60u32)?; core.Diagnostic {} } catch { d => d }
+        assert d.path == "pause.mix.toml" && d.field == field && d.did_you_mean == near
+    }
+}
+
+test "a recipe with variants is a shuffle of them, and a new version takes its place" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let clocks = time.ClockTree.new()
+        let coin = std.bytes.of_str("variants = 3\nduration = \"100ms\"\nlayers = [{ wave = \"square\", freq = [660, 1320] }]")
+        b.add_file("coin.synth.toml", coin, 60u32)?
+        let once = b.add_cue("coin", CueDef.of("coin.synth.toml"))?
+        let hum = b.add_cue("hum", CueDef { looping: true, root: Node.layer([Node.single("coin.synth.toml"), Node.single("a")]) })?
+        for _ in 0..6 { let _ = b.fire(once) }
+        let got = sounds_of(box)
+        for i in 0..3 { assert got[i] >= 7u32 && got[i] <= 9u32 && got[i] != got[(i + 1) % 3] }
+        // A tenth of a second is six ticks.
+        steps(mut b, mut clocks, box, 5u64)
+        assert b.view().active_voices == 6u32
+        step(mut b, mut clocks, box)
+        assert b.view().active_voices == 0u32
+
+        let loop_ = b.fire(hum)
+        let last = b.fire(once)
+        // The same recipe changes nothing.
+        b.add_file("coin.synth.toml", coin, 60u32)?
+        assert unloaded(box).is_empty() && stops(box).is_empty()
+        b.add_file("coin.synth.toml", std.bytes.of_str("duration = \"100ms\"\nlayers = \"sine\""), 60u32)?
+        // The loop goes on in the new sound under its old handle, and what plays once ends as it is.
+        assert unloaded(box) == [7u32, 8u32, 9u32] && stops(box).len() == 2 && b.is_playing(loop_) && b.is_playing(last)
+        let n = heard(box).len()
+        assert sounds_of(box)[n - 2..].to_vec() == [10u32, 1u32]
+        steps(mut b, mut clocks, box, 6u64)
+        assert b.is_playing(loop_) && !b.is_playing(last)
+
+        // A cue changes in the same way.
+        assert b.add_cue("hum", CueDef { looping: true, root: Node.single("b") })? == hum && b.is_playing(loop_) && b.view().active_voices == 1u32
+        assert b.add_cue("hum", CueDef.of("b"))? == hum && !b.is_playing(loop_)
+        for (file, code) in [("layers = 4", "sfx.bad_value"), ("[", "sfx.bad_toml")] { assert (try { b.add_file("x.synth.toml", std.bytes.of_str(file), 60u32)?; "" } catch { d => d.code }) == code }
+        assert (try { b.add_file("x.ogg", [], 60u32)?; "" } catch { d => d.code }) == "sfx.no_sound"
+    }
+}
+
+test "a cue with a clip that is not there is refused, and names one that is" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        b.add_sound("sfx/thud_01.ogg", beep(1u64, 0.9f32))?
+        let d = try { let _ = b.add_cue("boom", CueDef { root: Node.layer([Node.single("a"), Node.switch("s", "x", [Node.single("sfx/thud_1.ogg").for_tag("x")])]) })?; core.Diagnostic {} } catch { d => d }
+        assert d.code == "sfx.missing_clip" && d.path == "boom" && d.field == "root.layers[1].cases.x.clip" && d.did_you_mean == "sfx/thud_01.ogg"
+        assert (try { let _ = b.add_cue("boom", CueDef { gain: Range.new(1.0f32, 0.5f32), root: Node.single("a") })?; "" } catch { d => d.code }) == "sfx.inverted_range"
+        assert (try { let _ = b.cue("bom")?; "" } catch { d => d.code }) == "sfx.unknown_cue"
+        assert !b.fire(CueId {}).valid() && (b.last_problem() ?? core.Diagnostic {}).code == "sfx.unknown_cue"
+        let ok = b.add_cue("ok", CueDef.of("a"))?
+        assert !b.play(ok, PlayOpts { gain: 0.0f32 / 0.0f32 }, []).valid() && (b.last_problem() ?? core.Diagnostic {}).field == "gain" && heard(box).is_empty()
+    }
+}
+
+test "a full bank drops the new ones and counts them" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = Bank.with_limits(1u64, Limits { plays: 4u32, voices: 6u32 })
+        b.add_sound("a", beep(10u64, 0.1f32))?
+        let two = b.add_cue("two", CueDef { root: Node.layer([Node.single("a"), Node.single("a")]) })?
+        for _ in 0..3 { assert b.fire(two).valid() }
+        assert !b.fire(two).valid() && b.view().full_drops == 2u32
+        b.stop_all(time.SimTime {})
+        let one = b.add_cue("one", CueDef.of("a"))?
+        for _ in 0..4 { assert b.fire(one).valid() }
+        assert !b.fire(one).valid() && b.view().full_drops == 3u32 && b.view().active_handles == 4u32
+    }
+}
+
+/// A bank with some of everything.
+priv fn busy_bank() -> Bank needs { platform.Audio } fails { core.Diagnostic } {
+    let b = bank()?
+    let half = time.Curve.through([core.V2.new(0.0f32, 0.5f32), core.V2.new(1.0f32, 1.5f32)])?
+    let _ = b.add_cue("step", CueDef { cooldown: TICK.times(2i64), max_polyphony: 3u32, steal: .Quietest, pitch: Range.new(0.9f32, 1.1f32), gain: Range.new(0.5f32, 1.0f32), root: Node.layer([
+        Node.switch("surface", "stone", [Node.shuffle(["a", "b", "c"]).for_tag("metal"), Node.shuffle(["d", "e"]).for_tag("stone")]),
+        Node.sequence([Node.single("e"), Node.single("f")], TICK.times(9i64)).after(TICK.times(2i64)),
+    ]) })?
+    let _ = b.add_cue("wind", CueDef { looping: true, root: Node.single("f").with_bind("speed", .Gain, half.clone()).with_bind("speed", .Pitch, move half) })?
+    let _ = b.add_mix("pause", Snapshot { sfx: BusMix { gain: 0.2f32, lowpass_hz: 500.0f32 }, fade_in: TICK.times(7i64), fade_out: TICK.times(5i64), ease: .QuadOut })?
+    b
+}
+/// A tick of a game that does something else each time. `wind` is a loop that plays.
+@budget(max_heap_allocs: 0)
+priv fn busy_tick(mut b: Bank, mut clocks: time.ClockTree, n: u64, step: CueId, wind: PlayHandle, pause: MixId) needs { platform.Audio } {
+    clocks.step(TICK)
+    b.tick(clocks)
+    let surface = if n % 3 == 0 { "metal" } else { "stone" }
+    for k in 0..2u64 { let _ = b.play(step, PlayOpts { gain: 0.5f32 + (n % 4).to_f32() / 8.0f32, pos: core.V3.new(k.to_f32(), 0.0f32, 0.0f32) }, [Param.tag("surface", surface), Param.number("speed", 1.0f32)]) }
+    let _ = b.set_param(wind, "speed", (n % 11).to_f32() / 10.0f32)
+    let _ = b.move_to(wind, core.V3.new((n % 7).to_f32(), 0.0f32, 0.0f32))
+    if n % 20 == 0 { b.enter(pause) } else if n % 20 == 9 { b.leave(pause) }
+    b.set_volume(.Music, (n % 5).to_f32() / 5.0f32)
+}
+
+/// `Audio` that remembers nothing, and so takes no memory.
+priv layer Silent: platform.Audio {
+    fn load_sound(_file: [u8]) -> platform.SoundId { platform.SoundId { raw: 1u32 } }
+    fn load_samples(_samples: [f32], _channels: u32, _rate: u32) -> platform.SoundId { platform.SoundId { raw: 1u32 } }
+    fn seconds(_sound: platform.SoundId) -> f32 { 0.15f32 }
+    fn play(_cue: platform.AudioCue) -> platform.VoiceId { platform.VoiceId { raw: 1u32 } }
+    fn stop(_voice: platform.VoiceId, _fade: f32) {}
+    fn stop_all(_fade: f32) {}
+    fn adjust(_changes: [platform.VoiceChange]) {}
+    fn set_bus_gain(_bus: platform.AudioBus, _gain: f32) {}
+    fn apply_bus_rack(_rack: platform.BusRackDesc) fails { core.Diagnostic } { fail platform.rack_refused() }
+    fn apply_bus_mix(_mix: platform.BusMixDesc) {  }
+    fn mix_frame() -> u64 { 0u64 }
+    fn stop_at(_voice: platform.VoiceId, _fade: f32, _stop_frame: u64) {  }
+    fn open_pcm_stream(_channels: u32, _rate: u32, _desc: platform.StreamDesc) -> platform.StreamId { platform.StreamId {} }
+    fn open_ogg_stream(_file: [u8], _desc: platform.StreamDesc, _playback: platform.StreamPlayback) -> platform.StreamId { platform.StreamId {} }
+    fn push_pcm(_stream: platform.StreamId, _samples: [f32]) -> u32 { 0u32 }
+    fn stream_room(_stream: platform.StreamId) -> u32 { 0u32 }
+    fn set_stream_gain(_stream: platform.StreamId, _gain: f32, _fade_s: f32) {  }
+    fn close_stream(_stream: platform.StreamId, _fade_s: f32) {  }
+    fn close_stream_at(_stream: platform.StreamId, _fade_s: f32, _stop_frame: u64) {  }
+    fn set_bus_lowpass(_bus: platform.AudioBus, _cutoff_hz: f32, _ramp_s: f32) {}
+    fn unload_sound(_id: platform.SoundId) {}
+    fn set_listeners(_ears: [platform.Listener]) {}
+}
+
+test "a tick of a busy bank takes no memory, also after going back" {
+    provide { Silent } {
+        let b = busy_bank()?
+        let clocks = time.ClockTree.new()
+        let (step, pause) = (b.cue("step")?, b.mix("pause")?)
+        let wind = b.play(b.cue("wind")?, PlayOpts {}, [Param.number("speed", 0.0f32)])
+        for n in 0u64..200u64 { busy_tick(mut b, mut clocks, n, step, wind, pause) }
+        let saved = b.save()
+        b.restore(saved)?
+        for n in 200u64..400u64 { busy_tick(mut b, mut clocks, n, step, wind, pause) }
+        let v = b.view()
+        assert v.cues[0].played > 90u32 && v.cooldown_drops > 100u32 && v.polyphony_steals > 10u32 && v.refused == 0u32 && b.is_playing(wind)
+    }
+}
+
+test "from a saved state the same calls give the same sounds" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = busy_bank()?
+        let clocks = time.ClockTree.new()
+        let (step, pause) = (b.cue("step")?, b.mix("pause")?)
+        let wind = b.play(b.cue("wind")?, PlayOpts {}, [Param.number("speed", 0.0f32)])
+        for n in 0u64..47u64 { busy_tick_heard(mut b, mut clocks, n, step, wind, pause) }
+        let saved = b.save()
+        let passes: Vec<str> = []
+        for _ in 0..3 {
+            b.restore(saved)?
+            assert b.save() == saved
+            let (cues, changes, ends) = (heard(box).len(), changes_of(box).len(), stops(box).len())
+            for n in 47u64..120u64 { busy_tick_heard(mut b, mut clocks, n, step, wind, pause) }
+            passes.push("${std.json.encode([h.cue for h in heard(box)[cues..]])} ${std.json.encode([platform.VoiceChange { voice: 0u32, ..c } for c in changes_of(box)[changes..]])} ${stops(box).len() - ends} ${std.json.encode(b.view())}")
+        }
+        assert passes[0] == passes[1] && passes[1] == passes[2] && passes[0].len() > 1000
+
+        // Another bank with the same cues takes it, in another run, and one with others does not.
+        let same = busy_bank()?
+        same.restore(saved)?
+        assert same.save() == saved && same.is_playing(wind)
+        let other = bank()?
+        assert (try { other.restore(saved)?; "" } catch { d => d.code }) == "sfx.other_bank"
+        let bent = saved.clone()
+        bent[40] = bent[40] ^ 1u8
+        for bad in [bent, saved.view_of()[0..9].to_vec(), saved.view_of()[0..saved.len() - 1].to_vec()] { assert (try { b.restore(bad)?; "" } catch { d => d.code }) == "sfx.snapshot_damaged" }
+        // And the seed is what makes the difference between two games.
+        let (x, y) = (Bank.new(1u64), Bank.new(2u64))
+        assert x.save() != y.save()
+    }
+}
+/// `busy_tick` where the probe takes memory for what it hears.
+priv fn busy_tick_heard(mut b: Bank, mut clocks: time.ClockTree, n: u64, step: CueId, wind: PlayHandle, pause: MixId) needs { platform.Audio } {
+    clocks.step(TICK)
+    b.tick(clocks)
+    for k in 0..2u64 { let _ = b.play(step, PlayOpts { gain: 0.5f32 + (n % 4).to_f32() / 8.0f32 }, [Param.tag("surface", if (n + k) % 3 == 0 { "metal" } else { "stone" })]) }
+    let _ = b.set_param(wind, "speed", (n % 11).to_f32() / 10.0f32)
+    if n % 20 == 0 { b.enter(pause) } else if n % 20 == 9 { b.leave(pause) }
+}
+
+test "going back tells the mixer the buses again" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = busy_bank()?
+        let clocks = time.ClockTree.new()
+        step(mut b, mut clocks, box)
+        let saved = b.save()
+        b.enter(b.mix("pause")?)
+        steps(mut b, mut clocks, box, 7u64)
+        assert gains(box)[1] == 0.2f32 && lowpasses(box)[1] == 500.0f32
+        b.restore(saved)?
+        step(mut b, mut clocks, box)
+        assert gains(box)[1] == 1.0f32 && lowpasses(box)[1] == 20_000.0f32
+    }
+}
+
+test "the view tells what goes on, as JSON and as text" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = busy_bank()?
+        let clocks = time.ClockTree.new()
+        let _ = b.play(b.cue("wind")?, PlayOpts {}, [])
+        for _ in 0..2 { let _ = b.fire(b.cue("step")?) }
+        b.enter(b.mix("pause")?)
+        steps(mut b, mut clocks, box, 7u64)
+        let v = std.json.decode<BankView>(b.inspect())?
+        assert v.active_handles == 2u32 && v.active_voices == 3u32 && v.cooldown_drops == 1u32 && v.active_snapshots[0].name == "pause" && v.active_snapshots[0].level == 1.0f32 && v.effective_bus_gains.len() == 5
+        let t = b.inspect_text()
+        assert t.contains("2 plays, 3 voices (0 waiting)") && t.contains("mix pause: in, 1.0") && t.contains("step: 1 now, 1 played, 1 too soon")
+    }
+}

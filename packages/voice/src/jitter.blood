@@ -1,0 +1,223 @@
+/// The frames of one talker between the network and the ear (ADR 0075, section 4): they come early, late, twice, in any order or
+/// not at all, and go out one every 20 ms of the sound device's clock.
+///
+/// **How long a frame waits** follows from how close the frames cut it. Each one that comes has a margin: how many frames are
+/// played before its turn. When more than 4 in 100 come after their turn, one frame of guessed sound is played in between, and all
+/// after it wait 20 ms longer. When 96 in 100 come with two frames to spare or more, one is played into the next until one is to
+/// spare, at most four at once, and the wait gets shorter. That is also all there is to clocks that do not agree: a microphone that runs fast makes the margin grow, and one that
+/// runs slow makes it shrink. `Jitter` says when; play.blood picks a quiet moment.
+///
+/// Pure data. Sequences are widened to 64 bits, so whatever a packet says is only early, late or out of reach.
+namespace voice
+
+/// 320 ms.
+priv const SLOTS: u64 = 16u64
+/// Guessed frames in a row until there is silence.
+priv const MOST_GUESSED: u32 = 5u32
+/// Late ones in a row, after which the talker is taken to have begun to count anew.
+priv const STRAYS: u32 = 12u32
+priv const BLOCK: u32 = 100u32
+/// Pauses are told again every 10 frames. After this many without one, nobody is there.
+priv const QUIET_LASTS: u32 = 25u32
+
+@derive(Copy, Eq)
+pub enum What { Nothing, Speech, Quiet, End }
+
+@derive(Copy)
+pub struct Slot { pub sequence: i64 = 0i64, pub what: What = .Nothing, pub length: u32 = 0u32 }
+
+@derive(Copy, Eq, std.Json)
+pub struct JitterCounts {
+    pub played: u64 = 0u64
+    /// Frames for which nothing was there when their turn came.
+    pub missing: u64 = 0u64
+    /// Of the packets that came: after their turn, twice, and left out to catch up after a gap.
+    pub late: u64 = 0u64
+    pub twice: u64 = 0u64
+    pub skipped: u64 = 0u64
+    /// Frames put in, and taken out, to keep the wait right.
+    pub added: u64 = 0u64
+    pub removed: u64 = 0u64
+}
+
+pub struct Jitter {
+    pub slots: Vec<Slot> = Vec.filled<Slot>(SLOTS, Slot {})
+    pub bytes: Vec<u8>
+    pub room: u64
+    pub delay_us: u64
+    /// Frames that the wait may grow to.
+    pub most: i64
+    pub known: bool = false
+    pub playing: bool = false
+    /// The one whose turn is next. While it does not play: the first that may still be played.
+    pub next: i64 = 0i64
+    pub newest: i64 = 0i64
+    pub waiting_since: Option<u64> = .None
+    pub strays: u32 = 0u32
+    pub guessed: u32 = 0u32
+    pub quiet: bool = false
+    pub quiet_for: u32 = 0u32
+    /// Margins from -8 to 15.
+    pub margins: [u32; 24] = [0u32; 24]
+    pub measured: u32 = 0u32
+    /// Frames to put in, or to take out.
+    pub adjust: i32 = 0i32
+    pub counts: JitterCounts = JitterCounts {}
+}
+
+pub fn Jitter.sized(frame_bytes: u32, delay_ms: u32, most_ms: u32) -> Jitter {
+    Jitter { bytes: Vec.filled<u8>(SLOTS * frame_bytes.to_u64(), 0u8), room: frame_bytes.to_u64(), delay_us: delay_ms.to_u64() * 1000u64, most: (most_ms / 20u32).to_i64() }
+}
+
+/// For the next talker.
+pub fn Jitter.clear(mut j: Jitter) {
+    j.known = false
+    j.counts = JitterCounts {}
+    j.begin(0i64)
+}
+pub fn Jitter.begin(mut j: Jitter, at: i64) {
+    for s in mut j.slots { s = Slot {} }
+    j.playing = false
+    j.next = at
+    j.newest = at
+    j.waiting_since = .None
+    j.strays = 0u32
+    j.rest()
+    j.measure_anew()
+}
+pub fn Jitter.rest(mut j: Jitter) {
+    j.playing = false
+    j.guessed = 0u32
+    j.quiet = false
+    j.quiet_for = 0u32
+}
+pub fn Jitter.measure_anew(mut j: Jitter) {
+    j.margins = [0u32; 24]
+    j.measured = 0u32
+    j.adjust = 0i32
+}
+
+@inline priv fn at(sequence: i64) -> u64 { (sequence & 15i64).to_u64() }
+
+pub fn Jitter.has(j: Jitter, sequence: i64) -> bool { let s = j.slots[at(sequence)]; s.what != .Nothing && s.sequence == sequence }
+/// The oldest that waits.
+pub fn Jitter.oldest(j: Jitter) -> Option<i64> {
+    for k in 0i64..16i64 { if j.has(j.next + k) { return .Some(j.next + k) } }
+    .None
+}
+/// From the next to be played to the newest that came.
+pub fn Jitter.depth(j: Jitter) -> i64 { if j.oldest().is_none() { 0i64 } else { std.num.clamp(j.newest - j.next + 1i64, 0i64, 16i64) } }
+
+/// A frame came. False when it is of no use any more.
+pub fn Jitter.take(mut j: Jitter, low: u32, what: What, payload: [u8], now_us: u64) -> bool {
+    if payload.len() > j.room { return false }
+    if !j.known { j.known = true; j.begin(65536i64 + low.to_i64()) }
+    let ahead = (low.to_i64() - j.newest) & 0xFFFFi64
+    let sequence = j.newest + if ahead >= 32768i64 { ahead - 65536i64 } else { ahead }
+    let margin = sequence - j.next
+    if j.playing && what == .Speech { j.measure(margin) }
+    if margin < 0i64 {
+        j.counts.late += 1u64
+        j.strays += 1u32
+        if j.strays < STRAYS { return false }
+        j.begin(sequence)
+    } else if margin >= 16i64 {
+        // A gap that is longer than all there is room for: what comes now is what counts.
+        let from = std.num.max(sequence - (j.delay_us / FRAME_US).to_i64(), j.next)
+        for k in 0i64..16i64 { if j.has(j.next + k) && j.next + k < from { j.slots[at(j.next + k)] = Slot {}; j.counts.skipped += 1u64 } }
+        j.next = from
+        j.measure_anew()
+    }
+    j.strays = 0u32
+    if j.has(sequence) { j.counts.twice += 1u64; return false }
+    let i = at(sequence)
+    j.slots[i] = Slot { sequence, what, length: payload.len().to_u32() }
+    for k in 0u64..payload.len() { j.bytes[i * j.room + k] = payload[k] }
+    j.newest = std.num.max(j.newest, sequence)
+    if !j.playing && j.waiting_since.is_none() { j.waiting_since = .Some(now_us) }
+    true
+}
+
+pub fn Jitter.took_out(mut j: Jitter) {
+    j.counts.removed += 1u64
+    j.adjust += 1i32
+    if j.adjust == 0i32 { j.measure_anew() }
+}
+
+pub fn Jitter.measure(mut j: Jitter, margin: i64) {
+    // What was measured is not put right yet.
+    if j.adjust != 0i32 { return }
+    j.margins[(std.num.clamp(margin, -8i64, 15i64) + 8i64).to_u64()] += 1u32
+    j.measured += 1u32
+    if j.measured < BLOCK { return }
+    // The margin that all but 4 in 100 have, and the one that half have.
+    let (low, middle, seen) = (16i64, 16i64, 0u32)
+    for i in 0u64..24u64 {
+        seen += j.margins[i]
+        if low == 16i64 && seen > BLOCK / 25u32 { low = i.to_i64() - 8i64 }
+        if middle == 16i64 && seen > BLOCK / 2u32 { middle = i.to_i64() - 8i64 }
+    }
+    j.measure_anew()
+    if low < 0i64 && middle < j.most { j.adjust = std.num.min(-low, 2i64).to_i32() } else if low >= 2i64 { j.adjust = -std.num.min(low - 1i64, 4i64).to_i32() } else if middle > j.most { j.adjust = -1i32 }
+}
+
+@derive(Copy, Eq)
+pub enum Turn {
+    /// It says nothing, and is not expected to.
+    Idle
+    /// The codec's bytes are in this slot, until the next `take`.
+    Frame { slot: u64 }
+    /// Lost, or late. `next`: the slot of the frame after it, when that is here already. `run`: how many in a row.
+    Lost { next: Option<u64>, run: u32 }
+    /// A pause that the talker told of, and the last frame, which has no sound.
+    Quiet
+    Last
+}
+
+/// One frame of the device's clock has passed. Whoever calls plays what comes of it.
+pub fn Jitter.pull(mut j: Jitter, now_us: u64) -> Turn {
+    if !j.playing {
+        let (Option.Some(since), Option.Some(oldest)) = (j.waiting_since, j.oldest()) else { return .Idle }
+        if now_us < since + j.delay_us && (j.newest - oldest + 1i64).to_u64() * FRAME_US < j.delay_us + FRAME_US { return .Idle }
+        j.playing = true
+        j.waiting_since = .None
+        // 80 ms more than the wait have piled up while nobody pulled: the oldest are left out, or all that follows would be late.
+        let wait = (j.delay_us / FRAME_US).to_i64()
+        j.next = if j.newest - oldest > wait + 4i64 { j.newest - wait } else { oldest }
+        for k in oldest..j.next { if j.has(k) { j.slots[at(k)] = Slot {}; j.counts.skipped += 1u64 } }
+        j.measure_anew()
+    }
+    let i = at(j.next)
+    if j.has(j.next) {
+        let what = j.slots[i].what
+        j.slots[i] = Slot { length: j.slots[i].length }
+        j.next += 1i64
+        j.guessed = 0u32
+        j.quiet_for = 0u32
+        j.quiet = what == .Quiet
+        if what == .End {
+            j.rest()
+            if j.oldest().is_some() { j.waiting_since = .Some(now_us) }
+            return .Last
+        }
+        if what == .Quiet { return .Quiet }
+        j.counts.played += 1u64
+        return .Frame { slot: i }
+    }
+    let more = j.oldest().is_some()
+    if j.quiet {
+        j.quiet_for += 1u32
+        if j.quiet_for > QUIET_LASTS && !more { j.rest(); return .Idle }
+        j.next += 1i64
+        return .Quiet
+    }
+    // Nothing is on its way: it stopped, and the word of that was lost.
+    if j.guessed >= MOST_GUESSED && !more { j.rest(); return .Idle }
+    j.guessed += 1u32
+    j.counts.missing += 1u64
+    j.next += 1i64
+    let k = at(j.next)
+    .Lost { next: if j.has(j.next) && j.slots[k].what == .Speech { .Some(k) } else { .None }, run: j.guessed }
+}
+
+pub fn Jitter.payload(j: Jitter, slot: u64) -> [u8] { j.bytes[slot * j.room..slot * j.room + j.slots[slot].length.to_u64()] }

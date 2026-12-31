@@ -1,0 +1,505 @@
+/// A line that the player writes. The game keeps the text; keys reach it while its box is being edited, which begins with
+/// confirm or a click, and ends with Enter, Escape, confirm or cancel of a pad, or a click elsewhere. The keys of a frame reach the
+/// box in the next one, after `finish` has seen that nothing, such as a dialog that came, stood between them; a click of the
+/// writer in that frame comes with them, after them.
+///
+///     v.ctx.writing = s.writing                                  // kept in the state, as the focus
+///     v.begin(w, h, safe)
+///     v.keyboard(input)                                          // after `begin`
+///     if v.text_input("name", Box { w: .Fixed(400.0) }, mut s.name) == .Submitted { ... }
+///     v.finish_draws(seats, mut msgs)
+///     s.writing = v.ctx.writing
+///     platform.Window.set_text_input(v.editing() is .Some(_), v.editing())    // in tick, which may need platform.Window
+namespace ui
+
+/// UTF-8 at all times, and a cursor that never stands inside a character. What lies between the cursor and the anchor is selected.
+/// It goes in the state of a game: across a reload, a rewind and into a tape it is its text, the cursor and what is selected.
+@derive(Eq, std.Default)
+pub struct TextBuf {
+    priv bytes: Vec<u8> = []
+    priv cursor: u64 = 0u64
+    /// Where the selection began. At the cursor nothing is selected.
+    priv anchor: u64 = 0u64
+    /// What was copied or cut last, until the game takes it. It is not saved.
+    priv clipboard_out: Option<str> = .None
+}
+
+/// A `TextBuf` as the state has it.
+@derive(std.Json, core.HotState)
+priv struct SavedText {
+    pub text: str = ""
+    pub cursor: u64 = 0u64
+    /// None where nothing is selected, as in all that was saved before there were selections.
+    pub anchor: Option<u64> = .None
+}
+priv fn saved_text(b: TextBuf) -> SavedText { SavedText { text: b.text(), cursor: b.cursor, anchor: if b.anchor == b.cursor { .None } else { .Some(b.anchor) } } }
+/// What cannot be in a box is left out, as when it is typed, and a cursor goes to the place at or after it where a character
+/// begins.
+priv fn restored_text(s: SavedText) -> TextBuf {
+    let b = TextBuf.new(s.text)
+    b.select(s.anchor ?? s.cursor, s.cursor)
+    b
+}
+impl core.HotState for TextBuf {
+    fn describe(path: str, mut out: Vec<str>) { core.HotState.describe<SavedText>(path, mut out) }
+    fn save(x: TextBuf, mut out: core.HotWriter) { core.HotState.save(saved_text(x), mut out) }
+    fn load(bytes: [u8], mut r: core.HotReader) -> TextBuf fails { std.Malformed } { let s: SavedText = core.HotState.load(bytes, mut r)?; restored_text(s) }
+}
+impl std.Json for TextBuf {
+    fn to_json(x: TextBuf, mut out: [u8], mut at: u64) { std.Json.to_json(saved_text(x), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> TextBuf fails { std.json.Bad } { let s: SavedText = std.Json.from_json(bytes, mut at)?; restored_text(s) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TextBuf fails { std.json.Bad } { let s: SavedText = std.Json.from_json_at(bytes, mut at, depth)?; restored_text(s) }
+    fn absent() -> TextBuf fails { std.json.Bad } { let s: SavedText = std.Json.absent()?; restored_text(s) }
+}
+
+pub fn TextBuf.new(text: str = "") -> TextBuf { let b = TextBuf {}; b.set(text); b }
+/// Empty, with room for so many bytes: a box that is written in then allocates nothing until it is fuller.
+pub fn TextBuf.with_capacity(bytes: u64) -> TextBuf { TextBuf { bytes: Vec.with_capacity<u8>(bytes) } }
+pub fn TextBuf.text(b: TextBuf) -> str { std.text.from_utf8_lossy(b.bytes.view_of()) }
+pub fn TextBuf.is_empty(b: TextBuf) -> bool { b.bytes.is_empty() }
+/// In bytes, from the beginning.
+pub fn TextBuf.cursor(b: TextBuf) -> u64 { b.cursor }
+/// How many characters, not bytes.
+pub fn TextBuf.chars(b: TextBuf) -> u64 { count_chars(b.bytes.view_of()) }
+pub fn TextBuf.clear(mut b: TextBuf) { b.bytes.clear(); b.cursor = 0u64; b.anchor = 0u64 }
+/// Another text, with the cursor behind it.
+pub fn TextBuf.set(mut b: TextBuf, text: str) { b.clear(); let _ = b.insert(std.bytes.of_str(text), 0xFFFF_FFFFu64) }
+
+priv fn count_chars(b: [u8]) -> u64 { let n = 0u64; for x in b { if x & 0xC0u8 != 0x80u8 { n += 1 } }; n }
+
+/// What is selected, from its first byte to the one behind its last, whichever way it was done; none when that is nothing.
+pub fn TextBuf.selection(b: TextBuf) -> Option<(u64, u64)> { if b.anchor == b.cursor { .None } else { .Some((std.num.min(b.anchor, b.cursor), std.num.max(b.anchor, b.cursor))) } }
+/// Selects what lies between two places, in bytes, with the cursor at `to`. Both go to where a character begins.
+pub fn TextBuf.select(mut b: TextBuf, from: u64, to: u64) { b.anchor = snap(b.bytes.view_of(), from); b.cursor = snap(b.bytes.view_of(), to) }
+pub fn TextBuf.select_all(mut b: TextBuf) { b.anchor = 0u64; b.cursor = b.bytes.len() }
+pub fn TextBuf.selected_text(b: TextBuf) -> str { if b.selection() is .Some((lo, hi)) { std.text.from_utf8_lossy(b.bytes.view_of()[lo..hi]) } else { "" } }
+/// Takes the selected text out and returns it.
+pub fn TextBuf.cut(mut b: TextBuf) -> str { let text = b.selected_text(); let _ = erase_selected(mut b); text }
+/// What the player copied or cut in the box since the last call, for `platform.Window.set_clipboard`; the last, if there were
+/// several.
+pub fn TextBuf.take_clipboard(mut b: TextBuf) -> Option<str> { std.mem.replace(mut b.clipboard_out, .None) }
+
+/// The cursor goes to `to`, and with `extend` what it goes over is selected.
+priv fn go_to(mut b: TextBuf, to: u64, extend: bool) { b.cursor = to; if !extend { b.anchor = to } }
+priv fn erase_selected(mut b: TextBuf) -> bool { if b.selection() is .Some((lo, hi)) { cut_out(mut b, lo, hi) } else { false } }
+
+/// Puts text at the cursor, or in the place of what is selected, as far as there is room for `most` characters in all. Line breaks
+/// and other signs that cannot be seen are left out, and so is what is no UTF-8. Returns whether anything changed: when nothing is
+/// left of the text, what is selected stays.
+pub fn TextBuf.insert(mut b: TextBuf, utf8: [u8], most: u64) -> bool {
+    let (lo, hi) = b.selection() ?? (b.cursor, b.cursor)
+    let stays = b.chars() - count_chars(b.bytes.view_of()[lo..hi])
+    let (at, had, room) = (0u64, b.bytes.len(), std.num.max(most, stays) - stays)
+    // Written to the end first, and then turned into its place.
+    while at < utf8.len() && room > 0 {
+        let (ch, next) = char_at(utf8, at)
+        if ch >= 32u32 && ch != 127u32 && ch != 0xFFFDu32 && !(ch >= 0x80u32 && ch < 0xA0u32) {
+            for i in at..next { b.bytes.push(utf8[i]) }
+            room -= 1
+        }
+        at = next
+    }
+    let added = b.bytes.len() - had
+    if added == 0 { return false }
+    turn_round(mut b.bytes, hi, had)
+    turn_round(mut b.bytes, had, had + added)
+    turn_round(mut b.bytes, hi, had + added)
+    let _ = cut_out(mut b, lo, hi)
+    // What was put in may join what stands around it, as a joiner between two picture signs: the cursor goes behind all of it.
+    go_to(mut b, snap(b.bytes.view_of(), lo + added), false)
+    true
+}
+/// The first place at or after `at` where a cluster begins, or the end.
+priv fn snap(b: [u8], at: u64) -> u64 { if at == 0 { 0 } else { text.next_cluster(b, text.prev_cluster(b, at)) } }
+priv fn turn_round(mut b: Vec<u8>, from: u64, to: u64) {
+    let (i, j) = (from, to)
+    while i + 1 < j { j -= 1; let x = b[i]; b[i] = b[j]; b[j] = x; i += 1 }
+}
+
+/// Each of these selects nothing after it. From a selection, left and right go to its ends.
+pub fn TextBuf.move_left(mut b: TextBuf) { step_left(mut b, false) }
+pub fn TextBuf.move_right(mut b: TextBuf) { step_right(mut b, false) }
+priv fn step_left(mut b: TextBuf, extend: bool) { let to = if !extend && b.selection() is .Some((lo, _)) { lo } else { text.prev_cluster(b.bytes.view_of(), b.cursor) }; go_to(mut b, to, extend) }
+priv fn step_right(mut b: TextBuf, extend: bool) { let to = if !extend && b.selection() is .Some((_, hi)) { hi } else { text.next_cluster(b.bytes.view_of(), b.cursor) }; go_to(mut b, to, extend) }
+pub fn TextBuf.move_to_start(mut b: TextBuf) { go_to(mut b, 0u64, false) }
+pub fn TextBuf.move_to_end(mut b: TextBuf) { let to = b.bytes.len(); go_to(mut b, to, false) }
+/// The character before the cursor, or as all that erase, what is selected. False when there is none.
+pub fn TextBuf.erase_back(mut b: TextBuf) -> bool { let (from, to) = (text.prev_cluster(b.bytes.view_of(), b.cursor), b.cursor); erase_selected(mut b) || cut_out(mut b, from, to) }
+pub fn TextBuf.erase_next(mut b: TextBuf) -> bool { let (from, to) = (b.cursor, text.next_cluster(b.bytes.view_of(), b.cursor)); erase_selected(mut b) || cut_out(mut b, from, to) }
+/// Words, as Ctrl (or Option on a Mac) with the arrows and the keys that erase have them: what lies between spaces.
+pub fn TextBuf.move_word_left(mut b: TextBuf) { let to = word_before(b.bytes.view_of(), b.cursor); go_to(mut b, to, false) }
+pub fn TextBuf.move_word_right(mut b: TextBuf) { let to = word_after(b.bytes.view_of(), b.cursor); go_to(mut b, to, false) }
+pub fn TextBuf.erase_word_back(mut b: TextBuf) -> bool { let (from, to) = (word_before(b.bytes.view_of(), b.cursor), b.cursor); erase_selected(mut b) || cut_out(mut b, from, to) }
+pub fn TextBuf.erase_word_next(mut b: TextBuf) -> bool { let (from, to) = (b.cursor, word_after(b.bytes.view_of(), b.cursor)); erase_selected(mut b) || cut_out(mut b, from, to) }
+/// All before the cursor, as Command with the key that erases on a Mac.
+pub fn TextBuf.erase_to_start(mut b: TextBuf) -> bool { let to = b.cursor; erase_selected(mut b) || cut_out(mut b, 0u64, to) }
+
+/// Whether the character at `at` only stands between words.
+priv fn is_gap(b: [u8], at: u64) -> bool { let (ch, _) = char_at(b, at); ch == 32u32 || ch == 0xA0u32 || ch == 0x3000u32 }
+/// Where the word before `at` begins: back over the spaces, and then over the word.
+priv fn word_before(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 { let p = text.prev_cluster(b, i); if !is_gap(b, p) { break }; i = p }
+    while i > 0 { let p = text.prev_cluster(b, i); if is_gap(b, p) { break }; i = p }
+    i
+}
+priv fn word_after(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && is_gap(b, i) { i = text.next_cluster(b, i) }
+    while i < b.len() && !is_gap(b, i) { i = text.next_cluster(b, i) }
+    i
+}
+/// Takes a part out, with the cursor where it was, and nothing selected.
+priv fn cut_out(mut b: TextBuf, from: u64, to: u64) -> bool {
+    if to <= from { return false }
+    for i in to..b.bytes.len() { b.bytes[from + i - to] = b.bytes[i] }
+    b.bytes.truncate(b.bytes.len() - (to - from))
+    go_to(mut b, snap(b.bytes.view_of(), from), false)
+    true
+}
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum TextEdit { None, Changed, Submitted, Cancelled }
+
+pub struct TextInputOptions {
+    /// Shown while there is no text.
+    pub placeholder: str = ""
+    pub max_chars: u32 = 64u32
+}
+
+/// Where the pointer went into a text box: from its left edge, how wide the box was, and how far its text was moved to the left.
+/// With `press_shift`, or when the mouse drags, what is selected goes on to there.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct PointedAt { pub id: u64 = 0u64, pub x: f32 = 0.0f32, pub w: f32 = 0.0f32, pub text_shift: f32 = 0.0f32, pub press_shift: bool = false, pub drag: bool = false }
+
+/// A click that waits for the keys of its frame: what it hit then, by id, and where on it, as a share of its box. An id of 0 is
+/// nothing. And where on the target that was, whether Shift was held, and whether the button went up again in that frame.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct HeldClick { pub id: u64 = 0u64, pub u: f32 = 0.0f32, pub v: f32 = 0.0f32, pub px: Option<core.V2> = .None, pub press_shift: bool = false, pub up: bool = false }
+
+/// Who writes in which text box, and what waits for it until the next frame: the keys of the frame before, a click that came
+/// after them, and an end that a pad gave. `Context.writing` has it. A game keeps it in its state, as it does the focus, so
+/// that writing goes on after a reload of the code, a rewind and at the start of a tape: `v.ctx.writing = s.writing` before
+/// `begin`, and `s.writing = v.ctx.writing` after `finish_draws`. It is copied, and allocates nothing.
+@derive(Copy)
+pub struct Writing {
+    priv boxes: [u64; 4] = [0u64; 4]
+    priv held_for: u64 = 0u64
+    priv held_seat: u64 = 0u64
+    priv held_keys: [platform.KeyEvent; 8] = [platform.KeyEvent {}; 8]
+    priv held_key_count: u64 = 0u64
+    priv held_text: [u8; 64] = [0u8; 64]
+    priv held_text_len: u64 = 0u64
+    /// For each seat: the box that its pad ended, and how.
+    priv ended_for: [u64; 4] = [0u64; 4]
+    priv ended: [TextEdit; 4] = [TextEdit.None; 4]
+    priv click: Option<HeldClick> = .None
+    priv pointed: Option<PointedAt> = .None
+    /// Where the mouse went up after that, when both came in one frame.
+    priv let_go: Option<PointedAt> = .None
+    /// Whether seat 0 holds Shift, by the last key that came.
+    priv shift: bool = false
+    /// A key that began the writing and is still held: what it types is not for the box. 0 is none.
+    priv mute_keycode: u32 = 0u32
+}
+
+/// Nobody writes: the default of a field in the state.
+pub fn Writing.new() -> Writing { Writing {} }
+/// The text box that `seat` writes in, 0 for none.
+pub fn Writing.box_of(w: Writing, seat: u32) -> u64 { if seat < 4u32 { w.boxes[seat.to_u64()] } else { 0u64 } }
+/// Nobody writes, and nothing waits.
+pub fn Writing.is_idle(w: Writing) -> bool { w.boxes == [0u64; 4] && w.held_for == 0u64 && w.ended_for == [0u64; 4] && w.click is .None }
+/// Forgets the keys and text that waited, once they were used or have nowhere to go: what was typed is not kept longer.
+priv fn drop_held(mut w: Writing) {
+    w.held_for = 0u64
+    w.held_seat = 0u64
+    w.held_keys = [platform.KeyEvent {}; 8]
+    w.held_key_count = 0u64
+    w.held_text = [0u8; 64]
+    w.held_text_len = 0u64
+}
+
+/// A `Writing` as the state has it: lists, for fixed arrays cannot cross a reload.
+@derive(std.Json, core.HotState)
+priv struct SavedWriting {
+    pub boxes: Vec<u64> = []
+    pub held_for: u64 = 0u64
+    pub held_seat: u64 = 0u64
+    pub held_keys: Vec<platform.KeyEvent> = []
+    pub held_text: str = ""
+    pub ended_for: Vec<u64> = []
+    pub ended: Vec<TextEdit> = []
+    pub click: Option<HeldClick> = .None
+    pub pointed: Option<PointedAt> = .None
+    pub shift: bool = false
+    pub mute_keycode: u32 = 0u32
+    pub let_go: Option<PointedAt> = .None
+}
+priv fn saved_writing(w: Writing) -> SavedWriting {
+    // Only what still waits: keys that were used are gone.
+    let waits = w.held_for != 0u64
+    SavedWriting {
+        boxes: [b for b in w.boxes], held_for: w.held_for, held_seat: if waits { w.held_seat } else { 0u64 }, held_keys: if waits { [w.held_keys[i] for i in 0..w.held_key_count] } else { [] },
+        held_text: if waits { std.text.from_utf8_lossy(w.held_text[0..w.held_text_len]) } else { "" }, ended_for: [b for b in w.ended_for], ended: [e for e in w.ended], click: w.click, pointed: w.pointed, shift: w.shift, mute_keycode: w.mute_keycode, let_go: w.let_go,
+    }
+}
+/// As much as fits: four seats, the keys and text of one frame, and whole characters.
+priv fn restored_writing(s: SavedWriting) -> Writing {
+    let w = Writing { click: s.click, pointed: s.pointed, shift: s.shift, mute_keycode: s.mute_keycode, let_go: s.let_go }
+    for i in 0..std.num.min(s.boxes.len(), 4) { w.boxes[i] = s.boxes[i] }
+    for i in 0..std.num.min(std.num.min(s.ended_for.len(), s.ended.len()), 4) { w.ended_for[i] = s.ended_for[i]; w.ended[i] = s.ended[i] }
+    if s.held_seat < 4 && s.held_for != 0u64 {
+        w.held_for = s.held_for
+        w.held_seat = s.held_seat
+        w.held_key_count = std.num.min(s.held_keys.len(), platform.MAX_KEYS)
+        for i in 0..w.held_key_count { w.held_keys[i] = s.held_keys[i] }
+        let text = std.bytes.of_str(s.held_text)
+        w.held_text_len = platform.whole_chars(text, platform.MAX_TEXT)
+        for i in 0..w.held_text_len { w.held_text[i] = text[i] }
+    }
+    w
+}
+impl core.HotState for Writing {
+    fn describe(path: str, mut out: Vec<str>) { core.HotState.describe<SavedWriting>(path, mut out) }
+    fn save(x: Writing, mut out: core.HotWriter) { core.HotState.save(saved_writing(x), mut out) }
+    fn load(bytes: [u8], mut r: core.HotReader) -> Writing fails { std.Malformed } { let s: SavedWriting = core.HotState.load(bytes, mut r)?; restored_writing(s) }
+}
+impl std.Json for Writing {
+    fn to_json(x: Writing, mut out: [u8], mut at: u64) { std.Json.to_json(saved_writing(x), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Writing fails { std.json.Bad } { let s: SavedWriting = std.Json.from_json(bytes, mut at)?; restored_writing(s) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Writing fails { std.json.Bad } { let s: SavedWriting = std.Json.from_json_at(bytes, mut at, depth)?; restored_writing(s) }
+    fn absent() -> Writing fails { std.json.Bad } { let s: SavedWriting = std.Json.absent()?; restored_writing(s) }
+}
+
+/// `cursor` is a place in the node's text, or none while nobody writes, and `marked` what is selected then.
+@derive(Copy)
+priv struct TextBoxView { cursor: Option<u32> = .None, marked: Option<(u32, u32)> = .None, hint: bool = false }
+
+/// The keys of this frame, for text boxes. They are those of one seat. Call it after `begin`, each frame; without it no text
+/// box can be written in.
+pub fn View.keyboard<Msg: Copy>(mut v: View<Msg>, input: platform.InputFrame, seat: u32 = 0u32) {
+    v.ctx.typing = .Some(std.num.min(seat, 3u32))
+    v.ctx.key_count = 0u64
+    v.ctx.typed_len = 0u64
+    for k in input.key_events() { v.ctx.keys[v.ctx.key_count] = k; v.ctx.key_count += 1 }
+    for b in input.text() { v.ctx.typed[v.ctx.typed_len] = b; v.ctx.typed_len += 1 }
+    // The mouse is seat 0's, and so is the Shift that goes with its clicks.
+    if v.ctx.key_count > 0 { v.ctx.writing.shift = v.ctx.keys[v.ctx.key_count - 1].mods & platform.MOD_SHIFT != 0u16 }
+}
+
+/// Where on the target somebody is writing, after `finish_draws`. While there is, the keys belong to the text and not to the
+/// game, and the system has to be told: `platform.Window.set_text_input(true, rect)`.
+pub fn View.editing<Msg: Copy>(v: View<Msg>) -> Option<core.Rect> {
+    for id in v.ctx.writing.boxes {
+        if id == 0u64 { continue }
+        for n in v.ctx.nodes { if n.id == id && n.kind == .TextInput { return .Some(bounds_through(v.ctx.spaces[n.space.to_u64()].to_target, node_rect(n))) } }
+    }
+    .None
+}
+
+/// The text in one line, and what happened to it. `cfg.style` counts; without a ground it has that of `Context.look`.
+///
+/// Left and right go a character, Home and End to either end, Backspace and Delete erase one. With Ctrl or Alt (Option) they go
+/// and erase a word; with the Windows or Command key they go to the end, and Backspace erases all before the cursor. Enter, also
+/// that of the number pad, submits it. What is pasted comes as typed text.
+///
+/// Shift with any of the keys that go somewhere selects on the way, and so do Shift with a click, and a drag of the mouse. Ctrl or
+/// Command with A selects all, and with C and X copies and cuts: give `buf.take_clipboard()` to `platform.Window.set_clipboard`.
+/// To copy is no change.
+pub fn View.text_input<Msg: Copy>(mut v: View<Msg>, key: str, cfg: Box, mut buf: TextBuf, opts: TextInputOptions = TextInputOptions {}) -> TextEdit {
+    let id = v.id(key)
+    let look = v.ctx.look
+    let st = if cfg.style == Style.plain() { Style { bg: look.field, focus_bg: look.field, border: look.faint, border_px: 1.0f32, ..look.row.style } } else { cfg.style }
+    let pad = if cfg.pad == Insets.zero() { st.pad } else { cfg.pad }
+    let (result, writer): (TextEdit, Option<u64>) = (.None, .None)
+    for s in 0..4 { if v.ctx.writing.boxes[s] == id { writer = .Some(s) } }
+    for waiting in [v.ctx.writing.pointed, v.ctx.writing.let_go] {
+        let .Some(p) = waiting else { continue }
+        if p.id != id { continue }
+        let bytes = buf.bytes.view_of()
+        let from = pad.left - p.text_shift
+        let (best, near, i) = (0u64, 1.0e9f32, 0u64)
+        loop {
+            let off = std.f32.abs(from + measure_label(v.ctx.mono, v.ctx.fonts, bytes[0..i], st).0 - p.x)
+            if off < near { near = off; best = i }
+            if i >= bytes.len() { break }
+            i = text.next_cluster(bytes, i)
+        }
+        go_to(mut buf, best, p.press_shift || p.drag)
+    }
+    if v.ctx.writing.pointed is .Some(p) && p.id == id { v.ctx.writing.pointed = .None }
+    if v.ctx.writing.let_go is .Some(p) && p.id == id { v.ctx.writing.let_go = .None }
+    // The keys of the frame before: `finish` gave them to this box when its writer could still reach it then.
+    let w = v.ctx.writing
+    if w.held_for == id {
+        drop_held(mut v.ctx.writing)
+        // Each key acts where it came among the letters: after those typed before it. What came after a key that ends it is not
+        // the box's.
+        let (text, done) = (w.held_text[0..w.held_text_len], 0u64)
+        for i in 0..w.held_key_count {
+            let k = w.held_keys[i]
+            let at = std.num.max(done, text.len() - std.num.min(k.text_after.to_u64(), text.len()))
+            if at > done { if buf.insert(text[done..at], opts.max_chars.to_u64()) { result = .Changed }; done = at }
+            if !k.pressed { continue }
+            // Ctrl and Alt together are AltGr on many layouts: that is neither a word nor the end.
+            let held = k.mods & (platform.MOD_CTRL | platform.MOD_ALT)
+            let word = held == platform.MOD_CTRL || held == platform.MOD_ALT
+            let line = k.mods & platform.MOD_GUI != 0u16 && held == 0u16
+            let extend = k.mods & platform.MOD_SHIFT != 0u16
+            if is_command(k) {
+                match k.keycode {
+                    KEY_A => buf.select_all(),
+                    KEY_C => if buf.selection() is .Some(_) { buf.clipboard_out = .Some(buf.selected_text()) },
+                    _ => if buf.selection() is .Some(_) { let cut = buf.cut(); buf.clipboard_out = .Some(cut); result = .Changed },
+                }
+                continue
+            }
+            match k.keycode {
+                platform.KEY_BACKSPACE => if (if line { buf.erase_to_start() } else if word { buf.erase_word_back() } else { buf.erase_back() }) { result = .Changed },
+                platform.KEY_DELETE => if (if word { buf.erase_word_next() } else { buf.erase_next() }) { result = .Changed },
+                platform.KEY_LEFT => if line { go_to(mut buf, 0u64, extend) } else if word { let to = word_before(buf.bytes.view_of(), buf.cursor); go_to(mut buf, to, extend) } else { step_left(mut buf, extend) },
+                platform.KEY_RIGHT => if line { let to = buf.bytes.len(); go_to(mut buf, to, extend) } else if word { let to = word_after(buf.bytes.view_of(), buf.cursor); go_to(mut buf, to, extend) } else { step_right(mut buf, extend) },
+                platform.KEY_HOME => go_to(mut buf, 0u64, extend),
+                platform.KEY_END => { let to = buf.bytes.len(); go_to(mut buf, to, extend) },
+                platform.KEY_ENTER | platform.KEY_KP_ENTER => { result = .Submitted; break },
+                platform.KEY_ESCAPE => { result = .Cancelled; break },
+                _ => (),
+            }
+        }
+        if result != .Submitted && result != .Cancelled && done < text.len() && buf.insert(text[done..], opts.max_chars.to_u64()) { result = .Changed }
+    }
+    // The confirm or cancel of a pad, after the keys of its frame.
+    for s in 0..4 {
+        if w.ended_for[s] != id || id == 0u64 { continue }
+        v.ctx.writing.ended_for[s] = 0u64
+        if result != .Submitted && result != .Cancelled { result = w.ended[s] }
+    }
+    if result == .Submitted || result == .Cancelled {
+        writer = .None
+        for s in 0..4 { if v.ctx.writing.boxes[s] == id { v.ctx.writing.boxes[s] = 0u64 } }
+    }
+    let hint = buf.is_empty()
+    let text_off = v.ctx.text_buf.len().to_u32()
+    if hint { let _ = push_text(mut v, opts.placeholder) } else { v.ctx.text_buf.append_copy(buf.bytes) }
+    let text_len = v.ctx.text_buf.len().to_u32() - text_off
+    let extra = v.ctx.boxes.len().to_u32()
+    let marked: Option<(u32, u32)> = if writer is .Some(_) && buf.selection() is .Some((lo, hi)) { .Some((lo.to_u32(), hi.to_u32())) } else { .None }
+    v.ctx.boxes.push(TextBoxView { cursor: if writer is .Some(_) { .Some(buf.cursor.to_u32()) } else { .None }, marked, hint })
+    let node_idx = push_node(mut v, Node { kind: .TextInput, id, box_cfg: Box { pad, style: st, ..cfg }, text_off, text_len, extra, focus_idx: v.ctx.focus_items.len().to_i32() })
+    v.ctx.focus_items.push(FocusEntry { press: .None, edits: true, ..focus_entry(v, id, node_idx) })
+    result
+}
+
+priv const KEY_A: u32 = 97u32
+priv const KEY_C: u32 = 99u32
+priv const KEY_X: u32 = 120u32
+
+/// Ctrl or Command with A, C or X, and nothing else held: Ctrl with Alt is AltGr, which types.
+priv fn is_command(k: platform.KeyEvent) -> bool { k.pressed && (k.mods == platform.MOD_CTRL || k.mods == platform.MOD_GUI) && (k.keycode == KEY_A || k.keycode == KEY_C || k.keycode == KEY_X) }
+/// Whether a text box does something with this key itself, and not only with what it types.
+priv fn is_edit_key(k: platform.KeyEvent) -> bool {
+    if is_command(k) { return true }
+    k.pressed && match k.keycode {
+        platform.KEY_BACKSPACE | platform.KEY_DELETE | platform.KEY_LEFT | platform.KEY_RIGHT | platform.KEY_HOME | platform.KEY_END | platform.KEY_ENTER | platform.KEY_KP_ENTER | platform.KEY_ESCAPE => true,
+        _ => false,
+    }
+}
+
+/// How far a text moves to the left for its cursor to be in the box.
+priv fn text_shift(cursor_x: f32, room: f32) -> f32 { std.f32.max(0.0f32, cursor_x + 2.0f32 - std.f32.max(room, 2.0f32)) }
+
+/// How far the text of a box is moved to the left in this frame. While the mouse selects in it, it stays as it was when that went
+/// down, but for `drag_text`, which moves it on at the edges.
+priv fn shown_shift<Msg: Copy>(ctx: Context<Msg>, n: Node) -> f32 {
+    if ctx.capture == .TextSel(n.id) { return ctx.drag_shift }
+    let b = ctx.boxes[n.extra.to_u64()]
+    let .Some(c) = b.cursor else { return 0.0f32 }
+    let from = n.text_off.to_u64()
+    let at = if b.hint { 0.0f32 } else { measure_label(ctx.mono, ctx.fonts, ctx.text_buf.view_of()[from..from + c.to_u64()], n.box_cfg.style).0 }
+    text_shift(at, n.w - n.box_cfg.pad.horiz())
+}
+
+/// The mouse went down in a text box: the cursor goes there with the next frame, and until it goes up it selects.
+priv fn press_text<Msg: Copy>(mut ctx: Context<Msg>, id: u64, idx: u64, by: Press) {
+    let n = ctx.nodes[idx]
+    let .Some(q) = into_space(ctx.spaces, n.space, by.at) else { return }
+    let shift = shown_shift(ctx, n)
+    ctx.writing.pointed = .Some(PointedAt { id, x: q.x - n.x, w: n.w, text_shift: shift, press_shift: by.shift })
+    begin_press(mut ctx, id, idx, by)
+    ctx.drag_shift = shift
+    ctx.capture = .TextSel(id)
+}
+
+/// The mouse is held in a text box: what is selected goes on to where it is, once it was moved a little. Beyond an edge the text
+/// goes along, faster the further out. False when the box is not written in any more.
+priv fn drag_text<Msg: Copy>(mut ctx: Context<Msg>, id: u64, p: core.V2) -> bool {
+    let open = find_open(ctx, id, 0, .Pointer)
+    if open is .None || ctx.writing.boxes[0] != id { ctx.capture = .None; return false }
+    ctx.hovered = id
+    // The press itself, which waited for this frame, comes first; the way from there comes with the next one.
+    if ctx.writing.pointed is .Some(_) { return true }
+    let moved = p != ctx.press.last
+    follow_press(mut ctx, p)
+    if !(ctx.press.travel_px > DRAG_SLOP) { return true }
+    let n = ctx.nodes[ctx.focus_items[open ?? 0].node_idx]
+    let .Some(q) = into_space(ctx.spaces, n.space, p) else { return true }
+    let (pad, x) = (n.box_cfg.pad, q.x - n.x)
+    let (left, right) = (pad.left, std.f32.max(pad.left, n.w - pad.right))
+    let out = if x < left { x - left } else if x > right { x - right } else { 0.0f32 }
+    let before = ctx.drag_shift
+    if out != 0.0f32 {
+        let from = n.text_off.to_u64()
+        let wide = if ctx.boxes[n.extra.to_u64()].hint { 0.0f32 } else { measure_label(ctx.mono, ctx.fonts, ctx.text_buf.view_of()[from..from + n.text_len.to_u64()], n.box_cfg.style).0 }
+        // By the clock of the game, or as at 60 frames a second where that stands still.
+        let since = ctx.time - ctx.time_before
+        let dt = if since > 0.0f32 && since < 0.1f32 { since } else { 1.0f32 / 60.0f32 }
+        let speed = std.f32.clamp(out * 10.0f32, -1200.0f32, 1200.0f32) + if out > 0.0f32 { 40.0f32 } else { -40.0f32 }
+        ctx.drag_shift = std.f32.clamp(before + speed * dt, 0.0f32, std.f32.max(before, text_shift(wide, right - left)))
+    }
+    if moved || ctx.drag_shift != before { ctx.writing.pointed = .Some(PointedAt { id, x: std.f32.clamp(x, left, right), w: n.w, text_shift: ctx.drag_shift, drag: true }) }
+    true
+}
+
+/// The mouse went up in or beside a text box: what is selected ends there, if it was moved from where it went down. The text stays
+/// as it shows.
+priv fn end_drag<Msg: Copy>(mut ctx: Context<Msg>, id: u64, p: core.V2) {
+    let .Some(i) = find_open(ctx, id, 0, .Pointer) else { return }
+    if ctx.writing.boxes[0] != id { return }
+    let moved = p != ctx.press.last
+    follow_press(mut ctx, p)
+    if !moved || !(ctx.press.travel_px > DRAG_SLOP) { return }
+    let n = ctx.nodes[ctx.focus_items[i].node_idx]
+    let .Some(q) = into_space(ctx.spaces, n.space, p) else { return }
+    let pad = n.box_cfg.pad
+    let at = PointedAt { id, x: std.f32.clamp(q.x - n.x, pad.left, std.f32.max(pad.left, n.w - pad.right)), w: n.w, text_shift: ctx.drag_shift, drag: true }
+    // The press itself may have waited for this frame, and comes first.
+    if ctx.writing.pointed is .Some(_) { ctx.writing.let_go = .Some(at) } else { ctx.writing.pointed = .Some(at) }
+}
+
+priv fn emit_text_box<Msg: Copy>(ctx: Context<Msg>, n: Node, mut d: DrawList) {
+    let (b, st, pad) = (ctx.boxes[n.extra.to_u64()], n.box_cfg.style, n.box_cfg.pad)
+    let xf = ctx.spaces[n.space.to_u64()].to_target
+    let line = ctx.text_buf[n.text_off.to_u64()..n.text_off.to_u64() + n.text_len.to_u64()]
+    let (wide, tall) = measure_label(ctx.mono, ctx.fonts, line, st)
+    let inner = core.Rect.new(n.x + pad.left, n.y, n.w - pad.horiz(), n.h)
+    let at = if b.cursor is .Some(c) && !b.hint { measure_label(ctx.mono, ctx.fonts, line[0..c.to_u64()], st).0 } else { 0.0f32 }
+    let left = inner.x - shown_shift(ctx, n)
+    let y = n.y + (n.h - tall) * 0.5f32
+    let outer = d.clip
+    if wide > inner.w {
+        if d.plain { d.lost += 1u32 }
+        let cut: Option<core.Rect> = if ctx.clips[n.clip.to_u64()].left is .Some(r) { r.intersection(bounds_through(xf, core.Rect.new(inner.x - 1.0f32, inner.y, inner.w + 2.0f32, inner.h))) } else { .None }
+        let .Some(r) = cut else { return }
+        d.clip = whole_px(r) ?? return
+    }
+    if b.marked is .Some((lo, hi)) {
+        let (from, to) = (measure_label(ctx.mono, ctx.fonts, line[0..lo.to_u64()], st).0, measure_label(ctx.mono, ctx.fonts, line[0..hi.to_u64()], st).0)
+        d.add_quad(platform.UiQuad2 { rect: core.Rect.new(left + from, y - 2.0f32, to - from, tall + 4.0f32), xf, fill: Color { a: ctx.look.accent.a * 0.35f32, ..ctx.look.accent }.to_core(), border: core.Color.transparent() })
+    }
+    emit_label(ctx.mono, ctx.fonts, line, left, y, if b.hint { Style { color: ctx.look.faint, ..st } } else { st }, xf, mut d)
+    // It blinks once a second, when there is a clock.
+    if b.cursor is .Some(_) && (ctx.reduced_motion || std.f32.rem_euclid(d.time, 1.0f32) < 0.6f32) {
+        d.add_quad(platform.UiQuad2 { rect: core.Rect.new(left + at, y - 2.0f32, 2.0f32, tall + 4.0f32), xf, fill: ctx.look.accent.to_core(), border: core.Color.transparent() })
+    }
+    d.clip = outer
+}

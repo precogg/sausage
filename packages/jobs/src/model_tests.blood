@@ -1,0 +1,340 @@
+/// The queue against a list of jobs that is searched from end to end for everything. It is slow, and one can see that it is right.
+/// Both get the same random calls, and after each one they must say the same about every job there ever was.
+namespace jobs
+
+@derive(Copy, Eq)
+priv enum Step { Waiting, Parked, Begun, Resting, Out, Finished, Broke(u32) }
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Load { pub name: u64 = 0u64, pub steps: u32 = 0u32 }
+
+@derive(Copy)
+priv struct Item {
+    pub id: JobId, pub load: Load, pub scope: u64, pub key: u64, pub priority: Priority, pub step: Step, pub cancelled: bool
+    /// When it came to its lane last, by the ages and by the number of all such arrivals.
+    pub age: u64, pub turn: u64
+}
+
+@derive(Copy)
+priv struct OpenScope { pub token: ScopeToken, pub number: u64 }
+
+priv struct Model {
+    pub room: u64, pub scope_room: u64, pub ticks_per_rank: u64
+    pub items: Vec<Item> = []
+    /// Those that a scope or a caller let go of, by id.
+    pub gone: Vec<JobId> = []
+    pub scopes: Vec<OpenScope> = []
+    pub dead: Vec<ScopeToken> = []
+    pub age: u64 = 0u64, pub turns: u64 = 0u64, pub scope_count: u64 = 0u64
+}
+
+/// The number of no scope, for a job whose scope was closed while it ran.
+priv const NOWHERE: u64 = 0u64
+
+priv fn Model.at(m: Model, id: JobId) -> Option<u64> { m.items.find_index { x => x.id == id } }
+priv fn Model.arrive(mut m: Model, i: u64) { m.items[i].age = m.age; m.items[i].turn = m.turns; m.turns += 1u64 }
+priv fn Model.drop(mut m: Model, i: u64) { m.gone.push(m.items[i].id); let _ = m.items.remove(i) ?? m.items[0] }
+
+/// The job with this key that has begun or waits, and the parked one.
+priv fn Model.holder(m: Model, scope: u64, key: u64, parked: bool) -> Option<u64> {
+    if key == 0u64 { return .None }
+    for i in 0u64..m.items.len() {
+        let x = m.items[i]
+        if x.scope != scope || x.key != key { continue }
+        if if parked { x.step is .Parked } else { x.step is .Waiting | .Begun | .Resting | .Out } { return .Some(i) }
+    }
+    .None
+}
+priv fn Model.lift(mut m: Model, i: u64, to: Priority) {
+    if rank_of(to) <= rank_of(m.items[i].priority) { return }
+    m.items[i].priority = to
+    if m.items[i].step is .Waiting | .Begun { m.arrive(i) }
+}
+
+/// What the queue should answer, as a letter and a name: accepted, coalesced with, duplicate of, refused for.
+priv fn Model.submit(mut m: Model, scope: u64, load: Load, spec: SubmitSpec, new_id: JobId) -> (str, JobId) {
+    if scope == NOWHERE { return ("dead", JobId {}) }
+    let first = m.holder(scope, spec.coalesce_key, false)
+    let next = m.holder(scope, spec.coalesce_key, true)
+    if first is .Some(f) {
+        let waits = if m.items[f].step is .Waiting { first } else { next }
+        if spec.coalesce is .DropDuplicate {
+            if waits is .Some(w) { return ("duplicate", m.items[w].id) }
+            if !m.items[f].cancelled { return ("duplicate", m.items[f].id) }
+        } else if waits is .Some(w) {
+            m.items[w].load = load
+            m.lift(w, spec.priority)
+            m.lift(f, spec.priority)
+            return ("coalesced", m.items[w].id)
+        }
+    }
+    if m.items.len() == m.room {
+        match spec.overflow {
+            .Reject => { return ("full", JobId {}) },
+            .Grow => { m.room = m.room * 2u64 },
+            .EvictBackground => {
+                let oldest: Option<u64> = .None
+                for i in 0u64..m.items.len() {
+                    if !(m.items[i].step is .Waiting && m.items[i].priority is .Background) { continue }
+                    if oldest is .Some(o) { if m.items[i].turn < m.items[o].turn { oldest = .Some(i) } } else { oldest = .Some(i) }
+                }
+                let .Some(o) = oldest else { return ("full", JobId {}) }
+                m.drop(o)
+            },
+        }
+    }
+    m.items.push(Item { id: new_id, load, scope, key: spec.coalesce_key, priority: spec.priority, step: .Waiting, cancelled: false, age: 0u64, turn: 0u64 })
+    let me = m.items.len() - 1u64
+    // Looked up again, as one may have been evicted before it.
+    if m.holder_but(me, scope, spec.coalesce_key) is .Some(f) { m.items[me].step = .Parked; m.lift(f, spec.priority) } else { m.arrive(me) }
+    ("accepted", new_id)
+}
+priv fn Model.holder_but(m: Model, me: u64, scope: u64, key: u64) -> Option<u64> {
+    if m.holder(scope, key, false) is .Some(f) && f != me { .Some(f) } else { .None }
+}
+
+/// The job has ended; whoever is parked behind it gets its turn.
+priv fn Model.release_next(mut m: Model, scope: u64, key: u64) {
+    if scope == NOWHERE { return }
+    if m.holder(scope, key, true) is .Some(n) { m.items[n].step = .Waiting; m.arrive(n) }
+}
+
+priv fn Model.stop(mut m: Model, i: u64) { if m.items[i].step is .Begun | .Resting | .Out { m.items[i].cancelled = true } else { m.drop(i) } }
+
+priv fn Model.close(mut m: Model, number: u64) {
+    let i = 0u64
+    while i < m.items.len() {
+        if m.items[i].scope != number { i += 1u64; continue }
+        let before = m.items.len()
+        m.stop(i)
+        if m.items.len() == before { m.items[i].scope = NOWHERE; m.items[i].key = 0u64; i += 1u64 }
+    }
+}
+
+/// Whose turn it is, by looking at all.
+priv fn Model.next(m: Model) -> Option<u64> {
+    let best: Option<(u64, u64, u64)> = .None
+    for i in 0u64..m.items.len() {
+        let x = m.items[i]
+        if !(x.step is .Waiting | .Begun) { continue }
+        let base = rank_of(x.priority)
+        let rank = if x.priority is .Critical || m.ticks_per_rank == 0u64 { base } else { std.num.min(2u64, base + (m.age - x.age) / m.ticks_per_rank) }
+        let better = match best { .None => true, .Some(b) => rank > b.0 || rank == b.0 && x.turn < b.1 }
+        if better { best = .Some((rank, x.turn, i)) }
+    }
+    match best { .Some(b) => .Some(b.2), .None => .None }
+}
+
+/// What a step returned, by the rules.
+priv fn Model.end(mut m: Model, id: JobId, told: bool, out: StepOut, spent: bool, load: Load) {
+    let .Some(i) = m.at(id) else { return }
+    let x = m.items[i]
+    m.items[i].load = load
+    let ends = told || out is .Done | .Failed(_) | .Cancelled
+    if !ends { if out is .Working { .. } && spent { m.items[i].step = .Begun; m.arrive(i) } else { m.items[i].step = .Resting; m.items[i].turn = m.turns; m.items[i].age = m.age }; return }
+    let gone = x.cancelled || out is .Cancelled
+    if gone { m.drop(i) } else { m.items[i].step = match out { .Failed(code) => .Broke(code), _ => .Finished } }
+    // `release_next` must not find this one.
+    if !gone { m.items[i].key = 0u64 }
+    m.release_next(x.scope, x.key)
+}
+
+/// Everything that both can say.
+priv fn differ(q: JobQueue<Load>, m: Model, resting: Vec<JobId>) -> str {
+    if q.problem() is .Some(d) { return d.actual.clone() }
+    if q.used().to_u64() != m.items.len() || q.room().to_u64() != m.room { return "used ${q.used()} of ${q.room()}, not ${m.items.len()} of ${m.room}" }
+    for x in m.items {
+        let want: JobStatus = match x.step { .Waiting => .Pending, .Parked => .Pending, .Begun => .Started, .Resting => .Started, .Out => .Running, .Finished => .Done, .Broke(c) => .Failed(c) }
+        if q.status(x.id) != want { return "a job has another status: ${std.json.encode(q.status(x.id))}, not ${std.json.encode(want)}" }
+        let s = q.slots[x.id.slot.to_u64()]
+        if s.priority != x.priority || s.cancelled != x.cancelled || (s.scope.gen == 0u32) != (x.scope == NOWHERE) { return "a job has other marks" }
+        if x.step is .Waiting | .Parked | .Begun | .Resting | .Finished { if s.payload != .Some(x.load) { return "a job has the data of another" } }
+        if (s.state is .Parked) != (x.step is .Parked) { return "one of them is parked" }
+        if s.successor.valid() != (m.holder(x.scope, x.key, true) is .Some(_) && x.step is .Begun | .Resting | .Out) { return "only one of them is superseded" }
+    }
+    for id in m.gone { if !(q.status(id) is .Unknown) { return "a job is still there" } }
+    for t in m.dead { if q.is_scope_alive(t) { return "a scope is still open" } }
+    if !m.scopes.all({ s => q.is_scope_alive(s.token) }) || q.view().scopes.to_u64() != m.scopes.len() { return "other scopes are open" }
+    if q.view().yielded.to_u64() != resting.len() { return "others yielded" }
+    // The next one that is stepped, which is what priorities, ages and lanes are for.
+    let next = match m.next() { .Some(i) => m.items[i].id, .None => JobId {} }
+    let i = next_up(q)
+    if (if i == 0u32 { JobId {} } else { id_at(q, i) }) != next { return "another one is next" }
+    ""
+}
+
+priv fn pick<T: Copy>(mut r: core.Rng, all: [T]) -> T { all[(r.next_u32() % all.len().to_u32()).to_u64()] }
+priv fn below(mut r: core.Rng, n: u64) -> u64 { r.next_u32().to_u64() % n }
+
+/// How often each thing happened, so that a test that never gets anywhere is noticed.
+@derive(Copy, Eq, std.Json)
+priv struct Seen {
+    pub accepted: u64 = 0u64, pub parked: u64 = 0u64, pub coalesced: u64 = 0u64, pub duplicate: u64 = 0u64, pub full: u64 = 0u64, pub evicted: u64 = 0u64, pub grown: u64 = 0u64, pub dead: u64 = 0u64
+    pub steps: u64 = 0u64, pub last_steps: u64 = 0u64, pub superseded: u64 = 0u64, pub abandoned: u64 = 0u64, pub closed: u64 = 0u64, pub closed_while_out: u64 = 0u64, pub taken: u64 = 0u64, pub acked: u64 = 0u64, pub saved: u64 = 0u64
+}
+
+/// One queue of a few jobs, so that it is often full, with few keys, so that they often meet.
+priv fn drive(seed: u64, calls: u64, mut seen: Seen) -> str {
+    let r = core.Rng.from_seed(seed)
+    let (room, scope_room, every) = (1u64 + below(mut r, 9u64), below(mut r, 4u64), pick(mut r, [0u64, 1u64, 3u64, 10u64]))
+    let q = JobQueue.new_with_root<Load>(room.to_u32(), scope_room.to_u32(), every.to_u32())
+    let m = Model { room, scope_room, ticks_per_rank: every, scopes: [OpenScope { token: q.root_scope(), number: 1u64 }], scope_count: 1u64 }
+    let resting: Vec<JobId> = []
+    let out_now: Vec<ActiveStep<Load>> = []
+    let budget = WorkBudget.new(.Unlimited, 0xffff_ffffu32)
+    let names = 0u64
+    for call in 0u64..calls {
+        let what = below(mut r, 100u64)
+        let did = "nothing"
+        if what < 34u64 {
+            did = "submit"
+            names += 1u64
+            let load = Load { name: names }
+            // Now and then a scope that is closed, or none.
+            let dead = below(mut r, 25u64) == 0u64
+            let scope = pick(mut r, m.scopes.view_of())
+            let token = if !dead { scope.token } else if m.dead.is_empty() { ScopeToken {} } else { pick(mut r, m.dead.view_of()) }
+            let spec = SubmitSpec {
+                scope: token, priority: pick(mut r, [Priority.Background, Priority.Background, Priority.Normal, Priority.Interactive, Priority.Critical]), coalesce_key: below(mut r, 4u64),
+                coalesce: pick(mut r, [CoalescePolicy.ReplacePending, CoalescePolicy.DropDuplicate]),
+                overflow: if m.room < 40u64 && below(mut r, 60u64) == 0u64 { .Grow } else { pick(mut r, [OverflowPolicy.Reject, OverflowPolicy.EvictBackground]) },
+            }
+            let before = q.view().totals
+            let (got, id) = match q.submit(load, spec) {
+                .Accepted(id) => ("accepted", id),
+                .Coalesced(id) => ("coalesced", id),
+                .Duplicate { existing, job } => (if job == load { "duplicate" } else { "another job came back" }, existing),
+                .Refused { reason, job } => (if job != load { "another job came back" } else if reason is .DeadScope { "dead" } else { "full" }, JobId {}),
+            }
+            let old = m.room
+            let (want, want_id) = m.submit(if dead { NOWHERE } else { scope.number }, load, spec, id)
+            if got != want || id != want_id { return "call ${call}, submit: ${got}, not ${want}" }
+            // An id is never given twice.
+            if got == "accepted" && m.gone.contains(id) { return "call ${call}: an old id came back" }
+            seen.evicted += q.view().totals.evicted - before.evicted
+            if m.room != old { seen.grown += 1u64 }
+            match got { "accepted" => { seen.accepted += 1u64 }, "coalesced" => { seen.coalesced += 1u64 }, "duplicate" => { seen.duplicate += 1u64 }, "full" => { seen.full += 1u64 }, _ => { seen.dead += 1u64 } }
+            if got == "accepted" && m.items[m.items.len() - 1u64].step is .Parked { seen.parked += 1u64 }
+        } else if what < 70u64 {
+            did = "step"
+            // The one before is abandoned, if there is one.
+            for a in out_now { if m.at(a.info.id) is .Some(_) { m.end(a.info.id, false, .Failed(CODE_ABANDONED), false, a.job); seen.abandoned += 1u64 } }
+            out_now.clear()
+            let want = m.next()
+            let got = q.begin_step(mut budget)
+            match move got {
+                .None => { if want is .Some(_) { return "call ${call}: no step, but one is due" } },
+                .Some(a) => {
+                    let .Some(i) = want else { return "call ${call}: a step, but none is due" }
+                    let x = m.items[i]
+                    let superseded = m.holder(x.scope, x.key, true) is .Some(_)
+                    if a.info != (StepInfo { id: x.id, scope: a.info.scope, priority: x.priority, cancelled: x.cancelled, superseded }) || a.job != x.load { return "call ${call}: a step of another job, or told something else" }
+                    m.items[i].step = .Out
+                    seen.steps += 1u64
+                    if x.cancelled { seen.last_steps += 1u64 }
+                    if superseded { seen.superseded += 1u64 }
+                    out_now.push(move a)
+                },
+            }
+            // Most steps end at once. The others see calls in between.
+            if below(mut r, 3u64) != 0u64 { did = "whole step"; end_now(mut q, mut m, mut r, mut budget, mut out_now, mut resting) }
+        } else if what < 78u64 {
+            did = "end"
+            end_now(mut q, mut m, mut r, mut budget, mut out_now, mut resting)
+        } else if what < 83u64 {
+            did = "finish_pump"
+            for a in out_now { if m.at(a.info.id) is .Some(_) { m.end(a.info.id, false, .Failed(CODE_ABANDONED), false, a.job); seen.abandoned += 1u64 } }
+            out_now.clear()
+            q.finish_pump()
+            for id in resting { if m.at(id) is .Some(i) { m.items[i].step = .Begun; m.arrive(i) } }
+            resting.clear()
+        } else if what < 88u64 && !m.items.is_empty() {
+            did = "cancel"
+            let id = if below(mut r, 5u64) == 0u64 && !m.gone.is_empty() { pick(mut r, m.gone.view_of()) } else { pick(mut r, m.items.view_of()).id }
+            let there = m.at(id)
+            if q.cancel(id) != (there is .Some(_)) { return "call ${call}: cancel found another job" }
+            if there is .Some(i) { m.stop(i) }
+        } else if what < 90u64 {
+            did = "open_scope"
+            let has_room = m.scopes.len() < m.scope_room + 1u64
+            match q.open_scope() {
+                .Ok(t) => {
+                    if !has_room || m.dead.contains(t) || m.scopes.any({ s => s.token == t }) { return "call ${call}: a scope too many, or an old one" }
+                    m.scope_count += 1u64
+                    m.scopes.push(OpenScope { token: t, number: m.scope_count })
+                },
+                .Err(e) => { if has_room || !(e is .ScopeTableFull) { return "call ${call}: no scope, but there is room" } },
+            }
+        } else if what < 92u64 {
+            did = "close_scope"
+            let i = below(mut r, m.scopes.len())
+            let s = m.scopes[i]
+            let was_root = s.token == q.root_scope()
+            if m.items.any({ x => x.scope == s.number && x.step is .Out }) { seen.closed_while_out += 1u64 }
+            if !q.close_scope(s.token) || q.close_scope(s.token) { return "call ${call}: a scope was closed twice, or never" }
+            m.close(s.number)
+            m.dead.push(s.token)
+            seen.closed += 1u64
+            if was_root { m.scope_count += 1u64; m.scopes[i] = OpenScope { token: q.root_scope(), number: m.scope_count } } else { let _ = m.scopes.remove(i) ?? s }
+        } else if what < 95u64 {
+            did = "take or ack"
+            let ended = [x for x in m.items if x.step is .Finished | .Broke(_)]
+            if !ended.is_empty() {
+                let x = pick(mut r, ended.view_of())
+                let (job, code) = (q.take(x.id), q.ack_failed(x.id))
+                match x.step { .Broke(c) => { if job is .Some(_) || code != .Some(c) { return "call ${call}: another code" }; seen.acked += 1u64 }, _ => { if job != .Some(x.load) || code is .Some(_) { return "call ${call}: another result" }; seen.taken += 1u64 } }
+                if m.at(x.id) is .Some(i) { m.drop(i) }
+            }
+        } else if what < 96u64 {
+            did = "discard_terminal"
+            let n = 0u32
+            let i = 0u64
+            while i < m.items.len() { if m.items[i].step is .Finished | .Broke(_) { m.drop(i); n += 1u32 } else { i += 1u64 } }
+            if q.discard_terminal() != n { return "call ${call}: it freed another number" }
+        } else if what < 99u64 {
+            did = "advance_aging"
+            q.advance_aging()
+            m.age += 1u64
+        } else {
+            // As a checkpoint, or a reload that changed the layout. A step is never out then.
+            did = "save and load"
+            if out_now.is_empty() {
+                let back: Option<JobQueue<Load>> = if below(mut r, 2u64) == 0u64 { try { .Some(core.unpack_state(core.pack_state(q))?) } catch { std.Malformed { .. } => .None } } else { try { .Some(std.json.decode(std.json.encode(q))?) } catch { std.json.Bad { .. } => .None } }
+                let .Some(b) = move back else { return "call ${call}: it cannot be read again" }
+                q = move b
+                if q.ensure_room() is .Some(d) { return "call ${call}, after a load: ${d.actual}" }
+                seen.saved += 1u64
+            }
+        }
+        // `resting` keeps those that are still there.
+        resting.retain { id => m.items.any({ x => x.id == id && x.step is .Resting }) }
+        let d = differ(q, m, resting)
+        if !d.is_empty() { return "call ${call}, ${did}: ${d}" }
+    }
+    ""
+}
+
+/// Ends the step that is out, if there is one, in any way that a job could.
+priv fn end_now(mut q: JobQueue<Load>, mut m: Model, mut r: core.Rng, mut budget: WorkBudget, mut out_now: Vec<ActiveStep<Load>>, mut resting: Vec<JobId>) {
+    if out_now.is_empty() { return }
+    let a = out_now.pop() ?? lost_step()
+    let spent = below(mut r, 4u64) != 0u64
+    if spent { let _ = budget.take_up_to(1u64) }
+    a.job.steps += 1u32
+    let out = pick(mut r, [
+        StepOut.Working { done: a.job.steps, total: 9u32 }, StepOut.Working { done: a.job.steps, total: 9u32 }, StepOut.Working { done: a.job.steps, total: 9u32 }, StepOut.Yielded { done: 1u32, total: 0u32 }, StepOut.Done, StepOut.Failed(a.job.steps), StepOut.Cancelled,
+    ])
+    let (id, told, load) = (a.info.id, a.info.cancelled, a.job)
+    m.end(id, told, out, spent, load)
+    if m.at(id) is .Some(i) && m.items[i].step is .Resting { resting.push(id) }
+    q.end_step(move a, budget, out)
+}
+priv fn lost_step() -> ActiveStep<Load> { ActiveStep { job: Load {}, info: StepInfo {}, units_before: 0u64 } }
+
+test "whatever is done to a queue, it does what a plain list of jobs would do" (seed: u64) {
+    let seen = Seen {}
+    for k in 0u64..12u64 { assert drive(seed * 1000u64 + k, 1200u64, mut seen) == "" }
+    // All of it did happen, and not once by chance.
+    for n in [seen.accepted, seen.parked, seen.coalesced, seen.duplicate, seen.full, seen.evicted, seen.dead, seen.steps, seen.last_steps, seen.superseded, seen.abandoned, seen.closed, seen.closed_while_out, seen.taken, seen.acked, seen.saved] { assert n >= 8u64 }
+    assert seen.grown > 0u64
+}

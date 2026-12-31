@@ -1,0 +1,252 @@
+namespace sfx
+
+test "a combined detector send and dry path cycle names every edge" {
+    let rack = BusRack { buses: [
+        BusDef { name: "a", sends: [Send { to: "b" }] },
+        BusDef { name: "b", parent: "voice" },
+        BusDef { name: "voice" },
+    ] }
+    rack.check()?
+    rack.buses[0].compressor = .Some(Compressor { by: "voice" })
+    let d = try { rack.check()?; core.Diagnostic {} } catch { d => d }
+    assert d.code == "audio.bus_cycle" && d.actual == "voice -detector-> a -send-> b -parent-> voice"
+}
+
+priv const RACK_TEXT: str = """
+    [buses.space]
+    parent = "master"
+    gain_db = -2.0
+    delay = { dry = 0.0, taps = [{ ms = "240ms", db = -9, pan = -0.3 }, { ms = 470, db = -14, pan = 0.35 }], feedback = { ms = "0.7s", db = -22, lowpass_hz = 3000 } }
+    reverb = { room = 0.9, damping = 0.45, spread = 1.0, hipass_hz = 120, predelay_ms = 90, dry = 0.8, wet = 0.32 }
+    limiter = { ceiling_db = -1.0 }
+
+    [buses.pa]
+    parent = "voice"
+    sends = [{ to = "space", db = -9 }]
+    gain_db = -1.0
+    highpass_hz = 380
+    lowpass_hz = 5200
+    eq = [{ hz = 320, db = -3 }, { hz = 1000, db = 3 }, { hz = 3200, db = 4 }]
+    drive = { amount = 0.25, post_db = -4 }
+
+    [buses.band]
+    parent = "music"
+    sends = [{ to = "space", db = -3 }]
+
+    [buses.voice]
+    compressor = { threshold_db = -18, ratio = 3, attack = "5ms", release = "120ms", makeup_db = 2 }
+
+    [buses.ambience]
+    duck = { by = "pa", threshold_db = -28, ratio = 2.5, attack = "10ms", release = "400ms" }
+    """
+
+test "a text rack has the same routes and stages as a typed rack" {
+    let r = read_bus_rack("live.buses.toml", RACK_TEXT)?
+    assert read_bus_rack("back", write_bus_rack(r))? == r
+    assert std.json.decode<BusRack>(std.json.encode(r))? == r
+    assert r.buses[4].compressor == .Some(Compressor { by: "pa", threshold_db: -28.0f32, ratio: 2.5f32, attack_ms: 10.0f32, release_ms: 400.0f32 })
+    let plan = r.resolve(standard_slots())?
+    let room = plan.desc.buses[7]
+    assert room.effects.delay.taps[0].ms == 240.0f32 && room.effects.delay.feedback_ms == 700.0f32
+    assert room.effects.mask == platform.BUS_DELAY | platform.BUS_REVERB | platform.BUS_LIMITER
+    assert plan.desc.buses[4].effects.compressor.by == 4u32 && plan.desc.buses[2].effects.compressor.by == 6u32
+    assert close(plan.desc.buses[6].sends[0].gain, 0.3548134f32) && plan.desc.buses[6].sends[0].to == 7u32
+    assert plan.desc.buses[6].parent == 4u32 && plan.desc.buses[6].effects.eq_count == 3u32
+    let one = read_bus_rack("short", "[buses.fx]\neq = { hz = 320, db = -3 }\ngain = 0.7")?
+    assert one == BusRack { buses: [BusDef { name: "fx", gain: 0.7f32, eq: [platform.BusBand { hz: 320.0f32, db: -3.0f32 }] }] }
+}
+
+test "bad racks give a complete diagnostic" {
+    for (text, code) in [
+        ("[buses.a]\nparnt = \"sfx\"", "sfx.unknown_field"),
+        ("[buses.a]\nparent = \"sxf\"", "sfx.unknown_name"),
+        ("[buses.a]\ngain = 1\ngain_db = 0", "sfx.bad_value"),
+        ("[buses.a]\ncompressor = {}\nduck = {by = \"sfx\"}", "sfx.bad_value"),
+        ("[buses.a]\ncompressor = {ratio = 0.5}", "audio.bad_effect"),
+        ("[buses.a]\nduck = {}", "audio.bad_route"),
+        ("[buses.a]\nduck = {by = \"a\"}", "audio.bad_route"),
+        ("[buses.a]\ndrive = {amount = nan}", "audio.bad_effect"),
+        ("[buses.a]\ndelay = {taps = {ms = 5}, feedback = {ms = 10, db = -0.5}}", "audio.bad_effect"),
+        ("[buses.a]\ndelay = {taps = {ms = 2001}}", "audio.bad_effect"),
+        ("[buses.a]\neq = {hz = 0}", "audio.bad_effect"),
+        ("[buses.a]\nreverb = {predelay_ms = 251}", "audio.bad_effect"),
+        ("[buses.master]\nparent = \"sfx\"", "audio.bad_route"),
+        ("[buses.a]\nparent = \"a\"", "audio.bus_cycle"),
+        ("[buses.a]\nsends = [\"b\", \"b\"]\n[buses.b]", "audio.bad_route"),
+        ("[buses.a]\nsends = [\"b\"]\nparent = \"b\"\n[buses.b]", "audio.bad_route"),
+        ("[buses.a]\nsends = [\"voice\"]", "audio.bad_route"),
+        ("[buses.a]\nparent =", "sfx.bad_toml"),
+    ] {
+        let d = try { let _ = read_bus_rack("bad.buses.toml", text)?; core.Diagnostic {} } catch { d => d }
+        assert d.code == code && d.path == "bad.buses.toml" && !d.field.is_empty() && !d.expected.is_empty() && !d.actual.is_empty() && !d.did_you_mean.is_empty() && !d.fix.is_empty()
+    }
+}
+
+priv fn committed(box: u64) -> u32 { std.hot.with_box<platform.AudioProbeState, u32>(box) { s => s.rack_commits } }
+priv fn applied_mix(box: u64) -> platform.BusMixDesc { std.hot.with_box<platform.AudioProbeState, platform.BusMixDesc>(box) { s => s.mix } }
+
+test "named cues bind at load and stable slots survive reordering and rewind" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let wrong = read_cue("oops", "clip = 'a'\nbus = 'sxf'", 60u32)?
+        let d = try { let _ = b.add_cue("oops", wrong)?; core.Diagnostic {} } catch { d => d }
+        assert d.path == "oops" && d.field == "bus" && d.code == "sfx.unknown_name" && d.did_you_mean == "sfx"
+        b.reload_bus_rack("live", "[buses.space]\n[buses.pa]")?
+        let pa = b.bus("pa")?
+        let space = b.bus("space")?
+        let def = read_cue("cue", "clip = 'a'\nbus = 'pa'", 60u32)?
+        assert read_cue("back", write_cue(def), 60u32)? == def
+        let id = b.add_cue("signal", def)?
+        let saved = b.save()
+        b.reload_bus_rack("live", "[buses.pa]\n[buses.band]\n[buses.space]")?
+        assert b.bus("pa")? == pa && b.bus("space")? == space && b.bus("band")? == .Aux2
+        let e = try { b.reload_bus_rack("live", "[buses.space]")?; core.Diagnostic {} } catch { e => e }
+        assert e.path == "live" && e.field == "cues.signal.bus" && e.actual == "pa" && committed(box) == 2u32
+        let _ = b.fire(id)
+        assert heard(box)[0].cue.bus == pa
+        assert b.inspect_text().contains("bus pa") && b.view().bus_names[pa.index().to_u64()] == "pa"
+        b.restore(saved)?
+        assert b.save() == saved && b.bus("space")? == space
+        assert (try { let _ = b.bus("band")?; "" } catch { e => e.code }) == "sfx.unknown_name"
+    }
+}
+
+priv const MIX_TEXT: str = """
+    fade_in = "120ms"
+    fade_out = "300ms"
+    music = 0.6
+    ease = "quad_out"
+
+    [buses.band]
+    gain_db = -12
+    lowpass_hz = 2400
+    sends = [{ to = "space", gain = 0.5 }]
+
+    [buses.space]
+    reverb_wet_scale = 0.75
+    """
+
+test "snapshot destinations bind before publication and missing sends reject a reload" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let s = read_snapshot("wet.mix.toml", MIX_TEXT, 60u32)?
+        assert close(s.buses[0].gain, 0.2511886f32) && s.buses[1].reverb_wet_scale == 0.75f32
+        assert read_snapshot("back", write_snapshot(s), 60u32)? == s
+        assert std.json.decode<Snapshot>(std.json.encode(s))? == s
+        let b = bank()?
+        assert (try { let _ = b.add_mix("wet", s)?; "" } catch { d => d.code }) == "sfx.unknown_name"
+        b.reload_bus_rack("live", RACK_TEXT)?
+        let _ = b.add_mix("wet", s)?
+        let saved = b.save()
+        let d = try { b.reload_bus_rack("live", "[buses.band]\n[buses.space]")?; core.Diagnostic {} } catch { d => d }
+        assert d.field == "mixes.wet.buses.band.sends[0].to" && d.path == "live" && d.code == "audio.bad_route"
+        assert saved == b.save() && committed(box) == 1u32
+        for bad in ["music = 1\n[buses.music]", "[buses.a]\nsends = ['x', 'x']", "[buses.a]\ngain = 1\ngain_db = 0", "[buses.a]\nreverb_wet_scale = nan"] {
+            let d = try { let _ = read_snapshot("bad.mix.toml", bad, 60u32)?; core.Diagnostic {} } catch { d => d }
+            assert d.path == "bad.mix.toml" && !d.field.is_empty() && !d.expected.is_empty() && !d.actual.is_empty() && !d.did_you_mean.is_empty() && !d.fix.is_empty()
+        }
+    }
+}
+
+test "stacked snapshots interpolate sends wet levels and cutoff independently of player edits" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = bank()?
+        let clocks = time.ClockTree.new()
+        b.reload_bus_rack("live", RACK_TEXT)?
+        let idx = b.bus("band")?.index().to_u64()
+        let room = b.bus("space")?.index().to_u64()
+        let wet = b.add_mix("wet", Snapshot { fade_in: TICK.times(2i64), fade_out: TICK.times(2i64), buses: [
+            NamedMix { name: "band", gain: 0.5f32, lowpass_hz: 1250.0f32, sends: [Send { to: "space", gain: 0.5f32 }] },
+            NamedMix { name: "space", reverb_wet_scale: 0.5f32 },
+        ] })?
+        let dim = b.add_mix("dim", Snapshot { buses: [
+            NamedMix { name: "band", gain: 0.5f32, lowpass_hz: 8000.0f32, sends: [Send { to: "space", gain: 0.25f32 }] },
+            NamedMix { name: "space", reverb_wet_scale: 0.25f32 },
+        ] })?
+        b.enter(wet)
+        b.enter(dim)
+        step(mut b, mut clocks, box)
+        let m = applied_mix(box)
+        assert m.buses[idx].gain == 0.375f32 && m.buses[idx].sends[0] == 0.1875f32 && m.buses[room].reverb_wet_scale == 0.1875f32
+        assert close(m.buses[idx].lowpass_hz, 5000.0f32)
+        platform.Audio.set_bus_gain(.Music, 0.4f32)
+        platform.Audio.set_bus_lowpass(.Music, 4400.0f32, 0.0f32)
+        step(mut b, mut clocks, box)
+        let next = applied_mix(box)
+        assert next.buses[idx].gain == 0.25f32 && next.buses[idx].sends[0] == 0.125f32 && next.buses[room].reverb_wet_scale == 0.125f32
+        b.leave(dim)
+        b.leave(wet)
+        b.reload_bus_rack("live", "[buses.small]\n[buses.space]\nreverb = {wet = 0.5}\n[buses.band]\ngain = 0.7\nsends = ['small', 'space']")?
+        step(mut b, mut clocks, box)
+        assert applied_mix(box).buses[idx].sends == [1.0f32, 0.75f32]
+        step(mut b, mut clocks, box)
+        assert applied_mix(box) == platform.BusMixDesc {}
+        assert b.view().effective_bus_gains[idx] == 0.7f32 && gains(box)[3] == 0.4f32 && lowpasses(box)[3] == 4400.0f32
+        assert std.hot.with_box<platform.AudioProbeState, u32>(box) { s => s.mix_updates } == 4u32
+    }
+}
+
+test "a mixer refusal leaves names and dependent definitions untouched" {
+    let box = probe()
+    let b = Bank.new(9u64)
+    provide { platform.AudioProbe(box) } {
+        b.reload_bus_rack("live", RACK_TEXT)?
+        let _ = b.add_mix("wet", read_snapshot("wet", MIX_TEXT, 60u32)?)?
+    }
+    let saved = b.save()
+    provide { Silent } {
+        let d = try { b.reload_bus_rack("live", "${RACK_TEXT}\n[buses.extra]")?; core.Diagnostic {} } catch { d => d }
+        assert d.code == "audio.rack_refused" && d.path == "live"
+        assert b.save() == saved && (try { let _ = b.bus("extra")?; false } catch { e => e.code == "sfx.unknown_name" })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn named_tick(mut b: Bank, mut clocks: time.ClockTree, cue: CueId) needs { platform.Audio } {
+    clocks.step(TICK)
+    b.tick(clocks)
+    let _ = b.fire(cue)
+}
+
+test "named cues and snapshot fades allocate nothing during a tick" {
+    let b = Bank.new(13u64)
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        b.reload_bus_rack("live", RACK_TEXT)?
+        b.add_sound("tone", beep(1u64, 0.2f32))?
+        let _ = b.add_cue("signal", CueDef { bus_name: "band", root: Node.single("tone") })?
+        let _ = b.add_mix("wet", read_snapshot("wet", MIX_TEXT, 60u32)?)?
+    }
+    provide { Silent } {
+        let clocks = time.ClockTree.new()
+        let id = b.mix("wet")?
+        let cue = b.cue("signal")?
+        b.enter(id)
+        for _ in 0..10 { named_tick(mut b, mut clocks, cue) }
+        b.leave(id)
+        for _ in 0..20 { named_tick(mut b, mut clocks, cue) }
+        assert b.view().active_snapshots.is_empty()
+    }
+}
+
+test "all 11 Aux slots fit and removed names are not reused in the same transaction" {
+    let box = probe()
+    provide { platform.AudioProbe(box) } {
+        let b = Bank.new(10u64)
+        let rack = BusRack { buses: [BusDef { name: "send${i}" } for i in 0..11] }
+        b.apply_bus_rack(rack)?
+        assert b.view().bus_names.len() == 16
+        let saved = b.save()
+        rack.buses[0].name = "new"
+        assert (try { b.apply_bus_rack(rack)?; "" } catch { d => d.code }) == "audio.bad_route"
+        assert saved == b.save() && committed(box) == 1u32
+        let _ = rack.buses.pop() ?? BusDef {}
+        rack.buses[0].name = "send0"
+        b.apply_bus_rack(rack)?
+        rack.buses.push(BusDef { name: "new" })
+        b.apply_bus_rack(rack)?
+        assert b.view().bus_names.len() == 16 && committed(box) == 3u32
+    }
+}

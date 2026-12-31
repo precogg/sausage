@@ -1,0 +1,292 @@
+/// Looking at what was built, and the bytes `platform.Render.load_mesh` takes.
+namespace geo
+
+/// What `to_gsm2` would write, and what is wrong with it.
+@derive(Copy, Eq, std.Json)
+pub struct MeshStats {
+    pub vertices: u32 = 0u32
+    pub triangles: u32 = 0u32
+    /// Places in the index list, three for a triangle.
+    pub outlined_indices: u32 = 0u32
+    pub bare_indices: u32 = 0u32
+    pub bounds: core.Aabb = core.Aabb {}
+    /// Triangles without an area. They are left out.
+    pub dropped_degenerate: u32 = 0u32
+    /// Vertices with a part that is no number. More than 0 is an error.
+    pub non_finite: u32 = 0u32
+    /// Vertices without a direction for the light. More than 0 is an error.
+    pub no_normal: u32 = 0u32
+    /// Edges with a face on one side only: 0 for a closed solid.
+    pub open_edges: u32 = 0u32
+}
+
+/// The triangles to write, and for each vertex its new number, or NO_SIDE when nothing uses it.
+priv struct Packed { stats: MeshStats, order: Vec<Triangle>, number: Vec<u32> }
+
+priv fn is_whole(v: Vertex) -> bool { v.pos.is_finite() && v.normal.is_finite() && v.uv0.is_finite() && v.uv1.is_finite() && is_color(v.color) && std.f32.is_finite(v.glow) }
+
+priv fn pack(b: MeshBuilder) -> Packed {
+    let s = MeshStats {}
+    let (outlined, bare) = (Vec.with_capacity<Triangle>(b.triangles.len()), Vec.new<Triangle>())
+    let number = Vec.filled<u32>(b.vertices.len(), NO_SIDE)
+    for v in b.vertices { if !is_whole(v) { s.non_finite += 1u32 } }
+    for t in b.triangles {
+        // With what is no number, there is no telling.
+        if s.non_finite == 0u32 && is_degenerate(b, t) { s.dropped_degenerate += 1u32; continue }
+        if t.group is .Outlined { outlined.push(t) } else { bare.push(t) }
+        for i in [t.a, t.b, t.c] { number[i.to_u64()] = 0u32 }
+    }
+    s.outlined_indices = (outlined.len() * 3).to_u32()
+    s.bare_indices = (bare.len() * 3).to_u32()
+    s.triangles = (outlined.len() + bare.len()).to_u32()
+    for i in 0..number.len() {
+        if number[i] == NO_SIDE { continue }
+        number[i] = s.vertices
+        let v = b.vertices[i]
+        if unit(v.normal) == core.V3.zero() { s.no_normal += 1u32 }
+        if v.pos.is_finite() { s.bounds = if s.vertices == 0u32 { core.Aabb.new(v.pos, v.pos) } else { s.bounds.expand_point(v.pos) } }
+        s.vertices += 1u32
+    }
+    outlined.append_copy(bare)
+    Packed { stats: s, order: outlined, number }
+}
+
+/// Never fails, so that a broken mesh can be looked at too.
+pub fn MeshBuilder.stats(b: MeshBuilder) -> MeshStats {
+    let p = pack(b)
+    MeshStats { open_edges: b.open_edges(), ..p.stats }
+}
+
+pub fn MeshStats.format(s: MeshStats) -> str {
+    let size = s.bounds.max.sub(s.bounds.min)
+    let odd = if s.open_edges == 0u32 { "closed" } else { "${s.open_edges} open edges" }
+    "${s.vertices} vertices, ${s.triangles} triangles (${s.outlined_indices / 3u32} outlined, ${s.bare_indices / 3u32} bare), ${size.x} x ${size.y} x ${size.z} m, ${odd}, ${s.dropped_degenerate} dropped"
+}
+
+priv fn check_packed(b: MeshBuilder, s: MeshStats) fails { core.Diagnostic } {
+    if s.non_finite > 0u32 {
+        for i in 0..b.vertices.len() { if !is_whole(b.vertices[i]) { fail bad("non_finite_vertex", "vertices[${i}]", "${s.non_finite} of ${b.vertices.len()} vertices have a part that is no number", "finite numbers", std.json.encode(b.vertices[i]), "look for a division by zero, or a size that is far too large") } }
+    }
+    if s.triangles == 0u32 { fail bad("empty_mesh", "triangles", "there is nothing to draw", "at least one triangle with an area", "${s.dropped_degenerate} without one", "add a shape first") }
+    if s.no_normal > 0u32 { fail bad("no_normals", "vertices", "${s.no_normal} vertices have no normal, so no light falls on them", "a direction in each normal", "(0, 0, 0)", "call compute_normals(.Crease(40.0f32)) at the end") }
+}
+
+/// The same numbers as `stats`, once they are known to make a mesh.
+pub fn MeshBuilder.validate(b: MeshBuilder) -> MeshStats fails { core.Diagnostic } {
+    let s = b.stats()
+    check_packed(b, s)?
+    s
+}
+
+/// In the layout of packages/render/src/mesh.blood, without joints. A mesh with a vertex that is not white has all colors in it,
+/// and one that glows or has shape keys is "GSM4". Hand the bytes to `platform.Render.load_mesh`.
+pub fn MeshBuilder.to_gsm2(b: MeshBuilder) -> Vec<u8> fails { core.Diagnostic } {
+    encode_mesh(b, 0u32)?
+}
+
+/// All four indices are read by the shader, even in lanes with no weight.
+pub fn MeshBuilder.to_gsm2_skinned(b: MeshBuilder, joint_count: u32) -> Vec<u8> fails { core.Diagnostic } {
+    if joint_count == 0u32 || joint_count > 255u32 {
+        fail bad("bad_joint_count", "joint_count", "invalid skin size", "1 to 255 joints", "${joint_count}", "pass the size of the joint palette")
+    }
+    encode_mesh(b, joint_count)?
+}
+
+priv const PLAIN_MAGIC: u32 = 0x324d_5347u32
+priv const COLORED_MAGIC: u32 = 0x334d_5347u32
+/// With glow or shape keys (ADR 0065): two more words in the head, and what the keys move behind the indices.
+priv const SHAPED_MAGIC: u32 = 0x344d_5347u32
+priv const GLOWS: u32 = 1u32
+
+priv fn bad_mesh(field: str, message: str, expected: str, actual: str) -> core.Diagnostic { bad("bad_mesh", field, message, expected, actual, "hand over the bytes of a cooked mesh as they are, and look at what platform.Assets says about it") }
+
+/// What the head of a cooked mesh says, with the sizes added up. `from` is where the indices begin and `end` where they stop.
+priv struct MeshHead { shaped: bool, size: u64, head: u64, count: u32, indices: u32, outlined: u32, flags: u32, keys: u32, from: u64, end: u64 }
+priv fn mesh_head(cooked: [u8]) -> MeshHead fails { core.Diagnostic } {
+    let magic = if cooked.len() < 20 { 0u32 } else { std.bytes.load_u32_le(cooked, 0) }
+    let shaped = magic == SHAPED_MAGIC && cooked.len() >= 28
+    if magic != PLAIN_MAGIC && magic != COLORED_MAGIC && !shaped { fail bad_mesh("cooked", "this is no cooked mesh", "bytes that start with GSM2, GSM3 or GSM4", "${cooked.len()} other bytes") }
+    let size = if magic == PLAIN_MAGIC { 52u64 } else { 60u64 }
+    let head = if shaped { 28u64 } else { 20u64 }
+    let (count, indices, outlined) = (std.bytes.load_u32_le(cooked, 4), std.bytes.load_u32_le(cooked, 8), std.bytes.load_u32_le(cooked, 12))
+    let (flags, keys) = if shaped { (std.bytes.load_u32_le(cooked, 20), std.bytes.load_u32_le(cooked, 24)) } else { (0u32, 0u32) }
+    if flags & ~GLOWS != 0u32 { fail bad_mesh("cooked", "it has flags that this engine does not know", "${GLOWS} or 0", "${flags}") }
+    if keys.to_u64() > MOST_SHAPES { fail bad_mesh("cooked", "it has too many shape keys", "at most ${MOST_SHAPES}", "${keys}") }
+    let from = head + count.to_u64() * size
+    let end = from + indices.to_u64() * 4
+    if (if shaped { cooked.len() < end } else { cooked.len() != end }) || indices % 3u32 != 0u32 || outlined > indices { fail bad_mesh("cooked", "the sizes do not add up", "${end} bytes for ${count} vertices and ${indices} indices", "${cooked.len()} bytes") }
+    MeshHead { shaped, size, head, count, indices, outlined, flags, keys, from, end }
+}
+priv fn place_at(cooked: [u8], at: u64) -> core.V3 {
+    core.V3.new(std.f32.from_bits(std.bytes.load_u32_le(cooked, at)), std.f32.from_bits(std.bytes.load_u32_le(cooked, at + 4)), std.f32.from_bits(std.bytes.load_u32_le(cooked, at + 8)))
+}
+
+/// The box around a cooked mesh, with only the places of its vertices read. Shape keys and joints can move a mesh out of it.
+pub fn mesh_aabb(cooked: [u8]) -> core.Aabb fails { core.Diagnostic } {
+    let h = mesh_head(cooked)?
+    if h.count == 0u32 { fail bad_mesh("cooked", "it has no vertices, so no box is around it", "at least one vertex", "0") }
+    let first = place_at(cooked, h.head)
+    let out = core.Aabb.new(first, first)
+    for i in 0..h.count.to_u64() {
+        let p = place_at(cooked, h.head + i * h.size)
+        if !p.is_finite() { fail bad_mesh("vertices[${i}]", "it has a place that is no number", "finite numbers", "(${p.x}, ${p.y}, ${p.z})") }
+        out = out.expand_point(p)
+    }
+    out
+}
+
+/// The way back: a builder with what a cooked mesh holds, such as `platform.Assets.read("kit.glb#Post")`, to repeat, bend,
+/// color or merge it, with its glow and shape keys. `to_gsm2` makes a mesh again; for one with joints, `to_gsm2_skinned`.
+pub fn MeshBuilder.from_gsm2(cooked: [u8]) -> MeshBuilder fails { core.Diagnostic } {
+    let MeshHead { shaped, size, head, count, indices, outlined, flags, keys, from, end } = mesh_head(cooked)?
+    let b = MeshBuilder { vertices: Vec.with_capacity(count.to_u64()), triangles: Vec.with_capacity((indices / 3u32).to_u64()) }
+    for i in 0..count.to_u64() {
+        let at = head + i * size
+        let x = [0.0f32; 10]
+        for k in 0..10u64 { x[k] = std.f32.from_bits(std.bytes.load_u32_le(cooked, at + k * 4)) }
+        let v = Vertex { pos: core.V3.new(x[0], x[1], x[2]), normal: core.V3.new(x[3], x[4], x[5]), uv0: core.V2.new(x[6], x[7]), uv1: core.V2.new(x[8], x[9]) }
+        if !is_whole(v) { fail bad_mesh("vertices[${i}]", "it has a part that is no number", "finite numbers", std.json.encode(v)) }
+        for k in 0..4u64 {
+            v.joints[k] = cooked[at + 40 + k]
+            v.weights[k] = u16_at(cooked, at + 44 + k * 2)
+        }
+        if flags & GLOWS != 0u32 {
+            v.glow = v.weights[3].to_f32() / 65535.0f32
+            v.weights[3] = 0u16
+        }
+        if size == 60 { v.color = unpacked_color([u16_at(cooked, at + 52), u16_at(cooked, at + 54), u16_at(cooked, at + 56), u16_at(cooked, at + 58)]) }
+        b.vertices.push(v)
+    }
+    for t in 0..(indices / 3u32).to_u64() {
+        let at = from + t * 12
+        let ids = [std.bytes.load_u32_le(cooked, at), std.bytes.load_u32_le(cooked, at + 4), std.bytes.load_u32_le(cooked, at + 8)]
+        for i in ids { if i >= count { fail bad_mesh("indices", "triangle ${t} names a vertex that is not there", "less than ${count}", "${i}") } }
+        b.triangles.push(Triangle { a: ids[0], b: ids[1], c: ids[2], group: if t * 3 < outlined.to_u64() { .Outlined } else { .Bare } })
+    }
+    if shaped { read_shapes(mut b, cooked, end, keys.to_u64())? }
+    b
+}
+
+/// The names of `keys` shape keys from `at` on, and behind them what each moves.
+priv fn read_shapes(mut b: MeshBuilder, cooked: [u8], from: u64, keys: u64) fails { core.Diagnostic } {
+    let at = from
+    for k in 0..keys {
+        let len = if at + 4 <= cooked.len() { std.bytes.load_u32_le(cooked, at).to_u64() } else { 0 }
+        let end = at + 4 + (len + 3) / 4 * 4
+        if len == 0 || len > LONGEST_SHAPE_NAME || end > cooked.len() { fail bad_mesh("shapes[${k}]", "the name of a shape key is cut off or empty", "1 to ${LONGEST_SHAPE_NAME} bytes inside the file", "${len}") }
+        let name = std.text.from_utf8(cooked[at + 4..at + 4 + len].to_vec()) ?? fail bad_mesh("shapes[${k}]", "the name of a shape key is no text", "UTF-8", "${len} other bytes")
+        if b.shapes.find_index({ s => s.name == name }) is .Some(_) { fail bad_mesh("shapes[${k}]", "two shape keys have the same name", "a name of its own for each", name) }
+        b.shapes.push(Shape { name, moves: Vec.with_capacity(b.vertices.len()) })
+        at = end
+    }
+    let need = at + keys * b.vertices.len() * 24
+    if cooked.len() != need { fail bad_mesh("shapes", "the shape keys do not add up", "${need} bytes", "${cooked.len()} bytes") }
+    for k in 0..keys {
+        for i in 0..b.vertices.len() {
+            let x = [0.0f32; 6]
+            for c in 0..6u64 { x[c] = std.f32.from_bits(std.bytes.load_u32_le(cooked, at + c * 4)) }
+            let m = ShapeMove { pos: core.V3.new(x[0], x[1], x[2]), normal: core.V3.new(x[3], x[4], x[5]) }
+            if !is_shape_move(m) { fail bad_mesh("shapes[${k}].moves[${i}]", "a move is no number, or too far", "each number of a move between -${core.FARTHEST_SHAPE_MOVE} and ${core.FARTHEST_SHAPE_MOVE}", std.json.encode(m)) }
+            b.shapes[k].moves.push(m)
+            at += 24
+        }
+    }
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8u16) }
+
+priv fn encode_mesh(b: MeshBuilder, joint_count: u32) -> Vec<u8> fails { core.Diagnostic } {
+    // A merge can give more than a file holds.
+    if b.shapes.len() > MOST_SHAPES { fail bad("too_many_shapes", "shapes", "the mesh has more shape keys than a file can hold", "at most ${MOST_SHAPES}", "${b.shapes.len()}", "remove_shape the ones it does not need, or make two meshes") }
+    let p = pack(b)
+    check_packed(b, p.stats)?
+    let glows = for i in 0..b.vertices.len() { if p.number[i] != NO_SIDE && packed_glow(b.vertices[i].glow) != 0u16 { break true } } else { false }
+    let shaped = glows || !b.shapes.is_empty()
+    let colored = shaped || for i in 0..b.vertices.len() { if p.number[i] != NO_SIDE && packed_color(b.vertices[i].color) != PACKED_WHITE { break true } } else { false }
+    let out = std.bytes.Bytes.with_capacity(28 + p.stats.vertices.to_u64() * (60 + b.shapes.len() * 24) + p.stats.triangles.to_u64() * 12)
+    for x in [if shaped { SHAPED_MAGIC } else if colored { COLORED_MAGIC } else { PLAIN_MAGIC }, p.stats.vertices, p.stats.triangles * 3u32, p.stats.outlined_indices, joint_count] { out.push_u32_le(x) }
+    if shaped { for x in [if glows { GLOWS } else { 0u32 }, b.shapes.len().to_u32()] { out.push_u32_le(x) } }
+    for i in 0..b.vertices.len() {
+        if p.number[i] == NO_SIDE { continue }
+        let v = b.vertices[i]
+        let n = unit(v.normal)
+        for f in [v.pos.x, v.pos.y, v.pos.z, n.x, n.y, n.z, v.uv0.x, v.uv0.y, v.uv1.x, v.uv1.y] { out.push_u32_le(std.f32.to_bits(f)) }
+        if !(v.glow >= 0.0f32 && v.glow <= 1.0f32) {
+            fail bad("bad_glow", "vertices[${i}].glow", "a vertex glows by more than all of its color, or less than none", "0 to 1", "${v.glow}", "make the color brighter in the material, such as p1 of the built-in surface")
+        }
+        if joint_count == 0u32 {
+            out.push_u32_le(0u32)
+            for x in [0u16, 0u16, 0u16, if glows { packed_glow(v.glow) } else { 0u16 }] { out.push_u16_le(x) }
+            if colored { for x in packed_color(v.color) { out.push_u16_le(x) } }
+            continue
+        }
+        let total = 0u64
+        for k in 0..4u64 {
+            let j = v.joints[k]
+            if j.to_u32() >= joint_count {
+                fail bad("unknown_joint", "vertices[${i}].joints[${k}]", "joint outside the palette", "less than ${joint_count}", "${j}", "use joint 0 for unused lanes")
+            }
+            out.push_byte(j)
+            total += v.weights[k].to_u64()
+        }
+        if total == 0 {
+            fail bad("zero_weights", "vertices[${i}].weights", "vertex has no influence", "a positive weight sum", "0", "assign skin weights before exporting")
+        }
+        if glows && v.weights[3] != 0u16 {
+            fail bad("glow_with_four_joints", "vertices[${i}].weights[3]", "in a mesh that glows the fourth weight is the glow, so a vertex has three joints", "0", "${v.weights[3]}", "give the three that pull most all of the weight")
+        }
+        // Round cumulative boundaries so even four equal weights add to exactly 65535.
+        let (sum, previous) = (0u64, 0u64)
+        for k in 0..4u64 {
+            sum += v.weights[k].to_u64()
+            let end = (sum * 65535 + total / 2) / total
+            out.push_u16_le(if k == 3 && glows { packed_glow(v.glow) } else { (end - previous).to_u16() })
+            previous = end
+        }
+        if colored { for x in packed_color(v.color) { out.push_u16_le(x) } }
+    }
+    for t in p.order { for i in [t.a, t.b, t.c] { out.push_u32_le(p.number[i.to_u64()]) } }
+    for s in b.shapes {
+        let name = std.bytes.of_str(s.name)
+        out.push_u32_le(name.len().to_u32())
+        out.push_bytes(name)
+        while out.len() % 4 != 0 { out.push_byte(0u8) }
+    }
+    for k in 0..b.shapes.len() {
+        for i in 0..b.vertices.len() {
+            if p.number[i] == NO_SIDE { continue }
+            let m = b.shapes[k].move_of(i)
+            for f in [m.pos.x, m.pos.y, m.pos.z, m.normal.x, m.normal.y, m.normal.z] { out.push_u32_le(std.f32.to_bits(f)) }
+        }
+    }
+    out.into_vec()
+}
+
+/// Where a ray meets the front of a cooked mesh first, in lengths of `dir`; the back of a face is not drawn, so a ray goes through
+/// it. It reads the bytes as they are, and allocates nothing.
+///
+/// For the mesh of a thing that is turned and scaled, bring the ray to the mesh: `on.unapply_point(ray.origin)`, and `ray.dir` turned
+/// back and divided by the scale. The answer is then the same for both.
+pub fn mesh_hit(cooked: [u8], origin: core.V3, dir: core.V3) -> Option<f32> fails { core.Diagnostic } {
+    let h = mesh_head(cooked)?
+    let best: Option<f32> = .None
+    for t in 0..(h.indices / 3u32).to_u64() {
+        let at = h.from + t * 12
+        let ids = [std.bytes.load_u32_le(cooked, at), std.bytes.load_u32_le(cooked, at + 4), std.bytes.load_u32_le(cooked, at + 8)]
+        if ids[0] >= h.count || ids[1] >= h.count || ids[2] >= h.count { fail bad_mesh("indices", "triangle ${t} names a vertex that is not there", "less than ${h.count}", "${ids[0]}, ${ids[1]}, ${ids[2]}") }
+        let a = place_at(cooked, h.head + ids[0].to_u64() * h.size)
+        let (ab, ac) = (place_at(cooked, h.head + ids[1].to_u64() * h.size).sub(a), place_at(cooked, h.head + ids[2].to_u64() * h.size).sub(a))
+        let p = dir.cross(ac)
+        let det = ab.dot(p)
+        if !(det > 1e-12f32) { continue }
+        let to = origin.sub(a)
+        let u = to.dot(p)
+        if !(u >= 0.0f32 && u <= det) { continue }
+        let q = to.cross(ab)
+        let v = dir.dot(q)
+        if !(v >= 0.0f32 && u + v <= det) { continue }
+        let far = ac.dot(q) / det
+        if far >= 0.0f32 && (best is .None || far < (best ?? far)) { best = .Some(far) }
+    }
+    best
+}

@@ -1,0 +1,313 @@
+namespace human
+
+@derive(Copy, Eq, std.Json)
+pub enum Posture { Standing, Stepping, Stumbling, Fallen, Rising }
+
+@derive(Copy)
+priv struct Recovery {
+    phase: Posture = .Standing
+    time: f32 = 0.0f32
+    stable: f32 = 0.0f32
+    face_up: bool = false
+    reach: core.V3 = core.V3 {}
+}
+
+/// Release the joints until the doll settles against the ground.
+pub fn Active.knock_down(mut a: Active) needs { platform.Physics } { a.drop_prop(); a.release_ledge(); a.traversal = Traversal {}; a.leap = Leap {}; a.recovery = Recovery { phase: .Fallen } }
+
+/// World-space balance and ground probes. Project centre of mass by one pendulum
+/// time constant to distinguish a passing lean from an accelerating fall.
+@derive(std.Json)
+pub struct Balance {
+    pub traversal: Traversal = Traversal {}
+    pub leap: Leap = Leap {}
+    pub path: PathProbe = PathProbe {}
+    pub ground: Ground = Ground {}
+    pub footing: Footing = Footing {}
+    pub phase: Posture = .Standing
+    pub elapsed: f32 = 0.0f32
+    pub centre: core.V3 = core.V3 {}
+    pub heading: core.V3 = core.V3 {}
+    pub reversing: bool = false
+    pub load: f32 = 0.0f32
+    pub turn_rate: f32 = 0.0f32
+    pub desired: core.V3 = core.V3 {}
+    pub relative_velocity: core.V3 = core.V3 {}
+    pub velocity: core.V3 = core.V3 {}
+    pub support: core.V3 = core.V3 {}
+    pub feet: u32 = 0u32
+    pub projected: core.V3 = core.V3 {}
+    pub upright: f32 = 1.0f32
+    pub force: core.V3 = core.V3 {}
+    pub torque: core.V3 = core.V3 {}
+}
+
+priv fn flat(v: core.V3) -> core.V3 { core.V3 { x: v.x, z: v.z } }
+
+priv fn measure(a: Active, f: Figure, ground: Ground) -> Balance {
+    let floor = ground.height
+    let b = Balance { ground: ground.clone() }
+    let mass = 0.0f32
+    for i in 0..a.bodies.len() {
+        let body = a.bodies[i]
+        let kg = f.physics.parts[i].mass
+        mass += kg
+        b.centre = b.centre.add(body.position().scale(kg))
+        b.velocity = b.velocity.add(body.velocity().scale(kg))
+        if (i == 8 || i == 14) && body.contact_count > 0u32 && body.pos_y <= sole_floor(ground, i) + f.landmarks.ankle.y {
+            b.support = b.support.add(body.position())
+            b.feet += 1u32
+        }
+    }
+    b.centre = b.centre.scale(1.0f32 / mass)
+    b.velocity = b.velocity.scale(1.0f32 / mass)
+    b.relative_velocity = b.velocity.sub(ground.velocity)
+    b.upright = a.bodies[0].rotation().up().y
+    if b.feet > 0u32 { b.support = b.support.scale(1.0f32 / b.feet.to_f32()) }
+    let horizon = std.f32.sqrt(std.num.max(0.0f32, b.centre.y - floor) / GRAVITY)
+    b.projected = flat(b.centre.add(b.relative_velocity.scale(horizon))).add(UP.scale(floor))
+    b
+}
+
+priv fn assist(a: Active, b: Balance, dt: f32) needs { platform.Physics } {
+    let push = b.force.scale(dt)
+    let twist = b.torque.scale(dt)
+    platform.Physics.flush([
+        platform.BodyCmd { id: a.doll.bodies[1], flags: platform.CMD_IMPULSE, ix: push.x, iy: push.y, iz: push.z },
+        platform.BodyCmd { id: a.doll.bodies[0], flags: platform.CMD_TORQUE, tx: twist.x, ty: twist.y, tz: twist.z },
+    ])
+}
+
+priv fn check_inputs(a: Active, f: Figure, target: anim.Pose, floor: f32, dt: f32) fails { core.Diagnostic } {
+    if !(dt > 0.0f32 && dt <= 0.03334f32 && std.f32.is_finite(floor)) {
+        fail core.Diagnostic { code: "human.bad_balance_step", path: "balance", expected: "finite floor and 0 < dt <= 1/30",
+            actual: "floor=${floor}, dt=${dt}", message: "invalid balance inputs", fix: "supply floor height and fixed physics step in seconds" }
+    }
+    f.pose_map.check(f.physics, target)?
+    if a.doll.bodies.len() != a.bodies.len() || f.physics.parts.len() != a.bodies.len() {
+        fail core.Diagnostic { code: "human.incomplete_capture", path: "doll.bodies", expected: "${f.physics.parts.len()}",
+            actual: "${a.doll.bodies.len()}", message: "missing simulated parts", fix: "stand a new doll before balancing" }
+    }
+}
+
+/// Before the shared world step, use the preceding capture. Preserve yaw and
+/// never pin the actor to its spawn point. Forces are N, torques N m.
+pub fn Active.balance(mut a: Active, f: Figure, target: anim.Pose, floor: f32, dt: f32) -> Balance needs { platform.Physics } fails { core.Diagnostic } {
+    check_inputs(a, f, target, floor, dt)?
+    a.release_ledge()
+    control(mut a, f, target, Ground { height: floor }, dt, core.V3 {}, 0.0f32, false, 0.0f32, false)
+}
+
+priv fn control(mut a: Active, f: Figure, target: anim.Pose, ground: Ground, dt: f32, desired: core.V3, rate: f32, steering: bool, load: f32, jumping: bool) -> Balance needs { platform.Physics } {
+    if a.bodies[0].id == 0u32 {
+        a.drive(f, target, if a.recovery.phase == .Fallen { 0.0f32 } else { 1.0f32 })
+        return Balance { ground: ground.clone(), phase: a.recovery.phase, heading: a.heading, turn_rate: rate }
+    }
+    let floor = ground.height
+    let b = measure(a, f, ground)
+    if jumping { b.leap = a.leap; b.footing = view_of(a.strider) }
+    let airborne = b.leap.phase == .Flight
+    // Whoever stops goes on until both feet have come to rest, or the last push of a leg would throw it up.
+    let moving = airborne || b.leap.phase == .Crouch || b.leap.phase == .Landing || desired.len_sq() > 0.0001f32 || load < -0.06f32 || jumping && a.strider.on && !a.strider.rest
+    // The capture point advances with the gait. Only unexpected momentum
+    // should count against the available support.
+    let horizon = std.f32.sqrt(std.num.max(0.0f32, b.centre.y - floor) / GRAVITY)
+    let yaw_rate = if !airborne && b.feet > 0u32 && !steering { ground.yaw_rate } else { 0.0f32 }
+    let miss = flat(b.projected.sub(b.support).sub(desired.scale(horizon)))
+    update_posture(mut a, f, b, floor, dt, miss, moving, desired)
+    b.heading = a.heading
+    b.reversing = a.reversing
+    b.load = load
+    b.turn_rate = rate
+    b.phase = a.recovery.phase
+    b.elapsed = a.recovery.time
+    if b.phase == .Fallen {
+        a.drive(f, target, 0.0f32)
+        return b
+    }
+    if b.phase == .Rising {
+        rise(mut a, f, target, mut b, floor)
+        assist(a, b, dt)
+        return b
+    }
+    if b.phase == .Stepping { catch_step(mut a, f, target) }
+    else if b.phase == .Stumbling { stumble(mut a, f, target) }
+    else { a.drive(f, target, 1.0f32) }
+    if (moving || b.feet > 0u32) && b.upright > 0.55f32 {
+        let hips = a.bodies[0]
+        if moving {
+            b.desired = desired
+            // Bound attitude correction through flight. Only a planted foot
+            // permits propulsion or damping the launch from a stiff ankle.
+            let rot = hips.rotation()
+            let yaw_error = bearing(flat(rot.forward()).normalized(), a.heading)
+            let turn = UP.scale(yaw_error * 150.0f32 + (rate + yaw_rate - hips.spin_y) * 22.0f32)
+            let pelvis = target.turns[1].up()
+            let axis = UP.scale(pelvis.y).add(a.heading.scale(pelvis.z))
+            b.torque = rot.up().cross(axis).scale(1150.0f32).sub(flat(hips.spin()).scale(130.0f32)).add(turn).clamp_len(285.0f32)
+            if b.feet > 0u32 && !airborne {
+                // Counter gravity along the grade during the supported part of each stride.
+                let downhill = flat(ground.centre.normal).scale(500.0f32 * (1.0f32 + ease(desired.len() - 1.0f32)))
+                b.force = flat(desired.sub(b.relative_velocity)).scale(1050.0f32).sub(downhill).clamp_len(530.0f32)
+                let climb = if ground.centre.body != 0u32 { -desired.dot(ground.centre.normal) / ground.centre.normal.y } else { 0.0f32 }
+                // On steps it rises as far as the feet say, and does not bounce off them.
+                if a.strider.on { climb = a.strider.climb - 0.20f32 }
+                b.force.y = std.f32.clamp(-900.0f32 * (b.relative_velocity.y - climb - 0.32f32), -650.0f32, 0.0f32)
+            }
+            assist(a, b, dt)
+            return b
+        }
+        let error = flat(b.support.sub(b.projected))
+        b.force = error.scale(1500.0f32).sub(flat(b.relative_velocity).scale(170.0f32)).clamp_len(400.0f32)
+        b.torque = hips.rotation().up().cross(UP).scale(320.0f32).sub(flat(hips.spin()).scale(48.0f32)).clamp_len(115.0f32)
+        if steering || yaw_rate != 0.0f32 {
+            let error = bearing(flat(hips.rotation().forward()).normalized(), a.heading)
+            b.torque.y = std.f32.clamp(error * 225.0f32 + (rate + yaw_rate - hips.spin_y) * 32.0f32, -115.0f32, 115.0f32)
+        }
+        assist(a, b, dt)
+    }
+    b
+}
+
+priv fn grounded(a: Active, floor: f32) -> bool {
+    for body in a.bodies {
+        if body.contact_count > 0u32 && body.pos_y <= floor + 0.255f32 { return true }
+    }
+    false
+}
+
+priv fn update_posture(mut a: Active, f: Figure, b: Balance, floor: f32, dt: f32, miss: core.V3, moving: bool, desired: core.V3) needs { platform.Physics } {
+    let hips = a.bodies[0]
+    let height = hips.pos_y - floor
+    a.recovery.time += dt
+    // Beyond reach of the current stance, yield to the impact.
+    // Allow a longer reach while braking out of a running stride.
+    let lost = b.feet > 0u32 && miss.len() > (if moving { 0.70f32 } else { 0.48f32 })
+    if a.recovery.phase != .Fallen && a.recovery.phase != .Rising {
+        if lost || b.upright < 0.55f32 || height < f.landmarks.hips.y * 0.55f32 {
+            a.knock_down()
+            return
+        }
+    }
+    match a.recovery.phase {
+        .Standing => {
+            let lateral = b.relative_velocity.sub(desired).dot(UP.cross(a.heading))
+            if moving && b.leap.phase != .Flight && std.f32.abs(lateral) > 1.0f32 {
+                a.recovery = Recovery { phase: .Stumbling, reach: core.V3 { x: std.f32.clamp(lateral, -1.0f32, 1.0f32) } }
+            } else if !moving && b.feet == 2u32 && miss.len() > 0.14f32 && flat(b.relative_velocity).len() > 0.48f32 {
+                let local = hips.rotation().inverse().rotate(miss)
+                a.recovery = Recovery { phase: .Stepping, reach: flat(local).clamp_len(0.18f32) }
+            }
+        },
+        .Stumbling => {
+            if a.recovery.time >= 0.55f32 { a.recovery = Recovery {} }
+        },
+        .Stepping => {
+            if a.recovery.time >= 0.72f32 { a.recovery = Recovery {} }
+        },
+        .Fallen => {
+            let quiet = grounded(a, floor) && b.relative_velocity.len() < 0.38f32 && hips.spin().len() < 1.5f32
+            a.recovery.stable = if quiet { a.recovery.stable + dt } else { 0.0f32 }
+            if a.recovery.stable >= 0.32f32 { a.recovery = Recovery { phase: .Rising, face_up: a.bodies[1].rotation().forward().y > 0.0f32 } }
+        },
+        .Rising => {
+            let ready = b.feet == 2u32 && b.upright > 0.94f32 && height > f.landmarks.hips.y - 0.06f32
+            a.recovery.stable = if ready { a.recovery.stable + dt } else { 0.0f32 }
+            if a.recovery.time > 1.80f32 && a.recovery.stable > 0.14f32 {
+                a.heading = flat(hips.rotation().forward()).normalized()
+                a.recovery = Recovery {}
+            }
+            else if a.recovery.time > 3.0f32 || !grounded(a, floor) && b.feet == 0u32 && height > 0.7f32 { a.knock_down() }
+        },
+    }
+}
+
+/// Fold the legs, bring the torso upright, then extend through the planted feet.
+/// The virtual chest lift fades before handoff. No body pose or velocity is set.
+priv fn rise(mut a: Active, f: Figure, target: anim.Pose, mut b: Balance, floor: f32) needs { platform.Physics } {
+    let t = b.elapsed
+    // Curl first. On the back reach forward with one arm and brace with
+    // the other. Face down, bring both hands under the shoulders.
+    let engage = ease(t / 0.32f32)
+    let rock = ease((t - 0.30f32) / 0.60f32)
+    let extend = ease((t - 1.00f32) / 0.75f32)
+    let leg = leg_geometry(f.landmarks)
+    let squat = 1.0f32 - extend
+    let curl = 1.0f32 - rock
+    let back = a.recovery.face_up
+    for turn in mut a.brace.turns { turn = core.Quat {} }
+    a.brace.root.y = f.landmarks.hips.y - 0.016f32 - 0.19f32 * squat
+    let lean = if back { 0.44f32 + 0.37f32 * curl } else { 0.44f32 - 0.62f32 * curl }
+    a.brace.turns[2] = pitch(lean).mul(roll(-0.16f32 * squat)).mul(yaw(0.23f32 * curl))
+    a.brace.turns[5] = pitch(if back { 0.48f32 * curl - 0.28f32 * rock } else { -0.38f32 })
+    for (arm, sign) in [(7u64, 1.0f32), (15u64, -1.0f32)] {
+        let lead = sign > 0.0f32
+        let reach = if back && !lead { 0.95f32 } else { -1.10f32 }
+        let sweep = lerp(reach, -0.84f32, rock)
+        a.brace.turns[arm] = roll(sign * (0.35f32 + 0.32f32 * rock)).mul(pitch(sweep))
+        a.brace.turns[arm + 1] = pitch(-0.31f32 - 0.68f32 * curl)
+        let stagger = sign * squat * (0.065f32 + 0.065f32 * curl)
+        solve(mut a.brace, leg, arm + 3, stagger, leg.ankle_y + (if lead { 0.0f32 } else { 0.08f32 * curl }), 0.0f32, 0.0f32)
+    }
+    for i in 0..a.brace.turns.len() {
+        a.brace.turns[i] = core.Quat.slerp(a.brace.turns[i], target.turns[i], extend)
+    }
+    a.drive(f, a.brace, engage)
+    let hips = a.bodies[0]
+    let up = hips.rotation().up()
+    let axis = up.cross(UP)
+    let angle = std.f32.atan2(axis.len(), up.y)
+    let correction = if axis.len() < 0.001f32 { hips.rotation().forward() } else { axis.normalized() }
+    b.torque = flat(correction.scale(angle * 540.0f32).sub(hips.spin().scale(85.0f32))).clamp_len(230.0f32).scale(rock)
+    let lift = std.f32.clamp(360.0f32 + 700.0f32 * (floor + a.brace.root.y - hips.pos_y) - 210.0f32 * b.relative_velocity.y, 0.0f32, 490.0f32)
+    let centre = if b.feet > 0u32 { flat(b.support.sub(b.projected)).scale(1050.0f32) } else { core.V3 {} }
+    b.force = centre.sub(flat(b.relative_velocity).scale(230.0f32)).clamp_len(300.0f32).add(UP.scale(lift * squat * rock)).scale(engage)
+}
+
+/// Commit to the outside foot at takeoff so a reversing error cannot swap legs
+/// mid-step. Reach into the shove, plant, then blend back to the caller's stance.
+priv fn catch_step(mut a: Active, f: Figure, target: anim.Pose) needs { platform.Physics } {
+    let t = a.recovery.time
+    let reach = a.recovery.reach
+    let i = if reach.x >= 0.0f32 { 10u64 } else { 18u64 }
+    let swing = ease(t / 0.27f32)
+    let weight = ease(t / 0.10f32) * ease((0.72f32 - t) / 0.33f32)
+    let clearance = 0.085f32 * std.f32.sin(PI * swing)
+    let leg = leg_geometry(f.landmarks)
+    a.brace.root = target.root
+    for j in 0..target.turns.len() { a.brace.turns[j] = target.turns[j] }
+    solve(mut a.brace, leg, i, swing * reach.z, leg.ankle_y + clearance, 0.0f32, 0.0f32)
+    let spread = std.f32.atan2(reach.x * swing, leg.thigh + leg.shin - clearance)
+    a.brace.turns[i] = roll(spread).mul(a.brace.turns[i])
+    a.brace.turns[i + 2] = a.brace.turns[i + 2].mul(roll(-spread))
+    for j in i..i + 4 { a.brace.turns[j] = core.Quat.slerp(target.turns[j], a.brace.turns[j], weight) }
+    for (arm, sign) in [(7u64, 1.0f32), (15u64, -1.0f32)] {
+        a.brace.turns[arm] = roll(sign * 0.62f32 * weight).mul(target.turns[arm])
+    }
+    a.drive(f, a.brace, 1.0f32)
+}
+
+/// Advance the gait once and submit drives before the shared step. Travel is a
+/// velocity request only. Capture the actual world pose after stepping.
+pub fn Active.locomote(mut a: Active, f: Figure, mut motion: Motion, pace: Pace, floor: f32, dt: f32) -> Balance needs { platform.Physics } fails { core.Diagnostic } {
+    a.steer(f, mut motion, pace, Steering { floor }, dt)?
+}
+
+/// Keep stepping during a glancing impact. Open the arms, counter-lean
+/// against the shove and widen the next swing on the displaced side.
+priv fn stumble(mut a: Active, f: Figure, target: anim.Pose) needs { platform.Physics } {
+    let t = a.recovery.time
+    let weight = ease(t / 0.10f32) * ease((0.55f32 - t) / 0.30f32)
+    let side = a.recovery.reach.x
+    for i in 0..target.turns.len() { a.brace.turns[i] = target.turns[i] }
+    a.brace.turns[2] = roll(0.22f32 * side * weight).mul(target.turns[2])
+    for (arm, sign) in [(7u64, 1.0f32), (15u64, -1.0f32)] {
+        a.brace.turns[arm] = roll(sign * 0.95f32 * weight).mul(target.turns[arm])
+    }
+    let i = if side > 0.0f32 { 10u64 } else { 18u64 }
+    let ankle = ankle_offset(f, target, i)
+    let spread = side * weight * 0.33f32 * ease((ankle.y + target.root.y - f.landmarks.ankle.y) / 0.06f32)
+    a.brace.turns[i] = roll(spread).mul(target.turns[i])
+    a.brace.turns[i + 2] = target.turns[i + 2].mul(roll(-spread))
+    a.drive(f, a.brace, 1.0f32)
+}

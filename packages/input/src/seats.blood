@@ -1,0 +1,532 @@
+/// The seats of a game and the devices they hold. One call a tick:
+///
+///     let r = s.seats.step(raw_pads, frame, real_dt)
+///     s.seats.apply_to_clocks(mut s.clocks)
+///     s.clocks.step(real_dt)
+///     // play with r.frame, and give r.ui to the prompt
+///
+/// The keyboard and mouse belong to seat 0 and are `frame.seats[0]`. The other seats of the frame are not read: their
+/// input comes from the raw pads.
+namespace input
+
+pub const SEATS: u64 = 4
+pub const RAW_PADS: u64 = 8
+/// How many events one step hands out. More wait for the next one.
+pub const MAX_EVENTS: u64 = 8
+priv const QUEUE: u64 = 32
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum SeatBinding {
+    KeyboardMouse
+    Pad { device_id: u32, fingerprint: u64, family: platform.DeviceFamily }
+}
+pub fn SeatBinding.family(b: SeatBinding) -> platform.DeviceFamily { match b { .KeyboardMouse => .KeyboardMouse, .Pad { family, .. } => family } }
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum SeatState {
+    Unoccupied
+    Active(SeatBinding)
+    /// `elapsed_real` counts from the moment the pad was gone, `debounce_ms` included.
+    Disconnected { lost_fingerprint: u64, lost_family: platform.DeviceFamily, elapsed_real: time.SimTime }
+    /// It has a device again, and waits for the player or the countdown.
+    Reconnected(SeatBinding)
+}
+
+/// What a seat was last played with.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum InputSource { None, KeyboardMouse, Gamepad }
+
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum SeatEvent {
+    None
+    DeviceAdded { device_id: u32, family: platform.DeviceFamily }
+    DeviceRemoved { device_id: u32, family: platform.DeviceFamily }
+    /// A joined seat lost its pad, and `debounce_ms` is over.
+    Disconnected { seat: u32, family: platform.DeviceFamily }
+    /// It has a device again. `same` when it is the one that was lost.
+    Reconnected { seat: u32, family: platform.DeviceFamily, same: bool }
+    /// It plays again.
+    Resumed { seat: u32 }
+    KeyboardFallback { seat: u32 }
+    DroppedOut { seat: u32 }
+}
+
+@derive(Copy)
+pub struct SeatStepResult {
+    /// For the game. A seat without its device is a `SeatInput {}`; with seat 0, its keys and text are gone too.
+    pub frame: platform.InputFrame = platform.InputFrame {}
+    /// For the prompt only: whatever is pressed, by whoever still has a device. Seat 0 always has the keyboard.
+    pub ui: [platform.SeatInput; 4] = [platform.SeatInput {}; 4]
+    pub pause_world: bool = false
+    pub events: [SeatEvent; 8] = [SeatEvent.None; 8]
+    pub event_count: u32 = 0u32
+    /// Events lost since the last step, because too many waited.
+    pub events_dropped: u32 = 0u32
+}
+pub fn SeatStepResult.event_list(r: SeatStepResult) -> [SeatEvent] { r.events[0..std.num.min(r.event_count.to_u64(), MAX_EVENTS)] }
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Pad {
+    pub device_id: u32 = 0u32
+    pub fingerprint: u64 = 0u64
+    pub family: platform.DeviceFamily = .None
+    /// Confirm or Start was down in the last step.
+    pub confirm: bool = false
+}
+priv fn pad_of(p: platform.RawPadState) -> Pad { Pad { device_id: p.device_id, fingerprint: p.device_fingerprint, family: p.family, confirm: confirms(p.buttons, p.ui_buttons) } }
+priv fn bound(p: Pad) -> SeatBinding { .Pad { device_id: p.device_id, fingerprint: p.fingerprint, family: p.family } }
+
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Seat {
+    pub state: SeatState = .Unoccupied
+    pub joined: bool = false
+    /// The pad it holds. Seat 0 may hold one and still be played with the keyboard. 0: none.
+    pub pad: Pad = Pad {}
+    /// The loss outlasted `debounce_ms`: the player knows, and the seat holds the world until it plays again.
+    pub announced: bool = false
+    /// Held since the seat came back, so not yet input.
+    pub mask: Held = Held {}
+    /// Take the mask from the next input.
+    pub remask: bool = false
+}
+
+/// What of the manager is no array.
+@derive(Copy, Eq, std.Json, core.HotState)
+priv struct Common {
+    /// As the game gave it, and as it is carried out.
+    pub asked: DisconnectPolicy = DisconnectPolicy {}
+    pub policy: DisconnectPolicy = DisconnectPolicy {}
+    pub session_seats: u32 = 4u32
+    pub auto_seat: bool = true
+    /// What is left of the countdown. 0: it does not run.
+    pub countdown: time.SimTime = time.SimTime {}
+    pub keyboard_confirm: bool = false
+    /// The last step paused the world.
+    pub was_blocking: bool = false
+    /// `apply_to_clocks` has paused the world, and this is what the game's own pause was.
+    pub holds_world: bool = false
+    pub game_paused: bool = false
+    pub dropped: u32 = 0u32
+    pub queued: u32 = 0u32
+}
+
+pub struct SeatManager {
+    priv seats: [Seat; 4]
+    /// The pads of the last step.
+    priv pads: [Pad; 8]
+    priv queue: [SeatEvent; 32]
+    priv c: Common
+}
+
+/// Seat 0 has the keyboard, and nobody has joined.
+pub fn SeatManager.new(policy: DisconnectPolicy = DisconnectPolicy {}) -> SeatManager {
+    let m = SeatManager { seats: [Seat {}; 4], pads: [Pad {}; 8], queue: [SeatEvent.None; 32], c: Common {} }
+    m.seats[0].state = .Active(.KeyboardMouse)
+    let _ = m.set_policy(policy)
+    m
+}
+
+// -------- what the game says --------
+
+/// From now on, also for a seat that waits already. `seats` is how many this mode can have. What could not be carried
+/// out as it was asked comes back, and stays in `view`.
+pub fn SeatManager.set_policy(mut m: SeatManager, policy: DisconnectPolicy, seats: u32 = 4u32) -> Vec<core.Diagnostic> {
+    let faults: Vec<core.Diagnostic> = []
+    m.c.asked = policy
+    m.c.session_seats = seats
+    let before = m.c.policy.resume
+    m.c.policy = policy.normalized(seats, mut faults)
+    if m.c.policy.resume != before { m.c.countdown = time.SimTime {} }
+    faults
+}
+pub fn SeatManager.policy(m: SeatManager) -> DisconnectPolicy { m.c.policy }
+pub fn SeatManager.policy_faults(m: SeatManager) -> Vec<core.Diagnostic> {
+    let faults: Vec<core.Diagnostic> = []
+    let _ = m.c.asked.normalized(m.c.session_seats, mut faults)
+    faults
+}
+
+/// Whether this seat plays in the session. Only a seat that does can pause the game when its pad is gone. Leaving also
+/// ends a prompt about it.
+pub fn SeatManager.set_joined(mut m: SeatManager, seat: u32, joined: bool) requires seat < 4u32 {
+    let i = seat.to_u64()
+    m.seats[i].joined = joined
+    if joined { return }
+    match m.seats[i].state {
+        .Disconnected => m.vacate(i),
+        .Reconnected(b) => m.play(i, b),
+        .Active(_) | .Unoccupied => (),
+    }
+}
+pub fn SeatManager.joined(m: SeatManager, seat: u32) -> bool requires seat < 4u32 { m.seats[seat.to_u64()].joined }
+pub fn SeatManager.state(m: SeatManager, seat: u32) -> SeatState requires seat < 4u32 { m.seats[seat.to_u64()].state }
+
+/// Without it, a pad waits until the game gives it to a seat with `assign`, or until it takes back a seat that lost its own.
+pub fn SeatManager.set_auto_seat(mut m: SeatManager, on: bool) { m.c.auto_seat = on }
+
+pub fn SeatManager.active_source(m: SeatManager, seat: u32) -> InputSource requires seat < 4u32 {
+    match m.seats[seat.to_u64()].state {
+        .Active(b) | .Reconnected(b) => if b == .KeyboardMouse { .KeyboardMouse } else { .Gamepad },
+        .Unoccupied | .Disconnected => .None,
+    }
+}
+
+/// Whose buttons its prompts should show: those of the device it plays with, or of the one it lost.
+pub fn SeatManager.family(m: SeatManager, seat: u32) -> platform.DeviceFamily requires seat < 4u32 { family_of(m.seats[seat.to_u64()].state) }
+priv fn family_of(s: SeatState) -> platform.DeviceFamily {
+    match s { .Active(b) | .Reconnected(b) => b.family(), .Disconnected { lost_family, .. } => lost_family, .Unoccupied => .None }
+}
+
+/// The pad that each seat's rumble goes to: the one it plays with, by `device_id`. 0 for a seat that is empty, has lost its pad,
+/// or plays with the keyboard. For `platform.Seated`, and `sdl3.Session.set_rumble_pads` in the program that ships.
+pub fn SeatManager.rumble_pads(m: SeatManager) -> [u32; 4] {
+    let ids = [0u32; 4]
+    for i in 0..SEATS { if m.active_source(i.to_u32()) == .Gamepad { ids[i] = m.seats[i].pad.device_id } }
+    ids
+}
+
+/// Gives a pad to a seat, which plays with it at once: for a lobby where each player picks a seat. The pad it had is
+/// free again.
+pub fn SeatManager.assign(mut m: SeatManager, seat: u32, device_id: u32) fails { core.Diagnostic } requires seat < 4u32 {
+    let i = seat.to_u64()
+    let .Some(p) = m.known(device_id) else {
+        fail core.Diagnostic {
+            code: "input.unknown_device", field: "device_id", message: "no pad with this number is connected", expected: "a connected pad", actual: "${device_id}",
+            fix: "take the number from a DeviceAdded event, or from view()",
+        }
+    }
+    if holder(m, device_id) is .Some(k) {
+        if k != i && !m.spare(device_id) {
+            fail core.Diagnostic {
+                code: "input.device_in_use", field: "device_id", message: "seat ${k} plays with this pad", expected: "a pad that nobody plays with", actual: "${device_id}",
+                fix: "call set_joined(${k}, false) first",
+            }
+        }
+        if k != i { m.vacate(k) }
+    }
+    m.seats[i].pad = p
+    m.play(i, bound(p))
+}
+
+// -------- what the player chooses in the prompt --------
+
+@derive(Copy, Eq, std.Json)
+pub enum PromptAction {
+    KeyboardFallback { seat: u32 }
+    DropOut { seat: u32 }
+    ConfirmResume
+}
+/// False when it is not possible, or no longer.
+pub fn SeatManager.act(mut m: SeatManager, a: PromptAction) -> bool {
+    match a {
+        .KeyboardFallback { seat } => m.choose_keyboard_fallback(seat),
+        .DropOut { seat } => m.choose_drop_out(seat),
+        .ConfirmResume => m.confirm_resume(),
+    }
+}
+
+pub fn SeatManager.choose_keyboard_fallback(mut m: SeatManager, seat: u32) -> bool {
+    if !can_fall_back(m, seat) { return false }
+    m.fall_back()
+    true
+}
+pub fn SeatManager.choose_drop_out(mut m: SeatManager, seat: u32) -> bool {
+    if !can_drop_out(m, seat) { return false }
+    m.drop_out(seat.to_u64())
+    true
+}
+/// For every seat that waits, once all have their devices.
+pub fn SeatManager.confirm_resume(mut m: SeatManager) -> bool {
+    if !ready(m) { return false }
+    m.resume_all()
+    true
+}
+
+priv fn can_fall_back(m: SeatManager, seat: u32) -> bool { seat == 0u32 && m.c.policy.allow_keyboard_fallback && m.lost(0) }
+priv fn can_drop_out(m: SeatManager, seat: u32) -> bool { seat > 0u32 && seat < 4u32 && m.c.policy.allow_drop_out && m.lost(seat.to_u64()) }
+/// The player has been told that the seat has no device.
+priv fn SeatManager.lost(m: SeatManager, i: u64) -> bool { m.seats[i].announced && m.seats[i].state is .Disconnected }
+/// Nobody lacks a device, and somebody waits to go on.
+priv fn ready(m: SeatManager) -> bool {
+    let waiting = false
+    for i in 0..SEATS {
+        match m.seats[i].state {
+            .Disconnected => return false,
+            .Reconnected(_) => waiting = true,
+            .Active(_) | .Unoccupied => (),
+        }
+    }
+    waiting
+}
+
+// -------- changes of a seat --------
+
+priv fn SeatManager.emit(mut m: SeatManager, e: SeatEvent) {
+    let n = m.c.queued.to_u64()
+    if n == QUEUE { m.c.dropped = if m.c.dropped == 0xFFFF_FFFFu32 { m.c.dropped } else { m.c.dropped + 1u32 }; return }
+    m.queue[n] = e
+    m.c.queued += 1u32
+}
+
+/// It plays, from the next input on, with whatever is held then masked.
+priv fn SeatManager.play(mut m: SeatManager, i: u64, b: SeatBinding) {
+    let told = m.seats[i].announced
+    m.seats[i].state = .Active(b)
+    m.seats[i].announced = false
+    m.seats[i].remask = true
+    if told { m.emit(.Resumed { seat: i.to_u32() }) }
+}
+
+/// It has nothing, or for seat 0 the keyboard.
+priv fn SeatManager.vacate(mut m: SeatManager, i: u64) {
+    m.seats[i] = Seat { state: if i == 0 { .Active(.KeyboardMouse) } else { .Unoccupied }, joined: m.seats[i].joined, remask: true }
+}
+
+/// A seat that lost its device has another. `pressed`: the player has asked for it.
+priv fn SeatManager.settle(mut m: SeatManager, i: u64, b: SeatBinding, pressed: bool) {
+    // Nobody knew that it was gone.
+    if !m.seats[i].announced { m.play(i, b); return }
+    if m.c.policy.resume == .AutoImmediate || m.c.policy.resume == .ConfirmToResume && pressed { m.play(i, b) } else { m.seats[i].state = .Reconnected(b) }
+}
+
+priv fn SeatManager.rebind(mut m: SeatManager, i: u64, p: Pad, pressed: bool) {
+    let same = m.seats[i].state is .Disconnected { lost_fingerprint, .. } && lost_fingerprint == p.fingerprint && p.fingerprint != 0u64
+    m.seats[i].pad = p
+    if m.seats[i].announced { m.emit(.Reconnected { seat: i.to_u32(), family: p.family, same }) }
+    m.settle(i, bound(p), pressed)
+}
+
+priv fn SeatManager.fall_back(mut m: SeatManager) {
+    m.emit(.KeyboardFallback { seat: 0u32 })
+    m.settle(0, .KeyboardMouse, true)
+}
+priv fn SeatManager.drop_out(mut m: SeatManager, i: u64) {
+    m.seats[i].joined = false
+    m.vacate(i)
+    m.emit(.DroppedOut { seat: i.to_u32() })
+}
+priv fn SeatManager.resume_all(mut m: SeatManager) { for i in 0..SEATS { if m.seats[i].state is .Reconnected(b) { m.play(i, b) } } }
+
+// -------- pads --------
+
+priv fn SeatManager.known(m: SeatManager, device_id: u32) -> Option<Pad> {
+    if device_id != 0u32 { for p in m.pads { if p.device_id == device_id { return .Some(p) } } }
+    .None
+}
+priv fn holder(m: SeatManager, device_id: u32) -> Option<u64> {
+    for i in 0..SEATS { if m.seats[i].pad.device_id == device_id { return .Some(i) } }
+    .None
+}
+/// Nobody plays with it, though it may lie at a seat.
+priv fn SeatManager.spare(m: SeatManager, device_id: u32) -> bool {
+    let .Some(k) = holder(m, device_id) else { return true }
+    !m.seats[k].joined || m.seats[k].state == .Active(.KeyboardMouse)
+}
+
+priv fn find(raw: [platform.RawPadState; 8], device_id: u32) -> Option<platform.RawPadState> {
+    if device_id != 0u32 { for p in raw { if present(p) && p.device_id == device_id { return .Some(p) } } }
+    .None
+}
+
+/// Its pad is gone.
+priv fn SeatManager.lose(mut m: SeatManager, i: u64) {
+    let (s, p) = (m.seats[i], m.seats[i].pad)
+    m.seats[i].pad = Pad {}
+    // The keyboard goes on.
+    if s.state == .Active(.KeyboardMouse) || s.state == .Reconnected(.KeyboardMouse) { return }
+    if !s.joined { m.vacate(i); return }
+    m.seats[i].state = .Disconnected { lost_fingerprint: p.fingerprint, lost_family: p.family, elapsed_real: time.SimTime {} }
+    // Lost again before it played: the prompt is still there.
+    if s.announced { m.emit(.Disconnected { seat: i.to_u32(), family: p.family }) }
+}
+
+/// The seat that the pad had, when it is back and may have it.
+priv fn SeatManager.former_seat(m: SeatManager, p: Pad) -> Option<u64> {
+    if !m.c.policy.auto_rebind_same_device || p.fingerprint == 0u64 { return .None }
+    for i in 0..SEATS { if m.seats[i].state is .Disconnected { lost_fingerprint, .. } && lost_fingerprint == p.fingerprint { return .Some(i) } }
+    .None
+}
+
+/// Where a pad that nobody holds goes: to whoever plays, and then to an empty seat. Never to a seat that lost its own.
+priv fn SeatManager.free_seat(m: SeatManager) -> Option<u64> {
+    for joined in [true, false] {
+        for i in 0..SEATS {
+            let s = m.seats[i]
+            if s.joined == joined && s.pad.device_id == 0u32 && (s.state == .Unoccupied || s.state == .Active(.KeyboardMouse)) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Confirm or Start went down on it. Not when it came with the button down.
+priv fn SeatManager.pressed(m: SeatManager, raw: platform.RawPadState) -> bool {
+    confirms(raw.buttons, raw.ui_buttons) && m.known(raw.device_id) is .Some(p) && !p.confirm
+}
+
+// -------- the step --------
+
+/// `real_dt` is time that no pause stops, as `Clock.REAL` has it.
+pub fn SeatManager.step(mut m: SeatManager, raw_pads: [platform.RawPadState; 8], frame: platform.InputFrame, real_dt: time.SimTime) -> SeatStepResult
+    requires real_dt.subticks >= 0i64
+{
+    m.age(real_dt)
+    m.follow_pads(raw_pads)
+    m.announce()
+    m.take_back(raw_pads)
+    m.resume(raw_pads, frame.seats[0], real_dt)
+
+    let blocking = blocking(m)
+    // Whoever closed the prompt, a button held through it is not meant for the game.
+    let resumed = m.c.was_blocking && !blocking
+    let out = SeatStepResult { frame, pause_world: blocking }
+    for i in 0..SEATS {
+        let keys = if i == 0 { frame.seats[0] } else { platform.SeatInput {} }
+        let pad = find(raw_pads, m.seats[i].pad.device_id)
+        if i == 0 { m.choose_source(keys, pad) }
+        out.ui[i] = if pad is .Some(p) { merged(keys, p) } else { keys }
+        let now = held(out.ui[i])
+        m.seats[i].mask = if resumed || m.seats[i].remask { now } else { both(m.seats[i].mask, now) }
+        let plays = m.seats[i].state is .Active(_)
+        // While it waits, the mask waits too.
+        if plays { m.seats[i].remask = false }
+        out.frame.seats[i] = if plays { platform.SeatInput { active: 1u32, ..without(out.ui[i], m.seats[i].mask) } } else { platform.SeatInput {} }
+    }
+    if !(m.seats[0].state is .Active(_)) {
+        out.frame.key_count = 0u32
+        out.frame.text_len = 0u32
+    }
+    m.hand_out(mut out)
+    for k in 0..RAW_PADS { m.pads[k] = if present(raw_pads[k]) { pad_of(raw_pads[k]) } else { Pad {} } }
+    m.c.keyboard_confirm = confirms(frame.seats[0].buttons, frame.seats[0].ui_buttons)
+    m.c.was_blocking = blocking
+    out
+}
+
+priv fn SeatManager.age(mut m: SeatManager, dt: time.SimTime) {
+    for i in 0..SEATS {
+        if m.seats[i].state is .Disconnected { lost_fingerprint, lost_family, elapsed_real } {
+            m.seats[i].state = .Disconnected { lost_fingerprint, lost_family, elapsed_real: elapsed_real.add(dt) }
+        }
+    }
+}
+
+/// What came and went since the last step.
+priv fn SeatManager.follow_pads(mut m: SeatManager, raw: [platform.RawPadState; 8]) {
+    for p in m.pads { if p.device_id != 0u32 && find(raw, p.device_id) is .None { m.emit(.DeviceRemoved { device_id: p.device_id, family: p.family }) } }
+    for i in 0..SEATS { if m.seats[i].pad.device_id != 0u32 && find(raw, m.seats[i].pad.device_id) is .None { m.lose(i) } }
+    for r in raw {
+        if !present(r) || m.known(r.device_id) is .Some(_) { continue }
+        let p = pad_of(r)
+        m.emit(.DeviceAdded { device_id: p.device_id, family: p.family })
+        // Only a pad that arrives: a second one of the same make, lying there all along, is not the one that was lost.
+        if m.former_seat(p) is .Some(i) { m.rebind(i, p, false) }
+    }
+    if !m.c.auto_seat { return }
+    for r in raw {
+        if !present(r) || holder(m, r.device_id) is .Some(_) { continue }
+        let .Some(i) = m.free_seat() else { return }
+        m.seats[i].pad = pad_of(r)
+        // Seat 0 keeps the keyboard until the pad is used.
+        if i > 0 { m.play(i, bound(pad_of(r))) }
+    }
+}
+
+/// Tells of each loss that lasts, and does what a silent policy does about it.
+priv fn SeatManager.announce(mut m: SeatManager) {
+    let wait = time.SimTime.ms(m.c.policy.debounce_ms.to_i64())
+    for i in 0..SEATS {
+        let .Disconnected { lost_family, elapsed_real, .. } = m.seats[i].state else { continue }
+        if !m.seats[i].announced {
+            if elapsed_real.subticks < wait.subticks { continue }
+            m.seats[i].announced = true
+            m.emit(.Disconnected { seat: i.to_u32(), family: lost_family })
+        }
+        if m.c.policy.action == .SilentFallback {
+            if can_fall_back(m, i.to_u32()) { m.fall_back() } else if can_drop_out(m, i.to_u32()) { m.drop_out(i) }
+        }
+    }
+}
+
+/// A press of Confirm or Start on a spare pad takes the first seat that lacks one.
+priv fn SeatManager.take_back(mut m: SeatManager, raw: [platform.RawPadState; 8]) {
+    for i in 0..SEATS {
+        if !m.lost(i) { continue }
+        let .Disconnected { lost_fingerprint, .. } = m.seats[i].state else { continue }
+        for r in raw {
+            if !present(r) || !m.pressed(r) || !m.spare(r.device_id) { continue }
+            if !m.c.policy.allow_any_pad_reclaim && r.device_fingerprint != lost_fingerprint { continue }
+            if holder(m, r.device_id) is .Some(k) { m.vacate(k) }
+            m.rebind(i, pad_of(r), true)
+            break
+        }
+    }
+}
+
+/// Seats that have a device and wait.
+priv fn SeatManager.resume(mut m: SeatManager, raw: [platform.RawPadState; 8], keys: platform.SeatInput, dt: time.SimTime) {
+    match m.c.policy.resume {
+        .AutoImmediate => m.resume_all(),
+        .ConfirmToResume => {
+            for i in 0..SEATS {
+                let .Reconnected(b) = m.seats[i].state else { continue }
+                let by_key = i == 0 && confirms(keys.buttons, keys.ui_buttons) && !m.c.keyboard_confirm
+                if by_key || find(raw, m.seats[i].pad.device_id) is .Some(p) && m.pressed(p) { m.play(i, b) }
+            }
+        },
+        .Countdown(secs) => {
+            if !ready(m) { m.c.countdown = time.SimTime {}; return }
+            if !m.c.countdown.is_positive() { m.c.countdown = time.SimTime.ms(secs.to_i64() * 1000i64); return }
+            m.c.countdown = m.c.countdown.sub(dt)
+            if !m.c.countdown.is_positive() { m.c.countdown = time.SimTime {}; m.resume_all() }
+        },
+    }
+}
+
+/// Seat 0 plays with what was used last. While both are, or neither, nothing changes.
+priv fn SeatManager.choose_source(mut m: SeatManager, keys: platform.SeatInput, pad: Option<platform.RawPadState>) {
+    let .Active(b) = m.seats[0].state else { return }
+    let .Some(p) = pad else { return }
+    let (on_pad, on_keys) = (pad_used(p), keyboard_used(keys))
+    if on_pad && !on_keys && b == .KeyboardMouse { m.seats[0].state = .Active(bound(m.seats[0].pad)) }
+    if on_keys && !on_pad && b != .KeyboardMouse { m.seats[0].state = .Active(.KeyboardMouse) }
+}
+
+priv fn SeatManager.hand_out(mut m: SeatManager, mut out: SeatStepResult) {
+    let queued = m.c.queued.to_u64()
+    let n = std.num.min(queued, MAX_EVENTS)
+    for k in 0..n { out.events[k] = m.queue[k] }
+    for k in n..queued { m.queue[k - n] = m.queue[k] }
+    out.event_count = n.to_u32()
+    m.c.queued = (queued - n).to_u32()
+    out.events_dropped = m.c.dropped
+    m.c.dropped = 0u32
+}
+
+// -------- the world's clock --------
+
+priv fn blocking(m: SeatManager) -> bool { m.c.policy.action == .PauseModal && waits(m) }
+/// Some seat has lost its device, or has one again but does not play yet.
+priv fn waits(m: SeatManager) -> bool { m.seats[0].announced || m.seats[1].announced || m.seats[2].announced || m.seats[3].announced }
+
+/// Stops `Clock.WORLD` while the prompt asks for it, and afterwards leaves it as it was: a game that was paused stays so.
+/// Call it every tick, before `ClockTree.step`. The game's own pause goes through `set_world_paused`: with two owners of
+/// one switch, a `ClockTree.set_paused` made during the prompt would be lost.
+pub fn SeatManager.apply_to_clocks(mut m: SeatManager, mut clocks: time.ClockTree) {
+    if blocking(m) {
+        if !m.c.holds_world { m.c.game_paused = clocks.step_of(.WORLD).paused }
+        m.c.holds_world = true
+        pause_world(mut clocks, true)
+    } else if m.c.holds_world {
+        m.c.holds_world = false
+        pause_world(mut clocks, m.c.game_paused)
+    }
+}
+
+/// The game's own pause. Under a prompt it waits until the prompt is gone.
+pub fn SeatManager.set_world_paused(mut m: SeatManager, mut clocks: time.ClockTree, paused: bool) {
+    m.c.game_paused = paused
+    if !m.c.holds_world { pause_world(mut clocks, paused) }
+}
+
+/// Every tree has a world, so this cannot fail.
+priv fn pause_world(mut clocks: time.ClockTree, paused: bool) { clocks.set_paused(.WORLD, paused) ?? () }

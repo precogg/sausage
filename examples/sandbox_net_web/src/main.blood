@@ -1,0 +1,182 @@
+namespace sandbox_net_web
+
+priv fn current() -> platform.LinkId needs { platform.Sockets } { platform.Sockets.links()[0] }
+
+priv layer Tab(lobby: u64): netlab.Pair needs { platform.Sockets } {
+    fn poll(side: u32) -> platform.NetEvent { platform.Sockets.poll(current()) }
+    fn receive(side: u32, mut into: [u8]) -> platform.NetArrival { platform.Sockets.receive(current(),mut into) }
+    fn send(side: u32, peer_id: u32, channel: u8, data: [u8], reliable: bool) { platform.Sockets.send(current(),peer_id,channel,data,reliable) }
+    fn send_unordered(side: u32, peer_id: u32, channel: u8, data: [u8]) { platform.Sockets.send_unordered(current(),peer_id,channel,data) }
+    fn drop_peer(side: u32, peer_id: u32) { platform.Sockets.drop_peer(current(),peer_id) }
+    fn peer_count(side: u32) -> u32 { platform.Sockets.info(current()).peers }
+    fn failed_sends(side: u32) -> u64 { platform.Sockets.info(current()).failed_sends.to_u64() }
+    fn wait() {}
+    fn hang_up() { platform.Sockets.close(current()) }
+    fn dial() {
+        for link in platform.Sockets.links() { platform.Sockets.close(link) }
+        assert (platform.Sockets.connect("room:${net_web.room(lobby)}",0u16,2u32) ?? platform.LinkId {}).valid()
+    }
+}
+
+priv fn schema() -> netcode.Schema {
+    netcode.Schema { kinds: [netcode.Kind { name: "counter", fields: [.Uint { bits: 24u32 }] }], command: [.Uint { bits: 1u32 }] }
+}
+
+priv struct Match {
+    host: netcode.Host
+    seats: netcode.Seats
+    input: netcode.TickInput
+    row: netcode.Row
+    tick: u32 = 0u32
+}
+
+priv struct Player {
+    guest: netcode.Guest
+    row: netcode.Row
+    member: u32 = 0u32
+    seat: u32 = 0u32
+}
+
+priv struct Page {
+    lobby: u64
+    driver: netlab.ContractDriver
+    game: u64 = 0
+}
+
+priv fn begin(game: bool, guest: bool) -> u64 needs { platform.Sockets, platform.Online } fails { core.Diagnostic } {
+    let lobby = if guest { platform.Online.poll().lobby } else { 0u64 }
+    let link = if guest { platform.Sockets.connect("room:${net_web.room(lobby)}",0u16,2u32)? } else { platform.Sockets.host(0u16,14u32,2u32)? }
+    let page = Page { lobby, driver: netlab.ContractDriver.side(if guest { 1u32 } else { 0u32 },.{}) }
+    if game {
+        if guest {
+            let g = netcode.Guest.open(schema(),.{ link, name: "visitor" })?
+            g.ask(0u32,1u32)
+            let row = g.row(0u32)
+            page.game = std.hot.box_new(Player { guest: move g, row: move row })
+        } else {
+            let h = netcode.Host.open(schema(),.{ link, seats: 8u32 })?
+            let row = h.row(0u32)
+            let input = h.tick_input()
+            page.game = std.hot.box_new(Match { host: move h, row: move row, input: move input, seats: netcode.Seats.new(8u32) })
+        }
+    }
+    std.hot.box_new(move page)
+}
+
+@export("sausage_start")
+pub fn net_start(game: u32, guest: u32) -> u64 {
+    provide { std.Unsafe } { provide { net_web.Port } { provide { net_web.Sockets, net_web.Online } {
+        begin(game != 0u32,guest != 0u32) ?? 0u64
+    } } }
+}
+
+priv fn simulate(id: u64) -> u32 needs { platform.Net, platform.Telemetry, platform.Keeper, std.sys.Random } {
+    let m = std.hot.box_take<Match>(id)
+    defer std.hot.box_put(id,move m)
+    m.tick += 1u32
+    m.host.hear(m.tick,m.seats,mut m.input)
+    m.seats.follow(m.input.news,m.tick)
+    for n in m.input.news {
+        if n.change == .Asked {
+            let out = [0u32]
+            assert m.seats.sit(n.member,[n.local],m.tick,mut out)
+            assert m.seats.give(out[0],out[0].to_u64()+1)
+        }
+    }
+    m.row.clear()
+    m.row.put_uint(m.tick)
+    m.host.put(0u32,0u32,m.row)
+    m.host.send(m.seats)
+    m.tick
+}
+
+priv fn visit(id: u64) -> u32 needs { platform.Net, platform.Telemetry, platform.Keeper } {
+    let p = std.hot.box_take<Player>(id)
+    defer std.hot.box_put(id,move p)
+    p.guest.hear()
+    if p.guest.state() == .Over {
+        if p.guest.problem() is .Some(d) {
+            if d.code == "netcode.host_silent" { return 1u32 }
+            assert d.code == "netcode.host_left"
+        }
+        return 2u32
+    }
+    p.guest.send()
+    p.guest.advance(1.0f32/60.0f32)
+    let .Some(seat) = p.guest.seat(0u32) else { return 0u32 }
+    let .Some(member) = p.guest.member() else { return 0u32 }
+    if p.member == 0u32 { assert !p.guest.ticket().is_empty(); p.member = member; p.seat = seat }
+    assert member == p.member && seat == p.seat
+    let .Some(tick) = p.guest.newest(0u32,0u32,mut p.row) else { return 0u32 }
+    assert p.row.uint() == tick
+    tick
+}
+
+@export("sausage_tick")
+pub fn net_tick(id: u64, now_ms: f64) -> u32 {
+    provide { std.Unsafe } { provide { net_web.Port, web_host.Browser } { provide { net_web.Sockets, web_host.Random, platform.TelemetryNoop, platform.NoKeeper } {
+        let p = std.hot.box_take<Page>(id)
+        defer std.hot.box_put(id,move p)
+        if p.game == 0 {
+            provide { Tab(p.lobby) } {
+                if p.driver.tick(now_ms.to_u64()) { return if p.driver.result().is_empty() { 1u32 } else { 2u32 } }
+            }
+            return 0u32
+        }
+        provide { platform.NetOver(current()) } {
+            if p.lobby == 0 { simulate(p.game) } else { visit(p.game) }
+        }
+    } } }
+}
+
+@export("sausage_rejoin")
+pub fn reconnect(id: u64) {
+    provide { std.Unsafe } { provide { net_web.Port } { provide { net_web.Sockets } {
+        let page = std.hot.box_take<Page>(id)
+        defer std.hot.box_put(id,move page)
+        let p = std.hot.box_take<Player>(page.game)
+        defer std.hot.box_put(page.game,move p)
+        assert p.guest.state() == .Over && p.member != 0u32
+        let ticket = p.guest.ticket()
+        assert !ticket.is_empty()
+        platform.Sockets.close(current())
+        let link = platform.Sockets.connect("room:${net_web.room(page.lobby)}",0u16,2u32) ?? platform.LinkId {}
+        let .Ok(g) = try { netcode.Guest.open(schema(),.{ link, ticket: move ticket, name: "visitor" })? } else { assert false; return }
+        p.guest = move g
+    } } }
+}
+
+@export("sausage_stop")
+pub fn net_stop(id: u64) {
+    provide { std.Unsafe } { provide { net_web.Port } { provide { net_web.Sockets } {
+        for link in platform.Sockets.links() { platform.Sockets.close(link) }
+        let p = std.hot.box_into_inner<Page>(id)
+        if p.game != 0 {
+            if p.lobby == 0 { let _ = std.hot.box_into_inner<Match>(p.game) }
+            else { let _ = std.hot.box_into_inner<Player>(p.game) }
+        }
+    } } }
+}
+
+/// Check that the browser's terminal state reached the Blood side too.
+@export("sausage_terminal")
+pub fn terminal(dial: u32) -> u32 {
+    provide { std.Unsafe } { provide { net_web.Port } { provide { net_web.Sockets, net_web.Online } {
+        let s = net_web.stats(current())
+        if s.state == "net.no_route" && dial != 0u32 {
+            assert platform.Sockets.info(current()).open == 0u32
+            let e = platform.Sockets.poll(current())
+            assert e.kind == .Disconnected && e.peer_id == 1u32
+            assert platform.Sockets.poll(current()).kind == .None
+        }
+        if s.problem() is .Some(d) { if d.code == "net.no_route" && s.relay_only { return 1u32 } }
+        if s.state == "room_closed" {
+            loop {
+                let e = platform.Online.poll()
+                if e.kind == .None { break }
+                if e.problem == "room_closed" && net_web.room(e.lobby) == s.room { return 2u32 }
+            }
+        }
+        0u32
+    } } }
+}
