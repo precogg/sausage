@@ -145,7 +145,10 @@ async function same(c: Clean, version: string): Promise<void> {
   const bare = !existsSync(join(ROOT, "packages/sdl3/vendor/lib"));
   if (bare) console.log("SKIPPED whether the native libraries are those of this checkout, which has none");
   // What the two are about, and what only tests the engine.
-  const other = (f: string) => (bare && f.includes("/vendor/")) || /^\.sausage\/(staged-engine\.json|sync\.lock)$|^\.sausage\/packages\/[^/]+\/tests\//.test(f);
+  // The browser runtime is made by the first web build, so such a checkout has none of that either.
+  const js = ".sausage/packages/web_host/dist/sausage.js";
+  const unmade = (f: string) => f === js && !existsSync(join(ROOT, "packages/web_host/dist/sausage.js"));
+  const other = (f: string) => (bare && f.includes("/vendor/")) || unmade(f) || /^\.sausage\/(staged-engine\.json|sync\.lock)$|^\.sausage\/packages\/[^/]+\/tests\//.test(f);
   // An archive of the container has libraries that another compiler made.
   const built = (f: string) => /^\.sausage\/packages\/[^/]+\/vendor\/lib\//.test(f);
   const differ = [...new Set([...a.keys(), ...b.keys()])].filter((f) => !other(f) && (!a.has(f) || !b.has(f) || (a.get(f) !== b.get(f) && f !== "sausage.toml" && !built(f)))).sort();
