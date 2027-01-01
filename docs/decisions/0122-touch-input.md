@@ -244,3 +244,23 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 - **A take with fingers is drawn in the size of each tick,** then fitted into the middle of the window or video. The inspector and the editor draw in the size of the window.
 
 **What proves it:** `fingers_tests` and `touch_tests` in `platform` for the table and the press that stands for a finger, `touch_piece_tests` in `observe`, and `touches_tests` in `runner_core` with a game in C: a take in a new process, also from the middle of a drag and as a Steam Deck, builds that come, are refused or take none, jumps, broken input, steps, and that a game which does not ask has the same bytes as before.
+
+### Slice 3
+
+2027-01-01. The pad is in [touch_pad.blood](../../packages/input/src/touch_pad.blood), its picture in [touch_pad.blood](../../packages/input_ui/src/touch_pad.blood) of `input_ui`, and who wins in [seats.blood](../../packages/input/src/seats.blood). `SAUSAGE_API_VERSION` and `BACKEND_ABI` stay, as no layout that a host or the runner reads has changed. **`Fingers` and `SeatManager` have two fields more each in a saved state,** so the first reload with them goes by JSON, where new fields get their defaults.
+
+**Other than written above:**
+
+- **`TouchOptions` is a section of its own,** which a game names in its options, and not part of `InputOptions`. Else each game without a touch screen would show four rows that do nothing.
+- **What is a tap goes into the state,** with `Fingers.set_tap`, which `TouchOptions.apply_taps` calls. So a take has the numbers that it was played with. They are clamped to 1 to 100 points and 0.05 to 5 s.
+- **`draw_touch_pad` draws into a `ui.DrawList`** and needs no `ui.View`. In a view each button would be a control that wants the finger which the pad has. `DrawList.add_letters` is new for the labels.
+- **`SeatManager.step` gets the glass as a last argument with a default,** so that games without a pad do not change. A game without a `SeatManager` has `TouchPress.press_into(frame)`.
+- **Prompts and the pad have one sign,** `IconRegistry.touch_sign`: the icon `pad.touch.south`, which is a label until the game registers a picture.
+- **Seat 0 learns of the screen in its first step,** so the pad is hidden in the very first tick. A finger that comes down in just that tick brings it back and presses nothing.
+- **When the pad hides or `on` is false, it loses its fingers,** and they are ignored until they are up. Else a button would press again when the pad comes back.
+- **Seat 0 without a gamepad goes back to the glass** where there is a screen, when its gamepad is taken away or it is vacated, as it goes to the keyboard elsewhere.
+- **`UI_BACK` with its `UI_CANCEL` is no use of the keyboard,** but Backspace, which is `UI_CANCEL` alone, still is.
+- **`Fingers.note_other` is still called by nobody.** Slice 4a needs it, for what hovers.
+- **`TouchScript` moved a finger at rest by the last bit** in some ticks. It now stays where it is.
+
+**What proves it:** `touch_pad_tests` in `input` plays the pad's rows of the table in section 2 with the real pad, `HostTouches` and a `SeatManager`, as they are, from saved states, and with a reload after every tick; then three fingers at once, and each way to win. `touch_pad_tests` in `input_ui` is the picture, `icons_tests` the sign, and `apply_tests` the options. Steps and drawing allocate nothing, by `@budget`. In `games/ragball`, `touch_tests` run, jump, dash and score by a script of touches, and a goal by a thumb ends as one by a stick does, to the last bit. Nobody has held the pad in their hands yet: sizes and places wait for slices 6 to 8.
