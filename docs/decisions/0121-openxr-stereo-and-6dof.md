@@ -191,6 +191,15 @@ Slices 1, 2 and ADR 0120's slice 1 depend on nothing and can start together.
 
 ### Slice 2
 
+2026-12-31. As planned but for this:
+
+- **`InputFrame` grew by 240 bytes,** from 440 to 680: three numbers, the head, and 25 numbers for each hand. `XrInput` and `StereoCamera` have no JSON and cannot be in a game's state, as Blood derives neither for a struct with an array. A `Pose`, an `XrHand` and an `EyeView` can. `observe.PosesView` is the JSON of an `XrInput`.
+- **In memory the poses are in the input only.** The DVR, the tape and seeking keep whole inputs, so they have the poses already. Only `ticks.bin` has them as a piece of their own, which is taken out again when a take is read. Neither the game nor its session ever sees that piece, and a game may not keep bytes under its key (`keeper.engine_key`). A take in which no tick has a headset is byte for byte as before.
+- **More is refused than numbers that are not finite:** a rotation whose length is not 1, and a trigger or a stick out of reach. In a take that is a fault. In live input the runner keeps the last poses that were fine, at rest, and tells it once (`xr.bad_pose`). The hosts of slices 3 and 4 still have to do it themselves, for a shipped app has no runner.
+- **A recenter that did not happen is told again.** When the tick that heard of it trapped, or was cut away by playing on from the past, the next live tick hears it. So does the first one after a pause.
+- **`DevModule` also got `native`.** `xr` has nothing to keep over a reload yet, so it is in the glue alone, with `NullPulse` and `NullShow`, and the program around the game does not change. Slice 3 puts `xr_dev` there. That a bridged module's layers for `draw` compile is proven with a fixture in `glue_build_tests.blood`. The draws of `[targets] editor` and `inspect` do not get `Show`.
+- An engine from before this slice plays a take with poses without them, and does not say so: it does not know the key.
+
 ### Slice 3
 
 ### Slice 4
