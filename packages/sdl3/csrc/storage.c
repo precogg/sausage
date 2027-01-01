@@ -30,6 +30,7 @@ typedef struct Slot { char profile[MAX_NAME + 1], name[MAX_NAME + 1]; } Slot;
 typedef struct SaveJob {
     struct SaveJob *next;
     Slot slot;
+    char *options; // the folder of options.toml, when this is no slot
     uint8_t *data;
     size_t len;
 } SaveJob;
@@ -38,13 +39,16 @@ typedef struct SaveStore {
     char *root;
     SDL_Thread *thread;
     uint64_t seq;
+    bool looked_at_options; // of the thread
 
     SDL_Mutex *lock; // for all below, up to `disk`
     SDL_Condition *work, *done;
     SaveJob *first;
     Slot writing;
-    bool is_writing, wrote, held, quit, ended;
+    bool is_writing, is_writing_options, wrote, held, quit, ended;
     char error[512];
+    uint32_t options; // SG_SAVE_*, how the last write of them ended, until it is told
+    char options_error[512];
     SgSaveStats stats;
 
     SDL_Mutex *disk; // held where files change their names, so that no reader finds a slot between two names; see begin_turn
@@ -64,6 +68,14 @@ typedef struct SaveStore {
 static SaveStore *store_of(uint64_t store) { return (SaveStore *)(uintptr_t)store; }
 
 static bool same_slot(const Slot *a, const Slot *b) { return strcmp(a->profile, b->profile) == 0 && strcmp(a->name, b->name) == 0; }
+
+static bool same_file(const SaveJob *a, const SaveJob *b) { return !a->options == !b->options && (a->options || same_slot(&a->slot, &b->slot)); }
+
+// With the lock held.
+static bool is_left(const SaveStore *s, bool options) {
+    for (const SaveJob *j = s->first; j; j = j->next) if ((j->options != NULL) == options) return true;
+    return s->is_writing && s->is_writing_options == options;
+}
 
 // Only names that packages/save makes. They cannot leave the folder.
 static bool read_name(char out[MAX_NAME + 1], const uint8_t *name, size_t len) {
@@ -291,11 +303,41 @@ static bool write_job(SaveStore *s, const SaveJob *job, char *why, size_t why_le
     return ok;
 }
 
+static SDL_EnumerationResult SDLCALL clean_file(void *userdata, const char *folder, const char *name);
+
+// Whoever asked has put aside what could not be read.
+static bool write_options(SaveStore *s, const SaveJob *job, char *why, size_t why_len) {
+    char *temp = NULL, *main = NULL;
+    bool ok = SDL_asprintf(&temp, "%s/options.toml.tmp.%" SDL_PRIu64, job->options, s->seq++) >= 0 && SDL_asprintf(&main, "%s/options.toml", job->options) >= 0;
+    if (!ok) SDL_snprintf(why, why_len, "out of memory");
+    if (ok && !exists(job->options)) {
+        ok = SDL_CreateDirectory(job->options) || failed(why, why_len, "cannot create", job->options, SDL_GetError());
+        char *above = ok ? SDL_strdup(job->options) : NULL, *end = above ? SDL_strrchr(above, '/') : NULL;
+        if (end && end != above) {
+            *end = '\0';
+            sync_folder(above);
+        }
+        SDL_free(above);
+    } else if (ok && !s->looked_at_options) {
+        s->looked_at_options = true;
+        SDL_EnumerateDirectory(job->options, clean_file, s);
+    }
+    if (ok) {
+        ok = write_temp(temp, job, why, why_len) && (rename_file(temp, main) || failed(why, why_len, "cannot replace", main, SDL_GetError()));
+        if (ok) sync_folder(job->options);
+        else SDL_RemovePath(temp);
+    }
+    SDL_free(temp);
+    SDL_free(main);
+    return ok;
+}
+
 // --- the thread ---
 
 static void free_job(SaveJob *job) {
     if (!job) return;
     free(job->data);
+    SDL_free(job->options);
     free(job);
 }
 
@@ -310,23 +352,26 @@ static int SDLCALL work(void *userdata) {
         --s->stats.waiting;
         s->writing = job->slot;
         s->is_writing = true;
+        s->is_writing_options = job->options != NULL;
         SDL_UnlockMutex(s->lock);
 
         char why[sizeof(s->error)] = "";
         const uint64_t start = SDL_GetTicksNS();
-        const bool ok = write_job(s, job, why, sizeof(why));
+        const bool ok = job->options ? write_options(s, job, why, sizeof(why)) : write_job(s, job, why, sizeof(why));
         const uint64_t us = (SDL_GetTicksNS() - start) / 1000;
 
         SDL_LockMutex(s->lock);
         s->is_writing = false;
         s->stats.last_us = us;
         if (ok) {
-            s->wrote = true;
+            if (job->options) s->options = SG_SAVE_OK;
+            else s->wrote = true;
             ++s->stats.written;
             s->stats.bytes += job->len;
         } else {
             ++s->stats.failed;
-            memcpy(s->error, why, sizeof(why));
+            memcpy(job->options ? s->options_error : s->error, why, sizeof(why));
+            if (job->options) s->options = SG_SAVE_FAILED;
         }
         free_job(job);
         SDL_BroadcastCondition(s->done);
@@ -418,13 +463,17 @@ uint64_t sausage_sdl_save_copies_error(uint64_t store, uint8_t *out, size_t out_
 
 static SDL_EnumerationResult SDLCALL clean_file(void *userdata, const char *folder, const char *name) {
     SaveStore *s = userdata;
-    const char *mark = SDL_strstr(name, ".sav.tmp.");
+    const char *mark = SDL_strstr(name, ".sav.tmp."), *number = mark ? mark + 9 : SDL_strncmp(name, "options.toml.tmp.", 17) == 0 ? name + 17 : "";
     char *path = NULL;
     SDL_PathInfo info;
-    if (!mark || !mark[9] || strspn(mark + 9, "0123456789") != strlen(mark + 9) || SDL_asprintf(&path, "%s%s", folder, name) < 0) return SDL_ENUM_CONTINUE;
+    if (!*number || strspn(number, "0123456789") != strlen(number) || SDL_asprintf(&path, "%s%s", folder, name) < 0) return SDL_ENUM_CONTINUE;
     // A clock that was set back makes a file of the future, which is no news either.
     const bool fresh = SDL_GetPathInfo(path, &info) && info.modify_time > (SDL_Time)s->seq - FRESH_NS && info.modify_time < (SDL_Time)s->seq + FRESH_NS;
-    if (!fresh && SDL_RemovePath(path)) ++s->stats.cleaned;
+    if (!fresh && SDL_RemovePath(path)) {
+        SDL_LockMutex(s->lock);
+        ++s->stats.cleaned;
+        SDL_UnlockMutex(s->lock);
+    }
     SDL_free(path);
     return SDL_ENUM_CONTINUE;
 }
@@ -522,6 +571,20 @@ static uint32_t refuse(SaveStore *s, const char *why) {
 
 #define BAD_NAME "a profile or slot name must be 1 to 64 characters from [a-z0-9_-]"
 
+// With the lock held. The newest wins, in the place of the one that waited for the same file.
+static void put_job(SaveStore *s, SaveJob *job) {
+    SaveJob **at = &s->first;
+    while (*at && !same_file(*at, job)) at = &(*at)->next;
+    if (*at) {
+        SaveJob *old = *at;
+        job->next = old->next;
+        free_job(old);
+        ++s->stats.replaced;
+    } else ++s->stats.waiting;
+    *at = job;
+    SDL_SignalCondition(s->work);
+}
+
 uint32_t sausage_sdl_save_write(uint64_t store, const uint8_t *profile, size_t profile_len, const uint8_t *slot, size_t slot_len, const uint8_t *data, size_t len) {
     SaveStore *s = store_of(store);
     Slot where;
@@ -538,18 +601,8 @@ uint32_t sausage_sdl_save_write(uint64_t store, const uint8_t *profile, size_t p
 
     SDL_LockMutex(s->lock);
     // What went wrong stays to be asked for until the next writes begin.
-    if (!s->first && !s->is_writing) s->error[0] = '\0';
-    SaveJob **at = &s->first;
-    while (*at && !same_slot(&(*at)->slot, &where)) at = &(*at)->next;
-    if (*at) {
-        // The newest wins, in the place of the one that waited.
-        SaveJob *old = *at;
-        job->next = old->next;
-        free_job(old);
-        ++s->stats.replaced;
-    } else ++s->stats.waiting;
-    *at = job;
-    SDL_SignalCondition(s->work);
+    if (!is_left(s, false)) s->error[0] = '\0';
+    put_job(s, job);
     SDL_UnlockMutex(s->lock);
     return 1;
 }
@@ -557,7 +610,7 @@ uint32_t sausage_sdl_save_write(uint64_t store, const uint8_t *profile, size_t p
 uint32_t sausage_sdl_save_status(uint64_t store) {
     SaveStore *s = store_of(store);
     SDL_LockMutex(s->lock);
-    const uint32_t out = s->first || s->is_writing ? SG_SAVE_PENDING : s->error[0] ? SG_SAVE_FAILED : s->wrote ? SG_SAVE_OK : SG_SAVE_IDLE;
+    const uint32_t out = is_left(s, false) ? SG_SAVE_PENDING : s->error[0] ? SG_SAVE_FAILED : s->wrote ? SG_SAVE_OK : SG_SAVE_IDLE;
     SDL_UnlockMutex(s->lock);
     return out;
 }
@@ -569,6 +622,39 @@ uint64_t sausage_sdl_save_error(uint64_t store, uint8_t *out, size_t out_len) {
     if (len) memcpy(out, s->error, len);
     SDL_UnlockMutex(s->lock);
     return len;
+}
+
+uint32_t sausage_sdl_options_write(uint64_t store, const uint8_t *folder, size_t folder_len, const uint8_t *text, size_t len) {
+    SaveStore *s = store_of(store);
+    SaveJob *job = folder_len ? calloc(1, sizeof(SaveJob)) : NULL;
+    if (job) {
+        job->options = SDL_strndup((const char *)folder, folder_len);
+        job->data = malloc(len ? len : 1);
+    }
+    const bool ok = job && job->options && job->data;
+    if (ok && len) memcpy(job->data, text, len);
+    if (ok) job->len = len;
+    else free_job(job);
+    SDL_LockMutex(s->lock);
+    if (ok) put_job(s, job);
+    else {
+        s->options = SG_SAVE_FAILED;
+        SDL_strlcpy(s->options_error, folder_len ? "out of memory" : "there is no settings folder", sizeof(s->options_error));
+    }
+    SDL_UnlockMutex(s->lock);
+    return ok;
+}
+
+uint32_t sausage_sdl_options_status(uint64_t store, uint8_t *out, size_t out_len, uint64_t *len, size_t len_count) {
+    SaveStore *s = store_of(store);
+    SDL_LockMutex(s->lock);
+    const uint32_t status = is_left(s, true) ? SG_SAVE_PENDING : s->options;
+    if (status != SG_SAVE_PENDING) s->options = SG_SAVE_IDLE;
+    const size_t n = status == SG_SAVE_FAILED ? SDL_min(strlen(s->options_error), out_len) : 0;
+    if (n) memcpy(out, s->options_error, n);
+    if (len_count) *len = n;
+    SDL_UnlockMutex(s->lock);
+    return status;
 }
 
 // --- reading ---
@@ -661,7 +747,7 @@ uint32_t sausage_sdl_save_delete(uint64_t store, const uint8_t *profile, size_t 
     SDL_LockMutex(s->lock);
     for (SaveJob **at = &s->first; *at;) {
         SaveJob *job = *at;
-        if (!same_slot(&job->slot, &where)) {
+        if (job->options || !same_slot(&job->slot, &where)) {
             at = &job->next;
             continue;
         }
@@ -671,7 +757,7 @@ uint32_t sausage_sdl_save_delete(uint64_t store, const uint8_t *profile, size_t 
         found = true;
     }
     // One that is being written would bring the slot back.
-    while (s->is_writing && same_slot(&s->writing, &where)) SDL_WaitCondition(s->done, s->lock);
+    while (s->is_writing && !s->is_writing_options && same_slot(&s->writing, &where)) SDL_WaitCondition(s->done, s->lock);
     SDL_UnlockMutex(s->lock);
 
     char *folder = path_of(s, where.profile, NULL, ""), *main = path_of(s, where.profile, where.name, ".sav"), *backup = path_of(s, where.profile, where.name, ".sav.bak");

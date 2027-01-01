@@ -1,6 +1,6 @@
 #pragma once
 // Save slots on disk (ADR 0028): <root>/<profile>/<slot>.sav, the version before it in <slot>.sav.bak, and one thread that
-// writes. A store needs no window. Use it from one thread.
+// writes them and options.toml. A store needs no window. Use it from one thread.
 #include "sdl3_shim.h"
 
 typedef struct SgSaveStats {
@@ -40,6 +40,11 @@ uint64_t sausage_sdl_save_list(uint64_t store, const uint8_t *profile, size_t pr
 void sausage_sdl_save_take(uint64_t store, uint8_t *out, size_t out_len);
 // Also the backup, and writes for the slot that wait. 0 when there was nothing.
 uint32_t sausage_sdl_save_delete(uint64_t store, const uint8_t *profile, size_t profile_len, const uint8_t *slot, size_t slot_len);
+// Copies the text, and returns. The thread writes it to options.toml in `folder`, which it makes. 0 when it was refused. The
+// status is that of the last one (SG_SAVE_*), and told once when it has ended. SG_SAVE_FAILED leaves why in `out`, and its length
+// in `len`. How saves go is not touched by it, but sausage_sdl_save_close waits for both.
+uint32_t sausage_sdl_options_write(uint64_t store, const uint8_t *folder, size_t folder_len, const uint8_t *text, size_t len);
+uint32_t sausage_sdl_options_status(uint64_t store, uint8_t *out, size_t out_len, uint64_t *len, size_t len_count);
 void sausage_sdl_save_stats(uint64_t store, SgSaveStats *out, size_t out_len);
 // For tests: a disk that takes its time. Writes wait until this is off.
 void sausage_sdl_save_hold(uint64_t store, uint32_t on);
