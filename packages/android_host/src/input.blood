@@ -1,7 +1,8 @@
-/// The pump's part for input and sound: events to pads and back to the system, pads that come and go, and whose turn it is to sound.
+/// The pump's part for input and sound: the one reader of Android's queue, which gives each event to the pads, the glass or back to the system; pads
+/// that come and go; and whose turn it is to sound.
 namespace android_host
 
-/// What only Java knows, and the queue of keys and motions. In csrc/input.c and csrc/system.c.
+/// What only Java knows, and the queue of keys, joysticks and fingers. In csrc/input.c and csrc/system.c.
 pub shareable extern service Device {
     /// Up to 32 events. Unless it gave 0, `input_done` has to follow: until then Android may not take the queue away.
     fn input_take(mut out: [InputEvent]) -> u32 = "sausage_android_input_take"
@@ -11,9 +12,11 @@ pub shareable extern service Device {
     fn pad(id: i32, mut out: [PadInfo]) = "sausage_android_pad"
     fn focus(want: u32) -> u32 = "sausage_android_focus"
     fn facts(mut out: [u32]) = "sausage_android_facts"
+    /// Has Android's thread look at the screen. What is new there comes as an `Event`.
+    fn look() = "sausage_android_look"
 }
 
-/// How often it looks for pads that came or went, in nanoseconds, and asks again for the sound that another app has.
+/// How often it looks for pads that came or went and for new insets, in nanoseconds, and asks again for the sound that another app has.
 priv const LOOK_EVERY: u64 = 500000000
 priv const ASK_EVERY: u64 = 1000000000
 
@@ -21,13 +24,17 @@ priv const ASK_EVERY: u64 = 1000000000
 pub struct InputStats {
     pub pads: u32 = 0u32
     pub pads_came: u32 = 0u32
-    /// Keys and motions that moved a pad, and those that went back to the system.
+    /// Keys and motions that were of use, and those that went back to the system.
     pub used: u64 = 0
     pub handed_back: u64 = 0
+    /// How often Back of the system was pressed.
+    pub backs: u64 = 0
 }
 
 struct Inputs {
     pads: Pads = Pads {}
+    glass: Glass = Glass {}
+    bindings: Vec<platform.KeyBinding> = platform.default_keys()
     /// All devices of the last look, pads or not, so that each is asked once what it is.
     known: [i32; 32] = [0i32; 32]
     looked: Option<u64> = .None
@@ -46,6 +53,7 @@ fn Inputs.ask(mut s: Inputs, id: i32) -> bool needs { Device } {
 fn Inputs.look(mut s: Inputs, now: u64) needs { Device } {
     if s.looked is .Some(at) && now - at < LOOK_EVERY { return }
     s.looked = .Some(now)
+    Device.look()
     let ids = [0i32; 32]
     let n = Device.devices(mut ids).to_u64()
     s.pads.keep(ids[0..n])
@@ -53,10 +61,10 @@ fn Inputs.look(mut s: Inputs, now: u64) needs { Device } {
     s.known = ids
 }
 
-/// All that waits. A pad that speaks before a look has found it is asked for at once.
-fn Inputs.read(mut s: Inputs, now: u64) needs { Device } {
+/// All that waits: nothing stays in the queue, also while the game sleeps, as Android ends an app that leaves an event there for 5 seconds. Nobody
+/// else reads it. A pad that speaks before a look has found it is asked for at once.
+fn Inputs.read(mut s: Inputs, now: u64, asleep: bool) needs { Device } {
     s.pads.begin()
-    s.look(now)
     let events = [InputEvent {}; 32]
     while true {
         let n = Device.input_take(mut events).to_u64()
@@ -64,8 +72,14 @@ fn Inputs.read(mut s: Inputs, now: u64) needs { Device } {
         let used = [0u32; 32]
         for i in 0..n {
             let e = events[i]
-            if from_pad(e.source) && s.pads.slot(e.device) is .None { let _ = s.ask(e.device) }
-            if s.pads.take(e) { used[i] = 1u32; s.stats.used += 1 } else { s.stats.handed_back += 1 }
+            let of_use = if e.kind == .Touch { s.glass.take(e, asleep); true } else if e.is_back() {
+                if s.glass.back(e, asleep) { s.stats.backs += 1 }
+                true
+            } else {
+                if from_pad(e.source) && s.pads.slot(e.device) is .None { let _ = s.ask(e.device) }
+                s.pads.take(e)
+            }
+            if of_use { used[i] = 1u32; s.stats.used += 1 } else { s.stats.handed_back += 1 }
         }
         Device.input_done(used[0..n])
     }
@@ -122,15 +136,43 @@ pub fn Session.poll_raw_pads(s: Session, mut out: [platform.RawPadState; 8]) -> 
 /// Off when the game gives the pads their seats (ADR 0072). Then `Input.poll` has none.
 pub fn Session.set_auto_seats(s: Session, on: bool) { std.hot.with_box_mut<State, ()>(s.handle) { mut o => o.inputs.pads.own_seats = !on } }
 
-/// Pads in their seats. There is no keyboard: its keys go back to the system.
-pub layer Input(handle: u64): platform.Input {
-    fn poll() -> platform.InputFrame {
-        std.hot.with_box<State, platform.InputFrame>(handle) { o =>
-            platform.InputFrame { seats: o.inputs.pads.seated(), view_w: o.window.pixel_w, view_h: o.window.pixel_h, quit: if o.quit { 1u32 } else { 0u32 } }
-        }
+/// A frame of what the pumps before have read. Seat 0 has the mouse that stands for a finger and Back beside its pad.
+priv fn poll_frame(handle: u64, waiting: platform.InputFrame, ticked: bool) -> platform.InputFrame needs { Android } {
+    let o = std.hot.box_take<State>(handle)
+    defer std.hot.box_put(handle, move o)
+    let fingers = o.inputs.glass.touches.poll(waiting.touch.ended_count(), ticked)
+    if o.inputs.glass.touches.take_problem() is .Some(d) { Android.say(std.bytes.of_str(std.json.encode(d))) }
+    let f = platform.InputFrame { seats: o.inputs.pads.seated(), view_w: o.window.pixel_w, view_h: o.window.pixel_h, quit: if o.quit { 1u32 } else { 0u32 }, touch: fingers.touch, dropped: o.inputs.glass.touches.take_dropped() }
+    let seat = f.seats[0]
+    let keys = platform.press_keys(o.inputs.bindings, [], if fingers.mouse is .Some(m) && m.down { platform.MOUSE_LEFT } else { 0u32 })
+    seat.buttons |= keys.buttons
+    seat.ui_buttons |= keys.ui_buttons
+    seat.mouse_buttons = keys.mouse_buttons
+    seat.mouse_down = keys.mouse_down
+    if fingers.mouse is .Some(m) { seat.mouse_x = m.x; seat.mouse_y = m.y }
+    if seat.family == .None { seat.family = .KeyboardMouse }
+    if o.inputs.glass.backs.poll(ticked) { seat.ui_buttons |= platform.UI_CANCEL | platform.UI_BACK }
+    f.seats[0] = seat
+    f
+}
+
+/// `platform.Input.poll` for a game that polls more often than it ticks, as `web_host.Session.poll_after`, once after each pump:
+/// `input = input.followed_by(host.poll_after(input, ticked))`. Ended fingers that a tick has no room for beside `waiting`, which is that input, wait for
+/// the next poll. `ticked` says whether a tick ran since the last one: a Back, and a mouse that stands for a finger, go up only after a tick has
+/// seen them down.
+pub fn Session.poll_after(s: Session, waiting: platform.InputFrame, ticked: bool) -> platform.InputFrame needs { Android } { poll_frame(s.handle, waiting, ticked) }
+
+/// The fingers as they wait between Android and the ticks.
+pub fn Session.touches(s: Session) -> platform.HostTouchesView { std.hot.with_box<State, platform.HostTouchesView>(s.handle) { o => o.inputs.glass.touches.view() } }
+
+/// Pads in their seats, fingers, and Back. There is no keyboard: its keys go back to the system.
+pub layer Input(handle: u64): platform.Input needs { Android } {
+    fn poll() -> platform.InputFrame { poll_frame(handle, platform.InputFrame {}, true) }
+    fn bind_keys(bindings: [platform.KeyBinding]) fails { core.Diagnostic } {
+        platform.check_key_bindings(bindings)?
+        std.hot.with_box_mut<State, ()>(handle) { mut o => o.inputs.bindings = bindings.to_vec() }
     }
-    fn bind_keys(bindings: [platform.KeyBinding]) fails { core.Diagnostic } { platform.check_key_bindings(bindings)? }
-    /// The screen does not give its fingers yet.
-    fn take_touches(on: bool) {}
+    /// Fingers, and pens that touch. Without it the first of them is the left mouse button.
+    fn take_touches(on: bool) { std.hot.with_box_mut<State, ()>(handle) { mut o => o.inputs.glass.touches.take(on) } }
     fn key_label(scancode: u16, mut out: [u8]) -> u32 { 0u32 }
 }

@@ -1,5 +1,6 @@
 /* Android throws away what a program writes to stdout and stderr. Here both end in its log, a line each. */
 #include "android_host.h"
+#include <stdio.h>
 #include <string.h>
 
 void sausage_android_lines_end(SausageAndroidLines *l) {
@@ -35,6 +36,9 @@ void sausage_android_lines_add(SausageAndroidLines *l, const char *text, size_t 
         l->used = left;
     }
 }
+
+/* What the host itself has to say. */
+void sausage_android_say(const char *text, size_t len) { fprintf(stderr, "%.*s\n", (int)(len < 1u << 20 ? len : 1u << 20), text); }
 
 /* For tests: the lines that `text` gives, each with a `|` after it. Returns their length. */
 static char *told;

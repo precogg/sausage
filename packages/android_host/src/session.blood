@@ -1,6 +1,8 @@
 namespace android_host
 
 priv const AT_ONCE: u64 = 32
+/// How long a game that sleeps leaves an event of input in the queue, in milliseconds.
+priv const DOZE: u32 = 500u32
 
 priv struct State {
     queue: u64
@@ -24,6 +26,8 @@ priv struct State {
     inputs: Inputs = Inputs {}
     sound: Sound = Sound {}
     device: DeviceSignals = DeviceSignals {}
+    /// Whether the screen is another one than when `device` was read.
+    changed: bool = false
 }
 
 /// What a round of the pump asks for.
@@ -75,10 +79,13 @@ fn State.take(mut s: State, wait_ms: u32) needs { Android, Device } {
     }
     let now = Android.now()
     s.clock.tick(now, s.life.suspended())
-    s.inputs.read(now)
+    // In its sleep it only answers what comes.
+    if !(s.life.suspended() && s.slept) { s.inputs.look(now) }
+    s.inputs.read(now, s.life.suspended())
+    s.inputs.glass.view(s.window.pixel_w, s.window.pixel_h)
     s.sound.follow(now, s.life.phase is .Running)
     // The system does not start the game anew when it changes, as a phone that folds does.
-    if s.life.phase != before && s.life.phase is .Running { s.device = DeviceSignals.read() }
+    if s.life.phase != before && s.life.phase is .Running || s.changed { s.device = DeviceSignals.read(); s.changed = false }
 }
 
 fn State.apply(mut s: State, e: Event) {
@@ -87,12 +94,20 @@ fn State.apply(mut s: State, e: Event) {
     s.seen = e.seq
     let after = s.life
     if after.phase is .Destroyed { s.quit = true }
+    if e.what() is .Screen {
+        s.inputs.glass.look(e)
+        s.window.content_scale = e.dpi.to_f32() / 160.0f32
+        s.changed = true
+    }
     if after.window != before.window {
+        s.inputs.glass.let_go(e.at)
         if after.window.valid() {
             s.window.pixel_w = after.window.width
             s.window.pixel_h = after.window.height
             s.window.logical_w = after.window.width
             s.window.logical_h = after.window.height
+            // Here, so that a finger that comes after this stays.
+            s.inputs.glass.view(after.window.width, after.window.height)
             s.tell(.Resized { pixel_w: after.window.width, pixel_h: after.window.height })
         }
         if after.window.valid() != before.window.valid() {
@@ -102,12 +117,13 @@ fn State.apply(mut s: State, e: Event) {
     }
     if after.focused != before.focused {
         s.window.focused = after.focused
-        if after.focused { s.sound.again = true } else { s.inputs.pads.rest() }
+        if after.focused { s.sound.again = true } else { s.inputs.pads.rest(); s.inputs.glass.let_go(e.at) }
         s.tell(.FocusChanged { focused: after.focused })
     }
     if after.suspended() != before.suspended() {
         s.window.minimized = after.suspended()
         s.inputs.pads.rest()
+        if after.suspended() { s.inputs.glass.let_go(e.at); s.inputs.glass.backs = Backs {} }
         s.tell(.Minimized { minimized: after.suspended() })
     }
 }
@@ -129,9 +145,9 @@ fn State.step(mut s: State) -> Step {
     .Suspended
 }
 
-/// How long the pump may wait: until the next word when the game was told to sleep, and about a frame when nothing paces it.
+/// How long the pump may wait: until the next word when the game was told to sleep, though never so long that input stays unread, and about a frame when nothing paces it.
 fn State.patience(s: State) -> u32 {
-    if s.quit { 0u32 } else if s.life.suspended() && s.slept { FOREVER } else if s.shown == 0 && !s.life.suspended() { 16u32 } else { 0u32 }
+    if s.quit { 0u32 } else if s.life.suspended() && s.slept { DOZE } else if s.shown == 0 && !s.life.suspended() { 16u32 } else { 0u32 }
 }
 
 /// A round without a flat window, for whoever shows pictures in another way, as OpenXR does. `Session.pump` is for a flat app.
@@ -239,6 +255,9 @@ pub struct Stats {
     /// Lines of stdout and stderr that went to Android's log.
     pub log_lines: u64 = 0
     pub input: InputStats = InputStats {}
+    pub touch: platform.HostTouchesView = platform.HostTouchesView {}
+    /// What to keep clear of at each edge, in pixels.
+    pub safe: platform.SafeInsets = platform.SafeInsets {}
     pub focus: Focus = .Open
     pub device: DeviceSignals = DeviceSignals {}
     /// How many packs were opened in the APK, each time counted, and their bytes together.
@@ -254,7 +273,7 @@ pub fn Session.stats(s: Session) -> Stats needs { Android, Device } {
             lifecycle: o.life, surface: o.shown != 0, attached: o.attached, refusals: o.refusals, error: o.error.clone(),
             played_s: o.clock.passed.to_f64() / 1000000000.0, slept_s: o.clock.slept.to_f64() / 1000000000.0, queue_peak: 0u32, untold: o.untold,
             memory: sys[0], heat: heat(sys[1], sys[2] != 0), log_lines: sys[3],
-            input: InputStats { pads: o.inputs.pads.count(), ..o.inputs.stats }, focus: o.sound.focus, device: o.device,
+            input: InputStats { pads: o.inputs.pads.count(), ..o.inputs.stats }, touch: o.inputs.glass.touches.view(), safe: o.inputs.glass.safe, focus: o.sound.focus, device: o.device,
         }
     }
     let seen = [0u64; 2]
@@ -271,7 +290,9 @@ priv fn word(name: str) -> str { name[(name.find(".") ?? 0) + 1..].clone() }
 pub fn Stats.text(s: Stats) -> str {
     let l = s.lifecycle
     let window = if l.window.raw == 0 { "no window" } else { "window ${l.window.width}x${l.window.height}" }
+    let t = s.touch
+    let glass = if t.points == 0.0f32 { "no touch screen" } else { "${t.down} fingers down of ${if t.taken { "a game that takes them" } else { "a game with a mouse" }}, ${t.waiting} waiting, ${t.dropped} lost, ${t.points} pixels to a point, clear of ${s.safe.left.to_u32()} ${s.safe.top.to_u32()} ${s.safe.right.to_u32()} ${s.safe.bottom.to_u32()}" }
     let error = if s.error.is_empty() { "" } else { ", ${s.refusals} windows refused: ${s.error}" }
-    "${word("${l.phase}")}, ${window}, ${if s.surface { "shown" } else { "not shown" }}, ${l.windows} windows came and ${l.windows_gone} went, ${s.attached} surfaces, ${l.pauses} pauses, played ${s.played_s} s, slept ${s.slept_s} s, ${l.events} events (at most ${s.queue_peak} at once), ${s.memory / 1048576} MB, heat ${word("${s.heat}")}, ${l.low_memory} warnings of low memory, ${s.log_lines} lines logged, ${s.packs} packs opened with ${s.pack_bytes / 1048576} MB, ${s.input.pads} pads (${s.input.used} events used, ${s.input.handed_back} handed back), sound ${word("${s.focus}")}${error}"
+    "${word("${l.phase}")}, ${window}, ${if s.surface { "shown" } else { "not shown" }}, ${l.windows} windows came and ${l.windows_gone} went, ${s.attached} surfaces, ${l.pauses} pauses, played ${s.played_s} s, slept ${s.slept_s} s, ${l.events} events (at most ${s.queue_peak} at once), ${s.memory / 1048576} MB, heat ${word("${s.heat}")}, ${l.low_memory} warnings of low memory, ${s.log_lines} lines logged, ${s.packs} packs opened with ${s.pack_bytes / 1048576} MB, ${s.input.pads} pads (${s.input.used} events used, ${s.input.handed_back} handed back), ${s.input.backs} times Back, ${glass}, sound ${word("${s.focus}")}${error}"
 }
 pub fn Stats.json(s: Stats) -> str { std.json.encode(s) }

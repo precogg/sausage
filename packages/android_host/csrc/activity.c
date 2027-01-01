@@ -9,8 +9,10 @@ void sausage_android_create(uint64_t activity) { (void)activity; }
 void sausage_android_system(uint64_t *out, size_t room) { for (size_t i = 0; i < room; i++) out[i] = 0; }
 void sausage_android_java(uint64_t *out, size_t room) { for (size_t i = 0; i < room; i++) out[i] = 0; }
 uint32_t sausage_android_property(const char *name, char *out, size_t room) { (void)name, (void)out, (void)room; return 0; }
+void sausage_android_look(void) {}
 #else
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
@@ -19,6 +21,7 @@ uint32_t sausage_android_property(const char *name, char *out, size_t room) { (v
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/system_properties.h>
 #include <errno.h>
 #include <unistd.h>
@@ -34,7 +37,7 @@ __attribute__((visibility("hidden"))) int statx(int dir, const char *path, int f
 
 /* Blood links only what a package names for all systems, and a desktop has neither library. They are in every app's reach. */
 #define IN_ANDROID(X) \
-    X(ANativeActivity_finish) X(ANativeWindow_getWidth) X(ANativeWindow_getHeight)
+    X(ANativeActivity_finish) X(ANativeWindow_getWidth) X(ANativeWindow_getHeight) X(ALooper_forThread) X(ALooper_addFd)
 #define FIELD(name) __typeof__(name) *name;
 static struct { IN_ANDROID(FIELD) __typeof__(__android_log_write) *log_write; void *android; } sys;
 
@@ -74,6 +77,10 @@ static struct {
     uint64_t queue;
     pthread_t thread;
     int running;
+    /* Only for Android's thread: the window, its size and the screen as the game was told of them. */
+    ANativeWindow *window;
+    uint32_t width, height;
+    SausageAndroidEvent screen;
 } g;
 
 /* ---- The log */
@@ -135,19 +142,70 @@ static void put(uint32_t kind, uint32_t value, uint32_t wait_ms) {
 }
 static void put_window(uint32_t kind, ANativeWindow *w, uint32_t wait_ms) {
     int32_t width = sys.ANativeWindow_getWidth(w), height = sys.ANativeWindow_getHeight(w);
-    sausage_android_put(g.queue, (SausageAndroidEvent){ .kind = kind, .window = (uint64_t)(uintptr_t)w, .width = width > 0 ? (uint32_t)width : 0, .height = height > 0 ? (uint32_t)height : 0 }, wait_ms);
+    g.width = width > 0 ? (uint32_t)width : 0, g.height = height > 0 ? (uint32_t)height : 0;
+    sausage_android_put(g.queue, (SausageAndroidEvent){ .kind = kind, .window = (uint64_t)(uintptr_t)w, .width = g.width, .height = g.height }, wait_ms);
+}
+
+/* Tells of the screen if it is another one than the game knows, and first of the window's size: there are devices on which that changes
+ * without a word, and a phone that is turned over keeps its size while the camera goes to the other side. */
+static void look(void) {
+    SausageAndroidEvent now = { .kind = EV_SCREEN };
+    if (!g.activity) return;
+    if (g.window) {
+        int32_t width = sys.ANativeWindow_getWidth(g.window), height = sys.ANativeWindow_getHeight(g.window);
+        if (width > 0 && height > 0 && ((uint32_t)width != g.width || (uint32_t)height != g.height)) put_window(EV_RESIZE, g.window, 0);
+    }
+    sausage_android_read_screen(&now);
+    if (g.screen.kind && g.screen.dpi == now.dpi && g.screen.touch == now.touch && !memcmp(g.screen.insets, now.insets, sizeof now.insets)) return;
+    g.screen = now;
+    sausage_android_put(g.queue, now, 0);
+}
+
+/* The game's thread asks for a look by this, twice a second. Nothing in Android tells a NativeActivity of new insets alone. */
+static int asks = -1;
+static int asked_to_look(int fd, int events, void *unused) {
+    uint64_t n;
+    (void)events, (void)unused;
+    if (read(fd, &n, sizeof n) > 0) look();
+    return 1;
+}
+/* Once for the process: its thread and that one's looper stay. */
+static void open_looks(void) {
+    if (asks >= 0) return;
+    ALooper *looper = sys.ALooper_forThread();
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (!looper || fd < 0 || sys.ALooper_addFd(looper, fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, asked_to_look, NULL) != 1) {
+        if (fd >= 0) close(fd);
+        tell("no word from the game to Android's thread: new insets are seen only when the window changes");
+        return;
+    }
+    asks = fd;
 }
 
 static void on_start(ANativeActivity *a) { (void)a; put(EV_START, 0, 0); }
 static void on_resume(ANativeActivity *a) { (void)a; put(EV_RESUME, 0, 0); }
 static void on_pause(ANativeActivity *a) { (void)a; put(EV_PAUSE, 0, PAUSE_MS); }
 static void on_stop(ANativeActivity *a) { (void)a; put(EV_STOP, 0, 0); }
-static void on_focus(ANativeActivity *a, int focused) { (void)a; put(EV_FOCUS, focused != 0, 0); }
+static void on_focus(ANativeActivity *a, int focused) {
+    (void)a;
+    put(EV_FOCUS, focused != 0, 0);
+    /* Older systems show the bars again when another window was in front. */
+    if (focused) sausage_android_fill_screen(0);
+    look();
+}
 static void on_low_memory(ANativeActivity *a) { (void)a; put(EV_LOW_MEMORY, 0, 0); }
-static void on_window(ANativeActivity *a, ANativeWindow *w) { (void)a; put_window(EV_WINDOW, w, 0); }
-static void on_resized(ANativeActivity *a, ANativeWindow *w) { (void)a; put_window(EV_RESIZE, w, 0); }
+static void on_window(ANativeActivity *a, ANativeWindow *w) {
+    (void)a;
+    /* The screen first, so that whoever waits for the window has its insets too. */
+    look();
+    g.window = w;
+    put_window(EV_WINDOW, w, 0);
+}
+static void on_resized(ANativeActivity *a, ANativeWindow *w) { (void)a; put_window(EV_RESIZE, w, 0); look(); }
+static void on_content_rect(ANativeActivity *a, const ARect *r) { (void)a, (void)r; look(); }
+static void on_configuration(ANativeActivity *a) { (void)a; look(); }
 /* The window is gone once this returns, so it waits for as long as the game draws there. */
-static void on_window_gone(ANativeActivity *a, ANativeWindow *w) { (void)a; put_window(EV_WINDOW_GONE, w, SAUSAGE_ANDROID_FOREVER); }
+static void on_window_gone(ANativeActivity *a, ANativeWindow *w) { (void)a; g.window = NULL; put_window(EV_WINDOW_GONE, w, SAUSAGE_ANDROID_FOREVER); }
 
 static void on_input(ANativeActivity *a, AInputQueue *q) { (void)a; sausage_android_set_input(q); }
 static void on_input_gone(ANativeActivity *a, AInputQueue *q) { (void)a, (void)q; sausage_android_set_input(NULL); }
@@ -157,7 +215,8 @@ static void on_destroy(ANativeActivity *a) {
     if (g.running) pthread_join(g.thread, NULL);
     g.running = 0;
     (*a->env)->DeleteGlobalRef(a->env, g.object);
-    g.object = NULL, g.activity = NULL;
+    g.object = NULL, g.activity = NULL, g.window = NULL;
+    memset(&g.screen, 0, sizeof g.screen);
 }
 
 /* `ANativeActivity_onCreate` in src/entry.blood. */
@@ -184,6 +243,10 @@ void sausage_android_create(uint64_t activity) {
     a->callbacks->onNativeWindowDestroyed = on_window_gone;
     a->callbacks->onInputQueueCreated = on_input;
     a->callbacks->onInputQueueDestroyed = on_input_gone;
+    a->callbacks->onContentRectChanged = on_content_rect;
+    a->callbacks->onConfigurationChanged = on_configuration;
+    sausage_android_fill_screen(1);
+    open_looks();
     /* Blood's own threads get as much as on a desktop, and Android's get 1 MB. */
     pthread_attr_t as;
     pthread_attr_init(&as);
@@ -196,6 +259,12 @@ void sausage_android_create(uint64_t activity) {
 /* ---- For the game's thread */
 
 uint64_t sausage_android_queue(void) { return g.queue; }
+
+/* Asks Android's thread to look at the screen. */
+void sausage_android_look(void) {
+    uint64_t one = 1;
+    if (asks >= 0 && write(asks, &one, sizeof one) < 0) { /* It has not looked since the last time, and will. */ }
+}
 
 /* The callbacks wait for the game to end before it goes. */
 ANativeActivity *sausage_android_activity(void) { return g.activity; }

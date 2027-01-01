@@ -1,5 +1,6 @@
-/* What only Java knows: which gamepads are there, whose turn it is to sound, and what kind of device this is. All calls go to classes of the system,
- * as there is no Java of ours, and come from the game's thread. That is never back in Java, so each call lets go of its references by itself. */
+/* What only Java knows: which gamepads are there, whose turn it is to sound, what kind of device this is, and what its screen keeps for itself. All
+ * calls go to classes of the system, as there is no Java of ours. Those about the screen come from Android's thread, as views want it, and the others
+ * from the game's. That one is never back in Java, so each call lets go of its references by itself. */
 #include "android_host.h"
 #include <string.h>
 
@@ -78,6 +79,102 @@ static jobject service(JNIEnv *env, jobject activity, const char *name) {
     jobject o;
     OBJECT(o, env, activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", (*env)->NewStringUTF(env, name));
     return o;
+}
+
+/* A method of a class that the SDK names, for an object whose own class is one of the system's hidden ones. */
+static jmethodID method_of(JNIEnv *env, const char *name, const char *what, const char *type) {
+    jclass c = (*env)->FindClass(env, name);
+    jmethodID m = bad(env) || !c ? NULL : (*env)->GetMethodID(env, c, what, type);
+    return bad(env) ? NULL : m;
+}
+static jobject part(JNIEnv *env, jobject o, const char *name, const char *what, const char *type) {
+    jmethodID m = o ? method_of(env, name, what, type) : NULL;
+    jobject r = m ? (*env)->CallObjectMethod(env, o, m) : NULL;
+    return bad(env) ? NULL : r;
+}
+static uint32_t edge(JNIEnv *env, jobject o, const char *name, const char *what) {
+    jmethodID m = o ? method_of(env, name, what, "()I") : NULL;
+    jint n = m ? (*env)->CallIntMethod(env, o, m) : 0;
+    return bad(env) || n < 0 ? 0 : (uint32_t)n;
+}
+static void set_to(JNIEnv *env, jobject o, const char *name, const char *what, jint value) {
+    jmethodID m = o ? method_of(env, name, what, "(I)V") : NULL;
+    if (m) (*env)->CallVoidMethod(env, o, m, value);
+    bad(env);
+}
+
+/* ---- The screen, on Android's thread */
+
+/* The game gets the whole screen, with the part around a camera, and the system's bars are away until somebody swipes them in. `first` is before
+ * the window is there, and the only time that its own settings are written. */
+void sausage_android_fill_screen(int first) {
+    jobject activity;
+    JNIEnv *env = enter(&activity);
+    if (!env) return;
+    int sdk = sausage_android_activity()->sdkVersion;
+    jobject window = part(env, activity, "android/app/Activity", "getWindow", "()Landroid/view/Window;");
+    jobject look = first ? part(env, window, "android/view/Window", "getAttributes", "()Landroid/view/WindowManager$LayoutParams;") : NULL;
+    if (look) {
+        jclass c = (*env)->FindClass(env, "android/view/WindowManager$LayoutParams");
+        jfieldID cutout = bad(env) || !c ? NULL : (*env)->GetFieldID(env, c, "layoutInDisplayCutoutMode", "I");
+        jmethodID set = bad(env) || !cutout ? NULL : method_of(env, "android/view/Window", "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V");
+        if (set) {
+            (*env)->SetIntField(env, look, cutout, sdk >= 30 ? 3 /* ALWAYS */ : 1 /* SHORT_EDGES */);
+            (*env)->CallVoidMethod(env, window, set, look);
+            bad(env);
+        }
+    }
+    if (sdk >= 30) {
+        static const char CONTROLLER[] = "android/view/WindowInsetsController";
+        jobject controller = part(env, window, "android/view/Window", "getInsetsController", "()Landroid/view/WindowInsetsController;");
+        jclass types = controller ? (*env)->FindClass(env, "android/view/WindowInsets$Type") : NULL;
+        jmethodID bars = bad(env) || !types ? NULL : (*env)->GetStaticMethodID(env, types, "systemBars", "()I");
+        jint all = bad(env) || !bars ? 0 : (*env)->CallStaticIntMethod(env, types, bars);
+        if (!bad(env) && all) {
+            set_to(env, controller, CONTROLLER, "setSystemBarsBehavior", 2 /* BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE */);
+            set_to(env, controller, CONTROLLER, "hide", all);
+        }
+    } else {
+        jobject view = part(env, window, "android/view/Window", "getDecorView", "()Landroid/view/View;");
+        /* LAYOUT_STABLE, LAYOUT_HIDE_NAVIGATION, LAYOUT_FULLSCREEN, HIDE_NAVIGATION, FULLSCREEN and IMMERSIVE_STICKY. */
+        set_to(env, view, "android/view/View", "setSystemUiVisibility", 0x1706);
+    }
+    leave(env);
+}
+
+/* The parts of the screen that the camera or a bar that is there now takes, and how large its points are. */
+void sausage_android_read_screen(SausageAndroidEvent *out) {
+    static const char INSETS[] = "android/view/WindowInsets", CUTOUT[] = "android/view/DisplayCutout";
+    static const char *const BARS[4] = { "getSystemWindowInsetLeft", "getSystemWindowInsetTop", "getSystemWindowInsetRight", "getSystemWindowInsetBottom" };
+    static const char *const SAFE[4] = { "getSafeInsetLeft", "getSafeInsetTop", "getSafeInsetRight", "getSafeInsetBottom" };
+    ANativeActivity *a = sausage_android_activity();
+    void *lib = sausage_android_library();
+    AConfiguration *(*new_one)(void) = (AConfiguration *(*)(void))dlsym(lib, "AConfiguration_new");
+    void (*drop)(AConfiguration *) = (void (*)(AConfiguration *))dlsym(lib, "AConfiguration_delete");
+    void (*fill)(AConfiguration *, AAssetManager *) = (void (*)(AConfiguration *, AAssetManager *))dlsym(lib, "AConfiguration_fromAssetManager");
+    int32_t (*density)(AConfiguration *) = (int32_t (*)(AConfiguration *))dlsym(lib, "AConfiguration_getDensity");
+    int32_t (*glass)(AConfiguration *) = (int32_t (*)(AConfiguration *))dlsym(lib, "AConfiguration_getTouchscreen");
+    AConfiguration *c = new_one && drop && fill && density && glass && a && a->assetManager ? new_one() : NULL;
+    if (c) {
+        fill(c, a->assetManager);
+        int32_t dpi = density(c);
+        out->dpi = dpi > 0 && dpi < ACONFIGURATION_DENSITY_ANY ? (uint32_t)dpi : 160;
+        out->touch = glass(c) != ACONFIGURATION_TOUCHSCREEN_NOTOUCH;
+        drop(c);
+    }
+    jobject activity;
+    JNIEnv *env = enter(&activity);
+    if (!env) return;
+    jobject window = part(env, activity, "android/app/Activity", "getWindow", "()Landroid/view/Window;");
+    jobject view = part(env, window, "android/view/Window", "getDecorView", "()Landroid/view/View;");
+    /* None before the window is on the screen. */
+    jobject insets = part(env, view, "android/view/View", "getRootWindowInsets", "()Landroid/view/WindowInsets;");
+    jobject cutout = part(env, insets, INSETS, "getDisplayCutout", "()Landroid/view/DisplayCutout;");
+    for (int i = 0; i < 4; i++) {
+        uint32_t bar = edge(env, insets, INSETS, BARS[i]), camera = edge(env, cutout, CUTOUT, SAFE[i]);
+        out->insets[i] = bar > camera ? bar : camera;
+    }
+    leave(env);
 }
 
 /* ---- Gamepads. There is no word when one comes, as the listener would have to be Java of ours. But InputDevice keeps the list up to date in this

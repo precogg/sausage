@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 enum { ROOM = 64 };
 
@@ -54,6 +55,7 @@ uint32_t sausage_android_put(uint64_t queue, SausageAndroidEvent e, uint32_t wai
     while (q->put - q->taken == ROOM && !q->ended) pthread_cond_wait(&q->changed, &q->lock);
     if (q->ended) return pthread_mutex_unlock(&q->lock), 1u;
     e.seq = ++q->put;
+    if (!e.at) e.at = sausage_android_now();
     q->events[(e.seq - 1) % ROOM] = e;
     uint32_t held = (uint32_t)(q->put - q->taken);
     if (held > q->peak) q->peak = held;
@@ -126,18 +128,19 @@ uint32_t sausage_android_put_now(uint64_t queue, const SausageAndroidEvent *e, s
     for (size_t i = 0; i < count; i++) last = sausage_android_put(queue, e[i], 0);
     return last;
 }
-/* Puts events from a thread of its own, waits for each, and notes when the last was done. */
-typedef struct { uint64_t queue, done_at; SausageAndroidEvent e; uint32_t wait_ms, over; pthread_t thread; } Waiter;
+/* Puts an event from a thread of its own after that time, waits for it, and notes when it was done. */
+typedef struct { uint64_t queue, done_at; SausageAndroidEvent e; uint32_t wait_ms, after_ms, over; pthread_t thread; } Waiter;
 static void *waits(void *p) {
     Waiter *w = p;
+    usleep(w->after_ms * 1000u);
     w->over = sausage_android_put(w->queue, w->e, w->wait_ms);
     w->done_at = sausage_android_now();
     return NULL;
 }
-uint64_t sausage_android_waiter(uint64_t queue, const SausageAndroidEvent *e, size_t count, uint32_t wait_ms) {
+uint64_t sausage_android_waiter(uint64_t queue, const SausageAndroidEvent *e, size_t count, uint32_t wait_ms, uint32_t after_ms) {
     Waiter *w = calloc(1, sizeof *w);
     if (!w || !count) return free(w), 0;
-    w->queue = queue, w->e = e[0], w->wait_ms = wait_ms;
+    w->queue = queue, w->e = e[0], w->wait_ms = wait_ms, w->after_ms = after_ms;
     if (pthread_create(&w->thread, NULL, waits, w)) return free(w), 0;
     return (uint64_t)(uintptr_t)w;
 }
