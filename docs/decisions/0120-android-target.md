@@ -106,7 +106,7 @@ Without a key in the environment it signs with a debug key, which it makes with 
 | 2 | Packs, saves, options; `render` and `box3d` in `examples/sandbox_android` | 1 | The lit cube falls. A save outlives a forced stop. With 150 MB of packs, opening them adds less than 10 MB of memory, and reading every asset once leaves no more than what the game kept. A compressed pack is refused. Opening and closing ten times leaves no descriptor open. The picture matches the desktop's within 2/255, apart from known rounding | planned |
 | 3 | AAudio device, gamepads, `HostFacts`, both ABI numbers | 1 | 10 minutes without an underrun. A gamepad moves the cube, and the sandbox prints the facts of a headset. Sound stops on pause, and comes back after that and after headphones are pulled. An old game library is refused, and a game on SDL runs as before | planned |
 | 4 | Release signing, symbols kept beside the APK, entries in `compat/checks.toml` | 2 | A crash on the device becomes a trace with names. A signed release installs over the one before | planned |
-| 5 | Phones: touch, rotation, insets, photo export to shared storage, quality by heat and power, `.aab` | 2, and an ADR for touch | Its own ADR sets this | deferred |
+| 5 | Phones: photo export to shared storage, quality by heat and power, `.aab`. Touch, rotation and insets are slice 7 of [ADR 0122](0122-touch-input.md) | 2 | Set when it is taken up | deferred |
 | 6 | Hot reload on a device over `adb` | 2 | Save to picture in less than 5 s. A bad build rolls back | undecided |
 
 ## Alternatives considered

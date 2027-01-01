@@ -1,15 +1,16 @@
 # ADR 0122: Touch Input: Fingers in the Tick, One Owner for Each, and Sticks on the Glass
 
 - **Date:** 2026-12-31
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2027-01-01, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0067](0067-text-entry-in-the-state-and-controls-the-game-draws.md), [ADR 0072](0072-a-game-seats-its-own-pads.md), [ADR 0084](0084-headless-replay.md), [ADR 0114](0114-web-stack.md), [ADR 0120](0120-android-target.md), [ADR 0121](0121-openxr-stereo-and-6dof.md)
 - **Requires:** [ADR 0120](0120-android-target.md) slices 1 to 3 for slice 7 only
 
-## Open questions
+## Open questions (all answered as recommended)
 
-1. **Are fingers a part of `InputFrame`?** Poses are, and takes, loops and tests then have them. The frame that is being played grows by 216 bytes, to 896; the recorder keeps none of it without a touch screen. The other way is a service of its own, whose bytes the game would have to keep for replays. *(Recommended: in `InputFrame`.)*
-2. **Browser first, or Android first?** ADR 0120 has not run on a device yet, and a page needs only a phone with WebGPU. *(Recommended: browser, slice 6, then Android, slice 7. If no phone at hand has WebGPU, slice 7 closes the test on hardware.)*
-3. **How does text get in on a phone, later?** Key events alone are not enough, as a system keyboard need not send any. *A bridge* of our own to Android's text input is a little Java, where the APK has none today. *A keyboard that the game draws* needs none and also serves gamepads and VR, but has no suggestions and no input methods, such as for Chinese. *`GameActivity`* has all of it, and brings Java and AndroidX. *(Recommended: none in the first version. Then the drawn keyboard for names and codes, and the bridge when a game needs chat.)*
+1. **Are fingers a part of `InputFrame`?** Poses are, and takes, loops and tests then have them. The frame that is being played grows by 216 bytes, to 896; the recorder keeps none of it without a touch screen. The other way is a service of its own, whose bytes the game would have to keep for replays. *(Recommended: in `InputFrame`.)* **Answered on 2027-01-01:** in `InputFrame`.
+2. **Browser first, or Android first?** ADR 0120 has not run on a device yet, and a page needs only a phone with WebGPU. *(Recommended: browser, slice 6, then Android, slice 7. If no phone at hand has WebGPU, slice 7 closes the test on hardware.)* **Answered on 2027-01-01:** browser first.
+3. **How does text get in on a phone, later?** Key events alone are not enough, as a system keyboard need not send any. *A bridge* of our own to Android's text input is a little Java, where the APK has none today. *A keyboard that the game draws* needs none and also serves gamepads and VR, but has no suggestions and no input methods, such as for Chinese. *`GameActivity`* has all of it, and brings Java and AndroidX. *(Recommended: none in the first version. Then the drawn keyboard for names and codes, and the bridge when a game needs chat.)* **Answered on 2027-01-01:** none in the first version, and the rest in that order.
 
 ## Context
 
@@ -185,7 +186,7 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 | 12 | Text on phones, by the answer to question 3 | 6, 7 | Later | deferred |
 | 13 | `sausage host phone` and `tablet`, with the mouse as a finger | 5 | Later | deferred |
 
-**Slices 1 to 5 need no device, and 6 only for its last step.** When this is accepted, slice 5 of [ADR 0120](0120-android-target.md) leaves touch, rotation and insets to slice 7 here.
+**Slices 1 to 5 need no device, and 6 only for its last step.** Slice 5 of [ADR 0120](0120-android-target.md) leaves touch, rotation and insets to slice 7 here.
 
 ## Alternatives considered
 

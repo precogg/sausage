@@ -192,6 +192,7 @@ Slices 1, 2 and ADR 0120's slice 1 depend on nothing and can start together.
 In work: all but the proof on NVIDIA is there.
 
 - Recorded Vulkan calls and SPIR-V are the same with and without `MULTISAMPLE_ARRAY`, and NVIDIA's own compiler (driver 580.178.04) still makes other vertex shaders of them. Those of the runs that faulted name layer and viewport as inputs, which fits "Shader Program Header 9". It probably reads memory that it did not set; that is a conclusion, and not proven. The good runs of before may have been luck.
+- **On 2027-01-01 the same was compiled nine times without drawing** (`--unproven --compile-only`, RTX 3070, 580.178.04, each with an empty cache). No fault came. The two vertex shaders that read `view_index` had 0, `0x800000`, `0x3800000` or `0x6000000` as the map of their system inputs, not by the number of samples but by chance. The others always had 0. So the compiled shader is wrong before anything is drawn, and a way around it can be looked for without drawing.
 - So views are off unless a session asks for them with `gpu_bgpu.Views`, and are refused on NVIDIA unless it says `unproven: true`. `compat/checks.toml` has the way to prove it there, as `stereo-nvidia`.
 - 2 samples with two layers are not proven: lavapipe here has 1, 4 and 8.
 - Textures with layers have no mipmaps and no asynchronous reads.
