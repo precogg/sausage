@@ -211,6 +211,32 @@ In work: all but the proof on NVIDIA is there.
 
 ### Slice 3
 
+2027-01-01. All of the proof is there, on lavapipe alone. Nobody has seen a picture of it on a head, and nothing was drawn with views on a GPU, as NVIDIA stays refused.
+
+**How it was proven.**
+
+- `tools/eyes.test.ts` plays `examples/eyes_proof`. Known points land within 0.4 pixels of where a projection of the proof's own has them, for a headset's eyes and for strongly skewed ones, and back. Each layer is byte for byte the eye drawn alone with the same choices, in 40 comparisons: two pairs of eyes and ten ways to draw, among them a `post_fx`, particles, glass, occlusion, outlines and a lens.
+- CPU time of a frame is 0.93 to 1.02 times that of one eye in three runs, with 0, 1000 and 4000 more meshes. It is the time of the call that draws, in a release build on lavapipe, with each picture finished before the next begins, and the median of 30. It includes what lavapipe takes to record, and is no number for a headset's processor.
+- `tools/xr_sim.test.ts` plays a small game with `sausage dev` and `SAUSAGE_XR=sim`, lets a new build take over, and has `sausage check` refuse `xr_dev`.
+- All 17 shaders of a real game (lit surfaces, vertex hooks, a post effect, data and interface effects) cook for both eyes, unchanged.
+
+**What is not as planned.**
+
+- **Nobody writes `view_index`.** What is another for each eye has `@each_view` before it, in the engine's headers, and the cooker makes a second code of each shader. A game's shader that reads the scene with a plain `textureLoad` is mended by that too, and not refused. Only a game that names `xr` is cooked so, and a build ships the second code only with the package `openxr`.
+- **Each pipeline has a twin** for passes with two layers, made with it. So a game's `prepare_pipeline` covers both, and a reload changes both.
+- **The view that both eyes share lies a few centimetres behind them,** so that it holds all that either sees.
+- **A flat interface does not stop the picture.** It is left out, and `render.flat_ui` tells it.
+- `keep_shared()` is a call after `render_to_keep`. Particles, trails and decals stay as well.
+- Flat pictures are byte for byte those of the commit before the slice: 20 on NVIDIA and 7 on lavapipe.
+- Shafts of light are as strong as in the eye that sees less of them. `DebugView.Fights` shows nothing in two eyes.
+- **Occlusion, sharpening and outlines are not off in VR.** Each eye gets what it gets alone. Whether the two are tiring together only a head can tell, in slice 4.
+- **The simulator draws no panels.** It checks them and lists them; a compositor shows them in slice 8. It has no compositor's timing either.
+- The game still hears the simulator's keys and mouse as its own.
+- Tools see one flat view which holds what both eyes see: `sausage look`, the inspector and the search for flicker. `sausage look --window` has both eyes.
+- `SausageExt` of a module also has `views`, `input` and `lines`, empty for all but a headset. `DevModule.native` of slice 2 is gone, as `xr` has its adapter now.
+- `sausage cook` knows that a game is for a headset by what a sync has staged. In a checkout that was never synced it cooks for flat pictures, and the next `sausage dev` or build cooks again.
+- `SAUSAGE_API_VERSION` is 52 and `BACKEND_ABI` is 7.
+
 ### Slice 4
 
 ### Slice 5a

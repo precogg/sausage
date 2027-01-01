@@ -59,6 +59,7 @@ Offline reference cards for every `sausage guide <topic>` command. Run `sausage 
 | [`net`](net.md) | Networking: net and netlab |
 | [`online`](online.md) | An Online Game Under `sausage dev` |
 | [`voice`](voice.md) | Players Who Talk to Each Other: voice |
+| [`headset`](headset.md) | A Game for a Headset: xr |
 | [`steam`](steam.md) | Steam: platform.Online and the relay |
 | [`packs`](packs.md) | Packs: Which Assets Ship Together |
 | [`delivery`](delivery.md) | Optional Packs That Come Later |

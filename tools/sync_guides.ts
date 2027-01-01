@@ -19,7 +19,7 @@ const GROUPS: Array<{ name: string; topics: string[] }> = [
   { name: "Dev loop & observability", topics: ["hotreload", "ask", "say", "request", "observe", "dvr", "test", "commands", "json"] },
   { name: "Architecture & world", topics: ["rings", "world", "scenes", "edit", "jobs"] },
   { name: "Presentation & input", topics: ["assets", "geo", "figures", "looks", "ui", "input", "audio", "options"] },
-  { name: "Multiplayer & distribution", topics: ["net", "online", "voice", "steam", "packs", "delivery", "mods", "ship", "releases", "licenses"] },
+  { name: "Multiplayer & distribution", topics: ["net", "online", "voice", "headset", "steam", "packs", "delivery", "mods", "ship", "releases", "licenses"] },
 ];
 
 const { values } = parseArgs({

@@ -205,6 +205,7 @@ sausage/
 │   ├── netcode/                  # Ring 1: Quantized packing, delta compression, seats, interpolation & local prediction (ADR 0079)
 │   ├── voice/                    # Ring 1 (optional): Radio channels and voices from where somebody stands, over the session's link; no microphone or codec of its own (ADR 0075)
 │   ├── xr/                       # Ring 1 (optional): What a game asks of a headset: `Pulse` for its tick, `Show` for its draw, a probe that moves as a script says, and layers for a target without one (ADR 0121)
+│   ├── xr_dev/                   # Ring 2 (dev only): The session of a headset in the program around the game, so that a reload keeps it, and `SAUSAGE_XR=sim`: two eyes, and hands on the mouse and the keys (ADR 0121)
 │   ├── voice_native/             # Ring 2 (optional): The microphone over SDL3 and speech over a static libopus, behind `voice.Mic` and `voice.Codec`; built with `--with voice` (ADR 0075)
 │   ├── voice_dev/                # Ring 2 (dev only): Both of them in the program around the game, so that a reload keeps the microphone and frees old codecs (ADR 0075)
 │   ├── anim/                     # Ring 1: Skeletons, packed clips, CPU pose blending, active-ragdoll pose sampling
@@ -473,8 +474,12 @@ Sausage splits networking into two layers: a transport that moves packets, and b
 - **Left out**: rollback, lockstep and moving a match to another host.
 - **Observability**: a view of each part and counters in the performance report. *The host-against-guest diff of a lab's takes is built in `netlab.Lab.report` (ADR 0062).*
 
-#### Beside the picture: `xr` (Optional — Ring 1)
-*Slice 2 of [ADR 0121](decisions/0121-openxr-stereo-and-6dof.md) is built; the simulator, the picture for two eyes and the headset itself are not.* Where the head and the hands are is in `platform.InputFrame.xr`, sampled for each tick, and a take keeps it in `ticks.bin` beside what a session was given. What is live, such as the eyes of this frame, is in `xr.Show`, which only `draw` gets: the glue of `sausage dev` has layers for `draw` alone (`DevModule.draw_layers`), so a rule that reads them does not compile. `tick` has `xr.Pulse`. Under `sausage dev`, and on a target without a headset, both are `NullPulse` and `NullShow`.
+#### Beside the picture: `xr` (Optional — Ring 1, with `xr_dev` in Ring 2)
+*Slices 2 and 3 of [ADR 0121](decisions/0121-openxr-stereo-and-6dof.md) are built; the headset itself is not.* Where the head and the hands are is in `platform.InputFrame.xr`, sampled for each tick, and a take keeps it in `ticks.bin` beside what a session was given. What is live, such as the eyes of this frame, is in `xr.Show`, which only `draw` gets: the glue of `sausage dev` has layers for `draw` alone (`DevModule.draw_layers`), so a rule that reads them does not compile. `tick` has `xr.Pulse`. A target without a headset has `NullPulse` and `NullShow`.
+
+`platform.Render.render_stereo` draws both eyes with one draw for each thing. What they share, such as culling, the sun's maps, lamps, levels of detail and the order of glass, is chosen once for a view that holds both. Each pipeline has a twin for passes with two layers, and each shader a second code that the cooker makes (`packages/cook/src/views.blood`), so neither the engine's shaders nor a game's name an eye. SDL has no such passes, so this takes bgpu.
+
+`xr_dev` keeps the session in the program around the game. With `SAUSAGE_XR=sim` it is a headset on the mouse and the keys; without, there is none. Its view as text and JSON is `modules.xr` in the state file, and its lines lie over the eyes (`sausage guide headset`).
 
 #### Beside it: `voice` (Optional — Ring 1, with `voice_native` in Ring 2)
 *Phases 1 and 2 of [ADR 0075](decisions/0075-voice-comms.md) are built.* `voice_native` has the microphone and Opus, and only a game that names it links them. `voice.Session` runs beside `netcode` on channels 2 and 3 of the same link, and `voice.Beside` keeps the packets of the two apart. The host knows a talker by its connection, decides who has a radio channel, and sends voices only to those in earshot. Voices are mixed in Ring 1 into two streams at most. It is part of the show: nothing of it is in the state, on a take or in a view of what was said (`sausage guide voice`).
