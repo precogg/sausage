@@ -1,0 +1,143 @@
+namespace assets
+
+/// One file as an APK is: each of the packs at `paths` somewhere in it, with other things around it. Gives the places.
+priv fn in_one_file(path: str, packs: [(str, str)]) -> Vec<(str, u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (all, places): (Vec<u8>, Vec<(str, u64, u64)>) = (b"PK, and no pack".to_vec(), [])
+    for (id, from) in packs {
+        let bytes = std.sys.Fs.read(from)?
+        places.push((id.clone(), all.len(), bytes.len()))
+        all.push_bytes(bytes)
+        // So that none begins where a page does, or another multiple of something.
+        all.push_bytes(b"\x01\x02\x03")
+    }
+    std.sys.Fs.write_atomic(path, all)?
+    places
+}
+priv fn slice_of(path: str, place: (str, u64, u64)) -> PackSlice needs { std.sys.Fs } fails { std.sys.IoError } {
+    PackSlice { id: place.0.clone(), file: std.os.into_raw(std.sys.Fs.open(path, .Read)?), start: place.1, len: place.2 }
+}
+priv fn slices_of(path: str, places: [(str, u64, u64)]) -> Vec<PackSlice> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<PackSlice> = []
+    for p in places { out.push(slice_of(path, p)?) }
+    out
+}
+priv fn why_no_slices(own: OwnBuild, slices: Vec<PackSlice>) -> core.Diagnostic needs { std.sys.Fs } { try { Session.open_slices(own, slices)?.close(); core.Diagnostic {} } catch { d => d } }
+
+test "slices: packs inside one file give what the same packs in a folder give" {
+    provide { std.sys.MemFs } {
+        let _ = ship_whole()?
+        let none: [str; 0] = []
+        for (more, left_out) in [(["frost", "storm", "fix_frost", "glow"].to_vec(), ""), (["frost", "storm", "glow"].to_vec(), "frost:content.missing_pack"), (none.to_vec(), "")] {
+            put_right(more)?
+            let disk = Session.open_shipped(small_build(), "g/game")?
+            defer disk.close()
+            // In no order.
+            let packs = [("fix_base", "g/game.packs/fix_base.patty"), ("boot", "g/game.packs/boot.patty"), ("base", "g/game.packs/base.patty")].to_vec()
+            for id in more { packs.push((id.clone(), "store/${id}.patty")) }
+            let s = Session.open_slices(small_build(), slices_of("apk", in_one_file("apk", packs)?)?)?
+            defer s.close()
+            assert there_now(s) == there_now(disk) && later_codes(s) == left_out
+            let (names, digest, parts) = provide { Live(disk.handle) } { (platform.Assets.list("**"), platform.Assets.sim_digest(), platform.Assets.sim_packs()) }
+            let said: Vec<Vec<u8>> = [provide { Live(disk.handle) } { platform.Assets.read(n) } for n in names]
+            provide { Live(s.handle) } {
+                assert platform.Assets.list("**") == names && platform.Assets.sim_digest() == digest && platform.Assets.sim_packs() == parts && names.len() >= 3
+                for i in 0..names.len() { assert platform.Assets.read(names[i]) == said[i] }
+                let out = [0u8; 3]
+                assert platform.Assets.read_range("hero.data.txt", 2u64, mut out) == .Ok(3u64) && out == [104u8, 101u8, 114u8]
+                assert platform.Assets.stat("glow.data.txt").availability == .Missing
+            }
+            // Whatever lies in a folder by now.
+            assert !s.stage()? && !s.publish() && s.generation() == 1 && there_now(s) == there_now(disk) && s.last_error() is .None
+            for id in more { std.sys.Fs.remove("g/game.packs/${id}.patty")? }
+        }
+    }
+}
+
+test "slices: an optional pack of another build is left out, and one that the game needs is refused" {
+    provide { std.sys.MemFs } {
+        let _ = ship_whole()?
+        let _ = write_pack("other", PackMeta { id: "frost" }, [PackFile { name: "frost/hall.data.txt", source: .Bytes { bytes: b"old".to_vec() } }], PackOptions { bucket_align: 0u64 })?
+        let _ = write_pack("other_base", PackMeta { id: "base" }, [PackFile { name: "hero.data.txt", source: .Bytes { bytes: b"old".to_vec() } }], PackOptions { bucket_align: 0u64 })?
+        let s = Session.open_slices(small_build(), slices_of("apk", in_one_file("apk", named("boot base fix_base frost=other"))?)?)?
+        assert there_now(s) == PLAIN && later_codes(s) == "frost:content.build_mismatch" && std.hot.with_box<Library, u64>(s.handle) { l => l.packs.len() } == 3
+        s.close()
+        for (packs, code) in [
+            ("boot base=other_base fix_base", "content.build_mismatch"), ("boot base", "content.missing_pack"), ("base fix_base", "content.missing_pack"), ("", "content.missing_pack"),
+            ("boot base=store/frost.patty fix_base", "content.damaged_pack"), ("boot base fix_base nobody=store/frost.patty", "content.damaged_pack"),
+        ] { let d = why_no_slices(small_build(), slices_of("apk", in_one_file("apk", named(packs))?)?); assert d.code == code && !d.fix.is_empty() }
+        let right = in_one_file("apk", named("boot base fix_base"))?
+        assert why_no_slices(OwnBuild { build_id: "ab".repeat(16u64), ..small_build() }, slices_of("apk", right)?).code == "content.build_mismatch"
+        assert why_no_slices(OwnBuild {}, slices_of("apk", right)?).code == "assets.no_pack"
+    }
+}
+/// `a b=path`: pack a beside the program, and a file at a path under the name b.
+priv fn named(packs: str) -> Vec<(str, str)> {
+    [if p.contains("=") { (p.split("=")[0].clone(), p.split("=")[1].clone()) } else { (p.clone(), "g/game.packs/${p}.patty") } for p in packs.split(" ") if !p.is_empty()]
+}
+
+/// How many descriptors of this process are open on the file at `path`. Tests beside this one open others.
+priv fn open_on(path: str) -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    for e in std.sys.Fs.list("/proc/self/fd") ?? [] { if (std.sys.Fs.read_link("/proc/self/fd/${e.name}") ?? "") == path { n += 1 } }
+    n
+}
+
+priv fn cut_file(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.truncate(f, len)?
+}
+
+test "slices: every descriptor is closed once, also when places are wrong or a pack half way is damaged" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let apk = "${std.sys.Fs.resolve(t.path())?}/apk"
+        let packs: Vec<(str, str)> = []
+        let c = Catalog { game_id: "g", build_id: small_build().build_id.clone() }
+        for id in ["one", "two", "three"] {
+            let path = t.join(id)?
+            let made = write_pack(path, PackMeta { id: id.clone() }, [PackFile { name: "${id}.data.txt", source: .Bytes { bytes: std.bytes.of_str(id) } }], PackOptions { bucket_align: 0u64 })?
+            c.packs.push(CatalogPack { id: id.clone(), total_bytes: made.bytes, pack_digest: made.digest.clone() })
+            packs.push((id.clone(), path))
+        }
+        let boot = t.join("boot")?
+        let _ = write_pack(boot, PackMeta { id: BOOT_PACK }, [PackFile { name: CATALOG, source: .Bytes { bytes: c.encode() } }], PackOptions { bucket_align: 0u64 })?
+        packs.push(("boot", boot))
+        let places = in_one_file(apk, packs)?
+        let size = std.sys.Fs.stat(apk)?.len
+        for _ in 0..10 {
+            let s = Session.open_slices(small_build(), slices_of(apk, places)?)?
+            assert open_on(apk) == 4
+            provide { Live(s.handle) } { assert platform.Assets.read("two.data.txt") == b"two".to_vec() }
+            s.close()
+            assert open_on(apk) == 0
+        }
+        let (start, len) = (places[2].1, places[2].2)
+        for (at, n) in [
+            (start, 0u64), (start, HEADER_BYTES - 1), (start, size - start + 1), (size, len), (size - 1, len), (size + 1, 0u64), (std.u64.MAX, len), (std.u64.MAX, std.u64.MAX), (start, std.u64.MAX), (std.u64.MAX - len + 1, len),
+            (0u64, len), (start + 1, len), (start - 1, len), (start, len - 1), (start, len + 1), (places[1].1, places[1].2),
+        ] {
+            let slices = slices_of(apk, places)?
+            slices[2].start = at
+            slices[2].len = n
+            let d = why_no_slices(small_build(), slices)
+            let inside = at <= size && n <= size - at && n >= HEADER_BYTES
+            assert open_on(apk) == 0 && d.code == (if inside { "content.damaged_pack" } else { "content.bad_slice" }) && !d.fix.is_empty()
+        }
+        // The same descriptor twice, a name twice, and none.
+        for turn in 0..3 {
+            let slices = slices_of(apk, places)?
+            if turn == 0 { std.sys.Fs.close_quiet(std.os.from_raw(slices[1].file)); slices[1].file = slices[0].file } else if turn == 1 { slices[1].id = slices[0].id.clone() } else { std.sys.Fs.close_quiet(std.os.from_raw(slices[1].file)); slices[1].file = -1i32 }
+            assert why_no_slices(small_build(), slices).code == "content.bad_slice" && open_on(apk) == 0
+        }
+        // A file that was cut off after its places were known.
+        let slices = slices_of(apk, places)?
+        cut_file(apk, start + 10)?
+        assert why_no_slices(small_build(), slices).code == "content.bad_slice" && open_on(apk) == 0
+        // Handed back unused.
+        close_slices(slices_of(apk, places)?)
+        assert open_on(apk) == 0
+    }
+}
