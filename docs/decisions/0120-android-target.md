@@ -143,4 +143,15 @@ Built and tested without a device. **The proof on a Quest 3 has not run**, so th
 
 ### Slice 3
 
+Built and tested without a device. **The proof on a Quest 3 has not run**, so this slice is not done. The commands are in [sandbox_android](../../examples/sandbox_android/README.md#sound-gamepads-and-facts).
+
+- **AAudio has no callback of ours.** The thread that already fed PulseAudio and ALSA writes to the stream without waiting. So nothing of ours can block AAudio's thread, and a lost stream is never replaced from there. The thread sees the loss as a failed write, as the stream's state, or as a second without progress. The buffer is 20 ms.
+- **`libaaudio.so` decides** that this is Android. PulseAudio and ALSA are not tried after it, even if it fails.
+- **The game connects focus and sound** with `use_sound`, `may_sound` and `set_active`, as neither package knows the other.
+- **Nobody tells the host of a lost focus** while the game stays in front, as a listener needs a Java class. Focus is asked for on resume and when the window gets it back, every second while it is refused, and given back on a pause.
+- **Pads are found by asking twice a second,** as a listener for devices needs Java too. A pad that speaks before that is asked for at once. Rumble, keyboards and mice are not there.
+- **A headset is known** by the mode of its interface, its features or its maker. Which of them a Quest 3 answers to is not known yet.
+- **`SAUSAGE_API_VERSION` is 51 and `BACKEND_ABI` is 6.** `HostFacts` kept its 36 bytes, as `android` took the place of padding. Only the numbers tell an old library from a new one.
+- **The pad moves the squares** of the sandbox, as the cube comes with slice 2.
+
 ### Slice 4

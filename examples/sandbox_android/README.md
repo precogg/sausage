@@ -1,6 +1,6 @@
 # sandbox_android
 
-A flat app for Android that changes the colour of the screen and shows a texture of four squares ([ADR 0120](../../docs/decisions/0120-android-target.md), slice 1). The texture is made once. After each new window the app draws it into a small target, reads that back, and writes to the log whether it is still right.
+A flat app for Android that changes the colour of the screen and shows a texture of four squares ([ADR 0120](../../docs/decisions/0120-android-target.md), slices 1 and 3). It hums quietly all the time, so that a gap can be heard. The left stick of a gamepad moves the squares, and its south button beeps. The texture is made once. After each new window the app draws it into a small target, reads that back, and writes to the log whether it is still right.
 
 `quest/` is the app for Android, `app/` the same picture on a desktop without a window, `picture/` what both draw, and `mistake/` one wrong call to Vulkan, to see that its complaint can be read.
 
@@ -62,3 +62,31 @@ adb shell settings delete global gpu_debug_layers
 adb shell setprop debug.sausage.validation 0
 adb uninstall $ID
 ```
+
+## Sound, gamepads and facts
+
+The log has a line every 10 seconds, and one more for each pad, button and pause.
+
+```sh
+adb shell am force-stop $ID; adb logcat -c; adb shell am start -n $APP; sleep 5
+adb logcat -d -s sausage | grep -E 'facts:|sound'
+```
+
+- **Facts.** On a headset the line `facts:` has `"form_factor":"Headset"` and `"android":true`. After `from` it has what the system said, which is what to look at if the form factor is wrong.
+- **10 minutes without an underrun.** Keep the headset awake and the app in front, and then compare the first and the last line. `underruns` and `streams` may not grow, and the hum may not click.
+
+  ```sh
+  sleep 600; adb logcat -d -s sausage | grep ' frames: ' | sed -n '1p;$p'
+  ```
+
+- **A gamepad.** Connect one over Bluetooth or USB. The log says `1 gamepads:`, the left stick moves the squares, and the south button beeps. Switch it off and on again: `0 gamepads:` and `1 gamepads:`. Connect a second one too, if there is one. Back of the system itself still has to leave the app.
+- **Pause.** The hum has to stop while Settings is in front, and to come back after it:
+
+  ```sh
+  adb shell am start -a android.settings.SETTINGS; sleep 3
+  adb shell dumpsys audio | grep -A8 'Audio Focus stack'     # no $ID
+  adb shell am start -n $APP; sleep 3
+  adb shell dumpsys audio | grep -A8 'Audio Focus stack'     # $ID
+  ```
+
+- **Headphones.** Plug them in and pull them out while it hums, three times. The hum goes on in the other place within about a second, and `streams` grows in the next line.
