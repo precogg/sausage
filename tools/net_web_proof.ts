@@ -3,6 +3,7 @@ import {
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -91,18 +92,18 @@ if (!process.argv.includes("--no-build")) {
   cpSync(join(ROOT, "package.lock"), join(stage, "package.lock"));
   wasm(stage, target, "net");
   let manifest = read(target + "/package.blood");
-  for (const [source, prefix, files] of [
-    [graphics, "graphics", ["main"]],
-    ["examples/sandbox_audio_web", "audio", ["main", "exports"]],
-  ] as const) {
+  for (const [source, prefix] of [
+    [graphics, "graphics"],
+    ["examples/sandbox_audio_web", "audio"],
+  ]) {
     const deps = read(source + "/package.blood")
       .split("\n")
       .filter((line) => line.includes("Dep {") && !manifest.includes(line));
     manifest = manifest.replace("deps: [", "deps: [\n" + deps.join("\n"));
-    for (const file of files) {
+    for (const file of readdirSync(join(ROOT, source, "src")).filter((f) => f.endsWith(".blood"))) {
       writeFileSync(
-        join(stage, target, "src", prefix + file + ".blood"),
-        read(source + "/src/" + file + ".blood")
+        join(stage, target, "src", prefix + "_" + file),
+        read(source + "/src/" + file)
           .replace(/^namespace \w+/m, "namespace sandbox_net_web")
           .replaceAll('@export("sausage_', '@export("sausage_' + prefix + "_"),
       );

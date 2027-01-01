@@ -1,5 +1,5 @@
 /** ADR 0114 browser audio acceptance. Run from the repository root on Linux. */
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,12 +88,14 @@ if (!process.argv.includes("--no-build")) {
     join(stage, target, "package.blood"),
     manifest.replace("deps: [", "deps: [\n" + deps.join("\n")),
   );
-  writeFileSync(
-    join(stage, target, "src/graphics.blood"),
-    read(graphics + "/src/main.blood")
-      .replace("namespace sandbox_web", "namespace sandbox_audio_web")
-      .replaceAll('@export("sausage_', '@export("sausage_graphics_'),
-  );
+  for (const file of readdirSync(join(ROOT, graphics, "src")).filter((f) => f.endsWith(".blood"))) {
+    writeFileSync(
+      join(stage, target, "src/graphics_" + file),
+      read(graphics + "/src/" + file)
+        .replace(/^namespace \w+/m, "namespace sandbox_audio_web")
+        .replaceAll('@export("sausage_', '@export("sausage_graphics_'),
+    );
+  }
   wasm(stage, target, "combined");
 }
 const native = Bun.spawnSync(["blood", "run", target], { cwd: ROOT, stderr: "inherit" });
