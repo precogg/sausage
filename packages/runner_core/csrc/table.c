@@ -36,6 +36,8 @@ uint32_t sausage_runner_render_frame(uint64_t, SAUSAGE_FRAME_PARAMS);
 uint32_t sausage_runner_render_to(uint64_t, uint32_t, SAUSAGE_FRAME_PARAMS);
 uint32_t sausage_runner_capture_target(uint64_t ctx, uint32_t op, uint32_t target, uint64_t *words, size_t count, uint8_t *out, size_t len);
 uint32_t sausage_runner_render_to_keep(uint64_t, uint32_t, SAUSAGE_FRAME_PARAMS);
+uint32_t sausage_runner_render_stereo(uint64_t, SAUSAGE_EYES_PARAMS);
+void sausage_runner_keep_shared(uint64_t);
 void sausage_runner_poll(uint64_t, void *, size_t);
 uint32_t sausage_runner_bind_keys(uint64_t, const void *, size_t);
 uint32_t sausage_runner_key_label(uint64_t, uint32_t, uint8_t *, size_t);
@@ -188,6 +190,8 @@ static SausageApi g_api = {
     .render_to = sausage_runner_render_to,
     .capture_target = sausage_runner_capture_target,
     .render_to_keep = sausage_runner_render_to_keep,
+    .render_stereo = sausage_runner_render_stereo,
+    .keep_shared = sausage_runner_keep_shared,
     .poll = sausage_runner_poll,
     .bind_keys = sausage_runner_bind_keys,
     .key_label = sausage_runner_key_label,
@@ -330,6 +334,10 @@ uint64_t sausage_runner_module_view(uint64_t table, uint8_t *out, size_t out_len
 uint64_t sausage_runner_module_problem(uint64_t table, uint8_t *out, size_t out_len) { return ext_of(table)->problem(out, out_len); }
 uint32_t sausage_runner_module_asks(uint64_t table) { return ext_of(table)->run != NULL; }
 void sausage_runner_module_run(uint64_t table, uint32_t how) { if (ext_of(table)->run) ext_of(table)->run(how); }
+
+uint32_t sausage_runner_module_views(uint64_t table) { return ext_of(table)->views ? ext_of(table)->views() : 0; }
+void sausage_runner_module_input(uint64_t table, void *input_frame, size_t count, uint32_t heard) { if (ext_of(table)->input) ext_of(table)->input(input_frame, count, heard); }
+size_t sausage_runner_module_lines(uint64_t table, void *out, size_t out_len) { return ext_of(table)->lines ? ext_of(table)->lines(out, out_len) : 0; }
 
 /* A module for tests that has a link open, and in its view the last 4096 times it was told how the game runs, as digits. */
 static char g_runs[4096];

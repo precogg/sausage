@@ -31,6 +31,8 @@ uint32_t sausage_guest_capture_target(uint32_t op, uint32_t target, uint64_t *wo
     return g->capture_target(g->ctx, op, target, words, count, out, len);
 }
 uint32_t sausage_guest_render_to_keep(uint32_t target, SAUSAGE_FRAME_PARAMS) { return g->render_to_keep(g->ctx, target, SAUSAGE_FRAME_ARGS); }
+uint32_t sausage_guest_render_stereo(SAUSAGE_EYES_PARAMS) { return g->render_stereo(g->ctx, SAUSAGE_EYES_ARGS); }
+void sausage_guest_keep_shared(void) { g->keep_shared(g->ctx); }
 
 void sausage_guest_poll(void *input_frame, size_t count) { g->poll(g->ctx, input_frame, count); }
 uint32_t sausage_guest_bind_keys(const void *bindings, size_t count) { return g->bind_keys(g->ctx, bindings, count); }

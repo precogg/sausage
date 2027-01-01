@@ -11,9 +11,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 51u
+#define SAUSAGE_API_VERSION 52u
 
 /* What one frame draws. */
+#define SAUSAGE_EYES_PARAMS \
+    const void *eyes, size_t eyes_count, const void *boxes, size_t box_count, const void *meshes, size_t mesh_count, \
+    const void *joints, size_t joint_count, const void *lines, size_t line_count
+#define SAUSAGE_EYES_ARGS eyes, eyes_count, boxes, box_count, meshes, mesh_count, joints, joint_count, lines, line_count
 #define SAUSAGE_FRAME_PARAMS \
     const void *viewports, size_t viewport_count, const void *boxes, size_t box_count, const void *meshes, size_t mesh_count, \
     const void *joints, size_t joint_count, const void *lines, size_t line_count, const void *quads, size_t quad_count
@@ -67,6 +71,14 @@ typedef struct SausageExt {
      * while such a one has links open, no tick is run again only to look at it.
      */
     void (*run)(uint32_t how);
+    /*
+     * These three are NULL for a module that is no headset (ADR 0121). `views`: for how many eyes at once the GPU has to draw, asked
+     * before it is opened. `input`: writes the poses of a platform.InputFrame that the window has just filled, once a frame; `heard` is 0
+     * while the keys are not for the game. `lines`: the platform.DebugLine that lie over a picture for both eyes; it returns how many.
+     */
+    uint32_t (*views)(void);
+    void (*input)(void *input_frame, size_t count, uint32_t heard);
+    size_t (*lines)(void *out, size_t out_len);
 } SausageExt;
 /* The first three are platform.TickSource. SAUSAGE_RUN_UNDONE: the build that was on trial does not go on, the one before does. */
 enum { SAUSAGE_RUN_LIVE, SAUSAGE_RUN_KEPT, SAUSAGE_RUN_TAKEOVER, SAUSAGE_RUN_UNDONE };
@@ -94,6 +106,9 @@ typedef struct SausageApi {
     uint32_t (*render_to)(uint64_t ctx, uint32_t target, SAUSAGE_FRAME_PARAMS);
     uint32_t (*capture_target)(uint64_t ctx, uint32_t op, uint32_t target, uint64_t *words, size_t count, uint8_t *out, size_t len);
     uint32_t (*render_to_keep)(uint64_t ctx, uint32_t target, SAUSAGE_FRAME_PARAMS);
+    /* One platform.StereoCamera (ADR 0121). */
+    uint32_t (*render_stereo)(uint64_t ctx, SAUSAGE_EYES_PARAMS);
+    void (*keep_shared)(uint64_t ctx);
 
     void (*poll)(uint64_t ctx, void *input_frame, size_t count);
     /* platform.KeyBinding; 0 when refused. key_label returns the whole length. */
