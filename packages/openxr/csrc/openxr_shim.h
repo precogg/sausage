@@ -3,7 +3,7 @@
  *
  * A handle is what `sausage_openxr_open` gave; 0 is none, and every call answers it with SX_FAILED. Call all of it from one thread, which is
  * the one that submits to the GPU: OpenXR uses the queue inside of `sausage_openxr_start`, `_frame_begin`, `_frame_end`, `_image_take`,
- * `_image_give` and `_stop`.
+ * `_image_give`, `_panel_make`, `_panel_drop`, `_panels_take`, `_panels_give` and `_stop`.
  *
  * Nothing here decides anything: the states, the order of a frame and what is valid are the Blood side's. Lengths are in metres, angles in
  * radians, times in nanoseconds of the runtime's clock.
@@ -56,6 +56,8 @@ typedef struct SxMade {
     uint32_t format; /* which of `formats` */
     uint32_t space;  /* SX_SPACE_* */
     uint32_t offered_count;
+    uint32_t most_layers;             /* of a frame, the eyes among them; 0 when the runtime does not say */
+    uint32_t most_width, most_height; /* of an image; 0 when the runtime does not say */
     int64_t offered[16]; /* the formats that the runtime has, for when none fits */
     uint64_t images[SX_MOST_IMAGES];
 } SxMade;
@@ -135,8 +137,35 @@ uint32_t sausage_openxr_eyes(uint64_t h, SxEye *out, size_t out_len, uint32_t *f
 uint32_t sausage_openxr_image_take(uint64_t h, uint32_t *index, size_t index_len);
 /* Gives it back, drawn to or not. Without one that was waited for it does nothing. */
 uint32_t sausage_openxr_image_give(uint64_t h);
-/* Ends the frame that began, with the last image that was given back and the eyes of `_eyes`, or with nothing. */
-uint32_t sausage_openxr_frame_end(uint64_t h, uint32_t with_eyes);
+/* --- panels, which the compositor lays over the eyes ---
+ *
+ * Each has a chain of images of its own in a slot, 0 to SX_MOST_PANELS - 1, which `_stop` destroys too. */
+enum { SX_MOST_PANELS = 15 };
+typedef struct SxPanelMade {
+    uint32_t image_count;
+    uint32_t reserved;
+    uint64_t images[SX_MOST_IMAGES];
+} SxPanelMade;
+/* Images with one layer, in an empty slot. `format` is one that `_start` chose. After a failure the slot is empty. */
+uint32_t sausage_openxr_panel_make(uint64_t h, uint32_t slot, uint32_t width, uint32_t height, int64_t format, SxPanelMade *out, size_t out_len);
+/* Destroys them. No work on them may be left, except the runtime's own, which is waited for. */
+void sausage_openxr_panel_drop(uint64_t h, uint32_t slot);
+/* The next image of each slot of `slots`, as `_image_take`. `status` has SX_* of each, and `index` which image it is. All of them together
+ * wait no longer than one does. Gives the worst that happened to the session: SX_FINE also when a slot failed by itself. */
+uint32_t sausage_openxr_panels_take(uint64_t h, const uint32_t *slots, size_t slots_len, uint32_t *status, size_t status_len, uint32_t *index, size_t index_len);
+/* Gives back all that were waited for, drawn to or not. `status` is of each. */
+uint32_t sausage_openxr_panels_give(uint64_t h, const uint32_t *slots, size_t slots_len, uint32_t *status, size_t status_len);
+
+typedef struct SxQuad {
+    uint32_t slot;
+    uint32_t of_head;     /* the pose is told from the head, and not from the play space */
+    uint32_t see_through; /* the image has colors that are multiplied with its alpha */
+    SxPose pose;
+    float width, height;
+} SxQuad;
+/* Ends the frame that began, with the last image that was given back and the eyes of `_eyes`, or with nothing. `quads` lie over the eyes, the
+ * last one on top, each with the last image that its slot gave back; without eyes there are none. */
+uint32_t sausage_openxr_frame_end(uint64_t h, uint32_t with_eyes, const SxQuad *quads, size_t quads_len);
 
 /* `strength` 0 stops. `seconds` 0 is the shortest pulse. */
 uint32_t sausage_openxr_pulse(uint64_t h, uint32_t hand, float strength, float hz, float seconds);

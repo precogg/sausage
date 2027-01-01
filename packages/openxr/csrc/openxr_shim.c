@@ -35,6 +35,14 @@ typedef PFN_vkVoidFunction(SX_VKAPI *PFN_vkGetInstanceProcAddr)(VkInstance insta
 
 enum { GRIP, AIM, TRIGGER, SQUEEZE, STICK, FIRST, SECOND, MENU, STICK_CLICK, FIRST_TOUCH, SECOND_TOUCH, STICK_TOUCH, TRIGGER_TOUCH, REST_TOUCH, HAPTIC, ACTIONS };
 
+/* The images of a panel, and whether one of them is ours now, as for the eyes. */
+typedef struct Panel {
+    XrSwapchain chain;
+    uint32_t width, height;
+    uint32_t taken, waited, index;
+    uint32_t given; /* one was given back since they were made, so there is something to show */
+} Panel;
+
 typedef struct Made {
     XrSession session;
     XrSpace play, head, grip[2], aim[2];
@@ -51,6 +59,7 @@ typedef struct Made {
     uint32_t has_eyes;
     XrFrameState frame;
     XrView eyes[2]; /* as the runtime gave them: `_frame_end` hands them back */
+    Panel panels[SX_MOST_PANELS];
 } Made;
 
 typedef struct Headset {
@@ -70,7 +79,7 @@ typedef struct Headset {
 } Headset;
 
 void sausage_openxr_layout(uint32_t *out, size_t out_len) {
-    const uint32_t sizes[] = {sizeof(SxRuntime), sizeof(SxMade), sizeof(SxFacts), sizeof(SxEvent), sizeof(SxFrame), sizeof(SxAt), sizeof(SxControls), sizeof(SxEye)};
+    const uint32_t sizes[] = {sizeof(SxRuntime), sizeof(SxMade), sizeof(SxFacts), sizeof(SxEvent), sizeof(SxFrame), sizeof(SxAt), sizeof(SxControls), sizeof(SxEye), sizeof(SxPanelMade), sizeof(SxQuad)};
     for (size_t i = 0; i < out_len && i < sizeof sizes / sizeof *sizes; ++i) out[i] = sizes[i];
 }
 
@@ -312,6 +321,29 @@ static uint32_t make_spaces(Headset *x, SxMade *out) {
     return s != SX_FINE ? s : make_space(x, XR_REFERENCE_SPACE_TYPE_VIEW, 0.0f, &x->m.head);
 }
 
+/* `images` has room for SX_MOST_IMAGES. */
+static uint32_t make_images(Headset *x, int64_t format, uint32_t width, uint32_t height, uint32_t layers, XrSwapchain *chain, uint64_t *images, uint32_t *count) {
+    XrSwapchainCreateInfo info = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    /* To be copied from as well, for a screenshot or a window that shows what the player sees. */
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+    info.format = format;
+    info.sampleCount = info.faceCount = info.mipCount = 1;
+    info.width = width;
+    info.height = height;
+    info.arraySize = layers;
+    TRY(xrCreateSwapchain, x->m.session, &info, chain);
+    uint32_t n = 0;
+    TRY(xrEnumerateSwapchainImages, *chain, 0, &n, NULL);
+    if (!n || n > SX_MOST_IMAGES) return say(x, "the runtime has no or too many images for a picture");
+    XrSwapchainImageVulkan2KHR all[SX_MOST_IMAGES];
+    memset(all, 0, sizeof all);
+    for (uint32_t i = 0; i < n; ++i) all[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
+    TRY(xrEnumerateSwapchainImages, *chain, n, &n, (XrSwapchainImageBaseHeader *)all);
+    for (uint32_t i = 0; i < n; ++i) images[i] = (uint64_t)(uintptr_t)all[i].image;
+    *count = n;
+    return SX_FINE;
+}
+
 static uint32_t make_chain(Headset *x, const int64_t *formats, size_t formats_len, SxMade *out) {
     const XrViewConfigurationType stereo = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     XrViewConfigurationView views[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
@@ -321,6 +353,9 @@ static uint32_t make_chain(Headset *x, const int64_t *formats, size_t formats_le
     /* One image for both, so both are as large as the larger one. */
     XrSystemProperties p = {XR_TYPE_SYSTEM_PROPERTIES};
     TRY(xrGetSystemProperties, x->instance, x->system, &p);
+    out->most_layers = p.graphicsProperties.maxLayerCount;
+    out->most_width = p.graphicsProperties.maxSwapchainImageWidth;
+    out->most_height = p.graphicsProperties.maxSwapchainImageHeight;
     uint32_t w = views[0].recommendedImageRectWidth, high = views[0].recommendedImageRectHeight;
     if (views[1].recommendedImageRectWidth > w) w = views[1].recommendedImageRectWidth;
     if (views[1].recommendedImageRectHeight > high) high = views[1].recommendedImageRectHeight;
@@ -345,23 +380,8 @@ static uint32_t make_chain(Headset *x, const int64_t *formats, size_t formats_le
     }
     out->format = (uint32_t)pick;
 
-    XrSwapchainCreateInfo info = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    /* To be copied from as well, for a screenshot or a window that shows what the player sees. */
-    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
-    info.format = formats[pick];
-    info.sampleCount = info.faceCount = info.mipCount = 1;
-    info.width = w;
-    info.height = high;
-    info.arraySize = 2;
-    TRY(xrCreateSwapchain, x->m.session, &info, &x->m.chain);
-    TRY(xrEnumerateSwapchainImages, x->m.chain, 0, &n, NULL);
-    if (!n || n > SX_MOST_IMAGES) return say(x, "the runtime has no or too many images for the eyes");
-    XrSwapchainImageVulkan2KHR images[SX_MOST_IMAGES];
-    memset(images, 0, sizeof images);
-    for (uint32_t i = 0; i < n; ++i) images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR;
-    TRY(xrEnumerateSwapchainImages, x->m.chain, n, &n, (XrSwapchainImageBaseHeader *)images);
-    for (uint32_t i = 0; i < n; ++i) out->images[i] = (uint64_t)(uintptr_t)images[i].image;
-    out->image_count = n;
+    const uint32_t made = make_images(x, formats[pick], w, high, 2, &x->m.chain, out->images, &out->image_count);
+    if (made != SX_FINE) return made;
     out->width = x->m.width = w;
     out->height = x->m.height = high;
     return SX_FINE;
@@ -498,15 +518,20 @@ uint32_t sausage_openxr_start(uint64_t h, uint32_t queue_family, const int64_t *
     return s;
 }
 
+/* A runtime gives work of its own to the queue when it takes an image, which nobody else can wait for. */
+static void wait_for_queue(Headset *x) {
+    if (!x->m.session || !x->vk_device) return;
+    VkResult(SX_VKAPI * wait)(VkDevice) = (VkResult(SX_VKAPI *)(VkDevice))vk(x, "vkDeviceWaitIdle");
+    if (wait) (void)wait(x->vk_device);
+}
+
 void sausage_openxr_stop(uint64_t h) {
     Headset *x = of(h);
     if (!x) return;
     Made *m = &x->m;
-    /* A runtime gives work of its own to the queue when it takes an image, which nobody else can wait for. */
-    if (m->session && x->vk_device) {
-        VkResult(SX_VKAPI * wait)(VkDevice) = (VkResult(SX_VKAPI *)(VkDevice))vk(x, "vkDeviceWaitIdle");
-        if (wait) (void)wait(x->vk_device);
-    }
+    wait_for_queue(x);
+    for (int i = 0; i < SX_MOST_PANELS; ++i)
+        if (m->panels[i].chain) xrDestroySwapchain(m->panels[i].chain);
     if (m->chain) xrDestroySwapchain(m->chain);
     for (int i = 0; i < 2; ++i) {
         if (m->grip[i]) xrDestroySpace(m->grip[i]);
@@ -783,7 +808,83 @@ uint32_t sausage_openxr_image_give(uint64_t h) {
     return SX_FINE;
 }
 
-uint32_t sausage_openxr_frame_end(uint64_t h, uint32_t with_eyes) {
+uint32_t sausage_openxr_panel_make(uint64_t h, uint32_t slot, uint32_t width, uint32_t height, int64_t format, SxPanelMade *out, size_t out_len) {
+    Headset *x = of(h);
+    if (!x || !x->m.session || slot >= SX_MOST_PANELS || !out_len) return SX_FAILED;
+    Panel *p = &x->m.panels[slot];
+    if (p->chain) return say(x, "the panel has images already");
+    memset(out, 0, sizeof *out);
+    const uint32_t s = make_images(x, format, width, height, 1, &p->chain, out->images, &out->image_count);
+    p->width = width;
+    p->height = height;
+    if (s != SX_FINE) {
+        if (p->chain) xrDestroySwapchain(p->chain);
+        memset(p, 0, sizeof *p);
+    }
+    return s;
+}
+
+void sausage_openxr_panel_drop(uint64_t h, uint32_t slot) {
+    Headset *x = of(h);
+    if (!x || slot >= SX_MOST_PANELS || !x->m.panels[slot].chain) return;
+    wait_for_queue(x);
+    xrDestroySwapchain(x->m.panels[slot].chain);
+    memset(&x->m.panels[slot], 0, sizeof x->m.panels[slot]);
+}
+
+static uint32_t panel_take(Headset *x, Panel *p, XrDuration timeout) {
+    if (!p->chain) return SX_FAILED;
+    if (!p->taken) {
+        TRY(xrAcquireSwapchainImage, p->chain, NULL, &p->index);
+        p->taken = 1;
+    }
+    if (p->waited) return SX_FINE;
+    const XrSwapchainImageWaitInfo info = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, timeout};
+    const XrResult r = xrWaitSwapchainImage(p->chain, &info);
+    if (r == XR_TIMEOUT_EXPIRED) return SX_TIMEOUT;
+    if (XR_FAILED(r)) return told(x, "xrWaitSwapchainImage", r);
+    p->waited = 1;
+    return SX_FINE;
+}
+
+static uint32_t panel_give(Headset *x, Panel *p) {
+    if (!p->waited) return SX_FINE;
+    p->taken = p->waited = 0;
+    TRY(xrReleaseSwapchainImage, p->chain, NULL);
+    p->given = 1;
+    return SX_FINE;
+}
+
+static int is_lost(uint32_t status) { return status == SX_SESSION_LOST || status == SX_INSTANCE_LOST; }
+
+uint32_t sausage_openxr_panels_take(uint64_t h, const uint32_t *slots, size_t slots_len, uint32_t *status, size_t status_len, uint32_t *index, size_t index_len) {
+    Headset *x = of(h);
+    if (!x || !x->m.session || status_len < slots_len || index_len < slots_len) return SX_FAILED;
+    XrDuration left = IMAGE_TIMEOUT_NS;
+    uint32_t worst = SX_FINE;
+    for (size_t i = 0; i < slots_len; ++i) {
+        status[i] = slots[i] < SX_MOST_PANELS ? panel_take(x, &x->m.panels[slots[i]], left) : (uint32_t)SX_FAILED;
+        index[i] = status[i] == SX_FINE ? x->m.panels[slots[i]].index : 0;
+        if (status[i] == SX_TIMEOUT) left = 0;
+        if (is_lost(status[i])) worst = status[i];
+    }
+    return worst;
+}
+
+uint32_t sausage_openxr_panels_give(uint64_t h, const uint32_t *slots, size_t slots_len, uint32_t *status, size_t status_len) {
+    Headset *x = of(h);
+    if (!x || !x->m.session || status_len < slots_len) return SX_FAILED;
+    uint32_t worst = SX_FINE;
+    for (size_t i = 0; i < slots_len; ++i) {
+        status[i] = slots[i] < SX_MOST_PANELS ? panel_give(x, &x->m.panels[slots[i]]) : (uint32_t)SX_FAILED;
+        if (is_lost(status[i])) worst = status[i];
+    }
+    return worst;
+}
+
+static XrPosef to_pose(SxPose p) { return (XrPosef){{p.qx, p.qy, p.qz, p.qw}, {p.px, p.py, p.pz}}; }
+
+uint32_t sausage_openxr_frame_end(uint64_t h, uint32_t with_eyes, const SxQuad *quads, size_t quads_len) {
     Headset *x = of(h);
     if (!x || !x->m.session) return SX_FAILED;
     Made *m = &x->m;
@@ -804,12 +905,33 @@ uint32_t sausage_openxr_frame_end(uint64_t h, uint32_t with_eyes) {
     eyes.space = m->play;
     eyes.viewCount = 2;
     eyes.views = views;
-    const XrCompositionLayerBaseHeader *layers[1] = {(const XrCompositionLayerBaseHeader *)&eyes};
+    const XrCompositionLayerBaseHeader *layers[1 + SX_MOST_PANELS] = {(const XrCompositionLayerBaseHeader *)&eyes};
+    uint32_t n = 1;
+    XrCompositionLayerQuad panels[SX_MOST_PANELS];
+    memset(panels, 0, sizeof panels);
+    for (size_t i = 0; i < quads_len && n <= SX_MOST_PANELS; ++i) {
+        const SxQuad *q = &quads[i];
+        if (q->slot >= SX_MOST_PANELS || !m->panels[q->slot].given) continue;
+        const Panel *p = &m->panels[q->slot];
+        XrCompositionLayerQuad *l = &panels[n - 1];
+        l->type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+        /* Without the flag for straight alpha, as the colors are multiplied already. */
+        l->layerFlags = q->see_through ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
+        l->space = q->of_head ? m->head : m->play;
+        l->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        l->subImage.swapchain = p->chain;
+        l->subImage.imageRect.extent.width = (int32_t)p->width;
+        l->subImage.imageRect.extent.height = (int32_t)p->height;
+        l->pose = to_pose(q->pose);
+        l->size.width = q->width;
+        l->size.height = q->height;
+        layers[n++] = (const XrCompositionLayerBaseHeader *)l;
+    }
     XrFrameEndInfo info = {XR_TYPE_FRAME_END_INFO};
     info.displayTime = m->frame.predictedDisplayTime;
     info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     if (with_eyes && m->has_eyes && m->given) {
-        info.layerCount = 1;
+        info.layerCount = n;
         info.layers = layers;
     }
     TRY(xrEndFrame, m->session, &info);

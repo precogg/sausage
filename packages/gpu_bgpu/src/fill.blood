@@ -1,0 +1,122 @@
+/// Pictures into images that somebody else shows, as a headset's compositor shows a panel (ADR 0121, slice 8).
+///
+/// A plain copy of bytes cannot do it. A target of ours has straight alpha and a compositor wants it premultiplied, the two may have other
+/// formats, and a runtime may have no images as large as the picture. So each is drawn, over the whole of the image.
+namespace gpu_bgpu
+
+/// Multiplied in linear light, as the views of both sides convert sRGB.
+priv const FILL: str = """
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var tap: sampler;
+struct Point { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Point {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return Point(vec4f(uv * vec2f(2,-2) + vec2f(-1,1), 0, 1), uv);
+}
+@fragment fn whole(p: Point) -> @location(0) vec4f { return vec4f(textureSampleLevel(src, tap, p.uv, 0.0).rgb, 1.0); }
+@fragment fn clear(p: Point) -> @location(0) vec4f {
+    let c = textureSampleLevel(src, tap, p.uv, 0.0);
+    let a = clamp(c.a, 0.0, 1.0);
+    return vec4f(c.rgb * a, a);
+}
+"""
+
+/// One image to fill.
+@derive(Copy, Eq)
+pub struct Fill {
+    /// With straight alpha, as `render_to` and the assets leave it.
+    pub from: platform.TextureId = platform.TextureId {}
+    /// Of `lend_image`, with one layer. All of it is drawn over.
+    pub to: platform.TextureId = platform.TextureId {}
+    /// Whether the alpha counts. Then the image gets colors that are multiplied with it, and alpha 1 everywhere when not.
+    pub see_through: bool = false
+    /// The answer: whether the image has the picture now.
+    pub done: bool = false
+}
+
+priv struct Fills { shared: Option<FillShared> = .None, pipes: Vec<FillPipe> = [] }
+@derive(Copy)
+priv struct FillShared { module: bgpu.ShaderModule, sampler: bgpu.Sampler }
+@derive(Copy)
+priv struct FillPipe { format: bgpu_types.TextureFormat, see_through: bool, pipeline: bgpu.RenderPipeline, layout: bgpu.BindGroupLayout }
+
+/// Made once for a format. None, and nothing is kept, where the device refuses it; `error` has the reason.
+priv fn State.fill_pipe(mut s: State, d: bgpu.Device, format: bgpu_types.TextureFormat, see_through: bool) -> Option<FillPipe> needs { bgpu.Gpu, std.Log } {
+    for p in s.fills.pipes { if p.format == format && p.see_through == see_through { return .Some(p) } }
+    if s.fills.shared is .None {
+        let made = FillShared { module: d.create_shader_module(source: .Wgsl(FILL)), sampler: d.create_sampler(min_filter: .Linear, mag_filter: .Linear) }
+        if !State.checked(mut s, d) { d.drop(made.module); d.drop(made.sampler); return .None }
+        s.fills.shared = .Some(made)
+    }
+    let shared = s.fills.shared ?? return .None
+    let pipeline = d.create_render_pipeline(vertex: .{ module: shared.module, entry_point: "vertex" },
+        fragment: .Some(.{ module: shared.module, entry_point: if see_through { "clear" } else { "whole" }, targets: [.Some(.{ format })] }))
+    let layout = d.get_bind_group_layout(pipeline, 0u32)
+    if !State.checked(mut s, d) { d.drop(layout); d.drop(pipeline); return .None }
+    let made = FillPipe { format, see_through, pipeline, layout }
+    s.fills.pipes.push(made)
+    .Some(made)
+}
+
+/// The groups are those of `bindings`, so they go when a texture does. No pass has slots like these for a pipeline of ours.
+priv fn State.fill_group(mut s: State, d: bgpu.Device, pipe: FillPipe, from: u32) -> Option<bgpu.BindGroup> needs { bgpu.Gpu, std.Log } {
+    let key = GroupKey { pipeline: pipe.pipeline, base: 0u32, ids: [0u32; 34] }
+    key.ids[0] = from
+    for g in s.groups { if g.key == key { return .Some(g.group) } }
+    let image = Table.get(s.images, from) ?? return .None
+    let shared = s.fills.shared ?? return .None
+    let group = d.create_bind_group(layout: pipe.layout, entries: [.{ binding: 0, resource: .TextureView(image.view) }, .{ binding: 1, resource: .Sampler(shared.sampler) }])
+    if !State.checked(mut s, d) { d.drop(group); return .None }
+    if s.groups.len() >= 1024 { forget_groups(mut s, d) }
+    s.groups.push(CachedGroup { key, group })
+    .Some(group)
+}
+
+/// What a fill can be drawn from: one picture of colors with one sample, which shaders may read.
+priv fn Image.can_fill(i: Image) -> bool {
+    i.desc.layers == 1u32 && i.desc.samples == 1u32 && !(i.desc.format is .None | .Screen | .Depth32 | .DepthStencil) && i.texture.usage() & bgpu_types.TextureUsages.TEXTURE_BINDING != 0u32
+}
+
+/// Draws textures into lent images, all in one submission. A fill that cannot be done is left out, and the others are done. Gives how many were.
+///
+/// Call it once what draws the textures was submitted. Every image stays in COLOR_ATTACHMENT_OPTIMAL, as its owner wants it back, drawn to or
+/// not; `finish_image` is only for one that was copied from. What is in an image that was not `done` nobody knows. From the second time on it
+/// takes no memory.
+pub fn Session.fill_images(session: Session, mut fills: [Fill]) -> u64 needs { bgpu.Gpu, std.Log } {
+    for i in 0..fills.len() { fills[i].done = false }
+    if fills.is_empty() { return 0 }
+    let s = std.hot.box_take<State>(session.state)
+    defer std.hot.box_put(session.state, move s)
+    let d = session.device
+    let encoder = d.create_command_encoder()
+    let n = 0u64
+    for i in 0..fills.len() {
+        let f = fills[i]
+        let to = Table.get(s.images, f.to.raw) ?? continue
+        if f.from != f.to && to.desc.layers == 1u32 && Table.get(s.images, f.from.raw) is .Some(from) && from.can_fill()
+            && State.fill_pipe(mut s, d, to.texture.format(), f.see_through) is .Some(pipe) && State.fill_group(mut s, d, pipe, f.from.raw) is .Some(group) {
+            let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: to.view, ops: .{ load: .Clear(bgpu_types.Color {}) } })])
+            pass.set_pipeline(pipe.pipeline)
+            pass.set_bind_group(0u32, group)
+            pass.draw(0..3)
+            pass.end(mut encoder)
+            fills[i].done = true
+            n += 1
+        }
+    }
+    s.stats.submits += 1
+    let sent = d.submit([encoder.finish()])
+    if State.checked(mut s, d) && sent is .Some(_) { return n }
+    for i in 0..fills.len() { fills[i].done = false }
+    0
+}
+
+/// What a texture is, or none when it is gone.
+pub fn Session.texture_desc(session: Session, id: platform.TextureId) -> Option<platform.TextureDesc> {
+    std.hot.with_box<State, Option<platform.TextureDesc>>(session.state) { s => if Table.get(s.images, id.raw) is .Some(i) { .Some(i.desc) } else { .None } }
+}
+
+/// Whether `fill_images` can draw it: one picture of colors with one sample, which shaders may read.
+pub fn Session.can_fill(session: Session, id: platform.TextureId) -> bool needs { bgpu.Gpu } {
+    std.hot.with_box<State, bool>(session.state) { s => if Table.get(s.images, id.raw) is .Some(i) { i.can_fill() } else { false } }
+}

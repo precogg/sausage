@@ -55,6 +55,8 @@ pub struct StepTimes {
     pub events: f32 = 0.0f32, pub wait: f32 = 0.0f32, pub begin: f32 = 0.0f32, pub sample: f32 = 0.0f32, pub image: f32 = 0.0f32, pub eyes: f32 = 0.0f32
     /// From the eyes until the game had drawn.
     pub draw: f32 = 0.0f32
+    /// All of the panels: their images, and the pictures in them.
+    pub panels: f32 = 0.0f32
     pub give: f32 = 0.0f32, pub end: f32 = 0.0f32
 }
 
@@ -73,6 +75,11 @@ pub struct Counts {
     pub lost: u64 = 0u64
     pub ticks: u64 = 0u64
     pub pulses: u64 = 0u64
+    /// Panels that lay over the eyes, one for each picture.
+    pub panels: u64 = 0u64
+    /// Times that images were made for a panel, and that the runtime did not let go of one in time.
+    pub panel_chains: u64 = 0u64
+    pub late_panels: u64 = 0u64
 }
 
 priv struct State {
@@ -113,8 +120,7 @@ priv struct State {
     /// From when on the play space lies elsewhere, which no tick has heard yet.
     recentered: Option<i64> = .None
     show: xr.XrState = xr.XrState {}
-    panels: u32 = 0u32
-    told_panels: bool = false
+    panels: Panels = Panels {}
     steps: StepTimes = StepTimes {}
     counts: Counts = Counts {}
     fault: Option<core.Diagnostic> = .None
@@ -202,10 +208,10 @@ pub layer Lend(handle: u64): gpu_bgpu.Lender needs { Raw } {
     }
 }
 
-priv fn State.blame(mut x: State, d: core.Diagnostic) { if x.fault is .None { x.fault = .Some(d.clone()) } }
+fn State.blame(mut x: State, d: core.Diagnostic) { if x.fault is .None { x.fault = .Some(d.clone()) } }
 
 /// What a call that failed means for the frames to come.
-priv fn State.took(mut x: State, status: u32, what: str) -> bool needs { Raw } {
+fn State.took(mut x: State, status: u32, what: str) -> bool needs { Raw } {
     if status == FINE { return true }
     if status == SESSION_LOST { x.renew = true; return false }
     if status == INSTANCE_LOST { x.leave = true }
@@ -247,6 +253,8 @@ priv fn State.attach(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) 
 priv fn State.release(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log } {
     if !x.there { return }
     let n = x.made.image_count.to_u64()
+    x.panels.open = 0u64
+    for slot in 0u64..xr.MOST_PANELS { x.drop_panel(gpu, slot) }
     view.forget_headset_images(x.images[0u64..n])
     gpu.return_images(x.images[0u64..n])
     Raw.stop(x.raw)
@@ -442,12 +450,12 @@ pub fn Session.open_picture(s: Session, view: render.Session) -> bool needs { Ra
     }
 }
 
-/// Ends the frame: with both eyes when they were drawn and the head was seen, and with nothing when not.
-pub fn Session.end(s: Session, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log } {
+/// Ends the frame: with both eyes and the panels over them when they were drawn and the head was seen, and with nothing when not.
+pub fn Session.end(s: Session, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log, std.Unsafe } {
     std.hot.with_box_mut<State, ()>(s.state) { mut x => x.finish(gpu, view) }
 }
 
-priv fn State.finish(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log } {
+priv fn State.finish(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log, std.Unsafe } {
     if !x.begun { return }
     let drawn = false
     if x.open {
@@ -460,11 +468,19 @@ priv fn State.finish(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) 
         view.set_headset_image(platform.TextureId {})
         x.steps.give = ms_since(at)
     }
-    x.close_frame(drawn)
+    let quads = [RawQuad {}; 15]
+    let n = 0u64
+    if x.open {
+        let at = std.perf.now_ns()
+        if drawn && x.seen && x.panels.open == 0u64 { x.draw_panels(gpu) }
+        n = x.give_panels(mut quads)
+        x.steps.panels = ms_since(at)
+    }
+    x.close_frame(drawn, quads[0u64..n])
 }
 
 /// Allocates nothing.
-priv fn State.close_frame(mut x: State, drawn: bool) needs { Raw } {
+priv fn State.close_frame(mut x: State, drawn: bool, quads: [RawQuad]) needs { Raw } {
     let shown = drawn && x.seen
     if x.open {
         let at = std.perf.now_ns()
@@ -475,9 +491,9 @@ priv fn State.close_frame(mut x: State, drawn: bool) needs { Raw } {
     x.begun = false
     if shown { x.eyes_age_ms = ms_since(x.eyes_at) }
     let at = std.perf.now_ns()
-    if !x.took(Raw.frame_end(x.raw, if shown { 1u32 } else { 0u32 }), "end a frame") { shown = false }
+    if !x.took(Raw.frame_end(x.raw, if shown { 1u32 } else { 0u32 }, quads), "end a frame") { shown = false }
     x.steps.end = ms_since(at)
-    if shown { x.counts.shown += 1u64 } else { x.counts.empty += 1u64 }
+    if shown { x.counts.shown += 1u64; x.counts.panels += quads.len() } else { x.counts.empty += 1u64 }
 }
 
 /// Asks the runtime to end the game, as a "Quit" of the game's menu does. `begin` says `Leave` once the headset has let go of it.
@@ -499,22 +515,8 @@ pub layer Show(handle: u64): xr.Show needs { Raw } {
     }
     /// Comes with slice 7 of ADR 0121.
     fn set_foveation(level: xr.Foveation) -> bool { level == .Off }
-    /// They are checked and counted. Showing them comes with slice 8 of ADR 0121.
-    fn set_panels(panels: [xr.XrPanel]) {
-        std.hot.with_box_mut<State, ()>(handle) { mut x =>
-            try {
-                xr.check_panels(panels)?
-                x.panels = panels.len().to_u32()
-                if !panels.is_empty() && !x.told_panels {
-                    x.told_panels = true
-                    x.blame(core.Diagnostic {
-                        code: "xr.panels_not_shown", severity: "warning", path: "Show.set_panels", message: "packages/openxr does not show panels yet", expected: "no panels", actual: "${panels.len()}",
-                        fix: "draw the interface to a target with render_to, and show that on a mesh in the world",
-                    })
-                }
-            } catch { e => x.blame(e) }
-        }
-    }
+    /// They lie over the eyes from this picture on. The order of `eyes` and `set_panels` does not matter.
+    fn set_panels(panels: [xr.XrPanel]) { std.hot.with_box_mut<State, ()>(handle) { mut x => x.want_panels(panels) } }
 }
 
 priv fn State.look(mut x: State, rig: platform.Pose) -> platform.StereoCamera needs { Raw } {

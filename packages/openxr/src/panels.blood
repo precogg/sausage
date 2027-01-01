@@ -1,0 +1,207 @@
+/// The panels of `xr.Show.set_panels`, in images that the compositor lays over the eyes (ADR 0121, slice 8).
+///
+/// Each panel has a few images of its texture's size in a slot, and gets the texture anew in each picture, as the game may have drawn to it. The
+/// order is OpenXR's: an image is taken, waited for, drawn to, submitted, and given back in the layout that it came in, also when the drawing
+/// failed. Which slot a panel gets, and where it lies, is in packages/xr/src/panels.blood.
+namespace openxr
+
+/// What a panel was in the last picture.
+@derive(Copy, Eq, std.Json, std.Show)
+pub enum PanelFate {
+    /// Nothing was shown yet, since the game set it.
+    Waiting
+    Shown
+    /// Its texture was released.
+    Gone
+    /// Its texture cannot be shown: a depth, one with layers or samples, or one that no shader may read.
+    Refused
+    /// The runtime did not let go of an image in time. Of a panel that was there before, the picture before stays.
+    Late
+    /// There are more panels than the runtime has layers, and this one is not among the last.
+    OverLimit
+    /// The runtime or the GPU refused. `Session.take_fault` has it.
+    Failed
+}
+
+@derive(Copy)
+struct Panels {
+    /// What the game wants, until it wants something else. A session that is lost does not take them away.
+    count: u64 = 0u64
+    wanted: [xr.XrPanel; 15] = [xr.XrPanel {}; 15]
+    fates: [PanelFate; 15] = [.Waiting; 15]
+    slots: xr.PanelSlots = xr.PanelSlots {}
+    /// Of each slot, as `gpu_bgpu` knows them.
+    images: [[platform.TextureId; 16]; 15] = [[platform.TextureId {}; 16]; 15]
+    image_counts: [u64; 15] = [0u64; 15]
+    /// Those that the runtime did not take an image back for, one bit for each: it may think that we still have it, and would give none again.
+    /// They get other images.
+    stuck: u32 = 0u32
+    /// What was said about these panels, one bit for each fate, so that it is said once and not in each picture.
+    told: u32 = 0u32
+    /// Those whose images are ours now, from `draw_panels` to `give_panels`: which slot, which panel, what came of taking it, and the picture.
+    open: u64 = 0u64
+    taken: [u32; 15] = [0u32; 15]
+    whose: [u64; 15] = [0u64; 15]
+    status: [u32; 15] = [0u32; 15]
+    fills: [gpu_bgpu.Fill; 15] = [gpu_bgpu.Fill {}; 15]
+}
+
+priv fn PanelFate.bit(f: PanelFate) -> u32 { match f { .Gone => 1u32, .Refused => 2u32, .OverLimit => 4u32, _ => 0u32 } }
+
+fn State.want_panels(mut x: State, panels: [xr.XrPanel]) {
+    try { xr.check_panels(panels)? } catch { e => { x.blame(e); return } }
+    let p = x.panels
+    let same = p.count == panels.len()
+    if same { for i in 0u64..panels.len() { if p.wanted[i].texture != panels[i].texture { same = false } } }
+    for i in 0u64..panels.len() { p.wanted[i] = panels[i]; if !same { p.fates[i] = .Waiting } }
+    p.count = panels.len()
+    if !same { p.told = 0u32 }
+    x.panels = p
+}
+
+priv fn State.panel_fate(mut x: State, i: u64, fate: PanelFate) {
+    x.panels.fates[i] = fate
+    let bit = fate.bit()
+    if bit == 0u32 || x.panels.told & bit != 0u32 { return }
+    x.panels.told |= bit
+    let (path, field) = ("Show.set_panels", "panels[${i}].texture")
+    let texture = "TextureId ${x.panels.wanted[i].texture.raw}"
+    x.blame(match fate {
+        .Gone => core.Diagnostic { code: "xr.panel_gone", severity: "warning", path, field, message: "the texture of this panel was released, so the panel is not shown", expected: "a texture that is there", actual: texture, did_you_mean: "set_panels([])", fix: "set the panels again without it before the texture is released" },
+        .Refused => core.Diagnostic {
+            code: "xr.bad_panel_texture", severity: "warning", path, field, message: "the compositor cannot show this texture, so the panel is not shown", expected: "a picture of colors with one layer and one sample, which a shader may read", actual: texture,
+            did_you_mean: "a texture of Render.add_target", fix: "draw the interface to a target of Render.add_target with render_to, and give its texture",
+        },
+        _ => core.Diagnostic {
+            code: "xr.panels_over_limit", severity: "warning", path, field: "panels", message: "the headset shows fewer panels than that, so the first ones of the list are left out", expected: "at most ${xr.most_shown(x.made.most_layers)}", actual: "${x.panels.count}",
+            did_you_mean: "one panel with more in its texture", fix: "draw what lies side by side into one texture, or give it to a mesh in the world",
+        },
+    })
+}
+
+/// Of the images: as large as the texture, and smaller where the runtime has none so large.
+priv fn State.panel_want(x: State, texture: platform.TextureId, d: platform.TextureDesc) -> xr.PanelWant {
+    let (w, h) = (x.made.most_width, x.made.most_height)
+    xr.PanelWant { texture, width: if w == 0u32 { d.width } else { std.num.min(d.width, w) }, height: if h == 0u32 { d.height } else { std.num.min(d.height, h) } }
+}
+
+/// Lets go of a slot's images, once the GPU is done with them.
+fn State.drop_panel(mut x: State, gpu: gpu_bgpu.Session, slot: u64) needs { Raw, bgpu.Gpu, std.Log } {
+    let n = x.panels.image_counts[slot]
+    if n > 0u64 {
+        let images = x.panels.images[slot]
+        gpu.return_images(images[0u64..n])
+        Raw.panel_drop(x.raw, slot.to_u32())
+    }
+    x.panels.image_counts[slot] = 0u64
+    x.panels.slots.remade(slot, 0u32, 0u32)
+}
+
+priv fn State.make_panel(mut x: State, gpu: gpu_bgpu.Session, slot: u64, w: xr.PanelWant) -> bool needs { Raw, bgpu.Gpu, std.Log, std.Unsafe } {
+    x.drop_panel(gpu, slot)
+    let out = [RawPanelMade {}]
+    if !x.took(Raw.panel_make(x.raw, slot.to_u32(), w.width, w.height, FORMATS[x.made.format.to_u64()], mut out), "make images for a panel") { return false }
+    let desc = platform.TextureDesc { width: w.width, height: w.height, format: PIXELS[x.made.format.to_u64()], usage: platform.TEX_TARGET }
+    try { for i in 0u64..out[0].image_count.to_u64() { x.panels.images[slot][i] = gpu.lend_image(out[0].images[i], desc)?; x.panels.image_counts[slot] = i + 1u64 } } catch { e => {
+        x.blame(e)
+        // Also where the first one was refused, so that the runtime's images go.
+        if x.panels.image_counts[slot] == 0u64 { Raw.panel_drop(x.raw, slot.to_u32()) }
+        x.drop_panel(gpu, slot)
+        return false
+    } }
+    x.panels.slots.all[slot].texture = w.texture
+    x.panels.slots.remade(slot, w.width, w.height)
+    x.counts.panel_chains += 1u64
+    true
+}
+
+/// Takes an image for every panel and draws it there. `give_panels` has to come after it. After the first pictures it allocates nothing.
+fn State.draw_panels(mut x: State, gpu: gpu_bgpu.Session) needs { Raw, bgpu.Gpu, std.Log, std.Unsafe } {
+    let (wants, whose, n) = ([xr.PanelWant {}; 15], [0u64; 15], 0u64)
+    let first = xr.first_panel(x.panels.count, x.made.most_layers)
+    for i in 0u64..x.panels.count {
+        if i < first { x.panel_fate(i, .OverLimit); continue }
+        let texture = x.panels.wanted[i].texture
+        let .Some(d) = gpu.texture_desc(texture) else { x.panel_fate(i, .Gone); continue }
+        if !gpu.can_fill(texture) { x.panel_fate(i, .Refused); continue }
+        wants[n] = x.panel_want(texture, d)
+        whose[n] = i
+        n += 1u64
+    }
+    let at = [0u64; 15]
+    x.panels.slots.place(wants[0u64..n], mut at)
+    while x.panels.slots.stale() is .Some(slot) { x.drop_panel(gpu, slot) }
+    if x.panels.stuck != 0u32 { for slot in 0u64..15u64 { if x.panels.stuck & (1u32 << slot.to_u32()) != 0u32 { x.drop_panel(gpu, slot) } }; x.panels.stuck = 0u32 }
+    if n == 0u64 { return }
+    let k = 0u64
+    for i in 0u64..n {
+        let s = x.panels.slots.all[at[i]]
+        if (s.width != wants[i].width || s.height != wants[i].height) && !x.make_panel(gpu, at[i], wants[i]) { x.panel_fate(whose[i], .Failed); continue }
+        x.panels.taken[k] = at[i].to_u32()
+        x.panels.whose[k] = whose[i]
+        k += 1u64
+    }
+    // From here on every image that is taken is given back, whatever happens to the picture in it.
+    x.panels.open = k
+    let (taken, status, index) = (x.panels.taken, [FINE; 15], [0u32; 15])
+    let all = x.took(Raw.panels_take(x.raw, taken[0u64..k], mut status[0u64..k], mut index[0u64..k]), "give images for panels")
+    let fills = [gpu_bgpu.Fill {}; 15]
+    for i in 0u64..k {
+        let one = x.panels.wanted[x.panels.whose[i]]
+        fills[i] = gpu_bgpu.Fill { from: one.texture, to: if status[i] == FINE { x.panels.images[taken[i].to_u64()][index[i].to_u64()] } else { platform.TextureId {} }, see_through: one.see_through }
+    }
+    if all { let _ = gpu.fill_images(mut fills[0u64..k]) }
+    x.panels.status = status
+    x.panels.fills = fills
+}
+
+/// Gives back every image that was taken. Then `quads` has the panels to show, the last one on top, and how many they are comes back. Allocates
+/// nothing unless something goes wrong.
+fn State.give_panels(mut x: State, mut quads: [RawQuad; 15]) -> u64 needs { Raw } {
+    let k = x.panels.open
+    if k == 0u64 { return 0u64 }
+    x.panels.open = 0u64
+    let (taken, status, back, shown) = (x.panels.taken, x.panels.status, [FINE; 15], 0u64)
+    let all = x.took(Raw.panels_give(x.raw, taken[0u64..k], mut back[0u64..k]), "take images of panels back")
+    for i in 0u64..k {
+        let (slot, which, drawn) = (taken[i].to_u64(), x.panels.whose[i], x.panels.fills[i].done)
+        let one = x.panels.wanted[which]
+        if status[i] == TIMEOUT {
+            // What was given back last is still there to show.
+            x.counts.late_panels += 1u64
+            x.panels.fates[which] = .Late
+        } else {
+            let good = all && status[i] == FINE && back[i] == FINE && drawn
+            x.panels.slots.all[slot].good = good
+            x.panels.fates[which] = if good { .Shown } else { .Failed }
+            if status[i] != FINE { let _ = x.took(status[i], "give an image for a panel") } else if back[i] != FINE { x.panels.stuck |= 1u32 << taken[i]; let _ = x.took(back[i], "take an image of a panel back") }
+            else if !drawn && all {
+                x.blame(core.Diagnostic {
+                    code: "xr.panel_not_drawn", severity: "warning", path: "Show.set_panels", field: "panels[${which}]", message: "the GPU refused to draw this panel, so it is not shown in this picture", expected: "a texture of colors", actual: "TextureId ${one.texture.raw}",
+                    did_you_mean: "a texture of Render.add_target", fix: "look at what the GPU says, and report it with this message",
+                })
+            }
+        }
+        if !x.panels.slots.all[slot].good { continue }
+        quads[shown] = RawQuad { slot: taken[i], of_head: if one.space == .Head { 1u32 } else { 0u32 }, see_through: if one.see_through { 1u32 } else { 0u32 }, pose: one.told_from_play(x.rig), size: one.size_m }
+        shown += 1u64
+    }
+    shown
+}
+
+/// Draws the panels into their images now, once the game has drawn. `end` does it by itself: this is only for who wants to look at
+/// `panel_image` before the headset has it, as a test does.
+pub fn Session.draw_panels(s: Session, gpu: gpu_bgpu.Session) needs { Raw, bgpu.Gpu, std.Log, std.Unsafe } {
+    std.hot.with_box_mut<State, ()>(s.state) { mut x => if x.open && x.panels.open == 0u64 { x.draw_panels(gpu) } }
+}
+/// The picture of a panel of the last `set_panels`, between `draw_panels` and `end`, with its size. After a copy out of it call
+/// `gpu_bgpu.Session.finish_image`. None when it has none in this frame.
+pub fn Session.panel_image(s: Session, panel: u64) -> Option<(platform.TextureId, u32, u32)> {
+    std.hot.with_box<State, Option<(platform.TextureId, u32, u32)>>(s.state) { x => {
+        for i in 0u64..x.panels.open {
+            let slot = x.panels.slots.all[x.panels.taken[i].to_u64()]
+            if x.panels.whose[i] == panel && x.panels.fills[i].done { return .Some((x.panels.fills[i].to, slot.width, slot.height)) }
+        }
+        .None
+    } }
+}
