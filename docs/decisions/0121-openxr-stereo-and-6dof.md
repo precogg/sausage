@@ -314,4 +314,28 @@ In work: all but the proof on NVIDIA is there.
 
 ### Slice 8
 
+2027-01-01. The test half of the proof is there. **Nothing ran on a headset**, and no time was measured.
+
+**How it was proven.** The small game in `examples/panels_proof/room` has a computer on the left wrist and a pause menu, and the right hand presses both with its ray. Three hosts play it, and all that has two layers ran on lavapipe alone.
+
+- **The simulator** (`tools/panels.test.ts`): pixels of both eyes beside the panel's own texture. A hand hides the computer, and does not hide the menu that it is nearer than. A press opens, changes and closes the menu. Panels of `World`, `Play` and `Head` are where a projection of the test has them, and one from behind is not there.
+- **Monado** (`tools/openxr.test.ts`): **its null compositor cannot be read back.** The test judges by the layers that `xrEndFrame` got, and by the images of the panels, read after they were drawn and before they were given back. So how a compositor blends them, and how sharp they are, nobody has seen. The computer on the wrist is in the pixels of the runtime's own image of both eyes.
+- **`sausage dev`**: the window shows the menu over both eyes, a new build goes on with it, and one that traps in its first tick changes no panel. A take with a press by ray plays twice to the same state.
+- **What goes wrong**, by a layer between `openxr` and Monado: five calls that find the session lost, and one more as a panel gets its images, with as many images and views in each of the sessions; a late image; an image that is refused at each of its three steps; and a GPU without memory for what draws the panels. The image goes back in each case, and the next frame has the panel again.
+- Faults put in on purpose were found: no rig, colors without alpha, images kept after a failed draw or a lost session, the first panels in place of the last, a panel that is hit from behind, and a trial that changes panels.
+
+**What a game writes** is as decided. `ui.ray_on_panel` gives the place in pixels and the distance, so that the nearest of several panels gets the press.
+
+**What is not as planned.**
+
+- **The copy is a draw.** A target has straight alpha, and the image of a runtime may have another format or a smaller size, so a copy of bytes does not do. `gpu_bgpu.Session.fill_images` draws all panels in one submission, and multiplies with alpha in linear light. OpenXR leaves open in which space a runtime blends, so an edge that is half seen through needs a look on a headset.
+- **Panels are shown only in frames in which the eyes were drawn.**
+- **Of too many panels the last ones are shown,** as those lie on top, and `xr.panels_over_limit` tells of the others. `set_panels` itself refuses more than 15, as every runtime has 16 layers and the eyes are one.
+- **A slot keeps its images for 90 frames** after its panel went, so that a menu that opens again waits for none. A texture of another size gets others at once, which waits for the GPU.
+- **An image that the runtime did not take back costs its swapchain.** The panel gets another one, as the old one may never give an image again.
+- **A panel takes no memory in a steady frame, and `bgpu` takes some now and then.** For each submission it makes its list of fences anew while an earlier one still runs. That is so for every submission of the engine.
+- **The simulator draws panels after the post effects and blends them in display values,** and a compositor may do it in linear light. Panels that are set after `render_stereo` come one picture later there. The flat view of `sausage look` has none.
+- `Session.draw_panels` and `Session.panel_image` are there for tests, which look at an image before the runtime has it.
+- `SAUSAGE_API_VERSION` is 55, as the runner asks the module of the headset for its panels, and the table of `xr_dev` is of version 2. `BACKEND_ABI` stays at 8.
+
 ### Slice 10

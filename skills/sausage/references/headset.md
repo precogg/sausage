@@ -24,8 +24,40 @@ An app for a screen provides `xr.NullPulse` and `xr.NullShow`. An app for a head
 - Poses are in metres in the play space: put `rig` in front of them to have them in the world. `grip` is where the palm is, and `aim` is where it points.
 - `xr.Show.state().session` is `.None` without a headset: draw with render_frame then.
 - set_frame_look, set_frame_lights, set_frame_extras and the kept meshes work as with render_frame, and both eyes count as one pane.
-- A flat interface has no place between two eyes. set_ui_draws and glyph_quads before render_stereo are left out, with render.flat_ui. Draw the interface to a target with render_to, and show that on a mesh.
+- A flat interface has no place between two eyes. set_ui_draws and glyph_quads before render_stereo are left out, with render.flat_ui. Draw the interface to a target with render_to, and show that as a panel, as below.
 - For a picture that is none of the eyes, such as a mirror: render_to_keep, then keep_shared(), then render_stereo. Lamps, particles and kept meshes stay for the eyes; the look, the post effects and the flat interface are the picture's own, so give the eyes theirs after it.
+
+## Interfaces: panels of two kinds
+
+Draw the interface to a target in `draw`, before the eyes, as for any screen in the world:
+
+  let screen = platform.Render.add_target(640u32, 400u32)          // once, in on_reload
+  view.ctx.draws.submit()                                          // after view.finish_draws
+  let _ = platform.Render.render_to(screen, [platform.Viewport { rect: core.Rect.new(0.0f32, 0.0f32, 640.0f32, 400.0f32) }], [], [], [], [], [])
+
+- A computer on the wrist or a sign belongs to the world: a flat mesh with platform.MaterialDesc.unlit(screen). Hands and walls hide it, and it is as sharp as the picture is.
+- A pause menu belongs over the world: the headset's compositor lays it over the finished picture, sharper than the eyes are, and nothing hides it.
+
+  let eyes = xr.Show.eyes(rig)
+  xr.Show.set_panels([xr.XrPanel { texture: screen, pose: s.menu_at, space: .World, size_m: core.V2 { x: 0.8f32, y: 0.5f32 } }])
+  let _ = platform.Render.render_stereo(eyes, boxes, meshes, joints, [])
+
+- pose is the middle of a panel, seen from its +z side with +x right and +y up. From behind there is nothing. space says what it is told from: .World goes through the rig of this frame's eyes, .Play is the room that the player stands in, and .Head goes wherever they look.
+- The last panel lies on top. They stay until the next set_panels, and `[]` takes them away. At most 15, and a headset with fewer layers leaves out the first ones, with xr.panels_over_limit.
+- see_through: true lets the texture's alpha count. Otherwise the whole panel is solid.
+- Set them without one before its texture is released: a panel without a texture is left out, with xr.panel_gone.
+
+A hand presses a button of either kind by its ray, in `tick`:
+
+  let hand = rig.mul(input.xr.hands[platform.XR_RIGHT].aim).ray()
+  let pulls = input.xr.buttons & platform.XR_RIGHT_TRIGGER != 0u32
+  let nav = match ui.ray_on_panel(hand, s.menu_at, core.V2 { x: 0.8f32, y: 0.5f32 }, 640.0f32, 400.0f32) {
+      .Some(hit) => ui.SeatNav { active: true, mouse_x: hit.x, mouse_y: hit.y, mouse_clicked: pulls && !s.pulled, mouse_down: pulls },
+      .None => ui.SeatNav { active: true },
+  }
+
+- The ray and the pose are of one space: put the same rig before both, and `rig.mul(input.xr.head)` before the pose of a .Head panel. The sizes are those of the panel and of its ui.View.
+- None means past it, or from behind. Of several panels the one with the least hit.distance gets the press. A wall between is for a cast of your own.
 
 ## Your own shaders
 
@@ -71,7 +103,7 @@ There is no window. The runtime makes the GPU's device, has the images, and says
 - `input` also fills the pad of the first seat from the controllers, so menus for a pad work.
 - While the system's menu is open `facts().overlay_open` is true, the game goes on, and no button is pressed. With the headset off `facts().suspended` is true and there are no frames.
 - A session that is lost is made again by itself. `.Leave` means to save and go: the player has closed the game, or the runtime has ended. `take_fault` says what went wrong, and `request_exit` is for a Quit of your own.
-- Draw nothing else in that loop: a flat interface and panels are not shown in the headset yet, and there is no window that shows the eyes.
+- Panels are shown in the frames in which the eyes were drawn. `describe().panels` says of each what became of it. There is no window that shows the eyes.
 - `describe()` is all of it as text and JSON, with the milliseconds of each step. `lines` are the hands and the boundary, for the last argument of render_stereo.
 - On an NVIDIA GPU it is refused with gpu.unproven_views, as the driver was seen to lose the device. xr.no_runtime and xr.no_headset say what to start or connect.
 
@@ -105,5 +137,5 @@ The window shows both eyes side by side, with the angles of a real headset, and 
 - It draws with bgpu, which takes an app with window_bgpu or gpu_bgpu, as `sausage new` makes. With SDL it is refused with gpu.no_views.
 - On an NVIDIA GPU it is refused with gpu.unproven_views, as the driver was seen to lose the device. VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json has Mesa draw on the processor instead: slow, and right.
 - `modules.xr` in .sausage/dev/state.json has the poses, the buttons, the rig, the refresh rate, the pulses and the panels. `sausage look --window` is a picture of both eyes, and `sausage look` one flat view that holds what the two see.
-- Panels of xr.Show.set_panels are checked and listed there, and not drawn: a compositor does that.
+- Panels of xr.Show.set_panels are drawn over both eyes, after the post effects, and as sharp as the window is. Set them before render_stereo, or they come a picture later. The one flat view of `sausage look` has none.
 - Nothing of it ships: `sausage check` refuses an app that reaches xr_dev. Without SAUSAGE_XR, `sausage dev` plays as on a machine without a headset.
