@@ -8,6 +8,9 @@ on_reload and tick may need it; draw may not.
   platform.Audio.stop(v, 0.5f32)                                     Fades over half a second
   platform.Audio.stop_all(0.5f32)                                    All of them, loops and music too
 
+- Optional MP3 (ADR 0119). Set mp3 = true under [audio] in sausage.toml and add audio_mp3 to the packages that play it. Cook keeps the original lowercase .mp3 key and bytes. Use trusted files up to 16 MiB. Mods must use WAV.
+- For clips, audio_mp3.load(key, bytes)? returns a SoundId. The decoded limit defaults to 64 MiB. Call platform.Audio.unload_sound(id) when done. For sounds in scopes, open audio_mp3.Session.open(), provide audio_mp3.Loader(session.handle) over your existing platform.AssetLoader throughout loading, and close the session afterwards. Pump across ticks until the batch settles.
+- For music, get bytes with platform.Assets.try_read(key) and keep audio_mp3.Player.open(key, move bytes)? in the show. Call player.refill()? outside simulation, often enough to keep the queue full. Each call submits up to 1152 frames. player.stats.text() and std.json.encode(player.stats) show the queue. player.reload(desc, frame)? prepares a replacement at the intended playback frame. Call player.close() when done. The built-in streams list still takes Ogg Vorbis only.
 - A cue has bus (Sfx, Ambience, Music, Voice), gain 0 to 4, pitch 1/8 to 8, pan -1 to 1, looping, fade_in and priority.
 - A place: x, y, z, near and far. far over 0 turns it on: full gain up to near, silent at far. Tell where the ears are every tick: platform.Audio.set_listeners([camera.ears(s.hero.pos)]), one for each pane.
 - adjust changes a voice that plays: platform.VoiceChange { voice: v.raw, flags: platform.VOICE_PLACE, x, y, z }. flags can also have VOICE_GAIN (over `seconds`), VOICE_PITCH and VOICE_PAN.

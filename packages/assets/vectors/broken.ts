@@ -257,6 +257,7 @@ const every: Pick<Whole, "meta" | "files"> = {
   files: ENDINGS.flatMap(([kind, ends]) => ends.map(end => [kind, end] as const)).map(([kind, end], i) => [`some/x${i}${end}`, kind, `something ${i} ${"ab".repeat(i)}`]),
 };
 const WHOLES: Whole[] = [
+  { name: "mp3", meta: '{"id":"base"}', files: [["call.mp3", 4, "compressed audio"]] },
   { name: "kinds_plain", ...every },
   { name: "kinds_lz4", like: "kinds_plain", ...every, codec: "lz4", toc: "lz4" },
   // One name begins the other, among the files and in a list.
