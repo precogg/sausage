@@ -26,16 +26,21 @@ What was tried on 2026-12-31, with Blood 0.0.28 and NDK 29.0.14206865, on Linux:
 
 - [project.blood](../../packages/cli/src/project.blood) accepts `platform = "native"` or `"wasm32"`. The browser build in [build.blood](../../packages/cli/src/build.blood) already makes a `cdylib` and puts packs beside it.
 - **bgpu does not find Vulkan.** [loader.blood](../../third_party/bgpu/pkg/bgpu-vk/loader.blood) opens `libvulkan.so.1`, and Android has [`libvulkan.so`](https://source.android.com/docs/core/graphics/implement-vulkan). [instance.blood](../../third_party/bgpu/pkg/bgpu-hal/vulkan/instance.blood) never asks for `VK_KHR_android_surface`, which [surface.blood](../../third_party/bgpu/pkg/bgpu-hal/vulkan/surface.blood) then requires.
-- `gpu_bgpu.Session` cannot give up its surface and get another one with the device kept.
+- [session.blood](../../packages/gpu_bgpu/src/session.blood) cannot change its surface: it lets go of the instance and adapter, which a new one needs, and a session without a surface counts as one without a window. `platform.NativeWindow` has no kind for Android.
 - `std.os.Os` has no Android, so code that asks for `.Linux` gets a yes there: [storage.blood](../../packages/desktop_io/src/storage.blood) looks for XDG folders and shows errors with `zenity`, [output.blood](../../packages/audio_baudio_native/src/output.blood) tries PulseAudio and ALSA, and `Library.open_own` in [shipped.blood](../../packages/assets/src/shipped.blood) looks for packs beside the program, which on Android is the system's.
 - baudio has no device for Android. What goes to stderr, such as Vulkan's validation messages, is not in Android's log.
-- **Packs fit already.** `Pack.open_at` in [patty_read.blood](../../packages/assets/src/patty_read.blood) reads a pack that is a part of a larger file, from a file descriptor, a start and a length.
+- **Packs fit half way.** `Pack.open_at` in [patty_read.blood](../../packages/assets/src/patty_read.blood) reads a pack that is a part of a larger file, from a descriptor, a start and a length. What is above it, `Library` and `Session` in [shipped.blood](../../packages/assets/src/shipped.blood), opens only a folder or the program's own file.
 
 ### What others do
 
-Unity and Unreal build their Android packages with Gradle, and SDL's Android host is a Java activity around native code. The tools that Gradle runs at the end (`aapt2`, `zipalign`, `apksigner`) also work alone. We have no Java to build, and use them directly. Evidence is thin here: this is from how the tools are documented and from general knowledge, and not a survey of how games fare with it.
+- **Unity** [uses Gradle for all Android builds](https://docs.unity.com/en-us/engine/current/manual/platform-specific/android/introducing/gradle-overview).
+- **Godot** fills in an [APK that was built beforehand](https://docs.godotengine.org/en/stable/tutorials/export/exporting_for_android.html), and needs [Gradle](https://docs.godotengine.org/en/stable/tutorials/export/android_gradle_build.html) for `.aab` files, for Android SDKs in Java or Kotlin, and for changes of the template.
+- **SDL** has [a small Java part](https://raw.githubusercontent.com/libsdl-org/SDL/main/docs/README-android.md) and a Gradle project. It builds its own tests without Gradle, with a JDK and `keytool`.
+- **Rust** has [cargo-apk](https://github.com/rust-mobile/cargo-apk), "ideal for apps that provide a NativeActivity". [xbuild](https://github.com/rust-mobile/xbuild), which wanted to do more, is marked as unmaintained.
 
-What the stores ask for: new apps on the Horizon Store must [target Android 14 (API 34) from 2027-01-15](https://developers.meta.com/horizon/blog/meta-quest-apps-android-14-march-1), and may keep `minSdkVersion` 32. Google Play asks for [API 36 on phones](https://developer.android.com/google/play/requirements/target-sdk) since 2026-08-31, and for [16 KB pages](https://developer.android.com/guide/practices/page-sizes), for updates too from 2027-02-01.
+We take Godot's and cargo-apk's way: no Gradle while there is no Java. The price is the same as theirs: an `.aab` or a store's SDK needs Gradle or work of our own. This is from the projects' own pages. What their users complain about was not surveyed.
+
+What the stores ask for: new apps on the Horizon Store must [target Android 14 (API 34) from 2027-01-15](https://developers.meta.com/horizon/blog/meta-quest-apps-android-14-march-1). For VR apps its [page on manifests](https://developers.meta.com/horizon/resources/publish-mobile-manifest/) takes 34 and nothing else, and recommends `minSdkVersion` 32. Google Play asks for [API 36 on phones](https://developer.android.com/google/play/requirements/target-sdk) since 2026-08-31, and for [16 KB pages](https://developer.android.com/guide/practices/page-sizes), for updates too from 2027-02-01.
 
 ## Decision
 
@@ -50,15 +55,15 @@ It is to Android what [`web_host`](../../packages/web_host/src/session.blood) is
 1. **The base:** the activity, its lifecycle, saves, options, packs, sound, gamepads and the log.
 2. **A flat window**, for an app that draws to an `ANativeWindow`. With [ADR 0121](0121-openxr-stereo-and-6dof.md)'s `openxr` this part is not opened, as OpenXR owns the images.
 
-- **Entry.** A `NativeActivity`, so no Java of ours and no `classes.dex` (`hasCode="false"`). The library exports `ANativeActivity_onCreate`, takes the callbacks on Android's thread, and hands them to one game thread through a queue. Things that have only a Java interface, such as hiding the system's bars and audio focus, are calls through JNI to classes of the system. The host gives `openxr` the `JavaVM` and the activity.
-- **Lifecycle.** `onNativeWindowDestroyed` waits until the game thread has said that the surface is gone; the device and all on it stay. `gpu_bgpu.Session` gets `detach_surface` and `attach_surface` for this. `onPause` sets `HostFacts.suspended`, stops the clock and the sound, and writes saves. On resume no time has passed for the game.
-- **Packs** are stored in the APK without compression. `AAsset_openFileDescriptor64` gives a descriptor, a start and a length for `Pack.open_at`, so there is one reader, as [ADR 0099](0099-one-reader-of-packs.md) says, and no copy of a whole pack in memory. An asset that was compressed has no descriptor, and the host refuses it with `android.pack_compressed`.
+- **Entry.** A `NativeActivity`, so no Java of ours and no `classes.dex` (`hasCode="false"`). The library exports `ANativeActivity_onCreate`, takes the callbacks on Android's thread, and hands them to one game thread through a queue. Things that have only a Java interface, such as hiding the system's bars and audio focus, are calls through JNI to classes of the system. The game thread is attached to the `JavaVM`. The host keeps a global reference to the activity for as long as the process may use it, and gives both to `openxr`.
+- **Lifecycle.** `onNativeWindowDestroyed` waits until the game thread has said that the surface is gone; the device and all on it stay. `gpu_bgpu.Session` keeps its instance and adapter, and gets `detach_surface`, which waits until the GPU is done, and `attach_surface`. Between them `begin_screen` says that there is no screen, which is not the same as having no window. `onPause` sets `HostFacts.suspended`, stops the clock and the sound, and writes saves. On resume no time has passed for the game.
+- **Packs** are stored in the APK without compression. `AAsset_openFileDescriptor64` gives a descriptor, a start and a length, and the asset is closed at once. `assets` gets `Session.open_slices`, which takes such descriptors, owns them from then on, closes all of them also when it fails, and looks into no folder. So there is one reader, as [ADR 0099](0099-one-reader-of-packs.md) says, and no copy of a whole pack in memory. An asset that was compressed has no descriptor, and the host refuses it with `android.pack_compressed`.
 - **Saves** go to the app's `internalDataPath`, with the writes of `desktop_io`.
 - **Sound** is AAudio, one more device in `audio_baudio_native`, asked for before PulseAudio and ALSA through `dlopen("libaaudio.so")`. When headphones come or go, AAudio ends the stream, and the host opens another.
 - **Log.** stderr goes to Android's log through a pipe. A `core.Diagnostic` stays one line of JSON.
 - **Facts.** `platform.HostFacts` gets `android: bool`, and `FormFactor` gets `Headset`. They are for games and for Ring 1. Ring 2 and `third_party` cannot ask for them, so there the host passes in what to use, or the library that is there decides.
 
-`HostFacts` crosses two boundaries. This raises `SAUSAGE_API_VERSION` in [sausage_api.h](../../packages/guest/csrc/sausage_api.h) **and** `BACKEND_ABI` in [backend.blood](../../packages/runner_core/src/backend.blood), once, together with ADR 0121's slice 2 if both are in work.
+`HostFacts` crosses two boundaries, so slice 3 raises `SAUSAGE_API_VERSION` in [sausage_api.h](../../packages/guest/csrc/sausage_api.h) **and** `BACKEND_ABI` in [backend.blood](../../packages/runner_core/src/backend.blood). Each slice here and in ADR 0121 that changes such a layout raises the numbers that it touches when it lands, and whoever merges second raises them again.
 
 ### Build
 
@@ -78,11 +83,11 @@ icon = "assets/icon.png"      # required for a release
 `sausage build --target quest` does this, **without Gradle**:
 
 1. `blood build --target android-arm64 --emit cdylib`.
-2. `aapt2 compile` for the icon; `aapt2 link` against the platform's `android.jar`, with a manifest that the CLI writes.
-3. Add `lib/arm64-v8a/*.so` (the game and every library that it needs) and `assets/*.patty` to the APK, **stored, not compressed**.
-4. `zipalign -P 16 -f 4`, then `apksigner sign`, and then `zipalign -c -P 16 4`, `apksigner verify` and a look at the alignment of each library's segments.
+2. Put the icon into a `res/mipmap-xxxhdpi/` of its own and run `aapt2 compile`, or leave both out of a debug build without an icon; `aapt2 link` against the platform's `android.jar`, with a manifest that the CLI writes.
+3. Add `lib/arm64-v8a/*.so` (the game and every library that it needs) and `assets/*.patty` to the APK, **stored, not compressed**, and the notices of [ADR 0074](0074-core-and-optional-modules.md) as `assets/licenses/`. `build.missing_license` refuses the build as on other platforms.
+4. `zipalign -P 16 -f 4`, then `apksigner sign`, and then four checks of the signed file: `zipalign -c -P 16 4`; `apksigner verify`; each library's segments; and that libraries and packs are stored and the notices are there.
 
-The manifest has `android.app.lib_name`, `extractNativeLibs="false"`, `versionName` from `[project] version`, `exported`, and the `configChanges` that the host handles by itself. Only a build without `--release` is `debuggable`. An XR target gets more, which ADR 0121 lists.
+The manifest has `android.app.lib_name`, `extractNativeLibs="false"`, `versionName` from `[project] version` (a release without one fails with `project.no_version`), the label from `[project] name`, `exported`, and the `configChanges` that the host handles by itself. Only a build without `--release` is `debuggable`. A target whose packages include `openxr` is an XR target and gets more, which ADR 0121 lists. [project.blood](../../packages/cli/src/project.blood) and [backends.blood](../../packages/cli/src/backends.blood) learn the new keys, `[targets.<name>.dev]` for Android, and which packages do not go there.
 
 Without a key in the environment it signs with a debug key, which it makes with `keytool` when there is none, and says that a store will refuse the file. A key's password is never in `sausage.toml`.
 
@@ -96,9 +101,9 @@ Without a key in the environment it signs with a debug key, which it makes with 
 
 | Slice | Scope / files | Needs | Acceptance proof | State |
 | --- | --- | --- | --- | --- |
-| 1 | bgpu finds Vulkan and makes an Android surface; every `.Linux` in packages that Android reaches is looked at; `platform = "android"`, APK, signing, `doctor`, `run`; `android_host` with a flat window, lifecycle and log | — | On a Quest 3: starts as a flat app. The window is destroyed and made again ten times, **seen in the log**, and a texture from before the first time is still drawn right. No Vulkan validation errors, and one made on purpose shows in the log. The four checks of the build pass | planned |
-| 2 | Packs, saves, options; `render` and `box3d` in `examples/sandbox_android` | 1 | The lit cube falls. A save outlives a forced stop. 150 MB of packs add less than 10 MB of memory when opened. The picture matches the desktop's within 2/255, apart from known rounding | planned |
-| 3 | AAudio device, gamepads, `HostFacts`, both ABI numbers | 1 | 10 minutes without an underrun. Sound stops on pause, and comes back after that and after headphones are pulled. An old game library is refused, and a game on SDL runs as before | planned |
+| 1 | bgpu finds Vulkan and makes an Android surface; every `.Linux` in packages that Android reaches is looked at; `platform = "android"`, APK, signing, `doctor`, `run`; `android_host` with a flat window, lifecycle and log | — | On a Quest 3: starts as a flat app. The window is destroyed and made again ten times, also while a frame is being drawn, **seen in the log**, and a texture from before the first time is still drawn right. No Vulkan validation errors, and one made on purpose shows in the log. The four checks of the build pass | planned |
+| 2 | Packs, saves, options; `render` and `box3d` in `examples/sandbox_android` | 1 | The lit cube falls. A save outlives a forced stop. With 150 MB of packs, opening them adds less than 10 MB of memory, and reading every asset once leaves no more than what the game kept. A compressed pack is refused. Opening and closing ten times leaves no descriptor open. The picture matches the desktop's within 2/255, apart from known rounding | planned |
+| 3 | AAudio device, gamepads, `HostFacts`, both ABI numbers | 1 | 10 minutes without an underrun. A gamepad moves the cube, and the sandbox prints the facts of a headset. Sound stops on pause, and comes back after that and after headphones are pulled. An old game library is refused, and a game on SDL runs as before | planned |
 | 4 | Release signing, symbols kept beside the APK, entries in `compat/checks.toml` | 2 | A crash on the device becomes a trace with names. A signed release installs over the one before | planned |
 | 5 | Phones: touch, rotation, insets, photo export to shared storage, quality by heat and power, `.aab` | 2, and an ADR for touch | Its own ADR sets this | deferred |
 | 6 | Hot reload on a device over `adb` | 2 | Save to picture in less than 5 s. A bad build rolls back | undecided |
