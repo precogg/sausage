@@ -290,3 +290,24 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 - **It has no `TouchPad` and does not call `take_touches` yet.** No host gives fingers, and the round would lose the mouse that stands for one. Slice 6 does both, with the web template.
 
 **What proves it:** `touch_views_tests` in `input_ui` plays the table with two real views, the prompt, the real pad, a `SeatManager` and `HostTouches`, also a slider. It does so in nine ways: with 0, 1 and 3 draws between two ticks, with views that ran and with new ones, from saved states, and with a reload after every tick; all but the last leave the same state to the byte. `fingers_tests` in `ui` has what is inside one view: two buttons at once, dialogs, headings and empty stages, small buttons and a `Less` with a clip and at half scale, and seat 0 away. `play_tests` of the template tap through its menus and answer a lost pad in four ways. Ticks with fingers allocate nothing, by `@budget`. Nobody has touched a real screen yet.
+
+### Slice 4b
+
+2027-01-01. It is in [fingers.blood](../../packages/ui/src/fingers.blood) of `ui` too, and what a text does with a finger in [prose.blood](../../packages/ui_kit/src/prose.blood). `SAUSAGE_API_VERSION` and `BACKEND_ABI` stay, as no layout that a host or the runner reads has changed. **`FingerNote` and `ProseState` have one field more each in a saved state,** so the first reload with them goes by JSON.
+
+**How it goes:** a view finds in `finish` whose a finger is that went far, and gives it to the list with `Fingers.pass_on`. The list has it from the next tick on, with the whole way from where the finger came down. How far it can go is in the `FingerNote` of the list. So nothing of it is in the view.
+
+**Other than written above, or said more exactly:**
+
+- **The longer side of the way counts first.** A slider gets a drag after 10 points along its track only if the finger went at least as far along it as across. Else a quick flick up that is a little slant would move the slider that it began on. By the shorter side, once that alone is 10 points, it goes to who is left.
+- **A list that is at its end cannot go that way.** The drag is then the list's around it, or the `pointer_area`'s, or nobody's. Nobody's stays with the button, which sends if the finger leaves on it, and goes to the list as soon as the finger is 10 points on the other side of where it came down. Once a list has a finger it keeps it, also past its end, and coming back moves it at once.
+- **In a list that can move, a slider and an area hear of a tap when it is over,** and of a drag with its whole way. An area hears of a tap as `clicked` and `released` in one sample. One that went far where nobody could have it, and one that is taken away before that, they never hear of.
+- **A `pointer_area` around a list counts as in it,** if the list is under the finger. That is how `prose` scrolls.
+- **A swipe that is up before its list had it still counts.** Such a finger stays in `Fingers` for one tick more.
+- **Two fingers on a list** move it as far as their middle goes, as `pan` does. A second one on the same slider or area still moves nothing.
+- **Neither the wheel nor the focus moves a held list,** in any frame. What they did in the very tick in which it is given to the finger is lost.
+- **A list does not follow a focus that seat 0 only happens to have while fingers are used,** as in a new view or when a dialog shuts. Nobody sees that focus, and the list would jump to it. It follows once a key or a pad comes, and at once where the game puts the focus itself.
+- **A tap on `prose` ends the selection,** as a click does, and a drag leaves it. Under a finger `hovered_link` is none.
+- **The edges of a `ui_kit.table`'s columns** are areas in a list that goes sideways. Where the columns do not fit, a finger on an edge moves the table, and not the edge.
+
+**What proves it:** `touch_scroll_tests` in `ui` plays nearly all of it in eight ways: with 0, 1 and 3 draws between two ticks, with a view that ran and with new ones, from saved states, and with a reload after every tick. A seek is played from every tick of a drag, with a new view and with one that has seen the end of it. There are lists in lists, a `virtual_list`, a view at half scale, a stage, and a list on its side. `prose_touch_tests` in `ui_kit` has the text, and `fingers_tests` in `platform` what is passed on. Ticks in which fingers pull lists and texts allocate nothing, by `@budget`. The code was broken on purpose in sixteen places, one at a time, and a test failed each time. No test with the mouse changed. Nobody has touched a real screen yet.
