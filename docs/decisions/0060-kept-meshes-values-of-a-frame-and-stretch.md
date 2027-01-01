@@ -125,3 +125,14 @@ Sharing gives a fifth of the values here, and the frame 2 to 5 ms less than with
 - **A move does not change the level of detail** (§2).
 - **`i.param` in a game's vertex shader is without the frame's values.** Use `mesh_vertex` or `param_of`.
 - **A negative stretch turns a mesh inside out**, as a negative scale does. Use a mirrored mesh, or a material with `MAT_DOUBLE_SIDED`.
+
+## Amendment of 2026-12-31: a turn for each mesh (proposed)
+
+Not accepted by the user yet. Where it differs from the text above, this is what the code does.
+
+- **`KeptLive` has `rot_x..w`**, a quaternion after the move, which is 1 in `rot_w` by default. The mesh turns about its own origin and the axes of the world, after the turn it was kept with: `live_rot * rot`. The renderer makes its length 1. One that is no number, or has no length, leaves the draw out as in §3. `SAUSAGE_API_VERSION` is 46.
+- **The values are in the second storage buffer of the vertex shader**, 48 bytes a mesh in three rows of four floats: the move and a 0, the turn, and what is added to the numbers. The moves of shape keys (ADR 0065) use the same place. A kept mesh has no shape keys, so no draw needs both, and the last word of `Draw` says whether the values are there. No buffer of zeros is needed any more.
+- **Vertex locations 14 and 15 and the third vertex buffer are free.** The first of the Limits above no longer holds.
+- **Each kept mesh has its place in the set among its instance data**, in `i.own.z`. `@builtin(instance_index)` begins at the first instance of a draw on Vulkan, Metal and WebGPU, and at 0 on Direct3D 12, where SDL does not make up for it. So instances are 24 words instead of 23, also those of the list.
+- **Bounds:** the ball of a part is around the middles of its meshes, not their origins. So a turn adds up to the chord that the middle of the mesh swings through, `2 sin(angle / 2)` times its distance from the origin. A figure with joints has its ball around where it stands, and a turn adds nothing.
+- **Vertex shaders of a game** read `live_move(i)`, `live_rot(i)` and `live_param(i)` instead of `i.live_move` and `i.live_param`. Those that use `mesh_vertex`, `place`, `turn_normal` and `param_of` stay as they are, but have to be cooked again.

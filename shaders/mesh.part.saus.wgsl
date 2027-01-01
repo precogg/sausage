@@ -18,6 +18,7 @@ struct Draw {
     shapes: u32,
     shape_vertices: u32,
     glows: u32,      // 1: the fourth weight of each vertex is how much it glows, and not a weight
+    live: u32,       // 1: a kept set whose meshes each have a platform.KeptLive in this frame (ADR 0060)
 }
 
 @slot(1) var<uniform> draw: Draw;
@@ -26,9 +27,12 @@ struct Draw {
 // Behind the joints of the frame are the weights of its shape keys, four in a row (ADR 0065).
 @slot(0) var<storage, read> joint_rows: array<vec4f>;
 
-// Of a mesh with shape keys: for each key, vertex by vertex, the move of its position and of its normal, six floats.
-// Another buffer stands in for a mesh without.
-@slot(1) var<storage, read> shape_moves: array<f32>;
+// What a draw has beyond that, of which there is never more than one, as a kept mesh has no shape keys:
+// - with `draw.shapes`, for each key, vertex by vertex, the move of its position and of its normal, six floats;
+// - with `draw.live`, for each mesh of the kept set its platform.KeptLive, three rows of four floats: see live_move,
+//   live_rot and live_param.
+// For other draws another buffer stands in. It is of floats, as the moves of a mesh need not fill a last row of four.
+@slot(1) var<storage, read> mesh_extra: array<f32>;
 
 struct Vertex {
     @location(0) pos: vec3f,
@@ -44,18 +48,52 @@ struct Instance {
     @location(6) pos: vec3f,
     @location(7) rot: vec4f,
     @location(8) scale: vec4f, // x: scale; y, z, w: stretch_x, _y and _z (ADR 0060)
-    @location(9) own: vec2u, // first_joint, and tint as 0xRRGGBBAA in sRGB
+    @location(9) own: vec4u, // first_joint, tint as 0xRRGGBBAA in sRGB, and the place of a kept mesh in its set; w is not used
     @location(10) inst: vec4u,
-    @location(11) param: vec4f, // without what the frame adds: see live_param
+    @location(11) param: vec4f, // without what the frame adds: see param_of
     @location(12) beat: vec2f, // KeptMesh.phase and delay; of a DrawMesh with shape keys x has where its weights begin
-    // A kept mesh's platform.KeptLive of this frame (ADR 0060); 0 for all others.
-    @location(14) live_move: vec3f,
-    @location(15) live_param: vec4f,
+}
+
+// A kept mesh's platform.KeptLive of this frame (ADR 0060). For all others nothing is moved, turned or added.
+// `i.own.z` and not @builtin(instance_index), which leaves out the first instance of a draw on Direct3D 12 only.
+fn live_row(i: Instance, row: u32) -> vec4f {
+    let at = i.own.z * 12u + row * 4u;
+    return vec4f(mesh_extra[at], mesh_extra[at + 1u], mesh_extra[at + 2u], mesh_extra[at + 3u]);
+}
+
+fn live_move(i: Instance) -> vec3f {
+    if draw.live == 0u {
+        return vec3f(0.0);
+    }
+    return live_row(i, 0u).xyz;
+}
+
+fn live_rot(i: Instance) -> vec4f {
+    if draw.live == 0u {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    return live_row(i, 1u);
+}
+
+fn live_param(i: Instance) -> vec4f {
+    if draw.live == 0u {
+        return vec4f(0.0);
+    }
+    return live_row(i, 2u);
+}
+
+// A direction of the mesh in the world: turned as the thing stands, and then by what the frame gives it.
+fn turn_both(i: Instance, v: vec3f) -> vec3f {
+    let stands = rotate(i.rot, v);
+    if draw.live == 0u {
+        return stands;
+    }
+    return rotate(live_rot(i), stands);
 }
 
 // Where a point of the mesh, posed, is in the world.
 fn place(i: Instance, p: vec3f) -> vec3f {
-    return i.pos + i.live_move + rotate(i.rot, p * i.scale.yzw) * i.scale.x;
+    return i.pos + live_move(i) + turn_both(i, p * i.scale.yzw) * i.scale.x;
 }
 
 // The same for a normal: a stretch along one axis makes normals lean away from it. Without one it stays as it is.
@@ -64,13 +102,13 @@ fn turn_normal(i: Instance, n: vec3f) -> vec3f {
     // What the inverse of the stretch does, times its determinant, which needs no division and keeps a flattened mesh lit.
     let c = vec3f(s.y * s.z, s.x * s.z, s.x * s.y);
     if all(c == vec3f(1.0)) {
-        return rotate(i.rot, n);
+        return turn_both(i, n);
     }
     let m = n * c;
     if dot(m, m) == 0.0 {
-        return rotate(i.rot, n);
+        return turn_both(i, n);
     }
-    return rotate(i.rot, normalize(m));
+    return turn_both(i, normalize(m));
 }
 
 // The color of a vertex times the tint of the thing, linear. This is the `color` that a surface gets.
@@ -86,7 +124,7 @@ fn color_of(v: Vertex, i: Instance) -> vec4f {
 
 // The instance's numbers with what the frame adds to them.
 fn param_of(i: Instance) -> vec4f {
-    return i.param + i.live_param;
+    return i.param + live_param(i);
 }
 
 fn row_in(first: u32, count: u32, once: u32, played: f32, phase: f32) -> u32 {
@@ -167,8 +205,8 @@ fn shaped(v: Vertex, i: Instance) -> Posed {
         let w = joint_rows[at / 4u][at % 4u];
         if w != 0.0 {
             let m = (k * draw.shape_vertices + v.index) * 6u;
-            pos += w * vec3f(shape_moves[m], shape_moves[m + 1u], shape_moves[m + 2u]);
-            normal += w * vec3f(shape_moves[m + 3u], shape_moves[m + 4u], shape_moves[m + 5u]);
+            pos += w * vec3f(mesh_extra[m], mesh_extra[m + 1u], mesh_extra[m + 2u]);
+            normal += w * vec3f(mesh_extra[m + 3u], mesh_extra[m + 4u], mesh_extra[m + 5u]);
         }
     }
     if dot(normal, normal) == 0.0 {

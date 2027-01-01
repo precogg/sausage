@@ -1,8 +1,8 @@
 // What a game's vertex shader for meshes includes (ADR 0049). `mesh_vertex(v, i)` gives the vertex as the built-in shader
-// places it: shaped by its keys, posed, stretched, turned, moved by what the frame gives a kept mesh, with `param_of(i)`,
-// its glow (ADR 0065), and its color times the tint of the thing. Read `i.param`
-// alone for the kept numbers without the frame's; `i.live_move` and `i.live_param` are the frame's (ADR 0060). A shader that
-// does not start from `mesh_vertex` places with `skin(v, i)`, `place(i, p)` and `turn_normal(i, n)`, and finds the glow with
+// places it: shaped by its keys, posed, stretched, turned, turned again and moved by what the frame gives a kept mesh, with
+// `param_of(i)`, its glow (ADR 0065), and its color times the tint of the thing. Read `i.param` alone for the kept numbers
+// without the frame's; `live_move(i)`, `live_rot(i)` and `live_param(i)` are the frame's (ADR 0060). A shader that does not
+// start from `mesh_vertex` places with `skin(v, i)`, `place(i, p)` and `turn_normal(i, n)`, and finds the glow with
 // `glow_of(v)` and the color with `color_of(v, i)`.
 #include "mesh_out"
 #include "hull"
