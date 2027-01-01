@@ -76,11 +76,15 @@ static bool validate_mix(Mixer *m, const SaMix *mix) {
             || !between(t->sends[0], 0, 4) || !between(t->sends[1], 0, 4)) {
             return rack_error(m, "audio.bad_mix", b, "mix", "20 to 20000 Hz, gains 0 to 4", t->gain);
         }
+        if (!(t->highpass_hz <= 0 || between(t->highpass_hz, 20, 20000)))
+            return rack_error(m, "audio.bad_mix", b, "mix.highpass_hz", "0, or 20 to 20000", t->highpass_hz);
+        for (int j = 0; j < 3; ++j)
+            if (!between(t->eq_db[j], -120, 24)) return rack_error(m, "audio.bad_mix", b, "mix.eq_db", "-120 to 24", t->eq_db[j]);
+        if (!(t->reverb_room <= 1)) return rack_error(m, "audio.bad_mix", b, "mix.reverb_room", "0 to 1, or less for the rack's own", t->reverb_room);
     }
     return true;
 }
 
-static float db_gain(float db) { return exp2f(db * (1 / 6.020599913f)); }
 static uint32_t samples_ms(float ms) { return (uint32_t)lroundf(ms * (SA_RATE / 1000)); }
 static float response(float ms) { return ms > 0 ? -expm1f(-1000 / (ms * SA_RATE)) : 1; }
 static float pole(float hz) { return -expm1f(-2 * (float)M_PI * hz / SA_RATE); }
@@ -88,10 +92,9 @@ static float pole(float hz) { return -expm1f(-2 * (float)M_PI * hz / SA_RATE); }
 static Parameters prepare(const SaEffects *e) {
     Parameters p = { 0 };
     if (e->mask & SA_EQ) for (uint32_t j = 0; j < e->eq_count; ++j) {
-        // Constant-Q peaking biquads (Q = 1).
-        float a = db_gain(e->eq[j].db * 0.5f), w = 2 * (float)M_PI * e->eq[j].hz / SA_RATE;
-        float alpha = sinf(w) * 0.5f, scale = 1 / (1 + alpha / a), mid = -2 * cosf(w) * scale;
-        p.bands[j] = (Band){ (1 + alpha * a) * scale, mid, (1 - alpha * a) * scale, mid, (1 - alpha / a) * scale };
+        float w = 2 * (float)M_PI * e->eq[j].hz / SA_RATE;
+        p.alpha[j] = sinf(w) * 0.5f;
+        p.cosine[j] = cosf(w);
     }
     if (e->mask & SA_DRIVE) {
         p.pre = db_gain(e->drive.pre_db);
@@ -248,7 +251,7 @@ static bool bus_busy(Mixer *m, uint32_t b) {
     return stream_uses_bus(m, b);
 }
 
-static const SaMixTarget unity_mix = { 1, MAX_CUTOFF, { 1, 1 }, 1 };
+static const SaMixTarget unity_mix = { .gain = 1, .lowpass_hz = MAX_CUTOFF, .sends = { 1, 1 }, .reverb_wet_scale = 1, .reverb_room = -1 };
 
 static bool open_rack(Mixer *m) {
     (void)SDL_GetTicksNS(); // SDL initializes the clock lazily, before the first callback.

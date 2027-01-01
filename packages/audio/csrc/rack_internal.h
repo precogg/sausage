@@ -26,7 +26,7 @@ typedef struct Band {
 } Band;
 
 typedef struct Parameters {
-    Band bands[3];
+    float alpha[3], cosine[3]; // of each EQ band; its gain moves (Band in BusState)
     uint32_t taps[2], feedback, predelay;
     float tap_level[2][2], feedback_gain, damping, hipass;
     float pre, post, threshold, exponent, attack, release, makeup, ceiling;
@@ -50,7 +50,8 @@ typedef struct Plan {
 
 typedef struct BusState {
     Ramp input, dry, level, player, sends[2];
-    Ramp stages[8], delay_dry, tap_level[2][2], room_dry, room_wet;
+    Ramp stages[8], delay_dry, tap_level[2][2], room_dry, room_wet, room_size, eq_db[3];
+    Band bands[3];
     Lowpass highpass;
     float eq[3][2][2], hf[2];
     double compressor;

@@ -1,5 +1,6 @@
 /* Audio thread. Storage is reserved by the compiler. A release here only acknowledges
  * that a later sweep on the game thread can reclaim the line or plan. */
+static float db_gain(float db) { return exp2f(db * (1 / 6.020599913f)); }
 static inline float clean(float x) { return fabsf(x) < 1e-15f ? 0 : x; }
 static inline float lerp(float x, float y, float t) { return x + (y - x) * t; }
 static inline float stereo_peak(const float *x) { return SDL_max(fabsf(x[0]), fabsf(x[1])); }
@@ -21,6 +22,24 @@ static float effective_cutoff(const SaRoute *route, const SaMixTarget *mix, cons
     return SDL_min(hz, mix->lowpass_hz);
 }
 
+/* 0 when neither the rack nor the mix has one. */
+static float effective_highpass(const SaRoute *route, const SaMixTarget *mix, const SaAudition *a) {
+    if (a->bypass & SA_HIGHPASS) return 0;
+    return SDL_max(route->effects.mask & SA_HIGHPASS ? route->effects.highpass_hz : 0, mix->highpass_hz);
+}
+
+/* Where the mix takes this bus. Only ramps move here, never the memory of a filter, delay line or room.
+ * What nobody hears need not move slowly. */
+static void follow_mix(BusState *s, const SaRoute *route, const SaMixTarget *mix, float highpass_hz, bool immediate) {
+    target(&s->level, route->trim * mix->gain, immediate);
+    target(&s->room_wet, s->effects.reverb.wet * mix->reverb_wet_scale, immediate);
+    target(&s->room_size, mix->reverb_room >= 0 ? mix->reverb_room : s->effects.reverb.room, immediate || !s->stages[5].now);
+    for (uint32_t j = 0; j < s->effects.eq_count; ++j)
+        target(&s->eq_db[j], SDL_clamp(s->effects.eq[j].db + mix->eq_db[j], -120, 24), immediate || !s->stages[2].now);
+    target(&s->stages[0], highpass_hz > 0, immediate);
+    if (highpass_hz > 0) s->effects.highpass_hz = highpass_hz;
+}
+
 static void drop_delay(BusState *s) {
     if (s->delay) atomic_fetch_sub_explicit(&s->delay->owner.users, 1, memory_order_release);
     s->delay = NULL;
@@ -34,10 +53,11 @@ static void drop_room(BusState *s) {
 /* A removed stage keeps its last coefficients while its bypass ramp finishes. */
 static void configure(BusState *s, const SaEffects *e, const Parameters *p, uint32_t bypass, bool initial) {
     Parameters *d = &s->params;
-    if (e->mask & SA_HIGHPASS) s->effects.highpass_hz = e->highpass_hz;
     if (e->mask & SA_EQ) {
         s->effects.eq_count = e->eq_count;
-        memcpy(d->bands, p->bands, sizeof d->bands);
+        memcpy(s->effects.eq, e->eq, sizeof e->eq);
+        memcpy(d->alpha, p->alpha, sizeof d->alpha);
+        memcpy(d->cosine, p->cosine, sizeof d->cosine);
     }
     if (e->mask & SA_DRIVE) {
         s->effects.drive = e->drive;
@@ -71,7 +91,8 @@ static void configure(BusState *s, const SaEffects *e, const Parameters *p, uint
         d->makeup = p->makeup;
     }
     if (e->mask & SA_LIMITER) d->ceiling = p->ceiling;
-    for (uint32_t j = 0; j < 8; ++j) target(&s->stages[j], !!(e->mask & ~bypass & (1u << j)), initial);
+    // The highpass also comes from the mix: see follow_mix.
+    for (uint32_t j = 1; j < 8; ++j) target(&s->stages[j], !!(e->mask & ~bypass & (1u << j)), initial);
     s->effects.mask = e->mask;
 }
 
@@ -111,8 +132,7 @@ static void activate(Mixer *m, Plan *p) {
         if (reset) {
             const SaMixTarget *mix = &p->mix.buses[b];
             target(&s->player, p->controls[b].mute ? 0 : atomic_load_explicit(&m->bus_gain[b], memory_order_relaxed), true);
-            target(&s->level, route->trim * mix->gain, true);
-            target(&s->room_wet, s->effects.reverb.wet * mix->reverb_wet_scale, true);
+            follow_mix(s, route, mix, effective_highpass(route, mix, &p->controls[b]), true);
             for (uint32_t j = 0; j < route->send_count; ++j)
                 target(&s->sends[j], (p->sends[j] & bit) ? route->sends[j].gain * mix->sends[j] : 0, true);
         } else {
@@ -157,13 +177,27 @@ static void highpass(BusState *s, float *x, uint32_t frames) {
     }
 }
 
+/* A constant-Q peaking biquad (Q = 1). */
+static Band shape_band(float alpha, float cosine, float db) {
+    float a = db_gain(db * 0.5f), scale = 1 / (1 + alpha / a), mid = -2 * cosine * scale;
+    return (Band){ (1 + alpha * a) * scale, mid, (1 - alpha * a) * scale, mid, (1 - alpha / a) * scale };
+}
+
 static void equalize(BusState *s, float *x, uint32_t frames) {
+    const Parameters *p = &s->params;
+    const uint32_t bands = s->effects.eq_count;
+    for (uint32_t j = 0; j < bands; ++j) s->bands[j] = shape_band(p->alpha[j], p->cosine[j], s->eq_db[j].now);
     for (uint32_t i = 0; i < frames; ++i) {
+        for (uint32_t j = 0; j < bands; ++j) {
+            if (!s->eq_db[j].left) continue;
+            ramp_on(&s->eq_db[j], 1);
+            s->bands[j] = shape_band(p->alpha[j], p->cosine[j], s->eq_db[j].now);
+        }
         float wet = tick(&s->stages[2]);
         for (int c = 0; c < 2; ++c) {
             float v = *x;
-            for (uint32_t j = 0; j < s->effects.eq_count; ++j) {
-                const Band *b = &s->params.bands[j];
+            for (uint32_t j = 0; j < bands; ++j) {
+                const Band *b = &s->bands[j];
                 float *z = s->eq[j][c];
                 float y = b->b0 * v + z[0];
                 z[0] = clean(b->b1 * v - b->a1 * y + z[1]);
@@ -240,9 +274,9 @@ static void room_block(BusState *s, float *x, uint32_t frames) {
     Room *r = s->room;
     const SaReverb *fx = &s->effects.reverb;
     const Parameters *p = &s->params;
-    float feedback = 0.7f + 0.27f * fx->room, damping = fx->damping * 0.9f;
+    float damping = fx->damping * 0.9f;
     for (uint32_t i = 0; i < frames; ++i, x += 2) {
-        float y[2], energy = 0;
+        float y[2], energy = 0, feedback = 0.7f + 0.27f * tick(&s->room_size);
         if (stereo_peak(x) >= TAIL_FLOOR) r->remaining = p->predelay + 1801;
         const float *pre = r->pre[behind(r->pre_at, p->predelay, PRE_FRAMES)];
         for (int c = 0; c < 2; ++c) {
@@ -292,12 +326,13 @@ static bool moving(const BusState *s, const Lowpass *low) {
     if (s->level.left || s->dry.left || s->input.left || s->player.left || low->pitch.left) return true;
     for (int i = 0; i < 8; ++i) if (i != 1 && s->stages[i].left) return true;
     if (s->stages[0].now && s->highpass.pitch.left) return true;
+    if (s->stages[2].now) for (uint32_t j = 0; j < s->effects.eq_count; ++j) if (s->eq_db[j].left) return true;
     if (s->stages[4].now) {
         if (s->delay_dry.left) return true;
         for (uint32_t j = 0; j < s->effects.delay.tap_count; ++j)
             if (s->tap_level[j][0].left || s->tap_level[j][1].left) return true;
     }
-    return s->stages[5].now && (s->room_dry.left || s->room_wet.left);
+    return s->stages[5].now && (s->room_dry.left || s->room_wet.left || s->room_size.left);
 }
 
 static bool bus_tail(BusState *s, Lowpass *low) {
@@ -315,6 +350,7 @@ static bool stage(const BusState *s, uint32_t n) { return s->stages[n].now || s-
 
 static void inserts(BusState *s, Lowpass *low, uint64_t cutoff, float *x, uint32_t frames) {
     if (stage(s, 0)) highpass(s, x, frames);
+    else if (s->highpass.to_hz) s->highpass = (Lowpass){ 0 }; // so that the next one starts afresh
     lowpass(low, cutoff, x, frames);
     if (stage(s, 2)) equalize(s, x, frames);
     if (stage(s, 3)) saturate(s, x, frames);
@@ -365,8 +401,8 @@ static void run_bus(Mixer *m, uint32_t b, uint32_t frames) {
     float *x = m->mixes[b];
     uint64_t raw = atomic_load_explicit(&m->bus_lowpass[b], memory_order_relaxed);
     float hz = effective_cutoff(route, mix, &p->controls[b], cutoff_of(raw));
-    target(&s->level, route->trim * mix->gain, false);
-    target(&s->room_wet, s->effects.reverb.wet * mix->reverb_wet_scale, false);
+    float bottom = effective_highpass(route, mix, &p->controls[b]);
+    follow_mix(s, route, mix, bottom, false);
     bool sends_moving = false;
     for (uint32_t j = 0; j < route->send_count; ++j) {
         float gain = (p->sends[j] & (1u << b)) ? route->sends[j].gain * mix->sends[j] : 0;
@@ -376,7 +412,7 @@ static void run_bus(Mixer *m, uint32_t b, uint32_t frames) {
     bool compress = stage(s, 6), limit = stage(s, 7);
     uint32_t by = compress ? s->effects.compressor.by : b;
     const float *detector = m->mixes[by];
-    if (!s->tail && !sends_moving && !moving(s, low) && hz == low->to_hz && !has_input(x, frames)
+    if (!s->tail && !sends_moving && !moving(s, low) && hz == low->to_hz && !(bottom > 0 && bottom != s->highpass.to_hz) && !has_input(x, frames)
         && (by == b || !has_input(detector, frames))) return;
 
     uint32_t ramp = hz == cutoff_of(raw) ? (uint32_t)raw : RAMP;
