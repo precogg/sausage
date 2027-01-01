@@ -207,3 +207,16 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 - **Not verified:** nothing ran on a phone or in a browser for this ADR. Not known: whether iPhone and iPad have a WebGPU that our renderer can use, and whether Back reaches `NativeActivity` with that setting on each version of Android. The 10 points and 0.5 s are our choice.
 
 ## As built
+
+### Slice 1
+
+2027-01-01. As planned but for this:
+
+- **What is kept is `LeanFrame`,** in [lean.blood](../../packages/runner_core/src/lean.blood): a `platform.InputFrame` without `xr`, 440 bytes. `InputFrame` and `platform.Seated` did not change, as games and libraries have them. What the seating made of a tick is 456 bytes: such a frame and 4 numbers for rumble.
+- **The frames of a DVR of 30 s went from 1,264,800 bytes to 818,400,** those of a game that seats its pads from 2,559,360 to 1,666,560, without the pads themselves, and those of a full tape from 24,480,000 to 15,840,000.
+- **The list beside the frames is `Beside<T>`.** A place without poses is None. In the DVR the first tick that has some makes all of it, and in the tape it goes as far as the last tick that has some. Slice 2 adds a `Beside<TouchInput>` in the same places. `lean()` names every field of `InputFrame`, so it does not compile until `touch` is kept somewhere.
+- **The list of the seating** has only the ticks in which the game's seating gave other poses than it got, also none at all. They are compared to the bit, as on disk.
+- **With a headset a tick costs 684 bytes,** 4 more than before, as None needs a mark.
+- A new start drops both lists, so the next tick with poses makes them again. A cut of the DVR leaves the places, which nobody can read until a tick is written there. A list of the DVR stays after the headset is gone, until a new start.
+- **Poses are whatever is not `XrInput {}` to the bit,** and that has rotations of (0, 0, 0, 1). A host that fills `xr` with zeros would have the lists made without a headset. None does.
+- Files of takes are compared with those that the code before wrote, in `take_bytes_tests.blood`.
