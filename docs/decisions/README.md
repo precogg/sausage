@@ -128,4 +128,4 @@ How to write one is in [ADR 0092](0092-how-we-write-adrs.md); begin with [TEMPLA
 | [0119](0119-opt-in-mp3-audio.md) | Optional MP3 clips and streaming | Accepted | all |
 | [0120](0120-android-target.md) | An Android Target (`packages/android_host`, APKs Without Gradle) | Accepted | 0/6, 1 deferred, 1 undecided |
 | [0121](0121-openxr-stereo-and-6dof.md) | VR Through OpenXR: One Pass for Both Eyes, Foveation, and Tracked Hands (`packages/xr`, `packages/openxr`) | Accepted | 2/11, 1 undecided |
-| [0122](0122-touch-input.md) | Touch Input: Fingers in the Tick, One Owner for Each, and Sticks on the Glass | Accepted | 4/14, 6 deferred |
+| [0122](0122-touch-input.md) | Touch Input: Fingers in the Tick, One Owner for Each, and Sticks on the Glass | Accepted | 6/14, 6 deferred |
