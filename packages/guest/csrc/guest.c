@@ -24,8 +24,10 @@ uint32_t sausage_guest_add_surface_pair(const uint8_t *v, size_t nv, const uint8
 uint32_t sausage_guest_reload_surface_vertex(uint32_t surface, const uint8_t *v, size_t nv) { return g->reload_surface_vertex(g->ctx, surface, v, nv); }
 uint32_t sausage_guest_reload_surface(uint32_t surface, const uint8_t *cooked, size_t len) { return g->reload_surface(g->ctx, surface, cooked, len); }
 uint32_t sausage_guest_add_material(const void *desc, size_t count) { return g->add_material(g->ctx, desc, count); }
+uint32_t sausage_guest_update_material(uint32_t id, const void *desc, size_t count) { return g->update_material(g->ctx, id, desc, count); }
 uint32_t sausage_guest_render_frame(SAUSAGE_FRAME_PARAMS) { return g->render_frame(g->ctx, SAUSAGE_FRAME_ARGS); }
 uint32_t sausage_guest_render_to(uint32_t target, SAUSAGE_FRAME_PARAMS) { return g->render_to(g->ctx, target, SAUSAGE_FRAME_ARGS); }
+uint32_t sausage_guest_render_to_keep(uint32_t target, SAUSAGE_FRAME_PARAMS) { return g->render_to_keep(g->ctx, target, SAUSAGE_FRAME_ARGS); }
 
 void sausage_guest_poll(void *input_frame, size_t count) { g->poll(g->ctx, input_frame, count); }
 uint32_t sausage_guest_bind_keys(const void *bindings, size_t count) { return g->bind_keys(g->ctx, bindings, count); }

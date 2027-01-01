@@ -31,8 +31,10 @@ uint32_t sausage_runner_add_surface_pair(uint64_t, const uint8_t *, size_t, cons
 uint32_t sausage_runner_reload_surface_vertex(uint64_t, uint32_t, const uint8_t *, size_t);
 uint32_t sausage_runner_reload_surface(uint64_t, uint32_t, const uint8_t *, size_t);
 uint32_t sausage_runner_add_material(uint64_t, const void *, size_t);
+uint32_t sausage_runner_update_material(uint64_t, uint32_t, const void *, size_t);
 uint32_t sausage_runner_render_frame(uint64_t, SAUSAGE_FRAME_PARAMS);
 uint32_t sausage_runner_render_to(uint64_t, uint32_t, SAUSAGE_FRAME_PARAMS);
+uint32_t sausage_runner_render_to_keep(uint64_t, uint32_t, SAUSAGE_FRAME_PARAMS);
 void sausage_runner_poll(uint64_t, void *, size_t);
 uint32_t sausage_runner_bind_keys(uint64_t, const void *, size_t);
 uint32_t sausage_runner_key_label(uint64_t, uint32_t, uint8_t *, size_t);
@@ -173,8 +175,10 @@ static SausageApi g_api = {
     .reload_surface_vertex = sausage_runner_reload_surface_vertex,
     .reload_surface = sausage_runner_reload_surface,
     .add_material = sausage_runner_add_material,
+    .update_material = sausage_runner_update_material,
     .render_frame = sausage_runner_render_frame,
     .render_to = sausage_runner_render_to,
+    .render_to_keep = sausage_runner_render_to_keep,
     .poll = sausage_runner_poll,
     .bind_keys = sausage_runner_bind_keys,
     .key_label = sausage_runner_key_label,
