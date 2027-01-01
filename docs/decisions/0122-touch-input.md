@@ -331,3 +331,23 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 **Not built:** a key of the deck for the overlay, and the mouse as a finger, which slice 13 has.
 
 **What proves it:** `tools/touch_round.test.ts` plays [examples/touch_round](../../examples/touch_round/README.md) under `sausage dev` with `sausage touch` alone: a button of a view, the stick and a button of the pad at once, a tap on the world, and one that the system takes. After each step it reads the owner from `state.json`. It plays the next round by a script, takes `take_touches` out of the game, and looks for the runner's words in the program that ships. `touch_part_tests` in `runner_core` has the ticks that a command reaches, each refusal, jumps, the window's own fingers after `off`, and the overlay. In `input` and `ui`, a finger that comes down in each area that was told is on just that. Telling and listening allocate nothing, by `@budget`.
+
+### Slice 6
+
+2027-01-01. `SAUSAGE_API_VERSION` and `BACKEND_ABI` stay: only what `web_host` and its own page tell each other changed.
+
+**Other than written above:**
+
+- **A pen that hovers is nobody in a game that takes touches,** and the mouse in one that does not, as before. Where it touches it is a finger, so the button on its side is no right button any more, in either kind of game.
+- **The mouse that a finger stands for leaves the view after each tap,** in the browser too. Until now it stayed where the finger was last, and a button there stayed lit.
+- **Keys and text that one tick has no room for wait in the page,** as on a desktop (ADR 0080). Until now the browser dropped them. `Input.poll()` stays for a loop that has a tick after each poll.
+- **A finger is also cancelled when the page loses the focus or is hidden.** A game that has not been clicked yet still gets its first finger.
+- **Insets are measured from the canvas** and not from the page, for one that does not fill it. They are in `HostFacts.safe_insets` too. Without `viewport-fit=cover` they are 0, so the page that `sausage build --web` writes has it now.
+- **`TouchPress` can be kept in a state,** so that a game with a `seat` function can hand it to `TouchPad.tell` in its tick.
+- **The template has a stick, a button to jump and one for the pause,** in `PAD` of `show.blood`, and its `on_reload` needs `platform.Input`. It is there in a round only. `TouchOptions` is not in its options. On desktops and on Android it is as it was, until a host gives fingers there.
+- **The browser's pads go through `game.seat`,** so a pad that comes unplugged asks for an answer there as well.
+- **`sausage x phone` makes the take for the video.** `sausage dev` has no screen that turns, and no browser records takes.
+
+**What proves it:** `tools/touch_web.test.ts` plays [examples/sandbox_touch](../../examples/sandbox_touch/README.md), as `sausage build --web` makes it, in a headless Chrome: each item of the plan's row, and a turn with other insets. What is under each of two fingers stays within a pixel of it. `tools/touch_take.test.ts` makes the take that is turned on the way, plays it twice the same, and measures where its video has the picture before and after the turn. The tests of `web_host` have the same decoding without a browser, and hold a poll with fingers to no allocation. The template's own test plays and pauses a round with fingers.
+
+**Open:** a phone. Nobody has held one yet, so neither the insets of a real notch, nor Safari, nor how late it feels is known. The steps are in the sandbox's README, and in `compat/checks.toml` as `touch-web-by-hand`. Firefox was not tried either.

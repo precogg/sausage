@@ -37,4 +37,10 @@ For the portable API, provide `web_host.Delivery(session.delivery)` under `asset
 
 Ask for optional packs with `content.Delivery.request_pack(id, priority)`. Call `session.poll_packs()` between frames to start queued downloads, apply cancellations, update byte counts and mount arrivals. The highest priority request goes first, with dependencies and patches fetched in parallel. Read changes with `content.Delivery.poll` or inspect `content.view()`. A failed request reports `Corrupt` with a diagnostic in the pack status. Request it again to retry.
 
+## Fingers
+
+After `platform.Input.take_touches(true)` the page gives touches and pens that touch as `InputFrame.touch`, with `points` (CSS pixels to those of the canvas) and `safe`. Without it the first finger is the left mouse button. Poll with `session.poll_after(waiting, ticked)`: `waiting` is the frame that no tick has had yet, and `ticked` says whether one ran since the last poll. What has no room stays in the page for the next poll. `Input.poll()` stands for a loop that has a tick after each poll.
+
+Every finger is captured. One whose capture is lost, or that is down when the page is hidden, loses the focus or changes its size, is cancelled. The insets come from CSS, so the page needs `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">`, and the canvas `touch-action: none`. They are also in `HostFacts.safe_insets`. `session.touches()` shows what the host has.
+
 For games that assign controllers themselves, call `session.set_auto_seats(false)`. Polling still updates `session.pads()` and leaves keyboard and mouse input on seat zero.
