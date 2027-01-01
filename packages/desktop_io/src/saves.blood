@@ -1,0 +1,461 @@
+/// Saves and options that survive a crash and a power cut (ADR 0028), written by a thread so that no frame waits for the disk.
+/// `packages/sdl3/csrc/storage.c` does the same for games with SDL.
+namespace desktop_io
+
+/// What was written less than this long ago may be another copy of the game at work, and not what a crash left.
+priv const FRESH_NS: i64 = 60_000_000_000i64
+/// How long to wait for another copy of the game that is changing names, before going on without its leave. That takes it well
+/// under a millisecond, so one that is slower has been stopped.
+priv const TURN_NS: u64 = 250_000_000u64
+/// How long `close` waits for a disk that does not answer.
+priv const CLOSE_NS: u64 = 5_000_000_000u64
+/// How long one rename may wait on Windows for whoever reads the file, such as a virus scanner.
+priv const RENAME_NS: u64 = 75_000_000u64
+
+/// A file to write: a slot, or `options.toml` when there is no slot.
+priv struct Job { profile: str = "", slot: str = "", data: Vec<u8> = [] }
+
+@derive(Copy, Eq, std.Json)
+pub struct SaveStats {
+    /// Written in all.
+    pub bytes: u64 = 0
+    /// How long the thread took for the last write.
+    pub last_us: u64 = 0
+    pub written: u32 = 0u32
+    pub failed: u32 = 0u32
+    /// Writes that a newer one for the same slot overtook.
+    pub replaced: u32 = 0u32
+    /// Unfinished files that opening found.
+    pub cleaned: u32 = 0u32
+    pub waiting: u32 = 0u32
+    pub writing: u32 = 0u32
+}
+pub fn SaveStats.text(s: SaveStats) -> str { "${s.written} written (${s.bytes} bytes, the last in ${s.last_us} us), ${s.waiting} waiting, ${s.writing} being written, ${s.replaced} replaced, ${s.failed} failed" }
+
+/// What the game and the thread share. Nobody touches the disk while holding it.
+priv struct Desk {
+    waiting: Vec<Job> = []
+    /// The one that the thread writes now.
+    writing: Option<Job> = .None
+    /// Of the last save that failed. It stays until the next writes begin.
+    error: str = ""
+    wrote: bool = false
+    /// How the last save of the options ended.
+    options: platform.SaveStatus = .Idle
+    stats: SaveStats = SaveStats {}
+}
+
+priv linear struct Writer { saves: str, config: str, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Channel<()>, turn: std.os.Fd, seq: u64 }
+
+/// The save folder, and the thread that writes to it and to the settings folder. Close it exactly once.
+pub linear struct SaveDisk {
+    priv lock: std.os.Fd
+    /// The thread has one of its own, as a lock belongs to the open file.
+    priv turn: std.os.Fd
+    priv paths: platform.StoragePaths
+    /// Whether another copy of the game had the folder open when this one opened it.
+    pub second: bool
+    priv thread: std.sys.Thread<()>
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    priv bell: std.sync.Sink<()>
+}
+
+/// Opens `paths.save`, makes it if it is not there, and removes what a crash left unfinished more than a minute ago.
+pub fn SaveDisk.open(paths: platform.StoragePaths) -> SaveDisk needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    if paths.save.is_empty() { fail std.sys.io(.Invalid, "save directory") }
+    make_folder(paths.save)?
+    let lock = std.sys.Fs.open("${paths.save}/.lock", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let second = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; false } catch {
+        std.sys.IoError { kind, path } => {
+            if kind != .WouldBlock { fail std.sys.IoError { kind, path } }
+            true
+        }
+    }
+    std.sys.Fs.lock(lock, .Shared)?
+    let turn = std.sys.Fs.open("${paths.save}/.turn", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move turn)
+    let own_turn = std.sys.Fs.open("${paths.save}/.turn", .ReadWriteCreateNoFollow)?
+    let now = std.sys.Clock.wall().ns
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk { stats: SaveStats { cleaned: clean(paths, now) } })
+    errdefer std.sync.Shared.release_mutex(move desk)
+    // One ring is enough: the thread looks for all that waits.
+    let bell = std.sync.Channel.new<()>(1)
+    let rope = bell.sink()
+    errdefer std.sync.Sink.release(move rope)
+    let w = Writer { saves: paths.save.clone(), config: paths.config.clone(), desk: desk.share(), bell: move bell, turn: move own_turn, seq: now.to_u64() }
+    let thread = match std.sys.Thread.spawn(move w, std.sys.Thread.Options { name: .Some("saves") }, { move w => run_writer(move w) }) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.close()
+            fail error
+        },
+    }
+    SaveDisk { lock: move lock, turn: move turn, paths: paths.clone(), second, thread: move thread, desk: move desk, bell: move rope }
+}
+
+/// Writes all that waits, and returns when it is on the disk. False when the disk took more than 5 seconds; then the thread is
+/// left alone with it, and the writes may be lost, but what they were to replace is whole.
+pub fn SaveDisk.close(move d: SaveDisk) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let SaveDisk { lock, turn, thread, desk, bell, .. } = move d
+    std.sync.Sink.release(move bell)
+    let until = now_ns() + CLOSE_NS
+    while !thread.is_finished() && now_ns() < until { sleep_ns(200_000) }
+    let done = thread.is_finished()
+    if done { std.sys.Thread.join(move thread) } else if move (std.hot.try_box_new<std.sys.Thread<()>>(move thread)) is .Err(t) { std.sys.Thread.join(move t) }
+    std.sync.Shared.release_mutex(move desk)
+    std.sys.Fs.close_quiet(move turn)
+    std.sys.Fs.close_quiet(move lock)
+    done
+}
+
+/// Waits until all saves and options that the stores have taken are on the disk, for when the process may end right after: on
+/// Android when the pump says `.Suspended`. `.Ok` or `.Idle`: they are. `.Err`: one is not, and why. `.Pending`: the disk took
+/// longer than `most_ms`. What a `SaveManager` still has in its own queue needs its `drain` before.
+pub fn SaveDisk.flush(d: SaveDisk, most_ms: u64 = 2500) -> platform.SaveStatus needs { std.sys.Clock } {
+    let until = now_ns() + most_ms * 1_000_000
+    loop {
+        let (busy, s) = d.desk.with_mutex({ mut k => (k.writing is .Some(_) || !k.waiting.is_empty(), if k.options is .Err(_) { k.options.clone() } else { k.status() }) })
+        if !busy { break s }
+        if now_ns() >= until { break .Pending }
+        sleep_ns(200_000)
+    }
+}
+
+pub fn SaveDisk.stats(d: SaveDisk) -> SaveStats {
+    d.desk.with_mutex({ mut k => SaveStats { waiting: k.waiting.len().to_u32(), writing: if k.writing is .Some(_) { 1u32 } else { 0u32 }, ..k.stats } })
+}
+
+priv fn Desk.status(k: Desk) -> platform.SaveStatus {
+    if k.waiting.any({ j => !j.slot.is_empty() }) { return .Pending }
+    if k.writing is .Some(j) && !j.slot.is_empty() { return .Pending }
+    if !k.error.is_empty() { .Err(k.error.clone()) } else if k.wrote { .Ok } else { .Idle }
+}
+
+/// The newest bytes for a slot that are not on the disk yet.
+priv fn Desk.queued(k: Desk, profile: str, slot: str) -> Option<Vec<u8>> {
+    for j in k.waiting { if j.slot == slot && j.profile == profile { return .Some(j.data.clone()) } }
+    if k.writing is .Some(j) && j.slot == slot && j.profile == profile { return .Some(j.data.clone()) }
+    .None
+}
+
+/// Returns at once. A write that waits for the same file is replaced, in its place in the queue.
+priv fn SaveDisk.put(d: SaveDisk, move job: Job) {
+    d.desk.with_mutex({ mut k =>
+        if !job.slot.is_empty() && k.status() != .Pending { k.error = "" }
+        if k.waiting.find_index({ j => j.slot == job.slot && j.profile == job.profile }) is .Some(i) {
+            k.waiting[i].data = move job.data
+            k.stats.replaced += 1u32
+        } else { k.waiting.push(move job) }
+    })
+    // Full: it has been rung for already.
+    let _ = d.bell.try_send(())
+}
+
+// -------- the thread --------
+
+priv fn Writer.close(move w: Writer) needs { std.sys.Fs } {
+    let Writer { desk, bell, turn, .. } = move w
+    std.sync.Channel.release(move bell)
+    std.sync.Shared.release_mutex(move desk)
+    std.sys.Fs.close_quiet(move turn)
+}
+
+priv fn run_writer(move w: Writer) needs { std.sys.Fs, std.sys.Clock } {
+    defer w.close()
+    loop {
+        // It is closed when the disk is, and what waits then is written first.
+        let more = (try w.bell.recv()) is .Ok(_)
+        loop {
+            let job: Option<Job> = w.desk.with_mutex({ mut k =>
+                if k.waiting.is_empty() { return Option<Job>.None }
+                k.writing = try { .Some(k.waiting.remove(0)?) } catch { std.NotFound { .. } => .None }
+                k.writing.clone()
+            })
+            let .Some(j) = move job else { break }
+            let start = now_ns()
+            w.seq += 1
+            let why = try { if j.slot.is_empty() { write_options(w, j.data)? } else { write_slot(w, j)? }; "" } catch {
+                Shut { path } => "${path} is there and cannot be read, so it is not replaced",
+                std.sys.IoError { path, kind } => "cannot write ${path}: ${reason(kind)}",
+            }
+            let us = (now_ns() - start) / 1000
+            w.desk.with_mutex({ mut k =>
+                k.writing = .None
+                k.stats.last_us = us
+                if why.is_empty() { k.stats.written += 1u32; k.stats.bytes += j.data.len() } else { k.stats.failed += 1u32 }
+                if j.slot.is_empty() { k.options = if why.is_empty() { .Ok } else { .Err(why.clone()) } }
+                else if why.is_empty() { k.wrote = true }
+                else { k.error = why.clone() }
+            })
+        }
+        if !more { break }
+    }
+}
+
+/// A file that is there and that the system does not let the game read. It may be the player's only save.
+priv struct Shut { path: str }
+
+priv fn reason(kind: std.sys.IoKind) -> str { match kind { .Other { code: 28 } => "the disk is full", .Other { code: 30 } => "the disk is read-only", .Denied | .NotPermitted => "permission denied", _ => "${kind}" } }
+
+/// Whatever happens and wherever it stops, the slot or its backup is a whole file that had reached the disk before it got its name.
+priv fn write_slot(w: Writer, j: Job) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Shut } {
+    let folder = "${w.saves}/${j.profile}"
+    let main = "${folder}/${j.slot}.sav"
+    make_folder(folder)?
+    // Outside of the turn, as it reads the whole file, and once more in it when another copy of the game came before us.
+    let was = stat_of(main)
+    let keep = worth_keeping(main, j.data)?
+    let temp = "${main}.tmp.${w.seq}"
+    write_temp(temp, j.data)?
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    {
+        let ours = begin_turn(w.turn, .ExclusiveNonBlocking)
+        defer end_turn(w.turn, ours)
+        if stat_of(main) != was { keep = worth_keeping(main, j.data)? }
+        replace(temp, main, if keep { "${main}.bak" } else { "" })?
+    }
+    sync_folder(folder)?
+}
+
+/// A file that cannot be read, or is no TOML, is kept as `options.unread.toml`.
+priv fn write_options(w: Writer, data: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "${w.config}/options.toml"
+    make_folder(w.config)?
+    let shut = try { let _ = toml.parse(core.unmarked(std.sys.Fs.read_text(path)?))?; false } catch { std.sys.IoError { .. } => std.sys.Fs.exists(path)?, std.Malformed { .. } | toml.Error { .. } => true }
+    let temp = "${path}.tmp.${w.seq}"
+    write_temp(temp, data)?
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    replace(temp, path, if shut { "${w.config}/options.unread.toml" } else { "" })?
+    sync_folder(w.config)?
+}
+
+/// Whether the slot's file may become its backup. A damaged one must not push out a good backup.
+priv fn worth_keeping(main: str, new: [u8]) -> bool needs { std.sys.Fs } fails { Shut } {
+    let old = std.sys.Fs.read(main) ?? {
+        if std.sys.Fs.exists(main) ?? false { fail Shut { path: main.clone() } }
+        return false
+    }
+    !old.is_empty() && (!is_container(new) || is_whole(old))
+}
+priv fn is_container(b: [u8]) -> bool { b.len() >= 8 && b[0..8] == std.bytes.of_str(save.MAGIC).view_of() }
+priv fn is_whole(b: [u8]) -> bool {
+    try {
+        let h = save.decode_header(b)?
+        let _ = save.decode_summary(h, b)?
+        let _ = save.decode_payload(h, b)?
+        true
+    } catch {
+        // Of a later engine, which knows better.
+        save.BadFrame.Newer(_) => true,
+        save.BadFrame.Damaged(_) => false,
+    }
+}
+
+// -------- files --------
+
+priv fn write_temp(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .CreateNew)?
+    errdefer std.sys.Fs.remove(path) ?? ()
+    try { std.sys.Fs.write_all(f, data)?; std.sys.Fs.sync(f, .Stable)? } catch { e => {
+        std.sys.Fs.close_quiet(move f)
+        // A descriptor knows no path.
+        fail std.sys.IoError { kind: e.kind, path: path.clone() }
+    } }
+    std.sys.Fs.close(move f)?
+}
+
+/// `temp` takes the place of `main`, which becomes `aside` unless that is empty.
+priv fn replace(temp: str, main: str, aside: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !aside.is_empty() { rename(main, aside)? }
+    try { rename(temp, main)? } catch { e => {
+        if !aside.is_empty() { rename(aside, main) ?? () }
+        fail e
+    } }
+}
+
+/// On Windows a file keeps its name while anybody reads it. They are soon done.
+priv fn rename(from: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = now_ns() + RENAME_NS
+    loop {
+        try { std.sys.Fs.rename(from, to)?; return } catch { e => if !(std.os.target() is .Windows) || now_ns() >= until || !(std.sys.Fs.exists(from) ?? false) { fail e } }
+        sleep_ns(1_000_000)
+    }
+}
+
+/// So that the new names are on the disk too. A file system that cannot is done.
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+
+/// With the folders above it, each of them on the disk as well. One that may be passed but not read cannot be synced by us.
+priv fn make_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    let above = std.path.parent(path) ?? ""
+    if !above.is_empty() { make_folder(above)? }
+    std.sys.Fs.make_dir_all(path)?
+    sync_folder(above) ?? ()
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None } }
+
+/// Between these two nobody else changes names in the folder of saves, and a reader does not find a slot between two names. The
+/// system ends the turn of a copy that crashes. A file system without such locks has none.
+priv fn begin_turn(turn: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = now_ns() + TURN_NS
+    loop {
+        try { std.sys.Fs.lock(turn, how)?; return true } catch { std.sys.IoError { kind, .. } => if kind != .WouldBlock || now_ns() >= until { return false } }
+        sleep_ns(100_000)
+    }
+}
+priv fn end_turn(turn: std.os.Fd, ours: bool) needs { std.sys.Fs } { if ours { std.sys.Fs.lock(turn, .Unlock) ?? () } }
+
+/// Removes what a crash left, and only that: the folder may be one that the player chose.
+priv fn clean(paths: platform.StoragePaths, now: i64) -> u32 needs { std.sys.Fs } {
+    let count = 0u32
+    let folders: Vec<(str, str)> = []
+    for f in std.sys.Fs.list(paths.save) ?? [] { if f.kind is .Dir && (save.profile_name(f.name) ?? "") == f.name { folders.push(("${paths.save}/${f.name}", ".sav.tmp.")) } }
+    if !paths.config.is_empty() { folders.push((paths.config.clone(), "options.toml.tmp.")) }
+    for (folder, mark) in folders {
+        for f in std.sys.Fs.list(folder) ?? [] {
+            let at = f.name.find(mark) ?? continue
+            let _ = std.num.parse_u64(f.name[at + mark.len()..]) ?? continue
+            let path = "${folder}/${f.name}"
+            let .Some(s) = stat_of(path) else { continue }
+            // A clock that was set back makes a file of the future, which is no news either.
+            if s.modified.ns > now - FRESH_NS && s.modified.ns < now + FRESH_NS { continue }
+            if (try std.sys.Fs.remove(path)) is .Ok(_) { count += 1u32 }
+        }
+    }
+    count
+}
+
+// -------- what the game uses --------
+
+/// The canonical profile and slot.
+priv fn names(profile: str, slot: str) -> Option<(str, str)> {
+    try { .Some((save.profile_name(profile)?, save.slot_name(slot)?)) } catch { core.Diagnostic { .. } => .None }
+}
+
+priv fn read_file(d: SaveDisk, path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    let ours = begin_turn(d.turn, .SharedNonBlocking)
+    defer end_turn(d.turn, ours)
+    let fd = std.sys.Fs.open(path, .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let limit = std.num.min(most, std.sys.Fs.size(fd) ?? return .None)
+    let bytes = std.bytes.Bytes.with_capacity(limit)
+    while bytes.len() < limit {
+        let n = std.sys.Fs.read_at(fd, bytes.len(), limit - bytes.len(), mut bytes) ?? return .None
+        if n == 0 { break }
+    }
+    .Some(bytes.into_vec())
+}
+
+/// `platform.SaveStore` over an open `SaveDisk`. A write is copied and done by a thread: to a file of its own, which must reach
+/// the disk before it takes the slot's name, while the version before becomes the backup. A damaged save does not push out a
+/// good backup, and one that is there but cannot be read is not replaced. Whatever stops the machine, one of the two is whole.
+///
+/// `poll_status` is `.Pending` from the moment a write is accepted until all are on the disk. `.Err` stays until the next writes
+/// begin. `SaveDisk.flush` waits for them. `read_slot`, `read_header` and `list_slots` know the writes that wait, and
+/// `read_backup` gives what the disk has. `delete_slot` waits for a write of that slot and for the disk, so it can cost a frame.
+pub layer SaveStore(d: SaveDisk): platform.SaveStore needs { std.sys.Fs, std.sys.Clock } {
+    fn paths() -> platform.StoragePaths { d.paths.clone() }
+    fn second_copy() -> bool { d.second }
+    fn list_slots(profile: str) -> Vec<platform.SlotInfo> {
+        let out: Vec<platform.SlotInfo> = []
+        let p = save.profile_name(profile) ?? return out
+        let waiting = d.desk.with_mutex({ mut k =>
+            let found: Vec<(str, u64)> = []
+            if k.writing is .Some(j) && j.profile == p { found.push((j.slot.clone(), j.data.len())) }
+            for j in k.waiting { if j.profile == p { found.push((j.slot.clone(), j.data.len())) } }
+            found
+        })
+        let files = {
+            let ours = begin_turn(d.turn, .SharedNonBlocking)
+            defer end_turn(d.turn, ours)
+            std.sys.Fs.list("${d.paths.save}/${p}") ?? []
+        }
+        for f in files {
+            let backup = f.name.ends_with(".sav.bak")
+            if !backup && !f.name.ends_with(".sav") || f.kind is .Dir { continue }
+            let slot = f.name[0..f.name.len() - if backup { 8 } else { 4 }].clone()
+            if (save.slot_name(slot) ?? "") != slot || slot.is_empty() { continue }
+            let bytes = if backup { 0u64 } else { (stat_of("${d.paths.save}/${p}/${f.name}") ?? continue).len }
+            if out.find_index({ s => s.slot == slot }) is .Some(i) { out[i].bytes += bytes; out[i].has_backup = out[i].has_backup || backup }
+            else { out.push(.{ profile: p.clone(), slot, bytes, has_backup: backup }) }
+        }
+        for (slot, bytes) in waiting {
+            if out.find_index({ s => s.slot == slot }) is .Some(i) { out[i].bytes = bytes } else { out.push(.{ profile: p.clone(), slot: slot.clone(), bytes }) }
+        }
+        out.sort_by { (a: platform.SlotInfo, b: platform.SlotInfo) -> Ordering => a.slot.cmp(b.slot) }
+        out
+    }
+    fn read_header(profile: str, slot: str, max_bytes: u64) -> Option<Vec<u8>> {
+        let (p, s) = names(profile, slot)?
+        if d.desk.with_mutex({ mut k => k.queued(p, s) }) is .Some(b) { return .Some(b[0..std.num.min(b.len(), max_bytes)].to_vec()) }
+        read_file(d, "${d.paths.save}/${p}/${s}.sav", max_bytes)
+    }
+    fn read_slot(profile: str, slot: str) -> Option<Vec<u8>> {
+        let (p, s) = names(profile, slot)?
+        if d.desk.with_mutex({ mut k => k.queued(p, s) }) is .Some(b) { return .Some(b) }
+        read_file(d, "${d.paths.save}/${p}/${s}.sav", std.u64.MAX)
+    }
+    fn read_backup(profile: str, slot: str) -> Option<Vec<u8>> {
+        let (p, s) = names(profile, slot)?
+        read_file(d, "${d.paths.save}/${p}/${s}.sav.bak", std.u64.MAX)
+    }
+    fn write_slot_atomic(profile: str, slot: str, data: [u8]) -> bool {
+        try {
+            d.put(Job { profile: save.profile_name(profile)?, slot: save.slot_name(slot)?, data: data.to_vec() })
+            true
+        } catch { e => { d.desk.with_mutex({ mut k => k.error = e.message.clone() }); false } }
+    }
+    fn delete_slot(profile: str, slot: str) -> bool {
+        let (p, s) = names(profile, slot) ?? return false
+        let found = d.desk.with_mutex({ mut k =>
+            let before = k.waiting.len()
+            k.waiting.retain { j => j.slot != s || j.profile != p }
+            k.waiting.len() < before
+        })
+        // One that is being written would bring the slot back.
+        while d.desk.with_mutex({ mut k => k.writing is .Some(j) && j.slot == s && j.profile == p }) { sleep_ns(200_000) }
+        let folder = "${d.paths.save}/${p}"
+        let main = "${folder}/${s}.sav"
+        try {
+            let ours = begin_turn(d.turn, .ExclusiveNonBlocking)
+            defer end_turn(d.turn, ours)
+            // The backup first: half a deletion leaves the slot.
+            let had = false
+            for f in ["${main}.bak", main] { if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)?; had = true } }
+            if had { sync_folder(folder)? }
+            found || had
+        } catch { std.sys.IoError { .. } => false }
+    }
+    fn poll_status() -> platform.SaveStatus { d.desk.with_mutex({ mut k => k.status() }) }
+}
+
+/// `options.toml` in the settings folder `paths.config` of an open `SaveDisk`, whose thread writes it as it writes saves, so that
+/// a slider that is dragged costs no frame. `save` says that the text is on its way, and `poll_status` how it ended, once. `load`
+/// gives the newest. A machine without the file, or where it cannot be read, has the options that the game begins with. A file
+/// that cannot be read, or is no TOML, is kept as `options.unread.toml` when the next one is saved, which has only what the game
+/// could read.
+pub layer OptionFile(d: SaveDisk): platform.OptionStore needs { std.sys.Fs } {
+    fn load() -> Option<str> {
+        if d.desk.with_mutex({ mut k => k.queued("", "") }) is .Some(b) { return .Some(std.text.from_utf8_lossy(b)) }
+        try { .Some(std.sys.Fs.read_text("${d.paths.config}/options.toml")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    }
+    fn save(text: str) -> bool {
+        if d.paths.config.is_empty() {
+            d.desk.with_mutex({ mut k => k.options = .Err("there is no settings folder") })
+            return false
+        }
+        d.put(Job { data: std.bytes.of_str(text) })
+        true
+    }
+    fn poll_status() -> platform.SaveStatus {
+        d.desk.with_mutex({ mut k =>
+            if k.waiting.any({ j => j.slot.is_empty() }) { return .Pending }
+            if k.writing is .Some(j) && j.slot.is_empty() { return .Pending }
+            std.mem.replace(mut k.options, .Idle)
+        })
+    }
+}

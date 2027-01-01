@@ -1,0 +1,306 @@
+namespace desktop_io
+
+/// What `Strict` writes into the time of a file whose bytes are on the disk, and of a folder whose names are or are not.
+priv const ON_DISK: i64 = 1_000_000_000_000_000_000i64
+priv const NAMES_ON_DISK: i64 = 1_100_000_000_000_000_000i64
+priv const NAMES_LOST: i64 = 1_200_000_000_000_000_000i64
+priv fn mark(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } { let t = std.sys.FileTime.At { value: std.time.Timestamp { ns } }; std.sys.Fs.set_times(path, t, t)? }
+priv fn age(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.modified.ns }
+
+/// A disk on which a file that was not forced to it cannot take a name, and which tells by the times of files and folders what
+/// would be left without power. It waits while there is a file `hold` in the folder, and is full for bytes that begin with FULL. A
+/// thread of its own may only have layers without a state.
+priv layer Strict: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        while how == .CreateNew && std.sys.Fs.exists("${std.path.parent(path) ?? ""}/hold")? { sleep_ns(200_000) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() >= 4 && bytes[0..4] == b"FULL" { std.sys.Fs.write_all(fd, bytes[0..2])?; fail std.sys.io_of(28, "") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        let t = std.sys.FileTime.At { value: std.time.Timestamp { ns: ON_DISK } }
+        if how is .Stable { std.sys.Fs.set_times_fd(fd, t, t)? }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if age(from)? != ON_DISK { fail std.sys.io(.Invalid, "${from} was not forced to the disk") }
+        std.sys.Fs.rename(from, to)?
+        mark(std.path.parent(to) ?? "", NAMES_LOST)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        mark(dir.to_str() ?? "", NAMES_ON_DISK)?
+    }
+    ..
+}
+
+priv fn text(b: Option<Vec<u8>>) -> str { if b is .Some(x) { std.text.from_utf8_lossy(x) } else { "nothing" } }
+priv fn write(slot: str, data: str) -> bool needs { platform.SaveStore } { platform.SaveStore.write_slot_atomic("me", slot, std.bytes.of_str(data)) }
+priv fn read(slot: str) -> str needs { platform.SaveStore } { text(platform.SaveStore.read_slot("me", slot)) }
+priv fn backup(slot: str) -> str needs { platform.SaveStore } { text(platform.SaveStore.read_backup("me", slot)) }
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } { [f.name.clone() for f in std.sys.Fs.list(folder) ?? []] }
+priv fn at(dir: str) -> platform.StoragePaths { platform.StoragePaths { mode: .Dev, save: "${dir}/saves", config: "${dir}/config" } }
+/// Until the thread has taken a write.
+priv fn taken(d: SaveDisk) needs { std.sys.Clock } { for _ in 0..5000 { if d.stats().writing == 1u32 { return }; sleep_ns(1_000_000) }; assert false }
+priv fn hold(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write_atomic("${folder}/hold", [])? }
+
+test "saves, backups and options are on the disk before they get their names, and the names are after" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let paths = at(t.path())
+        let me = "${paths.save}/me"
+        provide { Strict } {
+            // The stand-in sees a write that is not forced, which is what `write_atomic` does.
+            std.sys.Fs.write("${t.path()}/loose", [1u8])?
+            assert (try std.sys.Fs.rename("${t.path()}/loose", "${t.path()}/loose2")) is .Err(_)
+            let disk = SaveDisk.open(paths)?
+            defer disk.close()
+            provide { SaveStore(disk), OptionFile(disk) } {
+                assert write("one", "first") && disk.flush() == .Ok
+                assert age("${me}/one.sav")? == ON_DISK && age(me)? == NAMES_ON_DISK && names_in(me) == ["one.sav"]
+                assert write("one", "second") && disk.flush() == .Ok
+                assert age("${me}/one.sav")? == ON_DISK && age("${me}/one.sav.bak")? == ON_DISK && age(me)? == NAMES_ON_DISK
+                assert read("one") == "second" && backup("one") == "first"
+                for v in ["a = 1\n", "a = 2\n"] {
+                    assert platform.OptionStore.save(v) && disk.flush() == .Ok
+                    assert age("${paths.config}/options.toml")? == ON_DISK && age(paths.config)? == NAMES_ON_DISK && platform.OptionStore.load() == .Some(v.clone())
+                    assert platform.OptionStore.poll_status() == .Ok && platform.OptionStore.poll_status() == .Idle
+                }
+                assert names_in(paths.config) == ["options.toml"]
+                assert platform.SaveStore.delete_slot("me", "one") && age(me)? == NAMES_ON_DISK && names_in(me).is_empty()
+            }
+        }
+    }
+}
+
+test "while a slot is being written the game goes on, reads the newest, saves again and deletes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let paths = at(t.path())
+        let me = "${paths.save}/me"
+        provide { Strict } {
+            let disk = SaveDisk.open(paths)?
+            defer disk.close()
+            provide { SaveStore(disk), OptionFile(disk) } {
+                assert platform.SaveStore.poll_status() == .Idle && disk.flush() == .Idle
+                hold(me)?
+                assert write("one", "a")
+                taken(disk)
+                assert platform.SaveStore.poll_status() == .Pending && disk.flush(5) == .Pending
+                assert read("one") == "a" && !std.sys.Fs.exists("${me}/one.sav")?
+                assert write("one", "bb") && read("one") == "bb" && write("two", "x") && write("one", "ccc") && read("one") == "ccc"
+                assert platform.SaveStore.read_header("me", "one", 2) == .Some(b"cc".to_vec())
+                assert platform.SaveStore.list_slots("me") == [platform.SlotInfo { profile: "me", slot: "one", bytes: 3 }, platform.SlotInfo { profile: "me", slot: "two", bytes: 1 }]
+                let s = disk.stats()
+                assert s.waiting == 2u32 && s.writing == 1u32 && s.replaced == 1u32 && s.written == 0u32
+                // What waits is deleted without the disk.
+                assert platform.SaveStore.delete_slot("me", "two") && read("two") == "nothing"
+                // Options that wait are read too, and a later save does not overtake an earlier one.
+                assert platform.OptionStore.save("a = 1\n") && platform.OptionStore.load() == .Some("a = 1\n") && platform.OptionStore.poll_status() == .Pending
+                std.sys.Fs.remove("${me}/hold")?
+                assert disk.flush() == .Ok && platform.SaveStore.poll_status() == .Ok
+                assert read("one") == "ccc" && backup("one") == "a" && names_in(me) == ["one.sav", "one.sav.bak"]
+
+                // The write that runs ends before the slot is deleted, and does not bring it back.
+                hold(me)?
+                assert write("one", "d")
+                taken(disk)
+                let free = match std.sys.Thread.spawn("${me}/hold", std.sys.Thread.Options {}, { move path => { sleep_ns(30_000_000); std.sys.Fs.remove(path) ?? () } }) { .Ok(x) => x, .Err(e) => fail e.error }
+                let gone = platform.SaveStore.delete_slot("me", "one")
+                std.sys.Thread.join(move free)
+                assert gone && disk.flush() == .Ok && read("one") == "nothing" && backup("one") == "nothing" && names_in(me).is_empty()
+                assert !platform.SaveStore.delete_slot("me", "one")
+            }
+        }
+    }
+}
+
+test "a full disk is told, leaves what was there, and the next save goes on" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let paths = at(t.path())
+        let me = "${paths.save}/me"
+        provide { Strict } {
+            let disk = SaveDisk.open(paths)?
+            defer disk.close()
+            provide { SaveStore(disk), OptionFile(disk) } {
+                for v in ["a", "b"] { assert write("one", v) && disk.flush() == .Ok }
+                assert write("one", "FULL")
+                let s = disk.flush()
+                assert s is .Err(why) && why.contains("one.sav") && why.contains("the disk is full") && platform.SaveStore.poll_status() == s
+                assert read("one") == "b" && backup("one") == "a" && names_in(me) == ["one.sav", "one.sav.bak"] && disk.stats().failed == 1u32
+                assert write("one", "c") && disk.flush() == .Ok && read("one") == "c" && backup("one") == "b"
+
+                assert platform.OptionStore.save("a = 1\n") && disk.flush() == .Ok && platform.OptionStore.save("FULL = 1\n")
+                assert disk.flush() is .Err(_) && platform.SaveStore.poll_status() == .Ok
+                assert platform.OptionStore.poll_status() is .Err(_) && platform.OptionStore.poll_status() == .Idle && platform.OptionStore.load() == .Some("a = 1\n") && names_in(paths.config) == ["options.toml"]
+
+                // A name that is none is refused at once, and a file where the folder should be is told later.
+                assert !write("../up", "x") && platform.SaveStore.poll_status() is .Err(_)
+                std.sys.Fs.write("${paths.save}/p2", [1u8])?
+                assert platform.SaveStore.write_slot_atomic("p2", "one", [1u8]) && disk.flush() is .Err(_)
+            }
+        }
+    }
+}
+
+test "closing writes all that waits" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let paths = at(t.path())
+        let me = "${paths.save}/me"
+        provide { Strict } {
+            hold(me)?
+            let disk = SaveDisk.open(paths)?
+            provide { SaveStore(disk), OptionFile(disk) } {
+                assert write("zero", "0")
+                taken(disk)
+                for i in 1..6 { assert write("s${i}", "${i}") }
+                assert platform.OptionStore.save("a = 1\n") && disk.stats().waiting == 6u32
+            }
+            std.sys.Fs.remove("${me}/hold") ?? ()
+            assert disk.close()
+            for i in 1..6 { assert text(.Some(std.sys.Fs.read("${me}/s${i}.sav")?)) == "${i}" }
+            assert std.sys.Fs.read_text("${paths.config}/options.toml")? == "a = 1\n" && names_in(me).len() == 6
+        }
+    }
+}
+
+test "a disk that does not answer keeps nobody from closing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let me = "${t.path()}/saves/me"
+        provide { Strict } {
+            hold(me)?
+            let disk = SaveDisk.open(at(t.path()))?
+            provide { SaveStore(disk) } { assert write("one", "late") }
+            taken(disk)
+            assert !disk.close()
+            // It comes back, and nothing is harmed.
+            std.sys.Fs.remove("${me}/hold")?
+            for _ in 0..3000 { if std.sys.Fs.exists("${me}/one.sav")? { break }; sleep_ns(1_000_000) }
+            sleep_ns(50_000_000)
+            assert names_in(me) == ["one.sav"]
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct Progress { pub level: u32 = 0u32 }
+impl save.SaveSchema for Progress {
+    fn current_version() -> u32 { 1u32 }
+    fn migrate(_from_ver: u32, raw_json: str) -> str fails { core.Diagnostic } { raw_json.clone() }
+}
+priv fn save_level(mut m: save.SaveManager, level: u32) -> bool needs { std.sys.Clock, platform.SaveStore } fails { core.Diagnostic } {
+    m.request_save("me", "one", save.SlotSummary<u32> { meta: level }, Progress { level })?
+    m.drain(5000u32) { => sleep_ns(1_000_000) } && m.indicator.last_outcome == .Saved
+}
+@budget(max_heap_allocs: 0)
+priv fn idle_frame(mut m: save.SaveManager) needs { platform.SaveStore, platform.OptionStore } { m.poll(0.016f32); assert platform.OptionStore.poll_status() == .Idle }
+
+test "packages/save works on it, an idle frame takes no memory, and a damaged save does not push out its backup" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let main = "${t.path()}/saves/me/one.sav"
+        let disk = SaveDisk.open(at(t.path()))?
+        defer disk.close()
+        provide { SaveStore(disk), OptionFile(disk) } {
+            let m = save.SaveManager.new()
+            for _ in 0..3 { idle_frame(mut m) }
+            assert save_level(mut m, 1u32)? && save_level(mut m, 2u32)?
+            for _ in 0..3 { idle_frame(mut m) }
+            let torn = std.sys.Fs.read(main)?
+            torn[torn.len() - 1] = torn[torn.len() - 1] ^ 1u8
+            std.sys.Fs.write_atomic(main, torn)?
+            let old = m.load<Progress>("me", "one")?
+            assert old.data.level == 1u32 && old.warning is .Some(_)
+            // 1 is the last good one. It must still be there after the next save.
+            assert save_level(mut m, 3u32)? && m.load<Progress>("me", "one")?.data.level == 3u32
+            std.sys.Fs.write_atomic(main, std.bytes.of_str("SGSAVE01"))?
+            assert m.load<Progress>("me", "one")?.data.level == 1u32
+            // Something that is there and cannot be read is not replaced.
+            std.sys.Fs.remove(main)?
+            std.sys.Fs.make_dir_all("${main}/x")?
+            assert write("one", "new") && disk.flush() is .Err(why) && why.contains("cannot be read")
+        }
+    }
+}
+
+test "opening removes what a crash left, and only that" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let paths = at(t.path())
+        for f in ["saves/me", "saves/Holiday photos", "config"] { std.sys.Fs.make_dir_all("${t.path()}/${f}")? }
+        for f in ["saves/me/one.sav.tmp.17", "saves/me/one.sav.bak", "saves/me/three.sav.tmp.x", "saves/Holiday photos/a.sav.tmp.1", "config/options.toml.tmp.3"] {
+            std.sys.Fs.write_atomic("${t.path()}/${f}", b"half")?
+            mark("${t.path()}/${f}", ON_DISK)?
+        }
+        // Another copy of the game is at this one.
+        std.sys.Fs.write_atomic("${paths.save}/me/two.sav.tmp.5", b"half")?
+        let disk = SaveDisk.open(paths)?
+        defer disk.close()
+        provide { SaveStore(disk) } {
+            assert disk.stats().cleaned == 2u32 && names_in("${paths.save}/me") == ["one.sav.bak", "three.sav.tmp.x", "two.sav.tmp.5"] && names_in("${paths.save}/Holiday photos").len() == 1 && names_in(paths.config).is_empty()
+            // The crash came between the two names: the backup is all there is, and the menu must show it.
+            assert platform.SaveStore.list_slots("me") == [platform.SlotInfo { profile: "me", slot: "one", has_backup: true }]
+            assert read("one") == "nothing" && backup("one") == "half"
+        }
+    }
+}
+
+test "two copies of the game that save one slot at once lose neither save" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let a = SaveDisk.open(at(t.path()))?
+        defer a.close()
+        let b = SaveDisk.open(at(t.path()))?
+        defer b.close()
+        assert !a.second && b.second
+        provide { SaveStore(a) } { assert write("one", "the first") && a.flush() == .Ok }
+        let bad: Vec<str> = []
+        for i in 0..60 {
+            provide { SaveStore(a) } { assert write("one", "a${i}") }
+            provide { SaveStore(b) } { assert write("one", "b${i}") }
+            // Whoever looks meanwhile finds a save. This copy has nothing of its own that waits.
+            let c = SaveDisk.open(at(t.path()))?
+            provide { SaveStore(c) } { while a.flush(0) == .Pending || b.flush(0) == .Pending { if read("one") == "nothing" { bad.push("${i}: no save while one is written") } } }
+            c.close()
+            assert a.flush() == .Ok && b.flush() == .Ok
+            provide { SaveStore(a) } { if !(read("one") == "a${i}" && backup("one") == "b${i}" || read("one") == "b${i}" && backup("one") == "a${i}") { bad.push("${i}: ${read("one")} and ${backup("one")}") } }
+        }
+        assert std.text.join(bad, "\n") == ""
+    }
+}
+
+test "options that cannot be read are kept aside, and no folder is made before the first save" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let paths = at(t.path())
+        let (file, unread) = ("${paths.config}/options.toml", "${paths.config}/options.unread.toml")
+        let disk = SaveDisk.open(paths)?
+        defer disk.close()
+        provide { OptionFile(disk) } {
+            assert platform.OptionStore.load() is .None && !std.sys.Fs.exists(paths.config)?
+            std.sys.Fs.make_dir_all(paths.config)?
+            for (was, kept) in [([0xffu8, 0xfeu8, 0x5bu8, 0u8].to_vec(), true), (std.bytes.of_str("master = = 50\n"), true), (std.bytes.of_str("\u{feff}master = 50\r\n"), false)] {
+                std.sys.Fs.write_atomic(unread, [])?
+                std.sys.Fs.write_atomic(file, was)?
+                // The second does not take the first for what the player had.
+                assert platform.OptionStore.save("sfx = 2\n") && platform.OptionStore.save("sfx = 3\n") && disk.flush() == .Idle
+                assert platform.OptionStore.load() == .Some("sfx = 3\n") && std.sys.Fs.read(unread)? == if kept { was.clone() } else { [] }
+                let _ = platform.OptionStore.poll_status()
+            }
+        }
+    }
+}

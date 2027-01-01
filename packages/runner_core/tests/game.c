@@ -247,6 +247,12 @@ static void seat(Input *in) {
     }
     /* A frame 667 wide swaps the rumble of seats 0 and 1, and so does one 668 wide, which then traps on an odd tick. */
     if (in->view_w == 667 || in->view_w == 668) { uint32_t r = rumble[0]; rumble[0] = rumble[1], rumble[1] = r; }
+    /* A frame 669 wide loses its headset: XrInput {}, whose rotations are no turn and not all zeros. */
+    if (in->view_w == 669) {
+        Xr none = {.head = {0, 0, 0, 0, 0, 0, 1}};
+        for (int i = 0; i < 2; ++i) none.hands[i].grip[6] = none.hands[i].aim[6] = 1;
+        in->xr = none;
+    }
     g_api->seated(g_api->ctx, in, 1, rumble, 4);
 }
 #endif
