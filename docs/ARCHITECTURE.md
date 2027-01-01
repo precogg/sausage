@@ -168,7 +168,7 @@ sausage/
 │   ├── scene/                    # Ring 1 (optional): Typed Blueprints (.bp.toml + Blood DSL), variant patching, Scenes (.scene.toml) (ADR 0081)
 │   ├── scene_physics/            # Ring 1 (optional): Bodies and areas out of a resolved scene, kept in line with edits (ADR 0088)
 │   ├── platform/                 # Ring 1: Algebraic service contracts (Gpu, Render, Physics, Input, Window, Host, Audio, Net, Assets, Online, Telemetry)
-│   ├── desktop_io/               # Ring 1 (optional): Host-neutral native StartArgs, OS storage dirs, file locks, pure-Blood SaveStore/OptionStore/AssetLoader and clocks (ADR 0114)
+│   ├── desktop_io/               # Ring 1 (optional): Host-neutral native StartArgs, OS storage dirs, file locks, pure-Blood SaveStore/OptionStore (written by a thread) and AssetLoader, and clocks (ADR 0114)
 │   ├── box3d_api/                # Ring 1 (`caps: []`, optional): Capability-free direct Box3D service, 13 joint kinds, forces, movers and WorldView (ADR 0114)
 │   ├── box3d/                    # Ring 1 (optional): Pure-Blood 3D physics over `bbox3d` behind `box3d_api` and `platform.Physics`, bit-exact native ↔ wasm32 (ADR 0114)
 │   ├── audio_baudio/             # Ring 1 (optional): Pure-Blood audio mixer + WAV/Ogg streaming + all 8 BusRackDesc DSP effects over `baudio` (ADR 0114)
