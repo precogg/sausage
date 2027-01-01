@@ -35,10 +35,11 @@ A probe drew two triangles into a texture of two layers with one draw call, move
 | --- | --- | --- |
 | RTX 3070, driver 580.178.04, `MULTIVIEW` | Right in all 7 runs | Refused by bgpu: layered multisampling needs `MULTISAMPLE_ARRAY` |
 | The same, with `MULTISAMPLE_ARRAY` | **GPU fault** (Xid 13, "Shader Program Header 9 Error"), and the program hangs. 4 of 4 runs | Not reached |
+| The same, and the viewport set inside of the pass | **The same GPU fault**, 1 of 1 run | Not reached |
 | Lavapipe, with both | Right | Right |
 | Lavapipe, with both, and the viewport set inside of the pass | Right in 3 runs | Right in 3 runs |
 
-The validation layer, with synchronization checks, found nothing on lavapipe, also with the wrong order. The undefined viewport may be why the GPU faulted, but the feature that set it off changes nothing that bgpu asks a desktop driver for, so **the cause is not proven**. The corrected probe has not run on NVIDIA yet.
+The validation layer, with synchronization checks, found nothing on lavapipe, also with the wrong order. So the wrong order is a mistake to put right, and **not what makes the GPU fault**. The feature that sets it off changes nothing that bgpu asks a desktop driver for, as far as the code shows, so **the cause is not known**. The next step is to record the Vulkan calls and the SPIR-V with and without the feature on lavapipe, and to compare them.
 
 ### What others do
 
@@ -174,6 +175,7 @@ Slices 1, 2 and ADR 0120's slice 1 depend on nothing and can start together.
 
 ## Limits & risks
 
+- **Pre-mortem: layered multisampling does not work on NVIDIA,** and PC VR has no MSAA. *Mitigation:* slice 1 is not done while it faults, and slices 3 and 4 need it. Without the feature, one sample works there.
 - **Pre-mortem: the game's look does not fit on Quest.** The ocean effect is 1,266 lines and was made for a desktop. Half size may not be enough. *Mitigation:* slice 5b measures before the work on OpenXR for Quest, and the game may need a cheaper effect of its own there whatever we do.
 - **Pre-mortem: everything works in the simulator and makes people ill on a head.** Late eyes, wrong prediction or a wrong projection do that. *Mitigation:* skewed eyes in slice 3, a real headset in slice 4, and `describe` shows the age of the pose that was drawn.
 - **Sound has no front and back,** see above. In a headset that is easier to notice than on a screen.
