@@ -3,7 +3,7 @@
 Sausage (precogg/sausage) is a Blood-native game engine built for the agentic era.
 
 Verbs (each takes --json; dev takes --jsonl):
-  sausage new <path> [--preset blood|sdl-jolt] [--web] [--engine PATH]       Start a small whole game: title, round, pause, options, save
+  sausage new <path> [--preset blood|sdl-jolt] [--web] [--android] [--engine PATH]       Start a small whole game: title, round, pause, options, save
   sausage run [--release] [-- ARGS]        Build and play; the exit code is the game's
   sausage dev [--headless] [--timeline]    Play, and reload the code on every edit; F1 collapses the bar below
   sausage dev --size 1920x1080            The same in a window that opens this large; --fixed-window keeps it from being dragged

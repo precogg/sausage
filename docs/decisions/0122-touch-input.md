@@ -351,3 +351,23 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 **What proves it:** `tools/touch_web.test.ts` plays [examples/sandbox_touch](../../examples/sandbox_touch/README.md), as `sausage build --web` makes it, in a headless Chrome: each item of the plan's row, and a turn with other insets. What is under each of two fingers stays within a pixel of it. `tools/touch_take.test.ts` makes the take that is turned on the way, plays it twice the same, and measures where its video has the picture before and after the turn. The tests of `web_host` have the same decoding without a browser, and hold a poll with fingers to no allocation. The template's own test plays and pauses a round with fingers.
 
 **Open:** a phone. Nobody has held one yet, so neither the insets of a real notch, nor Safari, nor how late it feels is known. The steps are in the sandbox's README, and in `compat/checks.toml` as `touch-web-by-hand`. Firefox was not tried either.
+
+### Slice 7
+
+2027-01-01. All that needs no device. `SAUSAGE_API_VERSION` and `BACKEND_ABI` stay: what grew is between `android_host` and its own C, and neither the runner nor a host library reads it.
+
+**Other than written above:**
+
+- **Back does not leave the game by itself any more.** As every Back is used, the system has none left to act on. It is `UI_CANCEL | UI_BACK` in seat 0, when the key is let go of, and the game goes a page back or ends. An older app that ignores it cannot be left with Back. It counts once for each press, also when several polls come before a tick, and one that the system takes back is none.
+- **`sausage new --android`** makes the app of a new game, beside `--web`: `[targets.phone]` and `android_app/`. No template had an app for Android. A round pauses when the game goes to sleep, and the saves are on the disk before it does. It asks for target 36.
+- **No way of a finger comes out of Android's history.** A move can have older places with it, and we read only where each finger is now. A tick has one way, from the place in the tick before to the newest, so the older ones would change nothing. Downs, lifts and cancels are events of their own.
+- **A finger that came down before a turn, a lost focus or a pause is refused by its time.** The queue of input and the callbacks come on two threads, so a touch from before may be read after. Without this it would stay down for ever.
+- **Insets are looked for twice a second too,** on the thread of the UI, and not only when Android says that something changed. A turn from one side to the other changes neither the size nor the configuration, and no callback without Java tells of it.
+- **The theme alone did not hide the bar at the lower edge.** The host now hides the bars through JNI, and lets the picture go under the camera, each time that it gets the focus.
+- **A game that sleeps still answers its queue,** every half a second. Until now an event that came in its sleep could wait for longer than the 5 seconds after which Android ends an app.
+- **Mice and keyboards are handed back to the system,** as before. In a game that takes no touches, the mouse that stands for the first finger is there.
+- **The scale is that of `AConfiguration`,** in steps of 1/160, and is also `WindowState.content_scale`. Seat 0 without a gamepad has the family `.KeyboardMouse`, as in the browser; it had none before.
+
+**What proves it:** the tests of `android_host` give made-up events to the same reader that Android's go to: ids whose place in the list changes, one finger cancelled among others, a lost focus, a pause, a turn and a window that goes while fingers are down, both sides of a turned phone, Back, pads and fingers in one batch of 48, and a queue that is empty after each pump, also in its sleep. A round with ten fingers allocates nothing. `bun tools/android_proof.ts` runs the C against stand-ins for Android, under the thread and address sanitizers: motions with history, `FLAG_CANCELED`, mice and hovering pens, and insets by Android 9, 14 and 16. It looks up each word that is said to Java in the SDKs 32 to 36. It builds the APKs of a new game, for target 36 and 32, of `sandbox_touch` and of `sandbox_android`, and reads what their manifests say about Back and turning. The code was broken on purpose in 19 places, and each was noticed.
+
+**Open:** every device. No phone and no tablet has run this, so nobody knows yet whether a real turn cancels as the stand-ins do, what a call does, whether Android 16 gives Back as a key with target 36, or how late it feels. The steps are commands in the sandbox's README, and in `compat/checks.toml` as `touch-android-by-hand`.

@@ -10,7 +10,7 @@
 
 A preset writes dependencies and providers you can change. For desktop gamepads, haptics or IME without switching renderers or physics, swap window_bgpu for sdl3 in window-only mode and keep gpu_bgpu. That choice needs SDL. The human and human_nav packages require jolt.
 
-Either preset takes --web. `sausage new orchard --web` adds a browser target beside the default pure-Blood desktop game. Both app/ and web_app/ call the same game.seat, game.tick and game.draw. Change the rules once in sim/. See `sausage guide ship` for the linker and how to run each target.
+Either preset takes --web. `sausage new orchard --web` adds a browser target beside the default pure-Blood desktop game. Both app/ and web_app/ call the same game.seat, game.tick and game.draw. Change the rules once in sim/. --android adds an app for phones in android_app/ in the same way: a call that comes in pauses the round, and Back leaves from the title. See `sausage guide ship` for the linker and how to run each target.
 
 ## Who owns what
 
@@ -104,7 +104,7 @@ The one view has number 1. `press` gives it the fingers and takes them back:
 
   show.view.show_fingers(s.fingers, MENUS)
 
-Buttons are 48 points high where there is a touch screen. The menus lie over the pad. Whoever calls on_reload provides platform.Input: in tests/ that is platform.InputProbe. In a browser all this works on a phone; with SDL and on Android no finger comes yet.
+Buttons are 48 points high where there is a touch screen. The menus lie over the pad. Whoever calls on_reload provides platform.Input: in tests/ that is platform.InputProbe. All this works on a phone, in a browser and as an app for Android; with SDL no finger comes yet.
 
 ## What crosses a reload, and what is made again
 
