@@ -15,6 +15,37 @@ With either desktop preset, --web adds [targets.web] for web_app on wasm32. The 
 
 Publish the whole build/web/ directory over HTTPS. Keep index.html, sausage.js, game.wasm, game.json, packs/ and licenses/ together and serve WASM as application/wasm.
 
+## Android builds
+
+  [targets.quest]
+  package = "quest_app"
+  platform = "android"
+
+  [targets.quest.android]
+  id = "com.example.game"    the app's name for the system. It never changes again
+  version_code = 1           a whole number that grows with each upload
+  min_sdk = 32               the default
+  target_sdk = 34            the default, which Meta's store asks for. Google Play asks for 36 on phones
+  icon = "art/icon.png"      a PNG of 192x192. A release needs it
+
+  sausage doctor                          looks for the SDK, NDK, JDK and the headset
+  sausage build --target quest            build/quest/NAME.apk, which can be debugged
+  sausage build --target quest --release  the same for players. It needs [project] version too
+  sausage run --target quest              installs it with adb, starts it and shows its log until Ctrl+C
+
+It needs no Gradle. Set ANDROID_HOME to an SDK with the NDK, build tools 35 or later and the platform of target_sdk, and have a JDK on PATH.
+
+quest_app/ depends on android_host and gpu_bgpu, and exports the game's start: @export("sausage_android_main") pub fn start(). android_host calls it on a thread of its own, and the activity ends when it returns. There, open android_host.Session, wait for first_window(), open gpu_bgpu.Session.native on it, and call host.pump(mut gpu) before each frame. It answers .Frame, .Suspended or .Quit:
+
+- .Suspended comes once when the player leaves. Write the saves then: the next pump sleeps until the game goes on, and Android may end it in its sleep without a word.
+- The window goes and comes while the game runs. pump takes care of it, and textures stay. Without one, platform.Gpu.begin_screen() has ready at 0.
+- host.seconds() stands still while the game sleeps.
+- What goes to stderr is in Android's log. host.stats() is the state of it all as text() and json().
+
+examples/sandbox_android in the engine is such an app. Packs are in the APK, but the game cannot open them there yet, and saves, sound and gamepads are to come too (ADR 0120). So desktop_io, audio_baudio_native, net, steam, voice, sdl3 and jolt are refused.
+
+Without a key it is signed with this machine's debug key, which no store takes. For a release set SAUSAGE_ANDROID_KEYSTORE to the file, SAUSAGE_ANDROID_KEY_ALIAS, SAUSAGE_ANDROID_KEYSTORE_PASSWORD, and SAUSAGE_ANDROID_KEY_PASSWORD if the key has one of its own. Keep the key: an app takes updates only with the same one.
+
 ## Desktop builds
 
 Both presets support --smoke. After the requested frames, the test completes a round, saves options and a record in memory, restarts from them and selects Quit. Look for restarted and ok in its JSON. The second-copy warning below applies to sdl-jolt.
