@@ -205,8 +205,6 @@ pub struct Dev {
     /// Which one that is, and what sausage.toml said of it at the start: no build goes on with another (staging.blood).
     pub id: EngineId = EngineId {}
     pub pin: Option<EnginePin> = .None
-    /// The descriptor of the lock that keeps other engines out of the project.
-    pub session: i32 = -1i32
     pub args: DevArgs = DevArgs {}
     /// The files and folders the game is built from. Anything else in the project may change freely, such as a log.
     pub sources: Vec<str> = ["."]
@@ -243,8 +241,6 @@ pub struct Dev {
     pub failed: bool = false
     /// Whether this one takes the project's requests (see loop.blood). Another `sausage dev` in the same project may.
     pub takes_requests: bool = false
-    /// The descriptor of the lock that says so, while it does.
-    pub lock: i32 = -1i32
     /// The process id of the program around the game.
     pub runner: u64 = 0u64
 }
@@ -252,12 +248,14 @@ pub struct Dev {
 /// `sausage dev [--jsonl] [--headless] [--size WxH] [--fixed-window] [--timeline] [--edit] [--perf CHANNELS] [--dvr SECONDS] [--text SIZE] [--deck SIZE] [--mods DIR] [--simulate-missing PACKS]` (`--stop`: stop.blood): runs the game and reloads it on every edit. Returns the exit code.
 pub fn run_dev(p: Project, engine: str, setup: cook.Setup, args: [str], json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let d = Dev { target: p.selected.clone(), dir: p.dir.clone(), engine: engine.clone(), args: DevArgs { json: json_out }, art: Art { setup: setup.clone() }, id: engine_id(engine), pin: pin_now(p.dir) }
+    let requests: Option<std.os.Fd> = .None
+    let session: Option<std.os.Fd> = .None
     let code = try {
         d.args = parse_dev_args(args, json_out, p.dev)?
         check_dev_mods(p, d.args.mods)?
         check_missing(p, d.args.missing.view_of())?
         check_editor(p, d.args.edit)?
-        d.run(p)?
+        d.run(p, mut requests, mut session)?
     } catch {
         std.sys.IoError { path, kind } => {
             tell_fault(core.Diagnostic { code: "dev.io_error", path, message: "a file or program could not be used: ${kind}", fix: "check that it exists and that you may write to the project" }, d.args.json)
@@ -266,19 +264,20 @@ pub fn run_dev(p: Project, engine: str, setup: cook.Setup, args: [str], json_out
         e => { tell_fault(e, d.args.json); 2u8 },
     }
     std.sys.Fs.remove_tree(join_path(p.dir, LIBS)) ?? ()
-    if d.lock >= 0i32 { std.sys.Fs.remove(join_path(p.dir, RUNNER_PID)) ?? (); free_requests(d.lock) }
-    if d.session >= 0i32 { end_session(p.dir, d.session) }
+    match requests { .Some(fd) => { std.sys.Fs.remove(join_path(p.dir, RUNNER_PID)) ?? (); free_requests(move fd) }, .None => () }
+    match session { .Some(fd) => end_session(p.dir, move fd), .None => () }
     code
 }
 
-priv fn Dev.run(mut d: Dev, p: Project) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { core.Diagnostic, std.sys.IoError } {
+priv fn Dev.run(mut d: Dev, p: Project, mut requests: Option<std.os.Fd>, mut session: Option<std.os.Fd>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { core.Diagnostic, std.sys.IoError } {
     let stack = project_stack(p)?
     if missing_dev_archives(p, stack) is .Some(e) { fail e }
-    d.session = begin_session(d.dir, d.id)?
+    let held = begin_session(d.dir, d.id)?
+    release_previous(std.mem.replace(mut session, .Some(move held)))
     d.editor.there = !p.editor.is_empty()
     std.sys.Fs.make_dir_all(join_path(d.dir, REQUESTS))?
     std.sys.Fs.make_dir_all(join_path(d.dir, ANSWERS))?
-    d.take_requests(true)?
+    d.take_requests(mut requests, true)?
     std.sys.Fs.remove_tree(join_path(d.dir, LIBS))?
     std.sys.Fs.make_dir_all(join_path(d.dir, LIBS))?
 
@@ -287,7 +286,7 @@ priv fn Dev.run(mut d: Dev, p: Project) -> u8 needs { std.sys.Fs, std.sys.Proces
     d.stack = stack.clone()
     let by = {
         let held = hold_sync(p.dir)?
-        defer free_requests(held)
+        defer free_requests(move held)
         write_glue(p, stack)?
         build_runner(p, d.binary, stack)?
     }
@@ -321,7 +320,7 @@ priv fn Dev.run(mut d: Dev, p: Project) -> u8 needs { std.sys.Fs, std.sys.Proces
     d.tell_runner()
     // It starts with the cooked files. This tells it when some could not be cooked.
     child.write_all(std.bytes.of_str(art)) ?? ()
-    let stopped = try { d.watch(mut child)?; Option<core.Diagnostic>.None } catch {
+    let stopped = try { d.watch(mut child, mut requests)?; Option<core.Diagnostic>.None } catch {
         std.sys.IoError { path, kind } => .Some(core.Diagnostic { code: "dev.io_error", path, message: "`sausage dev` had to stop: ${kind}", fix: "check the disk and the project's folder, then run it again" }),
     }
     d.answer(["ask", "cancel", "record", "play", "stop", "wait", "look", "fights", "window", "export", "perf", "audio", "request", "pad", "host", "state", "records", "world", "inspect_look", "dvr", "say", "heard"].to_vec(), refusal(dev_ended()))
@@ -341,7 +340,7 @@ priv fn Dev.run(mut d: Dev, p: Project) -> u8 needs { std.sys.Fs, std.sys.Proces
 }
 
 /// Passes the runner's events on, and sends it a build after every edit, until it ends.
-priv fn Dev.watch(mut d: Dev, mut runner: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn Dev.watch(mut d: Dev, mut runner: std.sys.IoChild, mut requests: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let heard = std.bytes.Bytes.new()
     // A character may be split between two reads: lines are decoded whole.
     let lines = observe.LineReader.new(16_777_216u64)
@@ -350,7 +349,7 @@ priv fn Dev.watch(mut d: Dev, mut runner: std.sys.IoChild) needs { std.sys.Fs, s
         let ended = try { runner.read_stdout_within(mut heard, ART_LOOK_NS)? == 0u64 } catch { e => if e.kind == .TimedOut { false } else { fail e } }
         for line in lines.feed(heard.view_of()) { d.on_event(line)? }
         if ended { return }
-        if !d.takes_requests { d.take_requests(false)? }
+        if !d.takes_requests { d.take_requests(mut requests, false)? }
         if d.takes_requests && take_request(d.dir) is .Some(r) {
             if r.cmd == "quit" { d.say_stopping()? }
             let command = d.on_request(r)
@@ -378,10 +377,17 @@ priv fn Dev.watch(mut d: Dev, mut runner: std.sys.IoChild) needs { std.sys.Fs, s
     }
 }
 
+priv fn release_previous(move old: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match old { .Some(fd) => free_requests(move fd), .None => () }
+}
+
 /// Becomes the one that takes the project's requests, when no other `sausage dev` that still runs is, and says which it is.
 /// What was left for one that ended is taken; at the start, all of it is cleared.
-priv fn Dev.take_requests(mut d: Dev, starting: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    if own_requests(d.dir) is .Some(fd) { d.lock = fd; d.takes_requests = true }
+priv fn Dev.take_requests(mut d: Dev, mut requests: Option<std.os.Fd>, starting: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    match own_requests(d.dir) {
+        .Some(fd) => { release_previous(std.mem.replace(mut requests, .Some(move fd))); d.takes_requests = true },
+        .None => (),
+    }
     if d.takes_requests && starting {
         std.sys.Fs.remove(join_path(d.dir, LOOP_FILE)) ?? ()
         std.sys.Fs.remove(join_path(d.dir, RUNNER_PID)) ?? ()
@@ -467,7 +473,7 @@ priv fn Dev.build(mut d: Dev) -> str needs { std.sys.Fs, std.sys.Process, std.sy
         // The edit may name a package of the engine that the game did not use until now.
         let _ = sync_project(d.dir, d.engine, true)?
         let held = hold_sync(p.dir)?
-        defer free_requests(held)
+        defer free_requests(move held)
         let stack = project_stack(p)?
         if other_stack(d.stack, stack) is .Some(e) { fail e }
         write_glue(p, stack)?

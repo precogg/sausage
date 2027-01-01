@@ -15,8 +15,8 @@ RUN printf 'Acquire::Retries "5";\nAPT::Install-Recommends "false";\n' > /etc/ap
  && rm -rf /var/lib/apt/lists/*
 
 # `release.ts check` compares this version with the pin of workspace.blood.
-ARG BLOOD=0.0.28
-ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+ARG BLOOD=0.0.30
+ARG BLOOD_SHA256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
 RUN curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz \
  && echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | sha256sum -c \
  && mkdir -p "/opt/blood/toolchains/v$BLOOD" && tar -xzf /tmp/blood.tar.gz -C "/opt/blood/toolchains/v$BLOOD" --no-same-owner \
