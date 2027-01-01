@@ -18,7 +18,7 @@ const HERE = process.env.SAUSAGE_TEST_OPENXR === "1" || (monadoIsBuilt() && exis
 const test = always.skipIf(!HERE);
 /// With the address sanitizer in the C code of packages/openxr and all else that Blood builds. Leaks are not counted, as drivers and layers keep some.
 const ASAN = process.env.OPENXR_ASAN === "1";
-let dir = "", program = "", service: Bun.Subprocess | undefined, hands: Devices;
+let dir = "", program = "", panels = "", service: Bun.Subprocess | undefined, hands: Devices;
 
 const must = (cmd: string[]) => {
   const r = Bun.spawnSync(cmd, { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
@@ -80,10 +80,10 @@ let runs = 0;
 
 /// Plays the program, and lets `at` change the devices as soon as a frame is over. `calls` is what the layers wrote, each with the number of
 /// images and views that there were then.
-async function play(args: Record<string, number>, script = "", at: Record<number, () => void> = {}, more: Record<string, string> = {}): Promise<Run> {
+async function play(args: Record<string, number | string>, script = "", at: Record<number, () => void> = {}, more: Record<string, string> = {}, which = program): Promise<Run> {
   const name = join(dir, `run${runs++}`), calls = `${name}.calls`, openxr = `${name}.openxr`;
   hands.set({});
-  const p = Bun.spawn([program, ...Object.entries(args).map(([k, v]) => `${k}=${v}`)], {
+  const p = Bun.spawn([which, ...Object.entries(args).map(([k, v]) => `${k}=${v}`)], {
     cwd: dir, stdout: "pipe", stderr: "pipe",
     env: env({
       XR_RUNTIME_JSON: MONADO.runtime, LD_LIBRARY_PATH: MONADO.libraries,
@@ -169,7 +169,9 @@ beforeAll(async () => {
   // This version of the layer takes its settings from a file, and no variable. The other one is to see that it says something at all.
   for (const [d, enables] of [["checks", "SYNCHRONIZATION_VALIDATION"], ["control", "BEST_PRACTICES"]])
     writeFileSync(join(dir, d, "vk_layer_settings.txt"), `khronos_validation.enables = VK_VALIDATION_FEATURE_ENABLE_${enables}_EXT\nkhronos_validation.report_flags = error,warn\nkhronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG\nkhronos_validation.log_filename = stdout\n`);
+  panels = join(dir, "panels_headset");
   must(["blood", "build", ...(ASAN ? ["--asan"] : []), "examples/openxr_proof/src/main.blood", "-o", program]);
+  must(["blood", "build", ...(ASAN ? ["--asan"] : []), "examples/panels_proof/headset/src/main.blood", "-o", panels]);
   service = Bun.spawn([MONADO.service], {
     stdin: "ignore", stdout: Bun.file(join(dir, "monado.log")), stderr: Bun.file(join(dir, "monado.err")),
     env: env({ LD_LIBRARY_PATH: MONADO.libraries, XRT_COMPOSITOR_NULL: "1", P_OVERRIDE_ACTIVE_CONFIG: "remote", XRT_NO_STDIN: "1" }),
@@ -370,6 +372,194 @@ test("a headset gets the Quest path when the game asks for it, and the full one 
     expect(r.end.passes).toContain(pass);
     expect(r.end.passes).not.toContain(other);
   }
+}, 60_000);
+
+// --- panels (slice 8) ---
+
+// Monado's null compositor cannot be read back. So these look at the layers that it is given in xrEndFrame, and at the images of the panels
+// before they are given back: what is in them, which chain each is of, and where the layer says that it is.
+
+type Quad = { at: number; chain: number; of_head: number; flags: number; both: number; slice: number; pose: number[]; size: number[]; px: number[] };
+const show = (args: Record<string, number | string>, script = "", at: Record<number, () => void> = {}, more: Record<string, string> = {}) => play(args, script, at, more, panels);
+const quads = (r: Run, frame: number): Quad[] => ended(r, frame).quads;
+const all_near = (a: number[], b: number[], by = 1e-4) => { expect(a.length).toBe(b.length); a.forEach((x, i) => expect(Math.abs(x - b[i]), `${a} is not ${b}`).toBeLessThan(by)); };
+const close_to = (a: number[], b: number[]) => a.forEach((x, i) => expect(Math.abs(x - b[i]), `${a} is not ${b}`).toBeLessThanOrEqual(1));
+type V = [number, number, number];
+type Q = [number, number, number, number];
+const turned = ([x, y, z, w]: Q, [a, b, c]: V): V => {
+  const [u, v, t] = [2 * (y * c - z * b), 2 * (z * a - x * c), 2 * (x * b - y * a)];
+  return [a + w * u + y * t - z * v, b + w * v + z * u - x * t, c + w * t + x * v - y * u];
+};
+const times = ([ax, ay, az, aw]: Q, [bx, by, bz, bw]: Q): Q => [aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz];
+const about = (axis: 0 | 1 | 2, rad: number): Q => { const q: Q = [0, 0, 0, Math.cos(rad / 2)]; q[axis] = Math.sin(rad / 2); return q; };
+/// Images of panels are taken, waited for and given back in turn, each as often as the others, and a layer only shows one that was given back.
+function chains_are_fine(r: Run) {
+  const taken = new Map<number, number>(), given = new Set<number>();
+  for (const c of r.calls) {
+    if (c.call === "xrAcquireSwapchainImage" && c.result === 0) { expect(taken.get(c.chain) ?? 0).toBe(0); taken.set(c.chain, 1); }
+    if (c.call === "xrReleaseSwapchainImage" && c.result === 0) { expect(taken.get(c.chain)).toBe(1); taken.set(c.chain, 0); given.add(c.chain); }
+    if (c.call === "xrEndFrame") for (const q of (c.quads ?? []) as Quad[]) { expect(taken.get(q.chain)).toBe(0); expect(given.has(q.chain)).toBe(true); expect([q.both, q.slice, q.px[0], q.px[1]]).toEqual([1, 0, 0, 0]); }
+  }
+}
+
+test("a button on the wrist is pressed by the hand's ray and a hand hides it, and a pause menu of the compositor is pressed, changes and goes away", async () => {
+  const right = (at: V, trigger = 0) => () => hands.set({ right: { at, trigger } });
+  const [button, change, close]: V[] = [[-0.2, 1.35, -0.2], [-0.1625, 1.6, -0.5], [0.1625, 1.6, -0.5]];
+  const r = await show({ mode: "room", frames: 85, read: "12,22,42,60,80" }, "", {
+    14: right([-0.11, 1.462, -0.25]), 24: right(button), 29: right(button, 1), 34: right(button), 44: right(change), 49: right(change, 1), 54: right(change), 62: right(close), 67: right(close, 1), 72: right(close),
+  });
+  fine(r); chains_are_fine(r);
+  const at = (f: number) => line(r, f) as any;
+  for (const l of frames(r)) expect(l.said).toBe("");
+  // The computer on the wrist is a mesh in the picture of the eyes, which the runtime has for itself: no layer is made for it.
+  expect(at(12).wrist.of).toBeGreaterThan(80);
+  expect([at(12).wrist.left, at(12).wrist.right]).toEqual([at(12).wrist.of, at(12).wrist.of]);
+  for (const n of [at(22).wrist.left, at(22).wrist.right]) expect(n).toBeLessThan(at(22).wrist.of * 0.75);
+  expect([at(28).game.at, at(28).game.presses, at(28).game.menu]).toEqual(["Wrist", 0, false]);
+  expect(quads(r, 28)).toEqual([]);
+
+  expect([at(42).game.presses, at(42).game.menu]).toEqual([1, true]);
+  for (const f of [42, 60]) {
+    const [q, ...more] = quads(r, f);
+    expect(more).toEqual([]);
+    // Over the eyes, where it was opened in the play space: the rig of the game is taken off again.
+    expect([q.at, q.of_head, q.flags, q.px[2], q.px[3]]).toEqual([1, 0, 0, 640, 400]);
+    all_near(q.pose, [0, 1.6, -1.2, 0, 0, 0, 1]); all_near(q.size, [0.8, 0.5]);
+    expect(ended(r, f).layers).toBe(2);
+  }
+  expect([at(48).game.at, at(48).game.presses]).toEqual(["Menu", 1]);
+  expect([at(60).game.presses, at(60).game.ground]).toEqual([2, 1]);
+  const [one, two] = [at(42).images[0], at(60).images[0]];
+  close_to(one.corner, [115, 26, 128, 255]); close_to(two.corner, [13, 115, 115, 255]);
+  expect([one.width, one.height]).toEqual([640, 400]);
+
+  // The pulse of each press, and nothing of the menu after the last one.
+  expect([at(80).game.presses, at(80).game.menu, at(80).images.length]).toEqual([3, false, 0]);
+  expect([quads(r, 80).length, ended(r, 80).layers]).toEqual([0, 1]);
+  expect(named(r, "xrApplyHapticFeedback").length).toBe(3);
+  // It was paused for as long as the menu was there.
+  expect(at(66).game.played).toBe(at(42).game.played);
+  expect(at(80).game.played).toBeGreaterThan(at(66).game.played);
+}, 60_000);
+
+test("panels of the world, the play space and the head lie where they are while the play space turns, and alpha counts where it should", async () => {
+  hands.set({});
+  const r = await show({ mode: "spaces", frames: 40, read: "20" }, "", { 25: () => hands.set({ head: [0.4, 1.5, 0.2] }) });
+  fine(r); chains_are_fine(r);
+  for (let f = 10; f <= 40; ++f) {
+    const l = line(r, f) as any, [world, play, head] = quads(r, f);
+    expect(quads(r, f).length).toBe(3);
+    expect([world.of_head, play.of_head, head.of_head]).toEqual([0, 0, 1]);
+    // XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, and not the one that says that the colors are not multiplied with it.
+    expect([world.flags, play.flags, head.flags]).toEqual([0, 2, 0]);
+    // The rig of this very frame, put before it again, gives the place in the world.
+    const back = about(1, 0.04 * l.frame), place = turned(back, world.pose.slice(0, 3) as V), q = times(back, world.pose.slice(3) as Q);
+    all_near([place[0] + 0.05 * l.frame, place[1], place[2]], [1, 1.5, -2], 1e-3);
+    all_near(q.map(x => x * Math.sign(q[3])), about(0, 0.5), 1e-3);
+    for (const p of [play, head]) all_near(p.pose, [0.1, 1.4, -1, 0, 0, 0, 1]);
+    for (const p of [world, play, head]) all_near(p.size, [0.6, 0.3]);
+  }
+  const [red, white, green] = (line(r, 20) as any).images;
+  close_to(red.middle, [200, 10, 10, 255]);
+  // Half of it in linear light, and the alpha beside it.
+  const linear = (x: number) => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4, srgb = (x: number) => x <= 0.0031308 ? x * 12.92 : 1.055 * x ** (1 / 2.4) - 0.055;
+  const half = 255 * srgb(linear(240 / 255) * 128 / 255);
+  close_to(white.middle, [half, half, half, 128]);
+  close_to(green.middle, [10, 200, 10, 255]);
+  expect([red, white, green].map(i => [i.width, i.height])).toEqual([[64, 32], [64, 64], [40, 20]]);
+}, 60_000);
+
+test("a texture that changes its size gets other images, and one that is gone takes its panel away, is told once, and leaves the others", async () => {
+  const r = await show({ mode: "sizes", frames: 145, read: "12,18,35" });
+  fine(r); chains_are_fine(r);
+  const made = named(r, "xrCreateSwapchain").filter(c => c.layers_of !== 2 && c.layers === 1);
+  expect(made.map(c => [c.width, c.height])).toEqual([[32, 32], [64, 32], [100, 50]]);
+  const of = (frame: number) => quads(r, frame).map(q => [q.px[2], q.px[3]]);
+  expect(of(12)).toEqual([[32, 32], [64, 32]]);
+  for (const f of [15, 18, 29]) expect(of(f)).toEqual([[32, 32], [100, 50]]);
+  close_to((line(r, 18) as any).images[1].middle, [200, 200, 10, 255]);
+  for (const f of [30, 35, 39, 45]) expect(of(f)).toEqual([[32, 32]]);
+  const said = frames(r).filter(l => l.said);
+  expect(said.map(l => l.frame)).toEqual([30]);
+  expect(said[0].said).toStartWith("xr.panel_gone");
+  expect((line(r, 35) as any).panels.map((p: any) => p.fate)).toEqual(["Shown", "Gone"]);
+  // The images that nobody uses any more go before the session does.
+  const destroyed = named(r, "xrDestroySwapchain").filter(c => c.frame > 0 && c.frame < 140);
+  expect(destroyed.map(c => c.chain).sort()).toEqual(made.slice(1).map(c => c.chain).sort());
+}, 60_000);
+
+test("broken panels are refused with what to do, and those before them stay", async () => {
+  const r = await show({ mode: "broken", frames: 40 });
+  fine(r); chains_are_fine(r);
+  const said = frames(r).filter(l => l.said);
+  // A wrong size and one too many are told each time that the game asks for them, and a texture that is no picture once.
+  const first = (code: string) => said.find(l => l.said.startsWith(code))!;
+  expect(first("xr.bad_panel:").frame).toBe(10);
+  expect(first("xr.bad_panel_texture").frame).toBe(20);
+  expect(first("xr.too_many_panels").frame).toBe(30);
+  for (const l of [first("xr.bad_panel:"), first("xr.bad_panel_texture"), first("xr.too_many_panels")]) expect(l.said).toMatch(/\(.+; .+; .+; .+\)$/);
+  expect(said.filter(l => l.said.startsWith("xr.bad_panel_texture")).length).toBe(1);
+  for (const f of [9, 12, 15, 19, 35]) expect(quads(r, f).length).toBe(2);
+  // One too many changes nothing of what was there in the frame before.
+  for (const f of [20, 25, 29, 30]) expect(quads(r, f).length).toBe(1);
+  expect((line(r, 25) as any).panels.map((p: any) => p.fate)).toEqual(["Shown", "Refused"]);
+}, 60_000);
+
+test("of more panels than the runtime has layers the last ones are shown, and it is told once", async () => {
+  const few = await show({ mode: "many", frames: 20 }, "0:layers=4");
+  fine(few); chains_are_fine(few);
+  const xs = (r: Run, f: number) => quads(r, f).map(q => Math.round(q.pose[0]));
+  for (const f of [5, 15]) { expect(ended(few, f).layers).toBe(4); expect(xs(few, f)).toEqual([12, 13, 14]); expect(quads(few, f).map(q => q.at)).toEqual([1, 2, 3]); }
+  const said = frames(few).filter(l => l.said);
+  expect(said.length).toBe(1); expect(said[0].said).toStartWith("xr.panels_over_limit"); expect(said[0].said).toContain("at most 3");
+  const all = await show({ mode: "many", frames: 20 }, "0:layers=16");
+  fine(all); chains_are_fine(all);
+  for (const f of [5, 15]) { expect(ended(all, f).layers).toBe(16); expect(xs(all, f)).toEqual([...Array(15).keys()]); }
+}, 60_000);
+
+test("panels outlive a lost session, with as many images and views as before, and whatever goes wrong with one leaves the picture and gives its image back", async () => {
+  const calls = ["panel:xrCreateSwapchain", "panel:xrAcquireSwapchainImage", "panel:xrWaitSwapchainImage", "panel:xrReleaseSwapchainImage", "xrEndFrame", "xrWaitFrame"];
+  const r = await show({ mode: "keep", frames: 95 }, calls.map((c, i) => `${15 * i}:lost=${c}`).join(" "));
+  fine(r);
+  expect(named(r, "xrCreateSession").length).toBe(7);
+  const counts: string[] = [];
+  let last: Call | undefined;
+  for (const c of r.calls) { if (c.call === "xrEndFrame" && c.layers === 3) last = c; if (c.call === "xrDestroySession" && last) { counts.push(`${last.images} images, ${last.views} views`); last = undefined; } }
+  expect(counts.length).toBe(6);
+  expect(new Set(counts).size).toBe(1);
+  expect(quads(r, 93).length).toBe(2);
+
+  const ills = await show({ mode: "keep", frames: 90 }, "20:late_panel 30:fails=panel:xrAcquireSwapchainImage 40:fails=panel:xrWaitSwapchainImage 50:fails=panel:xrReleaseSwapchainImage");
+  fine(ills);
+  // One that is late shows what it had before; one that failed is not there for that frame.
+  expect(quads(ills, 20).length).toBe(2);
+  expect(frames(ills).some(l => (l as any).panels.some((p: any) => p.fate === "Late"))).toBe(true);
+  for (const f of [30, 40, 50]) { expect(quads(ills, f).length).toBe(1); expect(ended(ills, f).layers).toBe(2); }
+  for (const f of [22, 33, 43, 53, 88]) expect(quads(ills, f).length).toBe(2);
+  for (const [f, call] of [[30, "xrAcquireSwapchainImage"], [40, "xrWaitSwapchainImage"], [50, "xrReleaseSwapchainImage"]] as const) { expect(line(ills, f).said).toStartWith("xr.failed"); expect(line(ills, f).said).toContain(call); }
+}, 90_000);
+
+test("an image that was taken is given back also when the GPU refused the copy into it, and the next frame shows it", async () => {
+  const r = await show({ mode: "copy", frames: 35 }, "", {}, { PASSES_SPOIL: "77x55" });
+  fine(r); chains_are_fine(r);
+  const each = (call: string, frame: number) => named(r, call).filter(c => c.frame === frame && c.panel && c.result === 0).length;
+  expect(line(r, 20).said).toStartWith("xr.panel_not_drawn");
+  expect([each("xrAcquireSwapchainImage", 20), each("xrWaitSwapchainImage", 20), each("xrReleaseSwapchainImage", 20)]).toEqual([3, 3, 3]);
+  // The first one found no memory for what draws it. The two after it had some, and the eyes are there.
+  expect((line(r, 20) as any).panels.map((p: any) => p.fate)).toEqual(["Failed", "Shown", "Shown"]);
+  expect([quads(r, 20).length, ended(r, 20).layers]).toEqual([2, 3]);
+  for (const f of [21, 30]) { expect(line(r, f).said).toBe(""); expect(quads(r, f).length).toBe(3); }
+}, 60_000);
+
+test("a frame with panels allocates nothing, and the order is OpenXR's: no image is given back before all are drawn, and none shown before that", async () => {
+  const r = await show({ mode: "keep", frames: 70, budget: 1 });
+  fine(r); chains_are_fine(r);
+  expect(new Set(order(r).slice(10, 48))).toEqual(new Set(["wait begin sync take ready eyes take ready take ready give give give end:3"]));
+  // The eyes' own image takes a little of bgpu to give back. Panels add nothing to it.
+  // bgpu keeps its fences in a list that it makes anew when one is still waited for, which is one more at times and not ours.
+  const allocs = (from: number, to: number) => Math.min(...frames(r).filter(l => l.frame >= from && l.frame <= to).map(l => (l as any).end_allocs));
+  expect(allocs(20, 49)).toBe(allocs(55, 70));
+  expect(r.end.headset.counts.panel_chains).toBe(2);
 }, 60_000);
 
 test("Vulkan's validation would have said something", async () => {

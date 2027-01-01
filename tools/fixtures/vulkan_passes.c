@@ -1,6 +1,7 @@
 // A Vulkan layer for tools/stereo.test.ts and tools/openxr.test.ts. It writes down what render passes, pipelines, vertex shaders and images are made of and the order of the commands
 // of each pass, and how many images and views there are after each change, one line each, to the file that PASSES_OUT names, and changes nothing. With PASSES_VENDOR, a hexadecimal number, the
-// device says that it is of that maker, so that the refusal of a maker's driver is tested without that driver.
+// device says that it is of that maker, so that the refusal of a maker's driver is tested without that driver. With PASSES_SPOIL, a width and a
+// height as 77x55, there is no memory for the first sampler after the second image of that size.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,12 +19,21 @@ static FILE *out;
 
 static VkDevice the_device;
 static int images, views;
+static int spoiled, spoils; /* images of that size, and whether the next sampler is refused */
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo *c, const VkAllocationCallbacks *a, VkImage *i) {
     SAY("image samples %d layers %u\n", c->samples, c->arrayLayers);
     const VkResult r = PASS_ON(vkCreateImage, d)(d, c, a, i);
     if (r == VK_SUCCESS) SAY("there are %d images %d views\n", ++images, views);
+    unsigned w = 0, h = 0;
+    if (getenv("PASSES_SPOIL") && sscanf(getenv("PASSES_SPOIL"), "%ux%u", &w, &h) == 2 && c->extent.width == w && c->extent.height == h && ++spoiled == 2) spoils = 1;
     return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL create_sampler(VkDevice d, const VkSamplerCreateInfo *c, const VkAllocationCallbacks *a, VkSampler *s) {
+    if (!spoils) return PASS_ON(vkCreateSampler, d)(d, c, a, s);
+    spoils = 0;
+    SAY("spoiled\n");
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice d, VkImage i, const VkAllocationCallbacks *a) {
     PASS_ON(vkDestroyImage, d)(d, i, a);
@@ -110,6 +120,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice d, const ch
     OURS("vkGetDeviceProcAddr", device_proc);
     OURS("vkCreateImage", create_image);
     OURS("vkDestroyImage", destroy_image);
+    OURS("vkCreateSampler", create_sampler);
     OURS("vkCreateImageView", create_view);
     OURS("vkDestroyImageView", destroy_view);
     OURS("vkCreateRenderPass", create_render_pass);

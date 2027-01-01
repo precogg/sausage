@@ -7,7 +7,8 @@
 //     visible, focused, synchronized   the state of the session, as the system's menu or another game changes it
 //     stopping         the headset is taken off: after xrEndSession it is idle for 3 polls, and then ready again
 //     loss             the session is about to be lost; away=N too: then the headset is gone for N calls of xrGetSystem
-//     lost=CALL        CALL says that the session is lost, once; fails=CALL says XR_ERROR_RUNTIME_FAILURE, once
+//     lost=CALL        CALL says that the session is lost, once; fails=CALL says XR_ERROR_RUNTIME_FAILURE, once. panel:CALL is one of a
+//                      swapchain with one layer, which is a panel's
 //     ended            the instance is about to be lost
 //     hidden, shown    from here on shouldRender is false, and no longer
 //     blind, seeing    from here on nobody knows where the head is, and no longer
@@ -15,6 +16,8 @@
 //     late             xrWaitSwapchainImage has no image in time, once
 //     recenter         the play space lies elsewhere from the next frame but one on
 //     dropped          events were lost
+//     late_panel       the same of a swapchain with one layer, which is a panel's
+//     layers=N         the runtime composes N layers and no more
 //     unorm            the runtime has only formats of 8 bits that do not take linear light
 #include <math.h>
 #include <stdio.h>
@@ -30,7 +33,7 @@ static XrSpace head;
 static XrActionSet set;
 static FILE *out;
 static long frame;
-static int unfocused, hidden, blind, broken, late, unorm, away;
+static int unfocused, hidden, blind, broken, late, late_panel, unorm, away, most_layers;
 static int resting; /* ours: the runtime thinks that the session goes on */
 static char lost[64], fails[64];
 static XrEventDataBuffer waiting[32];
@@ -96,6 +99,8 @@ static void play(void) {
         else if (!strcmp(what, "broken")) broken = 1;
         else if (!strcmp(what, "whole")) broken = 0;
         else if (!strcmp(what, "late")) late = 1;
+        else if (!strcmp(what, "late_panel")) late_panel = 1;
+        else if (!strncmp(what, "layers=", 7)) most_layers = atoi(what + 7);
         else if (!strcmp(what, "unorm")) unorm = 1;
         else { fprintf(stderr, "openxr_calls: nobody knows how to play %s\n", what); abort(); }
     }
@@ -117,6 +122,13 @@ static XrResult XRAPI_CALL calls_xrGetSystem(XrInstance i, const XrSystemGetInfo
     XrResult r = XR_ERROR_FORM_FACTOR_UNAVAILABLE;
     if (away > 0) --away; else r = NEXT(xrGetSystem)(i, info, id);
     TOLD("xrGetSystem", r);
+    return r;
+}
+static XrResult XRAPI_CALL calls_xrGetSystemProperties(XrInstance i, XrSystemId id, XrSystemProperties *p) {
+    play();
+    GO(xrGetSystemProperties, i, id, p);
+    if (most_layers) p->graphicsProperties.maxLayerCount = (uint32_t)most_layers;
+    TOLD("xrGetSystemProperties", r);
     return r;
 }
 static XrResult XRAPI_CALL calls_xrCreateSession(XrInstance i, const XrSessionCreateInfo *info, XrSession *s) {
@@ -161,12 +173,29 @@ static XrResult XRAPI_CALL calls_xrEnumerateSwapchainFormats(XrSession s, uint32
     if (room >= 2) formats[0] = 37, formats[1] = 44; /* R8G8B8A8_UNORM, B8G8R8A8_UNORM */
     return XR_SUCCESS;
 }
+// Each swapchain has a number, and those with one layer are panels'.
+static struct { XrSwapchain it; int id, panel; } chains[64];
+static int chain_count;
+static int chain(XrSwapchain c) { for (int i = 63; i >= 0; --i) if (chains[i].it == c) return i; return 0; }
+#define TOLD_CHAIN(name, r, c, index) SAY("{\"call\":\"" name "\",\"frame\":%ld,\"result\":%d,\"chain\":%d,\"panel\":%d,\"index\":%d}\n", frame, (int)(r), chains[chain(c)].id, chains[chain(c)].panel, (int)(index))
+// What goes wrong with a panel alone.
+#define GO_CHAIN(name, c, ...)                                                          \
+    XrResult r = chains[chain(c)].panel ? wrong("panel:" #name) : XR_SUCCESS;            \
+    if (r == XR_SUCCESS) r = wrong(#name);                                              \
+    if (r == XR_SUCCESS) r = NEXT(name)(__VA_ARGS__)
 static XrResult XRAPI_CALL calls_xrCreateSwapchain(XrSession s, const XrSwapchainCreateInfo *c, XrSwapchain *to) {
-    GO(xrCreateSwapchain, s, c, to);
-    SAY("{\"call\":\"xrCreateSwapchain\",\"frame\":%ld,\"result\":%d,\"format\":%lld,\"layers\":%u,\"samples\":%u,\"width\":%u,\"height\":%u}\n", frame, (int)r, (long long)c->format, c->arraySize, c->sampleCount, c->width, c->height);
+    XrResult r = c->arraySize == 1 ? wrong("panel:xrCreateSwapchain") : XR_SUCCESS;
+    if (r == XR_SUCCESS) r = wrong("xrCreateSwapchain");
+    if (r == XR_SUCCESS) r = NEXT(xrCreateSwapchain)(s, c, to);
+    if (r == XR_SUCCESS) {
+        int i = 0;
+        while (i < 63 && chains[i].it) ++i;
+        chains[i].it = *to, chains[i].id = ++chain_count, chains[i].panel = c->arraySize == 1;
+    }
+    SAY("{\"call\":\"xrCreateSwapchain\",\"frame\":%ld,\"result\":%d,\"chain\":%d,\"format\":%lld,\"layers\":%u,\"samples\":%u,\"width\":%u,\"height\":%u}\n", frame, (int)r, r == XR_SUCCESS ? chain_count : 0, (long long)c->format, c->arraySize, c->sampleCount, c->width, c->height);
     return r;
 }
-static XrResult XRAPI_CALL calls_xrDestroySwapchain(XrSwapchain c) { const XrResult r = NEXT(xrDestroySwapchain)(c); TOLD("xrDestroySwapchain", r); return r; }
+static XrResult XRAPI_CALL calls_xrDestroySwapchain(XrSwapchain c) { const XrResult r = NEXT(xrDestroySwapchain)(c); TOLD_CHAIN("xrDestroySwapchain", r, c, 0); chains[chain(c)].it = XR_NULL_HANDLE; return r; }
 static XrResult XRAPI_CALL calls_xrCreateReferenceSpace(XrSession s, const XrReferenceSpaceCreateInfo *c, XrSpace *to) {
     GO(xrCreateReferenceSpace, s, c, to);
     if (c->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_VIEW) head = *to;
@@ -224,15 +253,18 @@ static XrResult XRAPI_CALL calls_xrLocateViews(XrSession s, const XrViewLocateIn
     return r;
 }
 
-static XrResult XRAPI_CALL calls_xrAcquireSwapchainImage(XrSwapchain c, const XrSwapchainImageAcquireInfo *info, uint32_t *index) { GO(xrAcquireSwapchainImage, c, info, index); TOLD("xrAcquireSwapchainImage", r); return r; }
+static XrResult XRAPI_CALL calls_xrAcquireSwapchainImage(XrSwapchain c, const XrSwapchainImageAcquireInfo *info, uint32_t *index) { GO_CHAIN(xrAcquireSwapchainImage, c, c, info, index); TOLD_CHAIN("xrAcquireSwapchainImage", r, c, XR_SUCCEEDED(r) ? *index : 0); return r; }
 static XrResult XRAPI_CALL calls_xrWaitSwapchainImage(XrSwapchain c, const XrSwapchainImageWaitInfo *info) {
-    XrResult r = wrong("xrWaitSwapchainImage");
-    if (r == XR_SUCCESS) r = late ? XR_TIMEOUT_EXPIRED : NEXT(xrWaitSwapchainImage)(c, info);
-    late = 0;
-    TOLD("xrWaitSwapchainImage", r);
+    int *const is_late = chains[chain(c)].panel ? &late_panel : &late;
+    XrResult r = *is_late ? XR_TIMEOUT_EXPIRED : XR_SUCCESS;
+    if (r == XR_SUCCESS && chains[chain(c)].panel) r = wrong("panel:xrWaitSwapchainImage");
+    if (r == XR_SUCCESS) r = wrong("xrWaitSwapchainImage");
+    if (r == XR_SUCCESS) r = NEXT(xrWaitSwapchainImage)(c, info);
+    *is_late = 0;
+    TOLD_CHAIN("xrWaitSwapchainImage", r, c, 0);
     return r;
 }
-static XrResult XRAPI_CALL calls_xrReleaseSwapchainImage(XrSwapchain c, const XrSwapchainImageReleaseInfo *info) { GO(xrReleaseSwapchainImage, c, info); TOLD("xrReleaseSwapchainImage", r); return r; }
+static XrResult XRAPI_CALL calls_xrReleaseSwapchainImage(XrSwapchain c, const XrSwapchainImageReleaseInfo *info) { GO_CHAIN(xrReleaseSwapchainImage, c, c, info); TOLD_CHAIN("xrReleaseSwapchainImage", r, c, 0); return r; }
 
 static XrResult XRAPI_CALL calls_xrEndFrame(XrSession s, const XrFrameEndInfo *e) {
     GO(xrEndFrame, s, e);
@@ -246,13 +278,22 @@ static XrResult XRAPI_CALL calls_xrEndFrame(XrSession s, const XrFrameEndInfo *e
         const XrCompositionLayerProjection *l = (const XrCompositionLayerProjection *)e->layers[i];
         for (uint32_t k = 0; l->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION && k < l->viewCount; ++k) SAY("%s%u", k ? "," : "", l->views[k].subImage.imageArrayIndex);
     }
+    SAY("],\"quads\":[");
+    for (uint32_t i = 0, n = 0; i < e->layerCount; ++i) {
+        const XrCompositionLayerQuad *q = (const XrCompositionLayerQuad *)e->layers[i];
+        if (q->type != XR_TYPE_COMPOSITION_LAYER_QUAD) continue;
+        const XrPosef p = q->pose;
+        SAY("%s{\"at\":%u,\"chain\":%d,\"of_head\":%d,\"flags\":%d,\"both\":%d,\"slice\":%u,\"pose\":[%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g],\"size\":[%.9g,%.9g],\"px\":[%d,%d,%d,%d]}", n++ ? "," : "", i, chains[chain(q->subImage.swapchain)].id,
+            q->space == head, (int)q->layerFlags, q->eyeVisibility == XR_EYE_VISIBILITY_BOTH, q->subImage.imageArrayIndex, p.position.x, p.position.y, p.position.z, p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w,
+            q->size.width, q->size.height, q->subImage.imageRect.offset.x, q->subImage.imageRect.offset.y, q->subImage.imageRect.extent.width, q->subImage.imageRect.extent.height);
+    }
     SAY("]}\n");
     return r;
 }
 
 static XrResult XRAPI_CALL proc(XrInstance i, const char *name, PFN_xrVoidFunction *f) {
 #define OURS(n) if (!strcmp(name, #n)) return *f = (PFN_xrVoidFunction)calls_##n, XR_SUCCESS
-    OURS(xrDestroyInstance); OURS(xrGetSystem); OURS(xrCreateSession); OURS(xrDestroySession); OURS(xrBeginSession); OURS(xrEndSession); OURS(xrRequestExitSession);
+    OURS(xrDestroyInstance); OURS(xrGetSystem); OURS(xrGetSystemProperties); OURS(xrCreateSession); OURS(xrDestroySession); OURS(xrBeginSession); OURS(xrEndSession); OURS(xrRequestExitSession);
     OURS(xrPollEvent); OURS(xrEnumerateSwapchainFormats); OURS(xrCreateSwapchain); OURS(xrDestroySwapchain); OURS(xrCreateReferenceSpace); OURS(xrCreateActionSpace); OURS(xrDestroySpace);
     OURS(xrCreateActionSet); OURS(xrDestroyActionSet); OURS(xrSyncActions); OURS(xrApplyHapticFeedback); OURS(xrWaitFrame); OURS(xrBeginFrame); OURS(xrLocateSpace);
     OURS(xrLocateViews); OURS(xrAcquireSwapchainImage); OURS(xrWaitSwapchainImage); OURS(xrReleaseSwapchainImage); OURS(xrEndFrame);
