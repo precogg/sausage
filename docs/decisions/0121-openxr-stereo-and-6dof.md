@@ -251,6 +251,7 @@ In work: all but the proof on NVIDIA is there.
 - A grey of 16, 128 and 235 is that grey within 1 of 255 in the runtime's image, in both eyes: plain, with 4 samples and half the size, and through the post pass. Read back from the image, which the compositor is given; what it shows was not looked at, as it ran without a screen.
 - From the 21st frame on, hearing events, waiting, sampling, ticks, pulses and the eyes allocate nothing, by a `@budget` that would trap. The draw and `gpu_bgpu`'s submit are not under it.
 - All of it again with the address sanitizer in the C code.
+- Flat pictures are byte for byte those of the commit before: the 20 of `eyes_proof --flat`, on lavapipe.
 
 **What the layer played, and Monado did not:** `VISIBLE` alone, as Monado takes the focus and the sight away together; `STOPPING` with `READY` after it; the loss of a session or the instance; frames that nobody sees; a late image; a recenter; a head without tracking. Hands, buttons, sticks, new sessions, pulses and the end that a game asks for were Monado's own.
 
