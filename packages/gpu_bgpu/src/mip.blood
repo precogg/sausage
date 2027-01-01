@@ -1,3 +1,6 @@
+/// The smaller copies of a picture, each made of the one before it (ADR 0117). A target gets them anew each time it is drawn to,
+/// so what that takes is made once: the shader and the sampler for the device, a pipeline for each format, and for each such
+/// target its views and groups.
 namespace gpu_bgpu
 
 /// Sample each level in linear colour. The attachment handles any sRGB conversion.
@@ -14,28 +17,95 @@ struct Point { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 }
 """
 
-fn generate_mips(d: bgpu.Device, mut encoder: bgpu.CommandEncoder, t: bgpu.Texture) needs { bgpu.Gpu, std.Log } {
-    let module = d.create_shader_module(source: .Wgsl(DOWN))
-    defer d.drop(module)
-    let pipeline = d.create_render_pipeline(vertex: .{ module, entry_point: "vertex" },
-        fragment: .Some(.{ module, entry_point: "fragment", targets: [.Some(.{ format: t.format() })] }))
-    defer d.drop(pipeline)
+priv struct Mips {
+    shared: Option<MipShared> = .None
+    pipes: Vec<MipPipe> = []
+    /// Of targets that were drawn to. What is loaded once keeps none.
+    chains: Vec<MipChain> = []
+}
+
+@derive(Copy)
+priv struct MipShared { module: bgpu.ShaderModule, sampler: bgpu.Sampler }
+@derive(Copy)
+priv struct MipPipe { format: bgpu_types.TextureFormat, pipeline: bgpu.RenderPipeline, layout: bgpu.BindGroupLayout }
+/// One level: what it draws to, the level before it, and that as the shader sees it.
+@derive(Copy)
+priv struct MipStep { target: bgpu.TextureView, source: bgpu.TextureView, group: bgpu.BindGroup }
+priv struct MipChain { texture: bgpu.Texture, pipeline: bgpu.RenderPipeline, steps: Vec<MipStep> }
+
+/// The pipeline for a format. None, and nothing is kept, where the device refuses it; `error` has the reason.
+priv fn State.mip_pipe(mut s: State, d: bgpu.Device, format: bgpu_types.TextureFormat) -> Option<MipPipe> needs { bgpu.Gpu, std.Log } {
+    for p in s.mips.pipes { if p.format == format { return .Some(p) } }
+    if s.mips.shared is .None {
+        let made = MipShared { module: d.create_shader_module(source: .Wgsl(DOWN)), sampler: d.create_sampler(min_filter: .Linear, mag_filter: .Linear) }
+        s.stats.mip_resources += 2
+        if !State.checked(mut s, d) { d.drop(made.module); d.drop(made.sampler); return .None }
+        s.mips.shared = .Some(made)
+    }
+    let shared = s.mips.shared ?? return .None
+    let pipeline = d.create_render_pipeline(vertex: .{ module: shared.module, entry_point: "vertex" },
+        fragment: .Some(.{ module: shared.module, entry_point: "fragment", targets: [.Some(.{ format })] }))
     let layout = d.get_bind_group_layout(pipeline, 0u32)
-    defer d.drop(layout)
-    let sampler = d.create_sampler(min_filter: .Linear, mag_filter: .Linear)
-    defer d.drop(sampler)
-    let source = d.create_view(t, mip_level_count: .Some(1u32))
+    s.stats.mip_resources += 2
+    if !State.checked(mut s, d) { d.drop(layout); d.drop(pipeline); return .None }
+    let made = MipPipe { format, pipeline, layout }
+    s.mips.pipes.push(made)
+    .Some(made)
+}
+
+priv fn State.mip_chain(mut s: State, d: bgpu.Device, t: bgpu.Texture) -> Option<MipChain> needs { bgpu.Gpu, std.Log } {
+    let pipe = State.mip_pipe(mut s, d, t.format()) ?? return .None
+    let shared = s.mips.shared ?? return .None
+    let chain = MipChain { texture: t, pipeline: pipe.pipeline, steps: [] }
     for i in 1u32..t.mip_level_count() {
+        let source = d.create_view(t, base_mip_level: i - 1u32, mip_level_count: .Some(1u32))
         let target = d.create_view(t, base_mip_level: i, mip_level_count: .Some(1u32))
-        let group = d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: .TextureView(source) }, .{ binding: 1, resource: .Sampler(sampler) }])
-        let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: target, ops: .{ load: .Clear(bgpu_types.Color {}) } })])
+        let group = d.create_bind_group(layout: pipe.layout, entries: [.{ binding: 0, resource: .TextureView(source) }, .{ binding: 1, resource: .Sampler(shared.sampler) }])
+        s.stats.mip_resources += 3
+        chain.steps.push(MipStep { target, source, group })
+    }
+    if !State.checked(mut s, d) { drop_steps(d, chain.steps); return .None }
+    .Some(move chain)
+}
+
+priv fn drop_steps(d: bgpu.Device, steps: [MipStep]) needs { bgpu.Gpu } {
+    for x in steps { d.drop(x.group); d.drop(x.target); d.drop(x.source) }
+}
+
+priv fn draw_mips(mut encoder: bgpu.CommandEncoder, pipeline: bgpu.RenderPipeline, steps: [MipStep]) needs { bgpu.Gpu, std.Log } {
+    for x in steps {
+        let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: x.target, ops: .{ load: .Clear(bgpu_types.Color {}) } })])
         pass.set_pipeline(pipeline)
-        pass.set_bind_group(0u32, group)
+        pass.set_bind_group(0u32, x.group)
         pass.draw(0..3)
         pass.end(mut encoder)
-        d.drop(group)
-        d.drop(source)
-        source = target
     }
-    d.drop(source)
+}
+
+/// For a picture that is loaded or copied, and never drawn to after: its views and groups go at once.
+fn State.mips_once(mut s: State, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, t: bgpu.Texture) -> bool needs { bgpu.Gpu, std.Log } {
+    let chain = State.mip_chain(mut s, d, t) ?? return false
+    draw_mips(mut encoder, chain.pipeline, chain.steps)
+    drop_steps(d, chain.steps)
+    s.stats.mip_chains += 1
+    true
+}
+
+/// For a target, after each pass that drew to it. From the second time on it makes nothing and takes no memory.
+fn State.refresh_mips(mut s: State, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, t: bgpu.Texture) -> bool needs { bgpu.Gpu, std.Log } {
+    let at = s.mips.chains.len()
+    for i in 0..s.mips.chains.len() { if s.mips.chains[i].texture == t { at = i; break } }
+    if at == s.mips.chains.len() { s.mips.chains.push(State.mip_chain(mut s, d, t) ?? return false) }
+    draw_mips(mut encoder, s.mips.chains[at].pipeline, s.mips.chains[at].steps)
+    s.stats.mip_chains += 1
+    true
+}
+
+/// The texture goes, and with it what was made for it alone.
+fn State.drop_chain(mut s: State, d: bgpu.Device, t: bgpu.Texture) needs { bgpu.Gpu } {
+    for i in 0..s.mips.chains.len() {
+        if s.mips.chains[i].texture != t { continue }
+        if move try { s.mips.chains.remove(i)? } is .Ok(c) { drop_steps(d, c.steps) }
+        return
+    }
 }

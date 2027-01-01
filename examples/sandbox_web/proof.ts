@@ -202,6 +202,14 @@ async function proof() {
   run.program.sausage_frame(run.handle, performance.now());
   check(canvas.width === Math.round(960 * devicePixelRatio) && run.stats().submitted > first.submitted, "resize");
   const resized = pixels();
+  press("f");
+  await until("field", () => probe(1) === 0 && probe(2) !== 0);
+  check(probe(2) === 1 && probe(13) > 0, "field " + [probe(2), probe(13)]);
+  await until("post effect", () => probe(14) === 1);
+  const field = { pendings: probe(13), ...pixels(true) };
+  press("f");
+  await until("no post effect", () => probe(14) === 0);
+  pixels();
   const surface = await reject("r");
   const material = await reject("m");
   const quality = await reject("q");
@@ -243,6 +251,7 @@ async function proof() {
     changed,
     visible,
     resized,
+    field,
     surface,
     material,
     quality,

@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 46u
+#define SAUSAGE_API_VERSION 47u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -205,6 +205,15 @@ typedef struct SausageApi {
     uint32_t (*add_ui_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
     uint32_t (*reload_ui_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);
     uint32_t (*bake_target)(uint64_t ctx, uint32_t target, uint32_t mipmaps);
+    uint32_t (*add_post_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
+    uint32_t (*reload_post_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);
+    void (*set_frame_post_fx)(uint64_t ctx, const void *draws, size_t draw_count);
+    uint32_t (*add_data_fx)(uint64_t ctx, const uint8_t *cooked, size_t len);
+    uint32_t (*reload_data_fx)(uint64_t ctx, uint32_t fx, const uint8_t *cooked, size_t len);
+    /* One platform.TextureDesc, of which the size, the format and the mipmaps count. */
+    uint32_t (*add_data_target)(uint64_t ctx, const void *desc, size_t desc_count);
+    /* What it gives is platform.DataDrawStatus.code. */
+    uint32_t (*render_shader_to)(uint64_t ctx, uint32_t target, uint32_t shader, const void *textures, size_t texture_count, const float *params, size_t param_count);
 
     /* The structs of these are those of packages/sdl3/csrc/sdl3_shim.h. Dropped files are not among the events: `new_files` has them. */
     uint32_t (*window_events)(uint64_t ctx, void *out, size_t out_count);

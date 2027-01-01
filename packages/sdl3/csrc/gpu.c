@@ -233,7 +233,7 @@ bool sg_gpu_replace_texture(SgGpu *g, uint32_t id, uint32_t with) {
 
 // --- formats ---
 
-static const char *FORMAT_NAMES[SG_FMT_COUNT] = { "None", "Rgba8", "Rgba8Srgb", "Rgba16Float", "Depth32", "R8", "Rg8", "Rg11b10Float", "DepthStencil", "Screen" };
+static const char *FORMAT_NAMES[SG_FMT_COUNT] = { "None", "Rgba8", "Rgba8Srgb", "Rgba16Float", "Depth32", "R8", "Rg8", "Rg11b10Float", "DepthStencil", "Screen", "Rg16Float" };
 static const char *format_name(uint32_t f) { return f < SG_FMT_COUNT ? FORMAT_NAMES[f] : "unknown"; }
 
 static SDL_GPUTextureFormat sdl_format(const SgGpu *g, uint32_t f) {
@@ -245,6 +245,7 @@ static SDL_GPUTextureFormat sdl_format(const SgGpu *g, uint32_t f) {
         case SG_FMT_R8: return SDL_GPU_TEXTUREFORMAT_R8_UNORM;
         case SG_FMT_RG8: return SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
         case SG_FMT_RG11B10F: return SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT;
+        case SG_FMT_RG16F: return SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
         case SG_FMT_DEPTH_STENCIL: return g->stencil_format;
         case SG_FMT_SCREEN: return g->screen_format;
         default: return SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -877,7 +878,7 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
     const bool depth = is_depth(d->format), multisampled = d->samples > 1;
     if (!d->width || !d->height || d->width > 16384 || d->height > 16384)
         return sg_fail("texture.bad_size", "%ux%u is not a texture size", d->width, d->height);
-    if (d->format == SG_FMT_NONE || d->format >= SG_FMT_SCREEN) return sg_fail("texture.bad_format", "a texture cannot be %s", format_name(d->format));
+    if (d->format == SG_FMT_NONE || d->format == SG_FMT_SCREEN || d->format >= SG_FMT_COUNT) return sg_fail("texture.bad_format", "a texture cannot be %s", format_name(d->format));
     if (!has_samples(g, d->samples)) return sg_fail("texture.bad_format", "%u samples are not supported here", d->samples);
     if (d->format == SG_FMT_RG11B10F && (d->usage & SG_TEX_TARGET) && !(g->packed_sample_mask & d->samples))
         return sg_fail("texture.bad_format", "Rg11b10Float targets do not support %u samples", d->samples);
@@ -896,6 +897,9 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
     if (depth) usage |= SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
     // Mipmaps are made by blitting, which needs the texture to be a target.
     else if (d->usage & SG_TEX_TARGET || levels > 1) usage |= SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    // Nearly every device has all of these, but SDL promises only some of them as targets.
+    if (!depth && usage && !SDL_GPUTextureSupportsFormat(g->dev, sdl_format(g, d->format), SDL_GPU_TEXTURETYPE_2D, usage))
+        return sg_fail("texture.bad_format", "this device cannot %s %s", usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET ? levels > 1 ? "draw to, or make mipmaps of," : "draw to" : "sample", format_name(d->format));
     Texture t = { .desc = *d };
     t.gpu = SDL_CreateGPUTexture(g->dev, &(SDL_GPUTextureCreateInfo){
         .type = SDL_GPU_TEXTURETYPE_2D, .format = sdl_format(g, d->format), .usage = usage,

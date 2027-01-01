@@ -37,11 +37,11 @@ const formats = ["--formats", values.formats ?? "spirv,msl,wgsl"];
 if (!values.cook && values.formats?.split(",").some((f) => f.trim().toLowerCase() === "hlsl"))
   fail("--formats hlsl writes HLSL to look at, not a cooked shader: use it with --cook SHADER OUT, or write dxil", 2);
 
-/** A cooked shader starts with "SGS1" or "SGS2" or "SGS3" (packages/gpu/src/device.blood). */
+/** A cooked shader starts with "SGS1", "SGS2", "SGS3" or "SGS4" (packages/gpu/src/device.blood). */
 const cooked = (src: string, out: string) => {
   const data = readFileSync(out);
   const magic = data.length >= 4 ? data.toString("latin1", 0, 4) : "";
-  if (magic !== "SGS1" && magic !== "SGS2" && magic !== "SGS3") fail(`${src} did not cook to a shader: it starts with ${JSON.stringify(magic)}, not SGS1, SGS2 or SGS3`);
+  if (!/^SGS[1-4]$/.test(magic)) fail(`${src} did not cook to a shader: it starts with ${JSON.stringify(magic)}, not SGS1, SGS2, SGS3 or SGS4`);
   return data;
 };
 

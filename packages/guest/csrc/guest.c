@@ -131,6 +131,13 @@ void sausage_guest_set_ui_draws(const void *cmds, size_t cmd_count, const void *
 uint32_t sausage_guest_add_ui_fx(const uint8_t *cooked, size_t len) { return g->add_ui_fx(g->ctx, cooked, len); }
 uint32_t sausage_guest_reload_ui_fx(uint32_t fx, const uint8_t *cooked, size_t len) { return g->reload_ui_fx(g->ctx, fx, cooked, len); }
 uint32_t sausage_guest_bake_target(uint32_t target, uint32_t mipmaps) { return g->bake_target(g->ctx, target, mipmaps); }
+uint32_t sausage_guest_add_post_fx(const uint8_t *cooked, size_t len) { return g->add_post_fx(g->ctx, cooked, len); }
+uint32_t sausage_guest_reload_post_fx(uint32_t fx, const uint8_t *cooked, size_t len) { return g->reload_post_fx(g->ctx, fx, cooked, len); }
+void sausage_guest_set_frame_post_fx(const void *draws, size_t draw_count) { g->set_frame_post_fx(g->ctx, draws, draw_count); }
+uint32_t sausage_guest_add_data_fx(const uint8_t *cooked, size_t len) { return g->add_data_fx(g->ctx, cooked, len); }
+uint32_t sausage_guest_reload_data_fx(uint32_t fx, const uint8_t *cooked, size_t len) { return g->reload_data_fx(g->ctx, fx, cooked, len); }
+uint32_t sausage_guest_add_data_target(const void *desc, size_t desc_count) { return g->add_data_target(g->ctx, desc, desc_count); }
+uint32_t sausage_guest_render_shader_to(uint32_t target, uint32_t shader, const void *textures, size_t texture_count, const float *params, size_t param_count) { return g->render_shader_to(g->ctx, target, shader, textures, texture_count, params, param_count); }
 uint32_t sausage_guest_window_events(void *out, size_t out_count) { return g->window_events(g->ctx, out, out_count); }
 uint32_t sausage_guest_displays(void *out, size_t out_count) { return g->displays(g->ctx, out, out_count); }
 void sausage_guest_window_state(void *out, size_t out_count) { g->window_state(g->ctx, out, out_count); }

@@ -1,0 +1,119 @@
+/// The game's own effect over each pane of the scene (ADR 0117): after the scene is resolved and before the lens, so that depth of
+/// field, shafts, bloom and the grade all work on what it made.
+namespace render
+
+/// The effect of one pane in this frame.
+@derive(Copy)
+priv struct PaneFx {
+    /// The place of the pane's viewport, and of the draw in `staged`.
+    at: u64
+    staged: u64
+    fx: u32
+    generation: u32
+    stand_in: bool
+    pipeline: platform.PipelineId
+    clip: [u32; 4]
+}
+
+/// More than a screen is ever split into, and few enough to look for two alike.
+pub const MOST_POST_FX: u64 = 16u64
+
+/// Takes the place of what was set before, or changes nothing.
+pub fn Renderer.set_post_fx(mut r: Renderer, draws: [platform.PostFxDraw]) fails { core.Diagnostic } {
+    if draws.len() > MOST_POST_FX {
+        fail core.Diagnostic { code: "fx.too_many", field: "post_fx", message: "there are too many post effects for one frame", expected: "${MOST_POST_FX} at most, one for a pane", actual: "${draws.len()}", fix: "give each pane one effect, and do in one shader what two would do" }
+    }
+    for i in 0..draws.len() {
+        let d = draws[i]
+        for j in 0..i {
+            if draws[j].pane == d.pane { fail core.Diagnostic { code: "fx.two_in_a_pane", field: "post_fx[${i}].pane", message: "pane ${d.pane} has two effects", expected: "one for each pane", actual: "also post_fx[${j}]", fix: "do both in one shader" } }
+        }
+        let x = try { r.fx_at(.Post, d.fx)? } catch { e => fail core.Diagnostic { field: "post_fx[${i}].fx", ..e } }
+        // Of a shader that is not there nobody knows what it takes.
+        if x.stand_in { continue }
+        r.check_fx_input(.Some(i), x.takes, d.textures[0..std.num.min(d.texture_count, platform.FX_TEXTURES).to_u64()], d.texture_count, d.params[0..std.num.min(d.param_count, platform.FX_PARAMS * 4u32).to_u64()], d.param_count)?
+    }
+    refill(mut r.fx.staged, draws)
+}
+
+/// The pipeline that stands for the effect in this frame, and whether it is the mark. None while the driver still makes it and
+/// nobody can wait.
+pub fn Renderer.post_fx_pipe(mut r: Renderer, raw: u32) -> Option<(platform.PipelineId, bool)> needs { platform.Gpu } {
+    let .Ok(x) = try { r.fx_at(.Post, raw)? } else { return .None }
+    if !x.stand_in && !x.refused[0] {
+        try { r.device.settle_draws([platform.DrawCall { pipeline: x.made[0] }])?; return .Some((x.made[0], false)) } catch { e => {
+            if e.code == "gpu.cannot_wait" { return .None }
+            r.error = .Some(e)
+            x.refused[0] = true
+            x.told = true
+            r.device.forget_refused(mut x.made[0], false)
+            r.keep_fx(.Post, raw, .Some(x))
+        } }
+    }
+    if !x.told {
+        x.told = true
+        r.keep_fx(.Post, raw, .Some(x))
+        r.error = .Some(core.Diagnostic {
+            code: "shader.missing", field: "post_fx ${raw}", message: "this post effect has no shader, so the pane shows the scene with a mark", expected: "a cooked shader over post_fx", actual: "the stand-in for a missing file",
+            fix: "see that the file is in assets/ and cooks: `sausage cook` says what is wrong with it",
+        })
+    }
+    try { r.device.settle_draws([platform.DrawCall { pipeline: r.fx.stand_in }])? } catch { e => {
+        if e.code != "gpu.cannot_wait" { r.error = .Some(e); r.device.forget_refused(mut r.fx.stand_in, false) }
+        return .None
+    } }
+    if r.fx.stand_in.valid() { .Some((r.fx.stand_in, true)) } else { .None }
+}
+
+/// Works out which panes have an effect, before anything asks for the scene's depth.
+pub fn Renderer.prepare_post_fx(mut r: Renderer, viewports: u64, s: Sizes) needs { platform.Gpu } {
+    r.fx.now.clear()
+    if r.fx.staged.is_empty() { return }
+    let whole = Step { from_scene: true, to_scene: true, last: false, image: platform.TextureId {}, kind: 0u64, sizes: s }
+    for i in 0..r.fx.staged.len() {
+        let d = r.fx.staged[i]
+        if d.pane.to_u64() >= viewports {
+            r.stats.skipped_post_fx += 1u32
+            r.error = .Some(core.Diagnostic { code: "fx.no_pane", field: "post_fx[${i}].pane", message: "the frame has no pane ${d.pane}", expected: "a place among its ${viewports} viewports", actual: "${d.pane}", fix: "give an effect for the viewports that are drawn" })
+        }
+    }
+    for k in 0..r.panes.len() {
+        let pane = r.panes[k]
+        let .Some(i) = r.fx.staged.find_index({ d => d.pane.to_u64() == pane.at }) else { continue }
+        let d = r.fx.staged[i]
+        let clip = whole.clip(pane.view)
+        // What shows batches or fights has colors that mean something.
+        if clip[2] == 0u32 || clip[3] == 0u32 || r.post_of(pane.at).view is .Batches | .Fights { continue }
+        // Since it was set, a texture may have been released, or the shader reloaded.
+        let fine = try {
+            let x = r.fx_at(.Post, d.fx)?
+            if !x.stand_in { r.check_fx_input(.Some(i), x.takes, d.textures[0..d.texture_count.to_u64()], d.texture_count, [], d.param_count)? }
+            true
+        } catch { e => { r.error = .Some(e); false } }
+        let pipe = if fine { r.post_fx_pipe(d.fx) } else { Option<(platform.PipelineId, bool)>.None }
+        let .Some((pipeline, stand_in)) = pipe else { r.stats.skipped_post_fx += 1u32; continue }
+        r.fx.now.push(PaneFx { at: pane.at, staged: i, fx: d.fx, generation: if r.fx.post[d.fx.to_u64() - 1] is .Some(x) { x.generation } else { 0u32 }, stand_in, pipeline, clip })
+    }
+    r.stats.post_fx = r.fx.now.len().to_u32()
+}
+
+/// The scene with the effects in it, or `hdr` itself when there are none. Every effect reads the scene as it was, and its depth.
+pub fn Renderer.draw_post_fx(mut r: Renderer, hdr: platform.TextureId, flat: platform.TextureId, s: Sizes) -> platform.TextureId {
+    if r.fx.now.is_empty() { return hdr }
+    let out = r.graph.transient(platform.TextureDesc { width: s.scene_w, height: s.scene_h, format: HDR })
+    r.graph.pass(gpu.Pass { name: "post fx", color: out })
+    // What lies outside of the panes that have one stays as it is.
+    r.graph.draw(platform.DrawCall { pipeline: r.lens.copy, first_bind: r.graph.bind([platform.TextureBind { texture: hdr, sampler: r.nearest }]), bind_count: 1u32, count: 3u32 })
+    for k in 0..r.fx.now.len() {
+        let fx = r.fx.now[k]
+        let camera = platform.Words {}
+        for pane in r.panes { if pane.at == fx.at { camera = pane.camera } }
+        let first = r.graph.bind([platform.TextureBind { texture: hdr, sampler: r.linear }, platform.TextureBind { texture: flat, sampler: r.nearest }])
+        let (textures, params) = if fx.stand_in { (0u32, 0u32) } else { (r.fx.staged[fx.staged].texture_count, r.fx.staged[fx.staged].param_count) }
+        for i in 0..textures.to_u64() { let _ = r.graph.bind([platform.TextureBind { texture: platform.TextureId { raw: r.fx.staged[fx.staged].textures[i] }, sampler: r.linear }]) }
+        let at = r.graph.data.len()
+        for i in 0..params.to_u64() { r.graph.push(r.fx.staged[fx.staged].params[i]) }
+        r.graph.draw(platform.DrawCall { pipeline: fx.pipeline, clip: fx.clip, fragment_data: [camera, r.graph.since(at)], first_bind: first, bind_count: 2u32 + textures, count: 3u32 })
+    }
+    out
+}
