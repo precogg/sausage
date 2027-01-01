@@ -223,7 +223,7 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 
 ### Slice 2
 
-2027-01-01. `SAUSAGE_API_VERSION` is 53 and `BACKEND_ABI` is 8. The contract is in [touch.blood](../../packages/platform/src/touch.blood), who owns a finger in [fingers.blood](../../packages/platform/src/fingers.blood), and fingers without a screen in [touch_script.blood](../../packages/platform/src/touch_script.blood). `InputFrame` went from 680 bytes to 896.
+2027-01-01. `SAUSAGE_API_VERSION` is 54, as slice 5a of ADR 0121 took 53 meanwhile, and `BACKEND_ABI` is 8. The contract is in [touch.blood](../../packages/platform/src/touch.blood), who owns a finger in [fingers.blood](../../packages/platform/src/fingers.blood), and fingers without a screen in [touch_script.blood](../../packages/platform/src/touch_script.blood). `InputFrame` went from 680 bytes to 896.
 
 **Other than written above:**
 
