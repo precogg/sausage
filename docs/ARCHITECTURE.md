@@ -180,7 +180,7 @@ sausage/
 │   ├── gpu_bgpu/                 # Ring 2 (optional): Window-agnostic `platform.Gpu` over `bgpu` (Vulkan, D3D12, Metal, OpenGL, WebGPU) with async wasm32 validation (ADR 0114)
 │   ├── window_bgpu/              # Ring 2 (optional): Zero-C desktop Window/Input/Host over `bgpu-window` (ADR 0114)
 │   ├── web_host/                 # Ring 2 (optional): Step-driven browser host (Window, Input, Gamepad, Pointer Lock, IndexedDB SaveStore/OptionStore, Web Locks, optional packs, Web Crypto Random) (ADR 0114)
-│   ├── android_host/             # Ring 2 (optional): Android activity, lifecycle, flat window and log around one game thread (ADR 0120)
+│   ├── android_host/             # Ring 2 (optional): Android activity, lifecycle, flat window, packs in the APK, folders and log around one game thread (ADR 0120)
 │   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend (or window-only) + multi-device input + windowing
 │   ├── host/                     # Ring 2 (dev only): Loads, swaps and rolls back game cdylibs for hot-reload
 │   ├── runner_core/              # Ring 2 (dev only): Backend-agnostic dev loop, DVR, tape, deck, editor IPC, pure-Blood virtual pads and `@indirect` backend contract (ADR 0114)

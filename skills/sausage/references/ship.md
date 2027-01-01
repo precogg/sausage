@@ -42,7 +42,13 @@ quest_app/ depends on android_host and gpu_bgpu, and exports the game's start: @
 - host.seconds() stands still while the game sleeps.
 - What goes to stderr is in Android's log. host.stats() is the state of it all as text() and json().
 
-examples/sandbox_android in the engine is such an app. Packs are in the APK, but the game cannot open them there yet, and saves, sound and gamepads are to come too (ADR 0120). So desktop_io, audio_baudio_native, net, steam, voice, sdl3 and jolt are refused.
+Files:
+
+- let files = host.open_packs()? has the packs of the APK, read where they are in it. files.handle goes to assets.Live. For desktop_io.Loader, which reads in the background, call assets.Library.open_slices(assets.own_build(), host.packs()?). The APK has all packs, and no others come later: there are no mods, and no optional packs from a store.
+- let folders = host.folders()? is the app's own folder. Give it to desktop_io.SaveDisk.open(folders) and desktop_io.OptionFile(folders.config). desktop_io.find_storage is for desktops.
+- Uninstalling the app or clearing its data takes the saves with it.
+
+examples/sandbox_android in the engine is such an app. Sound and gamepads are to come (ADR 0120). So audio_baudio_native, net, steam, voice, sdl3 and jolt are refused.
 
 Without a key it is signed with this machine's debug key, which no store takes. For a release set SAUSAGE_ANDROID_KEYSTORE to the file, SAUSAGE_ANDROID_KEY_ALIAS, SAUSAGE_ANDROID_KEYSTORE_PASSWORD, and SAUSAGE_ANDROID_KEY_PASSWORD if the key has one of its own. Keep the key: an app takes updates only with the same one.
 
