@@ -23,6 +23,11 @@ void sausage_android_queue_init(uint64_t queue);
 void sausage_android_end(uint64_t queue);
 size_t sausage_android_queue_bytes(void);
 
+#ifdef __ANDROID__
+/* The one that runs, or NULL. */
+struct ANativeActivity *sausage_android_activity(void);
+#endif
+
 /* Cuts text into lines for `tell`, which gets each with a zero at its end. Android's log cuts off what is longer than about 4000 bytes. */
 enum { SAUSAGE_ANDROID_LINE = 4000 };
 typedef struct {

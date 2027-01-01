@@ -32,12 +32,19 @@ mkdirSync(join(inc, "sys"), { recursive: true });
 cpSync(join(bin, "sysroot/usr/include/android"), join(inc, "android"), { recursive: true });
 cpSync(join(bin, "sysroot/usr/include/jni.h"), join(inc, "jni.h"));
 writeFileSync(join(inc, "sys/system_properties.h"), "#pragma once\n#define PROP_VALUE_MAX 92\nint __system_property_get(const char *, char *);\n");
-writeFileSync(join(out, "activity_here.c"), readFileSync(join(host, "csrc/activity.c"), "utf8").replace(/dlopen\("lib\w+\.so", RTLD_NOW\)/g, "dlopen(NULL, RTLD_NOW)"));
+for (const name of ["activity", "packs"]) writeFileSync(join(out, `${name}_here.c`), readFileSync(join(host, `csrc/${name}.c`), "utf8").replace(/dlopen\("lib\w+\.so", RTLD_NOW\)/g, "dlopen(NULL, RTLD_NOW)"));
 const words = ["__ANDROID__", "__ANDROID_API__=35", "__INTRODUCED_IN(x)=", "__BEGIN_DECLS=", "__END_DECLS=", "__NDK_FPABI__=", "__RENAME_IF_FILE_OFFSET64(x)="].map((x) => `-D${x}`);
 for (const sanitizer of ["", "thread", "address,undefined"]) {
   const exe = join(out, `activity_${sanitizer.split(",")[0] || "plain"}`);
-  const files = [join(host, "tests/activity.c"), join(out, "activity_here.c"), join(host, "csrc/queue.c"), join(host, "csrc/log.c")];
-  run(["clang", "-g", "-w", "-rdynamic", ...words, `-I${inc}`, `-I${join(host, "csrc")}`, ...(sanitizer ? [`-fsanitize=${sanitizer}`] : []), "-o", exe, ...files, "-lpthread", "-ldl"]);
+  const compile = (to: string, files: string[]) =>
+    run(["clang", "-g", "-w", "-rdynamic", ...words, `-I${inc}`, `-I${join(host, "csrc")}`, ...(sanitizer ? [`-fsanitize=${sanitizer}`] : []), "-o", to, ...files, "-lpthread", "-ldl"]);
+  compile(exe, [join(host, "tests/activity.c"), join(out, "activity_here.c"), join(host, "csrc/queue.c"), join(host, "csrc/log.c")]);
+  if (sanitizer !== "thread") {
+    compile(`${exe}_packs`, [join(host, "tests/packs.c"), join(out, "packs_here.c")]);
+    const told = run([`${exe}_packs`]);
+    need(told, "20 packs opened and closed, a compressed one refused, no file left open");
+    if (/Sanitizer|runtime error/.test(told)) fail(told);
+  }
   const said = run([exe]);
   need(said, "30 windows went, none was used after that");
   if (/Sanitizer|runtime error/.test(said)) fail(said);

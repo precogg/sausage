@@ -243,6 +243,9 @@ void sausage_android_system(uint64_t *out, size_t room) {
     out[3] = __atomic_load_n(&lines.lines, __ATOMIC_RELAXED);
 }
 
+/* For packs.c. The callbacks wait for the game to end before it goes. */
+ANativeActivity *sausage_android_activity(void) { return g.activity; }
+
 /* The `JavaVM` and the activity, for what has to call Java. */
 void sausage_android_java(uint64_t *out, size_t room) {
     if (room < 2) return;
