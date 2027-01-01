@@ -175,6 +175,24 @@ function verify() {
   check(probe(4) === 1 && !s.lastLog, "entropy or synchronous failure");
   return s;
 }
+// Use an actual staging buffer and hold just the promise delivered to the bridge.
+function delayedCapture() {
+  const host = run.host, env = host.imports(), original = GPUBuffer.prototype.mapAsync;
+  const texture = host.keep(host.device.createTexture({ size: [1, 1], format: "rgba8unorm", usage: GPUTextureUsage.COPY_SRC }));
+  const gate = Promise.withResolvers<void>();
+  GPUBuffer.prototype.mapAsync = function (...args) {
+    return Promise.all([original.apply(this, args), gate.promise]).then(() => undefined);
+  };
+  try {
+    check(env.bgpu_web_capture_begin(texture, 3, 42n, 1, 1, 256) === 1, "capture submission");
+    check(env.bgpu_web_capture_state(3, 41n) === 3, "stale capture generation");
+  } finally {
+    GPUBuffer.prototype.mapAsync = original;
+    host.drop(texture);
+  }
+  return { env, gate, host };
+}
+
 async function proof() {
   testInput();
   run = await start();
@@ -183,6 +201,30 @@ async function proof() {
     check(!names.includes("bgpu_web_" + name), "suspending import " + name);
   check(names.includes("bgpu_web_read_buffer"), "missing readback stub");
   await until("first draw", () => probe(0) > 4);
+  check(names.includes("bgpu_web_capture_copy"), "missing async copy import");
+  const releaseMap = Promise.withResolvers<void>();
+  const originalMap = GPUBuffer.prototype.mapAsync;
+  GPUBuffer.prototype.mapAsync = async function (...args) {
+    await originalMap.apply(this, args);
+    await releaseMap.promise;
+  };
+  const frame = probe(0);
+  run.program.sausage_snapshot(run.handle);
+  await until("capture pending across frames", () => probe(15) === 2 && probe(0) >= frame + 3);
+  run.program.memory.grow(1);
+  GPUBuffer.prototype.mapAsync = originalMap;
+  releaseMap.resolve();
+  await until("odd-width PNG saved", () => probe(15) >= 4);
+  check(probe(15) === 4 && run.stats().reads.completed > 0, "capture or PNG mismatch");
+  const refused = delayedCapture();
+  refused.gate.reject(Error("mapping refused"));
+  await until("map rejection", () => refused.env.bgpu_web_capture_state(3, 42n) === 10);
+  refused.env.bgpu_web_capture_cancel(3, 42n);
+  const cancelled = delayedCapture();
+  cancelled.env.bgpu_web_capture_cancel(3, 42n);
+  check(cancelled.host.captures.size === 1, "retiring buffer lost");
+  cancelled.gate.resolve();
+  await until("cancelled map retired", () => !cancelled.host.captures.size);
   const visible = pixels(),
     handles = pipelines();
   const beforeTick = probe(0);
@@ -230,6 +272,8 @@ async function proof() {
   await until("outstanding work", () => probe(1) === 2 && run.stats().pending > 0);
   const stats = verify();
   check(stats.submitted > stats.completed && stats.error_count === 1, "not stopping in flight");
+  const obsolete = delayedCapture();
+  obsolete.env.bgpu_web_capture_cancel(3, 42n);
   const firstClose = teardown(true);
   await run.host.submitted;
   await run.host.device.lost;
@@ -238,6 +282,9 @@ async function proof() {
   canvas.style.height = "720px";
   run = await start();
   await until("restart", () => probe(0) > 4);
+  obsolete.gate.resolve();
+  await Promise.resolve();
+  check(!obsolete.host.captures.size && !run.host.captures.size, "old capture survived device replacement");
   const restart = verify();
   const after = pipelines();
   check(handles > 0 && after === handles && !restart.error_count, "restart pipelines " + handles + " vs " + after);

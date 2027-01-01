@@ -227,6 +227,7 @@ uint32_t sausage_sdl_gpu_submit(
     const SgTextureBind *binds, size_t bind_count,
     const SgBufferWrite *writes, size_t write_count,
     const uint32_t *data, size_t data_count);
+uint32_t sausage_sdl_gpu_readback(uint64_t ctx, uint32_t op, uint32_t texture, uint64_t *w, size_t n, uint8_t *out, size_t len);
 uint64_t sausage_sdl_gpu_read(uint64_t ctx, uint32_t texture, uint8_t *out, size_t len);
 uint32_t sausage_sdl_gpu_timings(uint64_t ctx, SgTiming *out, size_t cap, uint32_t every);
 void sausage_sdl_gpu_stats(uint64_t ctx, SgGpuStats *out, size_t out_len);

@@ -34,6 +34,7 @@ uint32_t sausage_runner_add_material(uint64_t, const void *, size_t);
 uint32_t sausage_runner_update_material(uint64_t, uint32_t, const void *, size_t);
 uint32_t sausage_runner_render_frame(uint64_t, SAUSAGE_FRAME_PARAMS);
 uint32_t sausage_runner_render_to(uint64_t, uint32_t, SAUSAGE_FRAME_PARAMS);
+uint32_t sausage_runner_capture_target(uint64_t ctx, uint32_t op, uint32_t target, uint64_t *words, size_t count, uint8_t *out, size_t len);
 uint32_t sausage_runner_render_to_keep(uint64_t, uint32_t, SAUSAGE_FRAME_PARAMS);
 void sausage_runner_poll(uint64_t, void *, size_t);
 uint32_t sausage_runner_bind_keys(uint64_t, const void *, size_t);
@@ -185,6 +186,7 @@ static SausageApi g_api = {
     .update_material = sausage_runner_update_material,
     .render_frame = sausage_runner_render_frame,
     .render_to = sausage_runner_render_to,
+    .capture_target = sausage_runner_capture_target,
     .render_to_keep = sausage_runner_render_to_keep,
     .poll = sausage_runner_poll,
     .bind_keys = sausage_runner_bind_keys,

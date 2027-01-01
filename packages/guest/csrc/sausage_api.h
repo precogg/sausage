@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 47u
+#define SAUSAGE_API_VERSION 48u
 
 /* What one frame draws. */
 #define SAUSAGE_FRAME_PARAMS \
@@ -92,6 +92,7 @@ typedef struct SausageApi {
     uint32_t (*update_material)(uint64_t ctx, uint32_t id, const void *desc, size_t count);
     uint32_t (*render_frame)(uint64_t ctx, SAUSAGE_FRAME_PARAMS);
     uint32_t (*render_to)(uint64_t ctx, uint32_t target, SAUSAGE_FRAME_PARAMS);
+    uint32_t (*capture_target)(uint64_t ctx, uint32_t op, uint32_t target, uint64_t *words, size_t count, uint8_t *out, size_t len);
     uint32_t (*render_to_keep)(uint64_t ctx, uint32_t target, SAUSAGE_FRAME_PARAMS);
 
     void (*poll)(uint64_t ctx, void *input_frame, size_t count);

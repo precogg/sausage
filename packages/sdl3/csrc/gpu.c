@@ -9,7 +9,7 @@
 #define MAX_GENERATION 0x3fffu // keeps ids below SG_SCREEN and out of gpu.Graph's transient range
 
 typedef struct Buffer { SDL_GPUBuffer *gpu; SgBufferDesc desc; } Buffer;
-typedef struct Texture { SDL_GPUTexture *gpu; SgTextureDesc desc; uint32_t cycled_in; } Texture;
+typedef struct Texture { SDL_GPUTexture *gpu; SgTextureDesc desc; uint32_t cycled_in; bool initialized; } Texture;
 typedef struct Shader { SDL_GPUShader *gpu; SgShaderDesc desc; } Shader;
 // `job` is there until the pipeline is, and `gpu` from then on. One that the driver refused keeps its job, which says why.
 typedef struct Pipeline { SDL_GPUGraphicsPipeline *gpu; struct Job *job; SgPipelineDesc desc; SgShaderDesc vertex, fragment; float ms; } Pipeline;
@@ -122,7 +122,21 @@ typedef struct {
 } Timings;
 #endif
 
+typedef struct Download {
+    SDL_GPUTransferBuffer *buffer;
+    SDL_GPUFence *fence;
+    uint64_t ticket[8], age;
+    unsigned state;
+} Download;
+
+static SDL_SpinLock session_lock;
+static uint64_t last_session;
+static void forget_download(SgGpu *g, Download *r);
+static void retire_downloads(SgGpu *g, bool frame);
+
 struct SgGpu {
+    Download reads[4];
+    uint64_t session, bytes, failed, completed, cancelled;
 #ifndef __APPLE__
     Timings *timings;
 #endif
@@ -551,6 +565,12 @@ static bool can_ask_about_window(SgGpu *g) {
 
 SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height, uint32_t shaders) {
     SgGpu *g = calloc(1, sizeof(SgGpu));
+    if (g) {
+        SDL_LockSpinlock(&session_lock);
+        if (last_session != UINT64_MAX) g->session = ++last_session;
+        SDL_UnlockSpinlock(&session_lock);
+        if (!g->session) { free(g); sg_fail("gpu.no_device", "device identities exhausted"); return NULL; }
+    }
     // SAUSAGE_GPU_DEBUG=1 turns on SDL_GPU's own checks, plus the Vulkan validation layers when they are installed.
     const bool debug = SDL_getenv("SAUSAGE_GPU_DEBUG") != NULL;
     const int forced = forced_driver();
@@ -646,6 +666,7 @@ void sg_gpu_destroy(SgGpu *g) {
         for (Job *j = g->jobs; j; j = j->other) j->state = JOB_ENDED;
         if (g->frame_cmd) SDL_SubmitGPUCommandBuffer(g->frame_cmd); // an acquired image cannot be cancelled
         SDL_WaitForGPUIdle(g->dev);
+        for (unsigned i = 0; i < 4; ++i) if (g->reads[i].state) forget_download(g, &g->reads[i]);
 #ifndef __APPLE__
         if (g->timings) {
             for (unsigned i = 0; i < SLOTS; ++i)
@@ -828,7 +849,7 @@ static uint32_t create_texture_with_rgb24(SgGpu *g, const SgTextureDesc *d, cons
     if (d->mipmaps)
         for (uint32_t size = SDL_max(d->width, d->height); size > 1; size >>= 1) levels++;
     SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (levels > 1 ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
-    Texture t = { .desc = *d };
+    Texture t = { .desc = *d, .initialized = true };
     t.gpu = SDL_CreateGPUTexture(g->dev, &(SDL_GPUTextureCreateInfo){
         .type = SDL_GPU_TEXTURETYPE_2D, .format = sdl_format(g, d->format), .usage = usage,
         .width = d->width, .height = d->height, .layer_count_or_depth = 1, .num_levels = levels,
@@ -900,7 +921,7 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
     // Nearly every device has all of these, but SDL promises only some of them as targets.
     if (!depth && usage && !SDL_GPUTextureSupportsFormat(g->dev, sdl_format(g, d->format), SDL_GPU_TEXTURETYPE_2D, usage))
         return sg_fail("texture.bad_format", "this device cannot %s %s", usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET ? levels > 1 ? "draw to, or make mipmaps of," : "draw to" : "sample", format_name(d->format));
-    Texture t = { .desc = *d };
+    Texture t = { .desc = *d, .initialized = len != 0 };
     t.gpu = SDL_CreateGPUTexture(g->dev, &(SDL_GPUTextureCreateInfo){
         .type = SDL_GPU_TEXTURETYPE_2D, .format = sdl_format(g, d->format), .usage = usage,
         .width = d->width, .height = d->height, .layer_count_or_depth = 1, .num_levels = levels,
@@ -940,6 +961,7 @@ uint32_t sg_gpu_copy_texture(SgGpu *g, uint32_t from, bool mipmaps) {
     const uint32_t id = sg_gpu_texture(g, &d, NULL, 0);
     if (!id) return 0;
     SDL_GPUTexture *made = texture_of(g, id)->gpu;
+    texture_of(g, id)->initialized = source.initialized;
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g->dev);
     if (!cmd) {
         gpu_fail("gpu.out_of_memory");
@@ -1718,6 +1740,7 @@ static bool wait_headless(SgGpu *g) {
 }
 
 bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
+    retire_downloads(g, true);
     g->stats = (SgGpuStats){ .frames = g->stats.frames + 1, .data_words = (uint32_t)f->data_count };
     if (!g->window && !wait_headless(g)) return gpu_fail("gpu.frame_failed");
     SDL_GPUCommandBuffer *cmd = g->frame_cmd ? g->frame_cmd : SDL_AcquireGPUCommandBuffer(g->dev);
@@ -1760,6 +1783,11 @@ bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
     } else ran = SDL_SubmitGPUCommandBuffer(cmd);
     if (!ran) ok = gpu_fail("gpu.frame_failed");
     if (!acquired) ok = false;
+    if (ok) for (size_t i = 0; i < f->pass_count; ++i) {
+        Texture *color = texture_of(g, f->passes[i].color), *resolve = texture_of(g, f->passes[i].resolve);
+        if (color) color->initialized = true;
+        if (resolve) resolve->initialized = true;
+    }
     if (g->frame_cmd) {
         // The image was not shown and is never given back; once all are gone, the wait for one has no end.
         g->swapchain_broken = !ran || !acquired;
@@ -1769,6 +1797,99 @@ bool sg_gpu_submit(SgGpu *g, const SgFrame *f) {
         if (g->present_mode_waits) apply_present_mode(g);
     }
     return ok;
+}
+
+static void forget_download(SgGpu *g, Download *r) {
+    SDL_ReleaseGPUFence(g->dev, r->fence);
+    SDL_ReleaseGPUTransferBuffer(g->dev, r->buffer);
+    g->bytes -= r->ticket[7] * r->ticket[4];
+    r->state = 0;
+    r->age = 0;
+}
+
+// A false query can also be a driver error (e.g. VK_ERROR_DEVICE_LOST).
+// Clear an unrelated SDL error first so that an ordinary pending fence stays pending.
+static uint32_t download_state(SgGpu *g, Download *r) {
+    SDL_ClearError();
+    if (SDL_QueryGPUFence(g->dev, r->fence)) return 1;
+    const char *why = SDL_GetError();
+    return !*why ? 0 : SDL_strstr(why, "DEVICE_LOST") ? 7 : 10;
+}
+
+static void retire_downloads(SgGpu *g, bool frame) {
+    for (unsigned i = 0; i < 4; ++i) {
+        Download *r = &g->reads[i];
+        if (frame && r->state) ++r->age;
+        if (r->state == 3 && download_state(g, r)) forget_download(g, r);
+    }
+}
+
+// See platform.read_wire for operations, layout and status codes.
+uint32_t sg_gpu_readback(SgGpu *g, uint32_t op, uint32_t id, uint64_t *w, uint8_t *out, size_t len) {
+    retire_downloads(g, false);
+    if (op == 3) {
+        memset(w, 0, 14 * sizeof(*w));
+        w[1] = g->bytes; w[3] = g->failed; w[4] = g->cancelled; w[5] = g->completed;
+        for (unsigned i = 0; i < 4; ++i) {
+            w[0] += g->reads[i].state != 0;
+            w[2] += g->reads[i].state == 3;
+            w[6+i] = g->reads[i].age;
+            w[10+i] = g->reads[i].state;
+        }
+        return 0;
+    }
+    if (!op) {
+        Texture *t = texture_of(g, id);
+        if (!t || id == SG_SCREEN || !t->initialized || t->desc.samples != 1 || (t->desc.usage & SG_TEX_TRANSIENT)
+            || (t->desc.format != SG_FMT_RGBA8 && t->desc.format != SG_FMT_RGBA8_SRGB)) return 4;
+        const uint64_t width = t->desc.width, height = t->desc.height, pitch = (width * 4 + 255) / 256 * 256;
+        const uint64_t limit = 64 * 1024 * 1024;
+        if (!pitch || !height || height > limit / pitch) return 5;
+        if (pitch * height > limit - g->bytes) return 6;
+        unsigned i = 0;
+        while (i < 4 && (g->reads[i].state || g->reads[i].ticket[2] == UINT64_MAX)) ++i;
+        if (i == 4) return 6;
+        Download *r = &g->reads[i];
+        SDL_GPUTransferBuffer *buffer = SDL_CreateGPUTransferBuffer(g->dev, &(SDL_GPUTransferBufferCreateInfo){
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, .size = (Uint32)(pitch * height) });
+        SDL_GPUCommandBuffer *cmd = buffer ? SDL_AcquireGPUCommandBuffer(g->dev) : NULL;
+        if (cmd) {
+            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+            SDL_DownloadFromGPUTexture(copy, &(SDL_GPUTextureRegion){ .texture = t->gpu, .w = (Uint32)width, .h = (Uint32)height, .d = 1 },
+                &(SDL_GPUTextureTransferInfo){ .transfer_buffer = buffer, .offset = 0, .pixels_per_row = (Uint32)(pitch / 4), .rows_per_layer = (Uint32)height });
+            SDL_EndGPUCopyPass(copy);
+            r->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        }
+        if (!cmd || !r->fence) {
+            if (buffer) SDL_ReleaseGPUTransferBuffer(g->dev, buffer);
+            ++g->failed;
+            return 10;
+        }
+        r->buffer = buffer;
+        r->state = 1;
+        g->bytes += pitch * height;
+        uint64_t ticket[] = { g->session, i, r->ticket[2]+1, width, height, t->desc.format, width*height*4, pitch };
+        memcpy(r->ticket, ticket, sizeof ticket);
+        memcpy(w, ticket, sizeof ticket);
+        return 0;
+    }
+    if (w[1] >= 4) return 3;
+    Download *r = &g->reads[w[1]];
+    if (!r->state || r->state == 3 || memcmp(w, r->ticket, sizeof r->ticket)) return 3;
+    if (op == 2) { ++g->cancelled; r->state = 3; return 0; }
+    const uint32_t status = download_state(g, r);
+    if (!status) return 0;
+    if (status != 1) { ++g->failed; forget_download(g, r); return status; }
+    r->state = 2;
+    if (len < w[6]) return 1;
+    const uint8_t *mapped = SDL_MapGPUTransferBuffer(g->dev, r->buffer, false);
+    if (!mapped) { ++g->failed; forget_download(g, r); return 10; }
+    const size_t row = (size_t)w[3] * 4;
+    for (size_t y = 0; y < w[4]; ++y) memcpy(out + y*row, mapped + y*w[7], row);
+    SDL_UnmapGPUTransferBuffer(g->dev, r->buffer);
+    forget_download(g, r);
+    ++g->completed;
+    return 2;
 }
 
 size_t sg_gpu_read(SgGpu *g, uint32_t id, uint8_t *out, size_t len) {

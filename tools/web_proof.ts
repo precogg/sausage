@@ -59,7 +59,7 @@ console.log(JSON.stringify({ sizes, code }));
 if (code > 3_000_000 || sizes[2].raw > 7_000_000) throw Error("Web payload over budget");
 writeFileSync(
   join(out, "game.json"),
-  JSON.stringify({ wasm: "game.wasm", packs: [{ id: "boot", url: "boot.patty" }] }),
+  JSON.stringify({ game_id: "sandbox_web", wasm: "game.wasm", packs: [{ id: "boot", url: "boot.patty" }] }),
 );
 writeFileSync(
   join(out, "index.html"),

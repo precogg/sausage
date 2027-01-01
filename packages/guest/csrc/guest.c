@@ -27,6 +27,9 @@ uint32_t sausage_guest_add_material(const void *desc, size_t count) { return g->
 uint32_t sausage_guest_update_material(uint32_t id, const void *desc, size_t count) { return g->update_material(g->ctx, id, desc, count); }
 uint32_t sausage_guest_render_frame(SAUSAGE_FRAME_PARAMS) { return g->render_frame(g->ctx, SAUSAGE_FRAME_ARGS); }
 uint32_t sausage_guest_render_to(uint32_t target, SAUSAGE_FRAME_PARAMS) { return g->render_to(g->ctx, target, SAUSAGE_FRAME_ARGS); }
+uint32_t sausage_guest_capture_target(uint32_t op, uint32_t target, uint64_t *words, size_t count, uint8_t *out, size_t len) {
+    return g->capture_target(g->ctx, op, target, words, count, out, len);
+}
 uint32_t sausage_guest_render_to_keep(uint32_t target, SAUSAGE_FRAME_PARAMS) { return g->render_to_keep(g->ctx, target, SAUSAGE_FRAME_ARGS); }
 
 void sausage_guest_poll(void *input_frame, size_t count) { g->poll(g->ctx, input_frame, count); }

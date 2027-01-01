@@ -699,6 +699,10 @@ uint32_t sausage_sdl_gpu_submit(
     return g ? sg_gpu_submit(g, &f) : 0;
 }
 
+uint32_t sausage_sdl_gpu_readback(uint64_t ctx, uint32_t op, uint32_t texture, uint64_t *w, size_t n, uint8_t *out, size_t len) {
+    SgGpu *g = gpu_of(ctx);
+    return g && n == 14 ? sg_gpu_readback(g, op, texture, w, out, len) : 7;
+}
 uint64_t sausage_sdl_gpu_read(uint64_t ctx, uint32_t texture, uint8_t *out, size_t len) {
     SgGpu *g = gpu_of(ctx);
     return g ? sg_gpu_read(g, texture, out, len) : 0;

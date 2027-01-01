@@ -14,6 +14,7 @@ export async function createStepHost({ gpu = navigator.gpu, adapterOptions = { p
 class Host {
   epoch = ++nextEpoch
   tickets = new Map()
+  captures = new Map()
   errors = []
   droppedErrors = 0
   lost = false
@@ -33,6 +34,7 @@ class Host {
     device.lost.then(info => {
       for (const batch of this.batches) this.destroy(batch)
       this.lost = true
+      this.clearCaptures()
       if (epoch !== this.epoch) return
       this.report('device', 'gpu.device_lost', info)
     })
@@ -64,9 +66,27 @@ class Host {
     if (!this.epoch) return
     this.epoch = 0
     this.tickets.clear()
+    this.clearCaptures()
     this.retire(this.device)
     this.program = undefined
     this.things.length = 1
+  }
+
+  clearCaptures() {
+    for (const r of this.captures.values()) r.buffer.destroy()
+    this.captures.clear()
+  }
+
+  capture(slot, generation) {
+    const r = this.captures.get(slot)
+    if (r && r.epoch === this.epoch && r.generation === generation) return r
+  }
+
+  finishCapture(slot, r) {
+    if (this.captures.get(slot) !== r) return
+    this.captures.delete(slot)
+    if (r.buffer.mapState === 'mapped') r.buffer.unmap()
+    r.buffer.destroy()
   }
 
   endValidation(raw) {
@@ -148,6 +168,52 @@ class Host {
       },
       bgpu_web_validation_end: raw => this.endValidation(raw >>> 0),
       bgpu_web_validation_cancel: raw => this.tickets.delete(raw >>> 0),
+      bgpu_web_capture_epoch: () => this.epoch,
+      bgpu_web_capture_begin: (texture, slot, generation, width, height, pitch) => {
+        if (!this.epoch || this.lost || this.captures.has(slot)) return 0
+        const r = { epoch: this.epoch, generation, row: width * 4, height, pitch, state: 0 }
+        try {
+          const d = this.device, encoder = d.createCommandEncoder()
+          r.buffer = d.createBuffer({ size: pitch * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+          encoder.copyTextureToBuffer({ texture: t[texture] }, { buffer: r.buffer, bytesPerRow: pitch, rowsPerImage: height }, [width, height])
+          d.queue.submit([encoder.finish()])
+          this.captures.set(slot, r)
+          const settle = state => {
+            if (this.capture(slot, generation) !== r) return
+            r.state = state
+            if (r.cancelled) this.finishCapture(slot, r)
+          }
+          r.buffer.mapAsync(GPUMapMode.READ).then(() => settle(1), () => settle(10))
+          return 1
+        } catch {
+          this.captures.delete(slot)
+          r.buffer?.destroy()
+          return 0
+        }
+      },
+      bgpu_web_capture_state: (slot, generation) => {
+        const r = this.capture(slot, generation)
+        if (!r) return this.lost ? 7 : 3
+        // Include the owned pixels and PNG scratch in the linear memory ceiling.
+        if (r.state === 1 && this.program.memory.buffer.byteLength + 5 * r.row * r.height > 512_000_000) return 9
+        return r.state
+      },
+      bgpu_web_capture_copy: (slot, generation, at, n) => {
+        const r = this.capture(slot, generation)
+        if (!r || r.state !== 1 || r.cancelled || (n >>> 0) < r.row * r.height) return 0
+        try {
+          const src = new Uint8Array(r.buffer.getMappedRange()), dst = this.bytes(at, r.row * r.height)
+          for (let y = 0; y < r.height; ++y) dst.set(src.subarray(y * r.pitch, y * r.pitch + r.row), y * r.row)
+          return 1
+        } catch { return 0 }
+        finally { this.finishCapture(slot, r) }
+      },
+      bgpu_web_capture_cancel: (slot, generation) => {
+        const r = this.capture(slot, generation)
+        if (!r) return
+        r.cancelled = true
+        if (r.state) this.finishCapture(slot, r)
+      },
       bgpu_web_validation_state: (raw, at, room) => {
         const ticket = this.tickets.get(raw >>> 0)
         if (!ticket) return 2
