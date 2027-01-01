@@ -43,8 +43,14 @@ async function still(take: string) {
       if (i > 3000 || dev.exitCode !== null || said.includes('failed"')) throw Error("sausage dev does not start:\n" + said);
       await Bun.sleep(100);
     }
-    await Bun.sleep(1200);
-    run(SAUSAGE, "dvr", "export", "--last", "1", "--name", "still");
+    // On a processor that also draws, it takes a while until two ticks are kept.
+    for (let i = 0; ; i++) {
+      await Bun.sleep(1200);
+      const r = Bun.spawnSync([SAUSAGE, "dvr", "export", "--last", "1", "--name", "still"], { cwd: GAME, env: ENV, stdout: "pipe", stderr: "pipe" });
+      if (r.exitCode === 0) break;
+      const why = `${r.stdout}${r.stderr}`;
+      if (i > 50 || !why.includes("dvr.out_of_range")) throw Error("sausage dvr export:\n" + why);
+    }
     run(SAUSAGE, "dev", "--stop");
     await dev.exited;
   } finally {

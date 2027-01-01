@@ -33,6 +33,8 @@ const DENSITY = 2;
 let chrome: Chrome;
 /** It is slow, but what it draws can be looked at. */
 let painter: Chrome;
+/** Without a GPU, `chrome` draws on the processor too. Then its pages tick and draw nothing, as most of their time would go there. */
+let soft = false;
 let server: ReturnType<typeof Bun.serve>;
 beforeAll(async () => {
   if (!path) throw Error("no Chrome here: `bunx playwright install chromium`, or name its program in CHROME");
@@ -67,6 +69,7 @@ async function ready(pixels: boolean): Promise<Chrome> {
     if (i > 50) throw Error("Chrome has no WebGPU here");
     await Bun.sleep(200);
   }
+  if (!pixels) soft = await page.run("navigator.gpu.requestAdapter().then((x) => x.info.architecture === 'swiftshader')");
   await page.close();
   return chrome;
 }
@@ -97,7 +100,7 @@ class Player {
     const p = new Player(await (slow ? painter : chrome).open(), phone);
     await p.page.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 8 });
     await p.turn(phone);
-    await p.page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.slow = ${slow};` + HOOK(start) });
+    await p.page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.slow = ${slow || soft};` + HOOK(start) });
     await p.page.send("Page.navigate", { url: server.url.href });
     await p.until("the game plays", async () => (await p.page.run("window.seen ? seen().tick : 0")) > 5);
     return p;
