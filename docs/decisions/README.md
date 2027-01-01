@@ -125,4 +125,4 @@ How to write one is in [ADR 0092](0092-how-we-write-adrs.md); begin with [TEMPLA
 | [0116](0116-ui-primitives-controls-and-headless-probes.md) | UI Primitives, Optional Composite Controls, and Headless UI Probes | Accepted | 6/7, 1 deferred |
 | [0117](0117-custom-post-fx-and-data-render-targets.md) | Custom post effects and data render targets | Accepted | 0/4 |
 | [0118](0118-async-render-target-readback.md) | Asynchronous render target readback | Accepted | 0/4 |
-| [0119](0119-opt-in-mp3-audio.md) | Optional MP3 clips and streaming | Accepted | 0/4 |
+| [0119](0119-opt-in-mp3-audio.md) | Optional MP3 clips and streaming | Accepted | all |

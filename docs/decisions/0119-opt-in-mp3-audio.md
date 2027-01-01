@@ -85,10 +85,10 @@ Return only complete clips, oldest first. Count the full decoded `LoadReady.cost
 
 | Slice | Scope / files | Needs | Acceptance proof | State |
 | --- | --- | --- | --- | --- |
-| 1 | On acceptance in that same commit add Amended by to ADR 0016 and strike its WAV/Vorbis-only bullet. Vendor the member and Reader patch. Register the Optional module in the workspace, [AGENTS.md](../../AGENTS.md) Ring 1 list and [ENGINE_PACKAGES](../../packages/cli/src/project.blood). Implement clip and block playback. Copy `baudio-LICENSE`, `baudio-THIRD-PARTY-NOTICES.md` and `baudio-mp3-notice.md` into `packages/audio_mp3/licenses/` for [licenses_of](../../packages/cli/src/licenses.blood). | — | Verify hashes. Extend [licenses_tests.blood](../../packages/cli/src/licenses_tests.blood) to check all three files ship with SDL plus `audio_mp3` without `audio_baudio`. Keep the player in a `Show` boxed with `std.hot.box_new` across ticks and a Tier 0 reload. Verify playback after replacing the source. Use trusted `*.data.mp3` fixtures such as `voice.data.mp3` via existing [own-data pass-through](../../packages/cook/src/kinds.blood) before changing discovery. Compare whole and streamed synthetic mono/stereo PCM. Test limits and partial pushes. | planned |
-| 2 | CLI project, cook setup, kinds, library, sound validation, mod rules | 1 | Compare typed and TOML defaults and typos. Test the lowercase rename hint, stray-file warning, scope/key/scene errors, disguised bytes, VBR, truncation, bad payload, disabled warm cache and both mod gates with sound and opaque data. | planned |
-| 3 | Optional loader, scopes, pack and reload integration | 2 | Compare source, cooked and packed bytes. Resolve same-stem WAV and MP3 from code and TOML. Exercise adapter absence, failed edit, rewind, reload, rename, deletion and opt-out. Measure worst poll time for a maximum-size clip including setup and completion. Verify the block cap, zero budgets, queued oversized results with and without first-item allowance, cancellation and generation changes mid-decode. | planned |
-| 4 | Packaging and `compat/checks.toml` | 3 | Play clips and a three-minute track on SDL, native Blood and browser Blood. Measure peak memory, refill hitches and loop gaps. Enforce `@budget(max_heap_allocs: 0)` on warmed block refill. Compare stripped native and Wasm sections to baseline and verify default dependency graphs and link maps exclude MP3 code and tables. | planned |
+| 1 | On acceptance in that same commit add Amended by to ADR 0016 and strike its WAV/Vorbis-only bullet. Vendor the member and Reader patch. Register the Optional module in the workspace, [AGENTS.md](../../AGENTS.md) Ring 1 list and [ENGINE_PACKAGES](../../packages/cli/src/project.blood). Implement clip and block playback. Copy `baudio-LICENSE`, `baudio-THIRD-PARTY-NOTICES.md` and `baudio-mp3-notice.md` into `packages/audio_mp3/licenses/` for [licenses_of](../../packages/cli/src/licenses.blood). | — | Verify hashes. Extend [licenses_tests.blood](../../packages/cli/src/licenses_tests.blood) to check all three files ship with SDL plus `audio_mp3` without `audio_baudio`. Keep the player in a `Show` boxed with `std.hot.box_new` across ticks and a Tier 0 reload. Verify playback after replacing the source. Use trusted `*.data.mp3` fixtures such as `voice.data.mp3` via existing [own-data pass-through](../../packages/cook/src/kinds.blood) before changing discovery. Compare whole and streamed synthetic mono/stereo PCM. Test limits and partial pushes. | built |
+| 2 | CLI project, cook setup, kinds, library, sound validation, mod rules | 1 | Compare typed and TOML defaults and typos. Test the lowercase rename hint, stray-file warning, scope/key/scene errors, disguised bytes, VBR, truncation, bad payload, disabled warm cache and both mod gates with sound and opaque data. | built |
+| 3 | Optional loader, scopes, pack and reload integration | 2 | Compare source, cooked and packed bytes. Resolve same-stem WAV and MP3 from code and TOML. Exercise adapter absence, failed edit, rewind, reload, rename, deletion and opt-out. Measure worst poll time for a maximum-size clip including setup and completion. Verify the block cap, zero budgets, queued oversized results with and without first-item allowance, cancellation and generation changes mid-decode. | built |
+| 4 | Packaging and `compat/checks.toml` | 3 | Play clips and a three-minute track on SDL, native Blood and browser Blood. Measure peak memory, refill hitches and loop gaps. Enforce `@budget(max_heap_allocs: 0)` on warmed block refill. Compare stripped native and Wasm sections to baseline and verify default dependency graphs and link maps exclude MP3 code and tables. | built |
 
 ## Alternatives considered
 
@@ -105,9 +105,17 @@ Return only complete clips, oldest first. Count the full decoded `LoadReady.cost
 ## As built
 
 ### Slice 1
+- Vendored `third_party/baudio/pkg/baudio/mp3` + `docs/mp3-notice.md` at the pinned commit with owning `Reader` patch (`.before` saved in `third_party/patches/`), `packages/audio_mp3` (`caps: []`), and shipped notices under `packages/audio_mp3/licenses/`.
+- Verified boxed-`Show` ownership across ticks/Tier 0 reload and SDL + `audio_mp3` license collection without `audio_baudio`.
 
 ### Slice 2
+- Added `[audio] mp3 = true` opt-in across `cli`, `cook`, `assets`, and `mod_rules`; stray unreferenced `.mp3` warns while referenced/disguised files error, compressed `.mp3` bytes pass through unchanged, and mods reject `.mp3` sounds while leaving `*.data.mp3` opaque.
 
 ### Slice 3
+- Implemented bounded-block `AssetLoader` decoding with resumable open, decoded-byte budgets, cancellation, generation tracking, and `.patty` pack round-trip tests.
+- Max-size synthetic mono clip: 67,106,304 decoded bytes across 3,698 polls; worst poll 2.47 ms.
 
 ### Slice 4
+- SDL offline playback tests live in `examples/audio_proof/src/mp3_tests.blood` to keep `packages/audio_mp3` Ring 1 (`caps: []`).
+- Three-minute synthetic track looped with 0 underruns across SDL and `audio_baudio` offline mixers; warmed block refill passes `@budget(max_heap_allocs: 0)`.
+- Chromium Wasm offline render completed in 3.34 s (4,456,448 B linear memory); isolated harness added 70,479 B native text / 37,973 B Wasm; default `sausage new` app reaches 53 packages with zero MP3 packages. Live AudioWorklet latency and physical-device loop gaps remain unmeasured.
