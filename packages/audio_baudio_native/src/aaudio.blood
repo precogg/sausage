@@ -1,0 +1,172 @@
+/// Android's sound (ADR 0120). The worker writes without waiting, as with the other devices, and no callback is given to AAudio: so nothing
+/// of ours runs on its threads, and the worker learns of a lost stream from its own next call, where it may close it and open another.
+namespace audio_baudio_native
+
+// <aaudio/AAudio.h>, by their place in `AAudioCalls`.
+priv const CREATE_BUILDER: u64 = 0
+priv const SET_RATE: u64 = 1
+priv const SET_CHANNELS: u64 = 2
+priv const SET_FORMAT: u64 = 3
+priv const SET_MODE: u64 = 4
+priv const SET_USAGE: u64 = 5
+priv const SET_CAPACITY: u64 = 6
+priv const OPEN_STREAM: u64 = 7
+priv const DELETE_BUILDER: u64 = 8
+priv const RATE: u64 = 9
+priv const CHANNELS: u64 = 10
+priv const FORMAT: u64 = 11
+priv const SET_SIZE: u64 = 12
+priv const START: u64 = 13
+priv const STOP: u64 = 14
+priv const CLOSE: u64 = 15
+priv const WRITE: u64 = 16
+priv const STATE: u64 = 17
+priv const UNDERRUNS: u64 = 18
+priv const NAMES: [std.ffi.CStr; 19] = [
+    c"AAudio_createStreamBuilder", c"AAudioStreamBuilder_setSampleRate", c"AAudioStreamBuilder_setChannelCount", c"AAudioStreamBuilder_setFormat",
+    c"AAudioStreamBuilder_setPerformanceMode", c"AAudioStreamBuilder_setUsage", c"AAudioStreamBuilder_setBufferCapacityInFrames", c"AAudioStreamBuilder_openStream",
+    c"AAudioStreamBuilder_delete", c"AAudioStream_getSampleRate", c"AAudioStream_getChannelCount", c"AAudioStream_getFormat", c"AAudioStream_setBufferSizeInFrames",
+    c"AAudioStream_requestStart", c"AAudioStream_requestStop", c"AAudioStream_close", c"AAudioStream_write", c"AAudioStream_getState", c"AAudioStream_getXRunCount",
+]
+
+priv const FLOAT: i32 = 2i32
+priv const LOW_LATENCY: i32 = 12i32
+priv const USAGE_GAME: i32 = 14i32
+priv const DISCONNECTED: i32 = 13i32
+/// `AAUDIO_ERROR_DISCONNECTED`, `_UNIMPLEMENTED` and `_INVALID_FORMAT`.
+priv const ERROR_DISCONNECTED: i32 = -899i32
+priv const ERROR_UNIMPLEMENTED: i32 = -890i32
+priv const ERROR_FORMAT: i32 = -883i32
+
+/// 20 ms wait in the device, and there is room for twice that. With the 35 ms before it, a late frame of the game is not heard.
+priv const DEVICE_FRAMES: i32 = 960i32
+/// Nothing was taken for this long though there was sound: the stream is dead, whatever it says.
+priv const DEAD_NS: u64 = 1000000000
+
+priv extern service AAudio {
+    @target(os: "linux") fn library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux") fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    /// Of the calling thread, when `who` is 0.
+    @target(os: "linux") fn priority(which: i32, who: u32, nice: i32) -> i32 = "setpriority"
+    @indirect fn create(address: u64, @ptr mut builder: [u64]) -> i32
+    @indirect fn set(address: u64, builder: u64, value: i32)
+    @indirect fn open(address: u64, builder: u64, @ptr mut stream: [u64]) -> i32
+    /// Whatever takes a builder or a stream and gives a number.
+    @indirect fn ask(address: u64, of: u64) -> i32
+    @indirect fn resize(address: u64, stream: u64, frames: i32) -> i32
+    @indirect fn write(address: u64, stream: u64, @ptr samples: [f32], frames: i32, timeout_ns: i64) -> i32
+}
+
+@derive(Copy)
+struct AAudioCalls { at: [u64; 19] }
+
+/// None where there is no such library, as on every desktop. Where it is, this is Android, and nothing else may be tried. `library` is 0, or a
+/// stand-in's. A function that is missing stays 0, and then no stream opens.
+priv fn find_aaudio(library: u64) -> Option<AAudioCalls> needs { AAudio } {
+    if !std.os.linux() { return .None }
+    let lib = if library != 0 { library } else { AAudio.library(c"libaaudio.so", 2i32) }
+    if lib == 0 { return .None }
+    let calls = AAudioCalls { at: [0u64; 19] }
+    for i in 0..NAMES.len() { calls.at[i] = AAudio.symbol(lib, NAMES[i]) }
+    .Some(calls)
+}
+
+linear struct AAudioStream {
+    calls: AAudioCalls
+    raw: u64
+    /// Frames that wait before it starts, so that it does not begin with a gap.
+    primed: u64
+    started: bool
+    underruns: u64
+    last: u64
+}
+
+/// AAudio's own number.
+@derive(Copy)
+struct AAudioError { code: i32 }
+
+fn AAudioStream.open(calls: AAudioCalls) -> AAudioStream needs { AAudio, std.sys.Clock } fails { AAudioError } {
+    let at = calls.at
+    if at.any({ a => a == 0 }) { fail AAudioError { code: ERROR_UNIMPLEMENTED } }
+    let builder = [0u64]
+    let made = AAudio.create(at[CREATE_BUILDER], mut builder)
+    if made != 0i32 { fail AAudioError { code: made } }
+    for (what, value) in [(SET_RATE, 48000i32), (SET_CHANNELS, 2i32), (SET_FORMAT, FLOAT), (SET_MODE, LOW_LATENCY), (SET_USAGE, USAGE_GAME), (SET_CAPACITY, 2i32 * DEVICE_FRAMES)] {
+        AAudio.set(at[what], builder[0], value)
+    }
+    let stream = [0u64]
+    let opened = AAudio.open(at[OPEN_STREAM], builder[0], mut stream)
+    let _ = AAudio.ask(at[DELETE_BUILDER], builder[0])
+    if opened != 0i32 { fail AAudioError { code: opened } }
+    let s = AAudioStream { calls, raw: stream[0], primed: 0, started: false, underruns: 0, last: std.sys.Clock.now() }
+    if AAudio.ask(at[RATE], s.raw) != 48000i32 || AAudio.ask(at[CHANNELS], s.raw) != 2i32 || AAudio.ask(at[FORMAT], s.raw) != FLOAT {
+        s.close()
+        fail AAudioError { code: ERROR_FORMAT }
+    }
+    let _ = AAudio.resize(at[SET_SIZE], s.raw, DEVICE_FRAMES)
+    s
+}
+
+/// Gives it what it has room for, and never waits.
+fn AAudioStream.write(mut s: AAudioStream, mut q: baudio.device.Queue) -> u64 needs { AAudio, std.sys.Clock } fails { AAudioError } {
+    let at = s.calls.at
+    let now = std.sys.Clock.now()
+    let samples = q.peek(q.len())
+    let n = 0i32
+    if samples.is_empty() {
+        // Nothing to play is no fault of the stream's.
+        s.last = now
+        if AAudio.ask(at[STATE], s.raw) == DISCONNECTED { fail AAudioError { code: ERROR_DISCONNECTED } }
+    } else {
+        n = AAudio.write(at[WRITE], s.raw, samples, (samples.len() / 2).to_i32(), 0i64)
+        if n < 0i32 { fail AAudioError { code: n } }
+    }
+    let count = n.to_u64()
+    if count > 0 {
+        if (try q.consume(count)) is .Err(_) { fail AAudioError { code: ERROR_FORMAT } }
+        s.last = now
+    } else if now - s.last > DEAD_NS || AAudio.ask(at[STATE], s.raw) == DISCONNECTED { fail AAudioError { code: ERROR_DISCONNECTED } }
+    if !s.started {
+        s.primed += count
+        // Half of what it holds, or all that it takes when that is less.
+        if s.primed >= DEVICE_FRAMES.to_u64() / 2 || (s.primed > 0 && count == 0 && q.len() > 0) {
+            let begun = AAudio.ask(at[START], s.raw)
+            if begun != 0i32 { fail AAudioError { code: begun } }
+            s.started = true
+        }
+    }
+    count
+}
+
+/// Gaps that the device had since the last time this was asked.
+fn AAudioStream.new_underruns(mut s: AAudioStream) -> u64 needs { AAudio } {
+    let all = std.num.max(0i32, AAudio.ask(s.calls.at[UNDERRUNS], s.raw)).to_u64()
+    let more = if all > s.underruns { all - s.underruns } else { 0u64 }
+    s.underruns = all
+    more
+}
+
+fn AAudioStream.close(move s: AAudioStream) needs { AAudio } {
+    let AAudioStream { calls, raw, started, .. } = move s
+    if started { let _ = AAudio.ask(calls.at[STOP], raw) }
+    let _ = AAudio.ask(calls.at[CLOSE], raw)
+}
+
+/// One stream from its opening until it is lost or nobody wants sound. The worker calls it again for the next one.
+priv fn play_aaudio(board: std.sync.Shared<std.sync.Mutex<Board>>, calls: AAudioCalls, mut q: baudio.device.Queue) needs { AAudio, std.sys.Clock } {
+    let dev = match try { AAudioStream.open(calls)? } {
+        .Ok(s) => s,
+        .Err(e) => { board.with_mutex({ mut b => b.stats.error = e.code }); return },
+    }
+    defer dev.close()
+    board.with_mutex({ mut b => b.stats.streams += 1 })
+    while refill(board, mut q) {
+        let n = match try { dev.write(mut q)? } {
+            .Ok(n) => n,
+            .Err(e) => { board.with_mutex({ mut b => b.stats.error = e.code }); break },
+        }
+        let gaps = dev.new_underruns()
+        if gaps > 0 { board.with_mutex({ mut b => b.stats.underruns += gaps }) }
+        progress(board, n)
+    }
+}
