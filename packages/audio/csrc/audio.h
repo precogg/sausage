@@ -24,16 +24,16 @@ typedef struct SaCue { // platform.AudioCue
     uint32_t looping;
     int32_t priority;
     float fade_in;
-    float x, y, z, near_by, far_off;
+    float x, y, z, near_by, far_off, lowpass_hz; // lowpass_hz <= 0: not filtered
     uint64_t start_frame; // absolute mixer frame, zero for immediate
 } SaCue;
 
 typedef struct SaChange { // platform.VoiceChange
     uint32_t voice, flags;
-    float gain, seconds, pitch, pan, x, y, z;
+    float gain, seconds, pitch, pan, x, y, z, lowpass_hz;
 } SaChange;
 
-enum { SET_GAIN = 1, SET_PITCH = 2, SET_PAN = 4, SET_POS = 8 };
+enum { SET_GAIN = 1, SET_PITCH = 2, SET_PAN = 4, SET_POS = 8, SET_LOWPASS = 16 };
 
 typedef struct SaListener { // platform.Listener
     float x, y, z, right_x, right_y, right_z;
@@ -52,7 +52,7 @@ typedef struct SaStats { // audio.MixerStats
 typedef struct SaVoice { // audio.VoiceView
     uint32_t voice, sound, bus, looping, stopping;
     int32_t priority;
-    float gain, pitch, left, right, at, seconds;
+    float gain, pitch, left, right, at, seconds, lowpass_hz;
 } SaVoice;
 
 /*

@@ -43,7 +43,10 @@ typedef struct SaRoute {
     char name[64];
 } SaRoute;
 typedef struct SaRack { SaRoute buses[SA_BUSES]; } SaRack;
-typedef struct SaMixTarget { float gain, lowpass_hz, sends[2], reverb_wet_scale; } SaMixTarget;
+typedef struct SaMixTarget {
+    float gain, lowpass_hz, sends[2], reverb_wet_scale;
+    float highpass_hz, eq_db[3], reverb_room; // <= 0, 0 and < 0 leave the rack's own
+} SaMixTarget;
 typedef struct SaMix { SaMixTarget buses[SA_BUSES]; } SaMix;
 typedef struct SaAudition { uint32_t bus, mute, solo, bypass, reset; } SaAudition;
 typedef struct SaBus {

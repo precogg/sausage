@@ -339,6 +339,63 @@ static void reverb_decay(void) {
     sausage_audio_close(h);
 }
 
+/* A mix moves the highpass, the EQ and the size of the room. None of it clears what they remember, and none of it clicks. */
+static void moving_mix(void) {
+    uint64_t h = sausage_audio_open(0);
+    Mixer *m = mixer_of(h);
+    SaRack rack = blank();
+    rack.buses[1].effects = (SaEffects){ .mask = SA_REVERB | SA_EQ, .eq_count = 1, .eq = {{ 200, 0 }},
+        .reverb = { .room = 0.2f, .damping = 0.5f, .spread = 1, .dry = 1, .wet = 0.3f } };
+    assert(sausage_audio_apply_bus_rack(h, &rack, 1));
+    float samples[240], block[2 * BLOCK], last = 0;
+    for (int i = 0; i < 240; ++i) samples[i] = 0.1f * sinf((float)(2 * M_PI * i / 240));
+    SaCue cue = { .sound = sausage_audio_load_samples(h, samples, 240, 1, SA_RATE, 1), .bus = 1, .pitch = 1, .gain = 1, .looping = 1 };
+    assert(sausage_audio_play(h, &cue, 1));
+    skip(h, SA_RATE);
+    BusState *s = &m->rack.state[1];
+    const Room *room = s->room;
+    SaMix plain = m->rack.target, mix = plain;
+    mix.buses[1].highpass_hz = 100;
+    mix.buses[1].eq_db[0] = 9;
+    mix.buses[1].reverb_room = 0.9f;
+    render(h, block, BLOCK);
+    last = block[2 * BLOCK - 2];
+    for (int turn = 0; turn < 6; ++turn) {
+        uint32_t at = room->comb_at[0][0], pre = room->pre_at;
+        float kept = room->comb[0][0][(at + 700) % 1215];
+        sausage_audio_apply_bus_mix(h, turn % 2 ? &plain : &mix, 1);
+        for (int k = 0; k < 8; ++k) {
+            render(h, block, BLOCK);
+            if (!k) {
+                assert(s->room == room && room->comb_at[0][0] == (at + BLOCK) % 1215 && room->pre_at == (pre + BLOCK) % PRE_FRAMES);
+                assert(kept != 0 && room->comb[0][0][(at + 700) % 1215] == kept);
+            }
+            for (int i = 0; i < (int)BLOCK; ++i) {
+                assert(fabsf(block[2 * i] - last) < 0.03f); // at its loudest the tone itself moves by 0.013
+                last = block[2 * i];
+            }
+        }
+        close_to(s->room_size.now, turn % 2 ? 0.2f : 0.9f);
+        close_to(s->eq_db[0].now, turn % 2 ? 0 : 9);
+        close_to(s->stages[0].now, turn % 2 ? 0 : 1);
+        assert(!moving(s, &m->lowpass[1]));
+    }
+    // What is no number, or out of range, changes nothing.
+    const SaMix good = m->rack.target;
+    for (int k = 0; k < 5; ++k) {
+        SaMix bad = mix;
+        SaMixTarget *t = &bad.buses[1];
+        if (k == 0) t->highpass_hz = 5;
+        if (k == 1) t->highpass_hz = NAN;
+        if (k == 2) t->eq_db[2] = 25;
+        if (k == 3) t->reverb_room = NAN;
+        if (k == 4) t->reverb_room = 1.5f;
+        sausage_audio_apply_bus_mix(h, &bad, 1);
+        assert(!memcmp(&m->rack.target, &good, sizeof good));
+    }
+    sausage_audio_close(h);
+}
+
 static void pushed_audio(void) {
     uint64_t h = sausage_audio_open(0);
     SaRack rack = blank();
@@ -411,6 +468,7 @@ int main(void) {
     linked_dynamics();
     echoes_and_rewind();
     reverb_decay();
+    moving_mix();
     pushed_audio();
     publication_stress();
     puts("audio rack tests passed");

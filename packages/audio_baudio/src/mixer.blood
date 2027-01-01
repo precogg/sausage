@@ -36,7 +36,14 @@ struct Playing {
     releasing: bool = false
     closing: bool = false
     stop: u64 = 0, fade: u32 = 0
+    lane: Option<u64> = .None
 }
+/// A voice with a lowpass of its own has a stem of its own too, behind those of the buses, and goes to `bus` from there.
+@derive(Copy)
+struct Lane { voice: Option<baudio.VoiceId> = .None, bus: u64 = 0, cut: Cut = Cut {} }
+const BUSES: u64 = 16
+/// As many as there can be voices.
+const LANES: u64 = 64
 struct State {
     pinned: Set<u64> = Set.new()
     files: Map<u64,Source> = Map.new()
@@ -52,16 +59,19 @@ struct State {
     serial: u32 = 0
     stats: MixerView = MixerView {}
     rack: Rack
+    lanes: Vec<Lane>
+    stems: Vec<f32>
 }
 
 pub fn Mixer.open() -> Mixer fails { core.Diagnostic } {
     let engine = try { baudio.Mixer.new(baudio.Format {}, 128)? } catch { _ => fail platform.rack_refused() }
     let buses = [baudio.BusId.master()].to_vec()
-    for _ in 1..16 {
+    for _ in 1..BUSES+LANES {
         let bus = try { engine.add_bus(baudio.BusId.master())? } catch { _ => fail platform.rack_refused() }
         buses.push(bus)
     }
-    match std.hot.try_box_new<State>(State { engine: move engine, buses: move buses, rack: new_rack() }) {
+    match std.hot.try_box_new<State>(State { engine: move engine, buses: move buses, rack: new_rack(),
+        lanes: Vec.filled<Lane>(LANES,Lane {}), stems: Vec.filled<f32>((BUSES+LANES)*256,0.0f32) }) {
         .Ok(handle) => Mixer { handle },
         .Err(_) => fail core.Diagnostic { code: "audio.no_room", fix: "close unused mixers" },
     }
@@ -125,8 +135,20 @@ fn placement(c: platform.AudioCue, ears: [platform.Listener]) -> (f32, f32) {
     (((c.far-best)/std.num.max(0.00001f32,c.far-c.near)).clamp(0.0f32,1.0f32),pan)
 }
 
-fn State.start(mut s: State, c: platform.AudioCue, clip: Option<baudio.ClipId>, pcm: Option<baudio.StreamId>) -> u32 {
-    if !declared(s.rack.routes,c.bus.index()) || !level(c.gain) || !c.pitch.is_finite() || c.pitch < 0.125f32 || c.pitch > 8.0f32 || !c.pan.is_finite() || !c.fade_in.is_finite() { return s.reject() }
+/// A free lane. One whose voice is over may still ring, and is taken when there is no other.
+priv fn State.free_lane(s: State) -> Option<u64> {
+    for i in 0..LANES { if s.lanes[i].voice is .None { return .Some(i) } }
+    for i in 0..LANES { if s.lanes[i].voice is .Some(v) && !s.engine.is_active(v) { return .Some(i) } }
+    .None
+}
+fn stem_of(buses: Vec<baudio.BusId>, c: platform.AudioCue, lane: Option<u64>) -> baudio.BusId {
+    buses[if lane is .Some(i) { BUSES+i } else { c.bus.index().to_u64() }]
+}
+
+fn State.start(mut s: State, cue: platform.AudioCue, clip: Option<baudio.ClipId>, pcm: Option<baudio.StreamId>) -> u32 {
+    let c = cue
+    if !declared(s.rack.routes,c.bus.index()) || !level(c.gain) || !c.pitch.is_finite() || c.pitch < 0.125f32 || c.pitch > 8.0f32 || !c.pan.is_finite() || !c.fade_in.is_finite() || !c.lowpass_hz.is_finite() { return s.reject() }
+    c.lowpass_hz = voice_cutoff(c.lowpass_hz)
     let (volume,pan) = placement(c,s.ears)
     let opts = baudio.Options { volume, pan, pitch: c.pitch, looping: c.looping != 0u32,
         fade: baudio.Fade { start: 0.0f32, end: c.gain, frames: frames(c.fade_in) },
@@ -148,12 +170,19 @@ fn State.start(mut s: State, c: platform.AudioCue, clip: Option<baudio.ClipId>, 
         s.stats.stolen += 1u32
         s.stop(victim,0.0f32,0)
     }
+    let lane: Option<u64> = .None
+    if pcm is .None && c.lowpass_hz > 0.0f32 {
+        lane = s.free_lane()
+        if lane is .None { return s.reject() }
+        opts.bus = stem_of(s.buses,c,lane)
+    }
     let result = if pcm is .Some(p) { try { s.engine.play_stream(p,opts)? } }
         else if clip is .Some(k) { try { s.engine.play(k,opts)? } }
         else { return s.reject() }
     let .Ok(voice) = result else { return s.reject() }
     if pcm is .Some { id = s.next() }
-    s.playing.push(Playing { id, voice, cue: c, stream: pcm, curve: opts.fade, since: std.num.max(s.stats.frame,c.start_frame) })
+    if lane is .Some(i) { s.lanes[i] = Lane { voice: .Some(voice), bus: c.bus.index().to_u64(), cut: new_cut(c.lowpass_hz) } }
+    s.playing.push(Playing { id, voice, cue: c, stream: pcm, lane, curve: opts.fade, since: std.num.max(s.stats.frame,c.start_frame) })
     if pcm is .Some { s.stats.streams += 1u32 } else { s.stats.voices += 1u32; s.stats.played += 1u32 }
     id
 }
@@ -196,7 +225,6 @@ fn State.stop(mut s: State, id: u32, fade: f32, at: u64) {
 pub fn Mixer.render_into(m: Mixer, mut out: [f32]) -> bool {
     if out.len()%2 != 0 { return false }
     let s = std.hot.box_take<State>(m.handle)
-    let stems = [0.0f32; 4096]
     let offset = 0u64
     while offset < out.len() {
         let n = std.num.min(128u64,(out.len()-offset)/2)
@@ -216,11 +244,17 @@ pub fn Mixer.render_into(m: Mixer, mut out: [f32]) -> bool {
                 }
             }
         }
-        if try { s.engine.render_stems(mut stems[0..n*32])? } is .Err {
+        if try { s.engine.render_stems(mut s.stems[0..n*2*(BUSES+LANES)])? } is .Err {
             std.hot.box_put(m.handle,move s)
             return false
         }
-        process(mut s.rack,mut stems[0..n*32],mut out[offset..offset+n*2],mut s.stats.peaks)
+        for i in 0..LANES {
+            let .Some(voice) = s.lanes[i].voice else { continue }
+            s.lanes[i].cut.add(mut s.stems[0..n*2*(BUSES+LANES)],(BUSES+i)*n*2,s.lanes[i].bus*n*2,n)
+            // What a voice leaves in its filter still fades away.
+            if !s.engine.is_active(voice) && s.lanes[i].cut.quiet() { s.lanes[i].voice = .None }
+        }
+        process(mut s.rack,mut s.stems[0..n*32],mut out[offset..offset+n*2],mut s.stats.peaks)
         s.stats.frame += n
         offset += n*2
         s.reap()
@@ -239,13 +273,29 @@ fn State.play(mut s: State, cue: platform.AudioCue) -> u32 {
     s.reject()
 }
 
+priv fn State.turn(mut s: State, i: u64, hz: f32, frames: u32) -> bool {
+    let voice = s.playing[i].voice
+    let c = s.playing[i].cue
+    if s.playing[i].lane is .None {
+        let lane = s.free_lane()
+        let .Some(k) = lane else { let _ = s.reject(); return false }
+        if try { s.engine.route(voice,stem_of(s.buses,c,lane))? } is .Err { s.stats.refused += 1; return false }
+        s.lanes[k] = Lane { voice: .Some(voice), bus: c.bus.index().to_u64(), cut: new_cut(20000.0f32) }
+        s.playing[i].lane = lane
+    }
+    // Nobody has heard one that waits, so there is nothing to click.
+    let ramp = if c.start_frame > s.stats.frame { 0u32 } else { std.num.max(frames,RAMP) }
+    if s.playing[i].lane is .Some(k) { s.lanes[k].cut.turn(if hz > 0.0f32 { hz } else { 20000.0f32 },ramp) }
+    true
+}
+
 priv fn State.change(mut s: State, change: platform.VoiceChange) {
     for i in 0..s.playing.len() {
         if s.playing[i].id != change.voice || s.playing[i].closing { continue }
         let v = s.playing[i].voice
         let c = s.playing[i].cue
         if !change.gain.is_finite() || !change.pitch.is_finite() || !change.pan.is_finite() ||
-            !change.seconds.is_finite() || !change.x.is_finite() || !change.y.is_finite() || !change.z.is_finite() {
+            !change.seconds.is_finite() || !change.x.is_finite() || !change.y.is_finite() || !change.z.is_finite() || !change.lowpass_hz.is_finite() {
             let _ = s.refuse("audio.bad_change","finite voice parameters")
             return
         }
@@ -257,6 +307,10 @@ priv fn State.change(mut s: State, change: platform.VoiceChange) {
         if change.flags & platform.VOICE_PITCH != 0u32 && s.playing[i].stream is .None {
             let pitch = change.pitch.clamp(0.125f32,8.0f32)
             if try { s.engine.set_pitch(v,pitch)? } is .Err { s.stats.refused += 1 } else { c.pitch = pitch }
+        }
+        if change.flags & platform.VOICE_LOWPASS != 0u32 && s.playing[i].stream is .None {
+            let hz = voice_cutoff(change.lowpass_hz)
+            if hz != c.lowpass_hz && s.turn(i,hz,frames(change.seconds)) { c.lowpass_hz = hz }
         }
         if change.flags & platform.VOICE_PAN != 0u32 { c.pan = change.pan.clamp(-1.0f32,1.0f32) }
         if change.flags & platform.VOICE_PLACE != 0u32 { c.x = change.x; c.y = change.y; c.z = change.z }
