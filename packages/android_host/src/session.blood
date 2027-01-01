@@ -1,0 +1,255 @@
+namespace android_host
+
+priv const AT_ONCE: u64 = 32
+
+priv struct State {
+    queue: u64
+    life: Lifecycle = Lifecycle {}
+    clock: Clock = Clock {}
+    window: platform.WindowState = platform.WindowState { pixel_w: 0u32, pixel_h: 0u32, logical_w: 0u32, logical_h: 0u32, focused: false, occluded: true, mode: .Borderless }
+    /// For `Window.poll_events`. When it is full the oldest goes, as `state` has what is true now.
+    told: [platform.WindowEvent; 16] = [platform.WindowEvent.CloseRequested; 16]
+    tells: u64 = 0
+    untold: u64 = 0
+    /// What the game has seen, and Android's thread has not been told yet.
+    seen: u64 = 0
+    quit: bool = false
+    /// Whether the game was told that it is suspended, and may sleep now.
+    slept: bool = false
+    /// The window that the picture is shown in, if any.
+    shown: u64 = 0
+    attached: u32 = 0u32
+    refusals: u64 = 0
+    error: str = ""
+}
+
+/// What a round of the pump asks for.
+@derive(Copy, Eq, std.Json)
+pub enum Step {
+    /// Play and draw. Without a window `begin_screen` says so.
+    Frame
+    /// The system has put the game to sleep. Comes once for each time: write what has to be kept, and call the pump again, which then
+    /// waits until the game goes on. Android kills a game that sleeps without another word.
+    Suspended
+    /// It is over. Close what is open and return.
+    Quit
+}
+
+/// The activity as the game's thread sees it. All calls come from that thread.
+pub linear struct Session { pub handle: u64 }
+
+pub fn Session.open() -> Session needs { Android } fails { core.Diagnostic } {
+    let queue = Android.queue()
+    if queue == 0 {
+        fail core.Diagnostic { code: "android.no_activity", message: "no Android activity has started this program", expected: "a call from `sausage_android_main`", fix: "run the target with platform = \"android\" on a device, and its `dev` stand-in on this machine" }
+    }
+    Session.over(queue)?
+}
+fn Session.over(queue: u64) -> Session needs { Android } fails { core.Diagnostic } {
+    let s = State { queue }
+    s.clock.tick(Android.now(), false)
+    match std.hot.try_box_new<State>(move s) {
+        .Ok(handle) => Session { handle },
+        .Err(_) => fail core.Diagnostic { code: "android.no_room", fix: "close unused sessions" },
+    }
+}
+pub fn Session.close(move s: Session) {
+    let Session { handle } = move s
+    std.hot.box_drop<State>(handle)
+}
+
+/// Takes what Android has said, and waits up to `wait_ms` for it.
+fn State.take(mut s: State, wait_ms: u32) needs { Android } {
+    Android.idle()
+    let events = [Event {}; 32]
+    let wait = wait_ms
+    while true {
+        let n = Android.take(s.queue, mut events, wait).to_u64()
+        for i in 0..n { s.apply(events[i]) }
+        if n < AT_ONCE { break }
+        wait = 0u32
+    }
+    s.clock.tick(Android.now(), s.life.suspended())
+}
+
+fn State.apply(mut s: State, e: Event) {
+    let before = s.life
+    s.life.apply(e)
+    s.seen = e.seq
+    let after = s.life
+    if after.phase is .Destroyed { s.quit = true }
+    if after.window != before.window {
+        if after.window.valid() {
+            s.window.pixel_w = after.window.width
+            s.window.pixel_h = after.window.height
+            s.window.logical_w = after.window.width
+            s.window.logical_h = after.window.height
+            s.tell(.Resized { pixel_w: after.window.width, pixel_h: after.window.height })
+        }
+        if after.window.valid() != before.window.valid() {
+            s.window.occluded = !after.window.valid()
+            s.tell(.Occluded { occluded: s.window.occluded })
+        }
+    }
+    if after.focused != before.focused {
+        s.window.focused = after.focused
+        s.tell(.FocusChanged { focused: after.focused })
+    }
+    if after.suspended() != before.suspended() {
+        s.window.minimized = after.suspended()
+        s.tell(.Minimized { minimized: after.suspended() })
+    }
+}
+
+fn State.tell(mut s: State, e: platform.WindowEvent) {
+    if s.tells == 16 {
+        for i in 1u64..16u64 { s.told[i - 1] = s.told[i] }
+        s.tells = 15
+        s.untold += 1
+    }
+    s.told[s.tells] = e
+    s.tells += 1
+}
+
+fn State.step(mut s: State) -> Step {
+    if s.quit { return .Quit }
+    if !s.life.suspended() { s.slept = false; return .Frame }
+    s.slept = true
+    .Suspended
+}
+
+/// How long the pump may wait: until the next word when the game was told to sleep, and about a frame when nothing paces it.
+fn State.patience(s: State) -> u32 {
+    if s.quit { 0u32 } else if s.life.suspended() && s.slept { FOREVER } else if s.shown == 0 && !s.life.suspended() { 16u32 } else { 0u32 }
+}
+
+/// A round without a flat window, for whoever shows pictures in another way, as OpenXR does. `Session.pump` is for a flat app.
+pub fn Session.pump_base(s: Session) -> Step needs { Android } {
+    let o = std.hot.box_take<State>(s.handle)
+    defer std.hot.box_put(s.handle, move o)
+    while true {
+        // Android's thread is let go of only now, when the game has done what the step before asked for.
+        Android.done(o.queue, o.seen)
+        o.take(if o.life.suspended() && o.slept { o.patience() } else { 0u32 })
+        o.life.lost = false
+        o.life.resized = false
+        if o.quit || !(o.life.suspended() && o.slept) { break }
+    }
+    o.step()
+}
+
+/// Waits for the first window, to open `gpu_bgpu.Session.native` with. None when it was over before one came.
+pub fn Session.first_window(s: Session) -> Option<NativeWindow> needs { Android } {
+    let o = std.hot.box_take<State>(s.handle)
+    defer std.hot.box_put(s.handle, move o)
+    while !o.quit {
+        if o.life.window.valid() {
+            o.life.lost = false
+            o.life.resized = false
+            o.shown = o.life.window.raw
+            o.attached = 1u32
+            return .Some(o.life.window)
+        }
+        Android.done(o.queue, o.seen)
+        o.take(FOREVER)
+    }
+    .None
+}
+
+/// Before each frame of a flat app. It takes the picture off a window that goes, waits for the GPU to be done with it, and only then lets
+/// Android destroy it; and it shows the picture in the next window. Everything else on the GPU stays.
+pub fn Session.pump(s: Session, mut gpu: gpu_bgpu.Session) -> Step needs { Android, bgpu.Gpu, std.Log } { s.pump_as(mut gpu, { w => platform.NativeWindow.Android { window: w } }) }
+
+fn Session.pump_as(s: Session, mut gpu: gpu_bgpu.Session, native: u64 -> platform.NativeWindow) -> Step needs { Android, bgpu.Gpu, std.Log } {
+    let o = std.hot.box_take<State>(s.handle)
+    defer std.hot.box_put(s.handle, move o)
+    while true {
+        Android.done(o.queue, o.seen)
+        o.take(o.patience())
+        o.show(mut gpu, { w => native(w) })
+        if o.quit || !(o.life.suspended() && o.slept) { break }
+    }
+    o.step()
+}
+
+fn State.show(mut s: State, mut gpu: gpu_bgpu.Session, native: u64 -> platform.NativeWindow) needs { bgpu.Gpu, std.Log } {
+    let w = s.life.window
+    if s.shown != 0 && (s.life.lost || w.raw != s.shown) {
+        gpu.detach_surface()
+        s.shown = 0
+    }
+    s.life.lost = false
+    if s.shown != 0 && s.life.resized && w.valid() { let _ = gpu.resize(w.width, w.height) }
+    s.life.resized = false
+    if s.shown != 0 || !w.valid() || s.quit { return }
+    try {
+        gpu.attach_surface(native(w.raw), w.width, w.height)?
+        s.shown = w.raw
+        s.attached += 1u32
+    } catch {
+        // The next round tries again: a window can be on its way out before anybody says so.
+        e => { s.refusals += 1; s.error = core.Diagnostic { code: "android.surface", message: e.text(), fix: "look for messages of the GPU's driver in the log" }.format_human() }
+    }
+}
+
+/// Seconds of play. They stand still while the game is suspended, so after a resume no time has passed.
+pub fn Session.seconds(s: Session) -> f64 { std.hot.with_box<State, f64>(s.handle) { o => o.clock.passed.to_f64() / 1000000000.0 } }
+/// How many times a window has got the picture. It changes with each new one.
+pub fn Session.surfaces(s: Session) -> u32 { std.hot.with_box<State, u32>(s.handle) { o => o.attached } }
+pub fn Session.lifecycle(s: Session) -> Lifecycle { std.hot.with_box<State, Lifecycle>(s.handle) { o => o.life } }
+/// The next pump says `Quit`, and the activity ends when the game returns.
+pub fn Session.quit(s: Session) { std.hot.with_box_mut<State, ()>(s.handle) { mut o => o.quit = true } }
+
+/// The system's own words for how hot the device is. Unknown before Android 11.
+@derive(Copy, Eq, std.Json, std.Show)
+pub enum Heat { Unknown, None, Light, Moderate, Severe, Critical, Emergency, Shutdown }
+priv fn heat(status: u64, known: bool) -> Heat {
+    if !known { return .Unknown }
+    match status { 0 => .None, 1 => .Light, 2 => .Moderate, 3 => .Severe, 4 => .Critical, 5 => .Emergency, _ => .Shutdown }
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub lifecycle: Lifecycle = Lifecycle {}
+    /// Whether there is a window with the picture in it, and how many times one got it.
+    pub surface: bool = false
+    pub attached: u32 = 0u32
+    /// How many times a window did not take it, and why not the last time.
+    pub refusals: u64 = 0
+    pub error: str = ""
+    pub played_s: f64 = 0.0
+    pub slept_s: f64 = 0.0
+    /// The most events that waited at once, of 64.
+    pub queue_peak: u32 = 0u32
+    pub untold: u64 = 0
+    /// Bytes of memory that the whole process has in use.
+    pub memory: u64 = 0
+    pub heat: Heat = .Unknown
+    /// Lines of stdout and stderr that went to Android's log.
+    pub log_lines: u64 = 0
+}
+
+pub fn Session.stats(s: Session) -> Stats needs { Android } {
+    let sys = [0u64; 4]
+    Android.system(mut sys)
+    let stats = std.hot.with_box<State, Stats>(s.handle) { o =>
+        Stats {
+            lifecycle: o.life, surface: o.shown != 0, attached: o.attached, refusals: o.refusals, error: o.error.clone(),
+            played_s: o.clock.passed.to_f64() / 1000000000.0, slept_s: o.clock.slept.to_f64() / 1000000000.0, queue_peak: 0u32, untold: o.untold,
+            memory: sys[0], heat: heat(sys[1], sys[2] != 0), log_lines: sys[3],
+        }
+    }
+    stats.queue_peak = Android.peak(std.hot.with_box<State, u64>(s.handle) { o => o.queue })
+    stats
+}
+
+/// `Running` of `Phase.Running`.
+priv fn word(name: str) -> str { name[(name.find(".") ?? 0) + 1..].clone() }
+
+pub fn Stats.text(s: Stats) -> str {
+    let l = s.lifecycle
+    let window = if l.window.raw == 0 { "no window" } else { "window ${l.window.width}x${l.window.height}" }
+    let error = if s.error.is_empty() { "" } else { ", ${s.refusals} windows refused: ${s.error}" }
+    "${word("${l.phase}")}, ${window}, ${if s.surface { "shown" } else { "not shown" }}, ${l.windows} windows came and ${l.windows_gone} went, ${s.attached} surfaces, ${l.pauses} pauses, played ${s.played_s} s, slept ${s.slept_s} s, ${l.events} events (at most ${s.queue_peak} at once), ${s.memory / 1048576} MB, heat ${word("${s.heat}")}, ${l.low_memory} warnings of low memory, ${s.log_lines} lines logged${error}"
+}
+pub fn Stats.json(s: Stats) -> str { std.json.encode(s) }

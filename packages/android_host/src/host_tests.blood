@@ -1,0 +1,284 @@
+namespace android_host
+
+/// Plays Android's thread.
+priv shareable extern service Play {
+    fn queue() -> u64 = "sausage_android_queue_new"
+    fn free(queue: u64) = "sausage_android_queue_free"
+    fn event_bytes() -> u32 = "sausage_android_event_bytes"
+    fn put(queue: u64, events: [Event]) -> u32 = "sausage_android_put_now"
+    fn end(queue: u64) = "sausage_android_end"
+    /// Puts one event from a thread of its own, which waits until the game is done with it.
+    fn waiter(queue: u64, events: [Event], wait_ms: u32) -> u64 = "sausage_android_waiter"
+    /// The moment when it was let go of, or 0 when it gave up.
+    fn join(waiter: u64) -> u64 = "sausage_android_waiter_join"
+    fn lines(text: [u8], piece: std.ffi.CSize, mut out: [u8]) -> u64 = "sausage_android_lines_test"
+}
+
+priv const START: Event = Event { kind: 1u32 }
+priv const RESUME: Event = Event { kind: 2u32 }
+priv const PAUSE: Event = Event { kind: 3u32 }
+priv const STOP: Event = Event { kind: 4u32 }
+priv const DESTROY: Event = Event { kind: 5u32 }
+priv fn window(raw: u64, width: u32 = 64u32, height: u32 = 48u32) -> Event { Event { kind: 6u32, window: raw, width, height } }
+priv fn resize(raw: u64, width: u32, height: u32) -> Event { Event { kind: 7u32, window: raw, width, height } }
+priv fn gone(raw: u64) -> Event { Event { kind: 8u32, window: raw } }
+priv fn focus(on: bool) -> Event { Event { kind: 9u32, value: if on { 1u32 } else { 0u32 } } }
+
+test "an event has the same layout in C" {
+    provide { std.Unsafe } { provide { Play } { assert Play.event_bytes() == 32u32 } }
+}
+
+test "a pause is not a stop, and only a resume wakes the game" {
+    let l = Lifecycle {}
+    assert !l.suspended()
+    for e in [START, RESUME, window(7), focus(true)] { l.apply(e) }
+    assert l.phase is .Running && l.window.valid() && l.focused
+    for e in [PAUSE, STOP] { l.apply(e) }
+    assert l.phase is .Stopped && l.suspended() && l.pauses == 1u32
+    l.apply(START)
+    assert l.suspended()
+    l.apply(RESUME)
+    assert !l.suspended()
+    l.apply(DESTROY)
+    l.apply(RESUME)
+    assert l.phase is .Destroyed
+}
+
+test "a window that comes back at the same address is another one" {
+    let l = Lifecycle {}
+    l.apply(window(7))
+    assert !l.lost
+    l.apply(gone(8))
+    assert !l.lost && l.window.raw == 7
+    l.apply(resize(7, 64u32, 48u32))
+    assert !l.resized
+    l.apply(resize(7, 80u32, 48u32))
+    assert l.resized && l.window.width == 80u32
+    l.apply(gone(7))
+    assert !l.window.valid()
+    l.apply(window(7))
+    assert l.lost && l.window.valid() && l.windows == 2u32 && l.windows_gone == 1u32
+}
+
+test "no time passes while the game is suspended" {
+    let c = Clock {}
+    c.tick(100, false)
+    c.tick(150, true)
+    c.tick(950, false)
+    c.tick(960, false)
+    assert c.passed == 60 && c.slept == 800
+    // A clock that goes back would be a fault of the system's.
+    c.tick(10, false)
+    assert c.passed == 60
+}
+
+test "a pause holds Android until the game has written its saves, and a window until it is no longer used" {
+    provide { std.Unsafe } { provide { Play, Android } {
+        let queue = Play.queue()
+        defer Play.free(queue)
+        let s = Session.over(queue)?
+        defer s.close()
+        let _ = Play.put(queue, [START, RESUME, window(7)])
+        let w = s.first_window() ?? NativeWindow {}
+        assert w.raw == 7 && w.width == 64u32
+        assert s.pump_base() == .Frame
+        let paused = Play.waiter(queue, [PAUSE], 5000u32)
+        while s.pump_base() == .Frame {}
+        assert provide { Host(s.handle) } { platform.Host.facts().suspended }
+        let saved = Android.now()
+        // The next pump lets go of the pause, and wakes up for the resume.
+        let played = s.seconds()
+        let back = Play.waiter(queue, [RESUME], 5000u32)
+        assert s.pump_base() == .Frame
+        let after = Android.now()
+        assert Play.join(paused) >= saved
+        assert s.pump_base() == .Frame
+        assert Play.join(back) >= after
+        assert provide { Host(s.handle) } { !platform.Host.facts().suspended }
+        assert s.seconds() - played < 5.0
+        assert s.lifecycle().pauses == 1u32
+    } }
+}
+
+test "Android's thread gives up on a pause in time, and never waits for a game that is over" {
+    provide { std.Unsafe } { provide { Play, Android } {
+        let queue = Play.queue()
+        defer Play.free(queue)
+        assert Play.join(Play.waiter(queue, [PAUSE], 20u32)) == 0
+        let waits = Play.waiter(queue, [gone(7)], FOREVER)
+        Play.end(queue)
+        assert Play.join(waits) != 0
+        // More than there is room for.
+        for _ in 0..100 { assert Play.put(queue, [START]) == 1u32 }
+    } }
+}
+
+test "a destroyed activity ends the game, also in its sleep and before its first window" {
+    provide { std.Unsafe } { provide { Play, Android } {
+        let queue = Play.queue()
+        defer Play.free(queue)
+        let s = Session.over(queue)?
+        let _ = Play.put(queue, [START, RESUME, PAUSE])
+        assert s.pump_base() == .Suspended
+        let _ = Play.put(queue, [STOP, DESTROY])
+        assert s.pump_base() == .Quit
+        assert s.pump_base() == .Quit
+        s.close()
+        let early = Session.over(queue)?
+        defer early.close()
+        let _ = Play.put(queue, [DESTROY])
+        assert early.first_window() is .None
+    } }
+}
+
+test "a game that quits by itself is told so by the pump" {
+    provide { std.Unsafe } { provide { Play, Android } {
+        let queue = Play.queue()
+        defer Play.free(queue)
+        let s = Session.over(queue)?
+        defer s.close()
+        provide { Window(s.handle) } { platform.Window.confirm_close() }
+        assert s.pump_base() == .Quit
+    } }
+}
+
+test "the window tells of its size, the focus and the sleep, and keeps the newest" {
+    provide { std.Unsafe } { provide { Play, Android } {
+        let queue = Play.queue()
+        defer Play.free(queue)
+        let s = Session.over(queue)?
+        defer s.close()
+        let _ = Play.put(queue, [START, RESUME, window(7), focus(true)])
+        assert s.pump_base() == .Frame
+        provide { Window(s.handle) } {
+            let out = [platform.WindowEvent.CloseRequested; 2]
+            assert platform.Window.poll_events(mut out) == 2u32
+            assert out[0] == .Resized { pixel_w: 64u32, pixel_h: 48u32 } && out[1] == .Occluded { occluded: false }
+            assert platform.Window.poll_events(mut out) == 1u32 && out[0] == .FocusChanged { focused: true }
+            assert platform.Window.state().focused && platform.Window.state().pixel_w == 64u32
+            for i in 0u32..40u32 { let _ = Play.put(queue, [focus(i % 2u32 == 1u32)]) }
+            assert s.pump_base() == .Frame
+            let all = [platform.WindowEvent.CloseRequested; 32]
+            assert platform.Window.poll_events(mut all) == 16u32 && all[15] == .FocusChanged { focused: true }
+        }
+        let stats = s.stats()
+        assert stats.untold == 24 && stats.queue_peak == 40u32
+    } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn round(s: Session) -> Step needs { Android } { s.pump_base() }
+@budget(max_heap_allocs: 0)
+priv fn flat_round(s: Session, mut gpu: gpu_bgpu.Session) -> Step needs { Android, bgpu.Gpu, std.Log } { s.pump(mut gpu) }
+
+test "a round with events in the queue takes no memory" {
+    provide { std.Unsafe } { provide { Play, Android } {
+        let queue = Play.queue()
+        defer Play.free(queue)
+        let s = Session.over(queue)?
+        defer s.close()
+        let _ = Play.put(queue, [START, RESUME, window(7), focus(true)])
+        for i in 0u32..40u32 { let _ = Play.put(queue, [resize(7, 64u32 + i, 48u32)]) }
+        assert round(s) == .Frame
+        let _ = Play.put(queue, [focus(false), gone(7), PAUSE])
+        assert round(s) == .Suspended
+        let _ = Play.put(queue, [RESUME, window(7)])
+        assert round(s) == .Frame
+    } }
+}
+
+@tag("gpu")
+test "nor does a round of a flat app" {
+    provide { std.Unsafe } { provide { Play, Android, bgpu.Gpu, std.Log.Null } {
+        let queue = Play.queue()
+        defer Play.free(queue)
+        let s = Session.over(queue)?
+        defer s.close()
+        let gpu = gpu_bgpu.Session.headless(8u32, 4u32)?
+        defer gpu.close()
+        let _ = Play.put(queue, [START, RESUME, focus(true), Event { kind: 10u32 }])
+        assert flat_round(s, mut gpu) == .Frame
+        let _ = Play.put(queue, [focus(false), PAUSE])
+        assert flat_round(s, mut gpu) == .Suspended
+    } }
+}
+
+@tag("gpu")
+test "ten windows go and come while the game draws, and it shows its picture in each" {
+    provide { std.sys.SystemEnv, std.Unsafe } { provide { Play, Android, bgpu.Gpu, bgpu_window.System, std.Log.Null } {
+        // `xvfb-run -a blood test packages/android_host -k windows` has a desktop where there is none.
+        if !(std.os.target() is .Linux) || (std.sys.Env.var("DISPLAY") ?? "").is_empty() { return }
+        let first = bgpu_window.Window.open(title: "first", width: 64, height: 48)?
+        defer first.close()
+        let .Some(.Xlib { display, screen }) = first.handle().display else { return }
+        let queue = Play.queue()
+        defer Play.free(queue)
+        let s = Session.over(queue)?
+        defer s.close()
+        let .Xlib { window: id } = first.handle().window else { return }
+        let _ = Play.put(queue, [START, RESUME, window(id)])
+        let w = s.first_window() ?? NativeWindow {}
+        let gpu = gpu_bgpu.Session.native(.Xlib { display, window: w.raw, screen }, w.width, w.height)?
+        defer gpu.close()
+        let on = id
+        for i in 0u32..10u32 {
+            let next = bgpu_window.Window.open(title: "next", width: 64 + i, height: 48)?
+            defer next.close()
+            assert s.pump_as(mut gpu, { raw => .Xlib { display, window: raw, screen } }) == .Frame
+            provide { gpu_bgpu.Live(gpu) } { assert platform.Gpu.begin_screen().ready == 1u32 }
+            // The window goes in the middle of a frame, and Android waits for its end.
+            let waits = Play.waiter(queue, [gone(on)], FOREVER)
+            provide { gpu_bgpu.Live(gpu) } { assert platform.Gpu.submit([platform.PassDesc { color: platform.SCREEN }], [], [], [], []) }
+            let drawn = Android.now()
+            while s.stats().surface { assert s.pump_as(mut gpu, { raw => .Xlib { display, window: raw, screen } }) == .Frame }
+            provide { gpu_bgpu.Live(gpu) } { let none = platform.Gpu.begin_screen(); assert none.ready == 0u32 && none.failed == 0u32 }
+            assert s.pump_as(mut gpu, { raw => .Xlib { display, window: raw, screen } }) == .Frame
+            assert Play.join(waits) >= drawn
+            let .Xlib { window: other } = next.handle().window else { return }
+            on = other
+            let _ = Play.put(queue, [window(on, 64u32 + i)])
+            assert s.pump_as(mut gpu, { raw => .Xlib { display, window: raw, screen } }) == .Frame
+            let stats = s.stats()
+            assert stats.surface && stats.attached == 2u32 * i + 2u32 && stats.refusals == 0
+            // The window of this turn is closed at its end, as the stand-in owns it.
+            if i < 9u32 {
+                let _ = Play.put(queue, [gone(on)])
+                assert s.pump_as(mut gpu, { raw => .Xlib { display, window: raw, screen } }) == .Frame
+                let _ = Play.put(queue, [window(id)])
+                on = id
+            } else { gpu.detach_surface() }
+        }
+    } }
+}
+
+test "stats say the same as text and as JSON" {
+    let s = Stats { surface: true, attached: 3u32, memory: 52428800, heat: .Light, refusals: 1, error: "no" }
+    s.lifecycle.apply(window(7))
+    let text = s.text()
+    for part in ["window 64x48", "shown", "3 surfaces", "50 MB", "heat Light", "1 windows refused: no"] { assert text.contains(part) }
+    let back: Stats = std.json.decode(s.json())?
+    assert back.text() == text
+}
+
+priv fn cut(text: str, piece: u64) -> str needs { Play } {
+    let out = Vec.filled(20000, 0u8)
+    let n = Play.lines(std.bytes.of_str(text), std.ffi.CSize.from_u64(piece), mut out)
+    std.text.from_utf8_lossy(out[0..n])
+}
+
+test "the log gets whole lines, and a long one in parts that tear no character" {
+    provide { std.Unsafe } { provide { Play } {
+        assert cut("one\n\ntwo\nthree", 2) == "one|two|three|"
+        let long = "a${std.text.repeat("ü", 4000)}"
+        let parts = std.text.split(cut(long, 7), "|")
+        assert parts.len() == 4 && parts[0].len() == 3999 && parts[1].len() == 4000
+        assert std.text.join(parts, "") == long
+    } }
+}
+
+test "on a desktop there is no activity, and the message says what to do" {
+    provide { std.Unsafe } { provide { Android } {
+        let why = try { let s = Session.open()?; s.close(); "" } catch { d => d.code.clone() }
+        assert why == "android.no_activity" && java() is .None && property(c"debug.x").is_empty()
+    } }
+}
