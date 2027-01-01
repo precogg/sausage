@@ -17,6 +17,7 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage look [--fights] [FILE.png]       A picture of the running game; --fights marks surfaces that flicker, --window has the tools of dev over it
   sausage request [--hold] [--step N] JSON Hand the running game a request in its own words; hold, step, look
   sausage pad plug|unplug|hold|tap N [...] Pads without hardware for the running game; alone, who sits where
+  sausage touch down|move|up N [X Y]       Fingers without a touch screen, and play FILE, show, off; alone, whose each is
   sausage host PRESET|off                  Have the running game told it is on a Steam Deck, a console ...; alone, what it is told
   sausage dvr export [--last SECONDS]      Save what was just played as a take; F8 in the game does it too
   sausage dvr state|diff [PATH|TICKS]      Its state by path, now or at a kept tick, and what two ticks differ in; F10 in the game

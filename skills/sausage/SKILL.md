@@ -25,6 +25,7 @@ SDL_AUDIO_DRIVER=dummy sausage dev --headless &     # watches, hot-reloads, keep
 sausage pad plug 1                                  # virtual gamepad on seat 1
 sausage pad tap 1 south                             # press and release (sleep 0.2 after)
 sausage pad hold 1 move-up move-right               # hold until next `pad hold 1`
+sausage touch down 1 200 300                        # a finger without a touch screen: says whose it is (pad, view, world)
 sausage look                                        # .sausage/dev/look.png + z-fight check
 sausage dvr state round.score                       # inspect live state by path
 sausage dvr export --last 5 --name jump             # save a deterministic take

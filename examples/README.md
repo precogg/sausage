@@ -1,6 +1,6 @@
 # Examples
 
-All 21 examples in `examples/`, grouped by how they are run. Build native dependencies once from the repository root (`bun tools/build_deps.ts` and `blood pkg fetch`) before running them.
+All 22 examples in `examples/`, grouped by how they are run. Build native dependencies once from the repository root (`bun tools/build_deps.ts` and `blood pkg fetch`) before running them.
 
 ## Standalone Sausage projects
 
@@ -11,6 +11,7 @@ These are complete game projects with their own `sausage.toml` and `workspace.bl
 | [`fireflies`](fireflies/README.md) | Small complete 4-player game built on the exact `sausage new` spine (`sausage guide spine`) | `cd examples/fireflies && ../../build/sausage dev` |
 | [`sandbox_scene`](sandbox_scene/README.md) | Dual-parity `.bp.toml`/`.scene.toml` blueprints, live 3-way merge, scene physics, 3D nav baking, steppable jobs, and `sausage editor` | `cd examples/sandbox_scene && ../../build/sausage dev` |
 | [`sandbox_nav`](sandbox_nav/README.md) | Two-floor house with doors, ladders, off-mesh links, flow-field swarms, and navigation overlays | `cd examples/sandbox_nav && ../../build/sausage dev` |
+| [`touch_round`](touch_round/README.md) | A round that is played with fingers: a view, a stick and a button on the glass, and the world, with `sausage touch` in place of a touch screen | `cd examples/touch_round && ../../build/sausage dev` |
 | [`sandbox_android`](sandbox_android/README.md) | Flat Android app that keeps its texture while its windows go and come, without Gradle or Java | `cd examples/sandbox_android && ../../build/sausage build --target quest` |
 
 *(For a full multi-arena showcase game built the same way, see [`games/ragball/`](../games/ragball/README.md).)*
