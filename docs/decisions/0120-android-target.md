@@ -128,6 +128,17 @@ Without a key in the environment it signs with a debug key, which it makes with 
 
 ### Slice 1
 
+Built and tested without a device. **The proof on a Quest 3 has not run**, so this slice is not done. The commands are in [sandbox_android](../../examples/sandbox_android/README.md).
+
+- **The NDK's functions are looked up with `dlopen`,** as Blood 0.0.28 has no section for Android's libraries in `package.blood` and refuses libraries that no manifest names. `linux` in `ffi` does not apply to Android either.
+- **Blood links for API 28, which has no `statx`,** and bgpu's code for Linux displays names it. `android_host` has a hidden stand-in that answers `ENOSYS`. That code never runs on Android.
+- **The system's bars** are hidden by the activity's theme, not through JNI. Audio focus waits for slice 3.
+- **The build also looks at the library itself:** it has to export the entry, and may need only libraries that are in the APK or that Android offers to apps.
+- **`apksigner` is started as `java -jar`,** so its script does not have to find a JDK. With `min_sdk = 32` it signs with scheme v3 only.
+- **A release key from the environment** is here already, ahead of slice 4: `SAUSAGE_ANDROID_KEYSTORE`, `_KEY_ALIAS`, `_KEYSTORE_PASSWORD` and `_KEY_PASSWORD`.
+- **`desktop_io` and `audio_baudio_native` are refused** in an Android target until slices 2 and 3, as they take Android for a Linux desktop. Packs go into the APK, but the host cannot open them yet.
+- **Size of the sandbox's APK:** 14.5 MB for debug and 6.6 MB for release.
+
 ### Slice 2
 
 ### Slice 3
