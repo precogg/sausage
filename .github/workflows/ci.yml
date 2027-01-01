@@ -1,0 +1,221 @@
+# Everyday checks (ADR 0111). `plan` looks at what changed and says which of the other jobs have to run: tools/lib/ci_plan.ts has the rules,
+# and `bun tools/ci_plan.ts --base origin/main` shows them for a branch. `ci-ok` is the one check that a pull request has to pass.
+# It does not wait for `macos`, as GitHub often has no Mac free: on a pull request that job is only there to look at. On main and every
+# third day a Mac that fails still fails the run, and `plan` then tests the same changes again with the next push.
+#
+# By hand and every third day it runs everything, which also keeps the caches of Windows and macOS from the seven days after which
+# GitHub drops what nobody read. A change to documents alone runs nothing but `plan`.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # The images of the jobs. GitHub logs in to ghcr.io with this.
+  packages: read
+  # `plan` asks for the last run that passed on main, and tests all that came since.
+  actions: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      shards: ${{ steps.plan.outputs.shards }}
+      native: ${{ steps.plan.outputs.native }}
+      checks: ${{ steps.plan.outputs.checks }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # `release.ts check` looks at the tags, and `plan` at what changed.
+          fetch-depth: 0
+          persist-credentials: false
+      - &bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.5.0
+          no-cache: true
+      - run: bun tools/check_adrs.ts ${{ github.ref == 'refs/heads/main' && '--main' || '' }}
+      - id: plan
+        run: bun tools/ci_plan.ts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+
+  # Only on main, which pushes what is not there yet.
+  images:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'images')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/images.yml
+
+  smoke:
+    needs: [plan, images]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'smoke')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/images_smoke.yml
+
+  checks:
+    needs: [plan, images]
+    if: ${{ !failure() && !cancelled() && contains(fromJSON(needs.plan.outputs.jobs), 'checks') }}
+    runs-on: ubuntu-24.04
+    container: &ci
+      image: ${{ needs.images.outputs.ci || needs.plan.outputs.image }}
+      options: --init --user 1001:1001
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: ./.github/actions/ci-setup
+      - run: bun tools/release.ts check
+      - run: blood check
+      - run: blood lint
+      - if: fromJSON(needs.plan.outputs.checks).tools
+        run: bun test ./tools/
+      - if: fromJSON(needs.plan.outputs.checks).site
+        run: bun site/build.ts
+      - if: fromJSON(needs.plan.outputs.checks).guides
+        run: |
+          blood build packages/cli -o build/sausage
+          bun tools/sync_guides.ts --check
+      - if: fromJSON(needs.plan.outputs.checks).ragball
+        run: cd games/ragball && ../../build/sausage test
+
+  test:
+    name: Test (${{ matrix.shard.name }})
+    needs: [plan, images]
+    if: ${{ !failure() && !cancelled() && contains(fromJSON(needs.plan.outputs.jobs), 'test') }}
+    runs-on: ubuntu-24.04
+    container: *ci
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - *checkout
+      - uses: ./.github/actions/ci-setup
+      - run: blood test $PACKAGES --slowest 10
+        env:
+          PACKAGES: ${{ matrix.shard.packages }}
+          # Only against a test that hangs. The renderer's draw on the processor here and share it.
+          BLOOD_TEST_TIMEOUT_MS: '300000'
+
+  # With another Dockerfile or another Blood there is no image yet, so this builds it and does everything in it.
+  image-check:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'image-check')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - run: docker build --file tools/ci/Dockerfile --target ci --tag sausage-ci .
+      - run: |
+          packages=$(jq -r '[.[].packages | split(" ")[]] + ["examples/render_proof", "packages/sdl3", "packages/cook"] | unique | join(" ")' <<< "$SHARDS")
+          docker run --rm --init --user "$(id -u):$(id -g)" --volume "$PWD:/work" --env CI --env BLOOD_TEST_TIMEOUT_MS=300000 sausage-ci \
+            bun tools/ci_setup.ts "bun tools/release.ts check" "blood check" "blood lint" "blood test $packages" "bun test ./tools/"
+        env:
+          SHARDS: ${{ needs.plan.outputs.shards }}
+
+  release-container:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'release-container')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *bun
+      - run: bun tools/release.ts package --container --out "$RUNNER_TEMP/dist"
+
+  # It has no driver for Vulkan, so what draws is compiled and not run.
+  windows:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'windows')
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      SDL_AUDIO_DRIVER: dummy
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - *checkout
+      - uses: ./.github/actions/windows-setup
+      - run: blood check
+      - if: fromJSON(needs.plan.outputs.native).packages != ''
+        run: blood test ${{ fromJSON(needs.plan.outputs.native).packages }} --skip-tag gpu
+      - &voice
+        name: Voice
+        if: fromJSON(needs.plan.outputs.native).voice
+        shell: bash
+        run: |
+          bun packages/voice_native/tests/native.ts
+          # Others use the machine too, so what goes by the clock is told and does not count.
+          blood run --release examples/sandbox_voice -- --shared
+      - if: fromJSON(needs.plan.outputs.native).tools
+        run: |
+          # Bun launches Windows PowerShell 5.1. Let it discover its own modules.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          bun test ./tools/
+      - name: The installer, with a real archive
+        if: fromJSON(needs.plan.outputs.native).installers
+        run: |
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          bun tools/release.ts package --dirty --out dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:SAUSAGE_ARCHIVE = (Get-ChildItem dist/sausage-*.zip -File).FullName
+          bun test ./tools/install_ps1.test.ts
+
+  macos:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      SDL_AUDIO_DRIVER: dummy
+    steps:
+      - *checkout
+      - uses: ./.github/actions/mac-setup
+      - if: fromJSON(needs.plan.outputs.native).packages != ''
+        run: blood test ${{ fromJSON(needs.plan.outputs.native).packages }}
+      - *voice
+      - if: fromJSON(needs.plan.outputs.native).tools
+        run: bun test ./tools/
+      - name: The installer, with a real archive
+        if: fromJSON(needs.plan.outputs.native).installers
+        run: |
+          bun tools/release.ts package --dirty --out dist
+          SAUSAGE_ARCHIVE="$(ls "$PWD"/dist/sausage-*.tar.gz)" bun test ./tools/install_script.test.ts
+
+  # What the plan asks for has to have passed, and nothing else may have failed. All but `macos`: see the top.
+  ci-ok:
+    if: always()
+    needs: [plan, images, smoke, checks, test, image-check, release-container, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          jq -nr --argjson needs "$NEEDS" --argjson jobs "${JOBS:-[]}" '
+            $needs | to_entries[] | .key as $job | .value.result as $result
+            | (if $result == "success" or ($result == "skipped" and ($jobs + ["plan"] | index($job) | not)) then "ok   " else "WRONG" end) + " \($job): \($result)"' | tee result
+          ! grep -q '^WRONG' result
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          JOBS: ${{ needs.plan.outputs.jobs }}

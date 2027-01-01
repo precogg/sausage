@@ -1,0 +1,118 @@
+namespace observe
+
+priv fn spec_error(path: str, spec: VideoSpec) -> str {
+    try { spec.validate(path)?; "" } catch { d => d.code }
+}
+
+test "video spec validation catches bad sizes, fps, crf, path, and audio rate" {
+    assert spec_error("out.mp4", VideoSpec { width: 640u32, height: 360u32, fps: 60u32, crf: 18u32 }) == ""
+    assert spec_error("out.gif", VideoSpec { width: 63u32, height: 35u32, fps: 30u32 }) == ""
+    assert spec_error("", VideoSpec {}) == "video.bad_path"
+    assert spec_error("out.mp4", VideoSpec { width: 0u32, height: 360u32 }) == "video.bad_size"
+    assert spec_error("out.mp4", VideoSpec { width: 641u32, height: 360u32 }) == "video.odd_size"
+    assert spec_error("out.mp4", VideoSpec { width: 640u32, height: 360u32, fps: 0u32 }) == "video.bad_fps"
+    assert spec_error("out.mp4", VideoSpec { width: 640u32, height: 360u32, crf: 52u32 }) == "video.bad_crf"
+    assert spec_error("out.mp4", VideoSpec { width: 640u32, height: 360u32, audio_rate: 1000u32 }) == "video.bad_audio_rate"
+    assert spec_error("take.json", VideoSpec { width: 640u32, height: 360u32 }) == "video.bad_format" && spec_error("Out.MP4", VideoSpec { width: 640u32, height: 360u32 }) == ""
+    assert even_size(1u32) == 2u32 && even_size(641u32) == 640u32 && even_size(1280u32) == 1280u32
+}
+
+test "ffmpeg args adapt cleanly to mp4, webm, mkv, and gif" {
+    let mp4 = ffmpeg_video_args("clip.mp4", VideoSpec { width: 320u32, height: 240u32, fps: 60u32, crf: 20u32 })
+    assert mp4.contains("rawvideo") && mp4.contains("rgba") && mp4.contains("320x240") && mp4.contains("libx264") && mp4.contains("+faststart")
+    let webm = ffmpeg_video_args("clip.webm", VideoSpec { width: 320u32, height: 240u32, fps: 30u32, crf: 24u32 })
+    assert webm.contains("libvpx-vp9") && !webm.contains("+faststart")
+    let gif = ffmpeg_video_args("clip.gif", VideoSpec { width: 160u32, height: 120u32, fps: 15u32 })
+    assert gif.contains("-vf") && !gif.contains("libx264")
+    let mux = ffmpeg_mux_args("a.video.mp4", "a.audio.pcm", "a.mp4", VideoSpec { audio_rate: 48_000u32 })
+    assert mux.contains("f32le") && mux.contains("48000") && mux.contains("copy") && mux.contains("aac")
+}
+
+priv fn has_ffmpeg() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-version"]
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+}
+
+test "missing ffmpeg executable returns video.no_ffmpeg" {
+    provide { std.sys.Host } {
+        let code = try {
+            let v = VideoWriter.open("/tmp/sausage_missing_ffmpeg.mp4", VideoSpec { width: 64u32, height: 64u32, ffmpeg: "definitely-not-an-ffmpeg-binary-xyz" })?
+            v.abort()
+            ""
+        } catch { d => d.code }
+        assert code == "video.no_ffmpeg"
+    }
+}
+
+test "VideoWriter streams RGBA frames and synced stereo audio to a real mp4" {
+    provide { std.sys.Host } {
+        if !has_ffmpeg() { return }
+        let dir = "/tmp/sausage_video_test_${std.sys.Process.pid()}"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+
+        let out = "${dir}/demo.mp4"
+        let spec = VideoSpec { width: 64u32, height: 48u32, fps: 30u32, crf: 23u32, audio_rate: 48_000u32 }
+        let v = VideoWriter.open(out, spec)?
+
+        let err = try {
+            // Wrong frame size is rejected before touching the pipe.
+            let bad = try { v.write_frame([0u8; 4])?; "" } catch { d => d.code }
+            assert bad == "video.bad_frame"
+
+            // Write 10 frames (1/3 second) with a moving color bar and a 440 Hz tone.
+            let samples_per_frame = 48_000u64 / 30u64
+            let phase = 0.0f32
+            let step = 2.0f32 * 3.14159265f32 * 440.0f32 / 48_000.0f32
+            for f in 0u32..10u32 {
+                let c = Canvas.solid(64u32, 48u32, (f * 24u32).to_u8(), 40u8, (255u32 - f * 20u32).to_u8(), 255u8)
+                c.fill_rect(f * 5u32, 16u32, 12u32, 16u32, 255u8, 220u8, 60u8, 255u8)
+                v.write_frame(c.rgba.view_of())?
+                let pcm = Vec.with_capacity<f32>(samples_per_frame * 2u64)
+                for _ in 0..samples_per_frame {
+                    let s = std.f32.sin(phase) * 0.25f32
+                    pcm.push(s)
+                    pcm.push(s)
+                    phase += step
+                }
+                v.write_audio(pcm.view_of())?
+            }
+            Option<core.Diagnostic>.None
+        } catch { d => .Some(d) }
+        if err is .Some(d) {
+            v.abort()
+            fail d
+        }
+        let report = v.finish()?
+        assert report.frames == 10u64 && report.audio_frames == 16_000u64 && report.width == 64u32 && report.height == 48u32
+        let bytes = std.sys.Fs.read(out)?
+        assert bytes.len() > 256u64
+        // MP4 starts with an ftyp box (bytes 4..8 == "ftyp").
+        assert bytes[4] == 102u8 && bytes[5] == 116u8 && bytes[6] == 121u8 && bytes[7] == 112u8
+        // Temp files are cleaned up.
+        assert std.sys.Fs.list(dir)?.len() == 1u64
+    }
+}
+
+test "an export that fails leaves the files that were there, and none of its own" {
+    provide { std.sys.Host } {
+        if !has_ffmpeg() { return }
+        let dir = "/tmp/sausage_video_kept_${std.sys.Process.pid()}"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        let out = "${dir}/old.mp4"
+        for name in ["${out}", "${out}.video.mp4", "${out}.audio.pcm"] { std.sys.write_text(name, "mine")? }
+        let spec = VideoSpec { width: 64u32, height: 48u32, fps: 30u32, audio_rate: 48_000u32 }
+        // Without a frame, and given up after one.
+        let v = VideoWriter.open(out, spec)?
+        assert (try { let _ = v.finish()?; "" } catch { d => d.code }) == "video.empty"
+        let w = VideoWriter.open(out, spec)?
+        let refused = try { w.write_frame(Canvas.solid(64u32, 48u32, 1u8, 2u8, 3u8, 255u8).rgba.view_of())?; "" } catch { d => d.code }
+        w.abort()
+        assert refused == ""
+        for name in ["${out}", "${out}.video.mp4", "${out}.audio.pcm"] { assert std.sys.Fs.read_text(name)? == "mine" }
+        assert std.sys.Fs.list(dir)?.len() == 3u64
+    }
+}

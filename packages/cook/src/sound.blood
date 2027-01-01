@@ -1,0 +1,98 @@
+/// WAV and Ogg framing, plus full bounded Layer III validation when enabled.
+namespace cook
+
+/// Goes by what is in the file, as the mixer does, and not by its name.
+priv fn check_sound(b: [u8]) fails { core.Diagnostic } {
+    if holds(b, 0, "RIFF") && holds(b, 8, "WAVE") { return assets.check_wav(b)? }
+    if holds(b, 0, "OggS") { return check_ogg(b)? }
+    let looks = if b.is_empty() { "an empty file" } else if holds(b, 0, "ID3") || (b.len() > 1 && b[0] == 255u8 && (b[1] & 0xE6u8) == 0xE2u8) { "MP3" } else if holds(b, 0, "fLaC") { "FLAC" } else { "something else" }
+    fail assets.bad_sound("this is not a sound the engine plays", "WAV or OGG Vorbis", looks)
+}
+
+priv fn holds(b: [u8], at: u64, w: str) -> bool { at + w.len() <= b.len() && b[at..at + w.len()] == std.bytes.of_str(w).view_of() }
+
+/// Every page and its checksum: a decoder plays on past damage.
+priv fn check_ogg(b: [u8]) fails { core.Diagnostic } {
+    let table = ogg_table()
+    let at = 0u64
+    let ended = false
+    while at < b.len() {
+        if !holds(b, at, "OggS") { fail assets.damaged_sound("the OGG file has other bytes between its pages", "a page", "none at byte ${at}") }
+        let size = 27u64
+        if at + size > b.len() { fail assets.damaged_sound("the OGG file is cut off", "whole pages", "part of one") }
+        let parts = b[at + 26].to_u64()
+        size += parts
+        if at + size > b.len() { fail assets.damaged_sound("the OGG file is cut off", "whole pages", "part of one") }
+        for i in 0..parts { size += b[at + 27 + i].to_u64() }
+        if at + size > b.len() { fail assets.damaged_sound("the OGG file is cut off", "whole pages", "part of one") }
+        let page = b[at..at + size]
+        if ogg_sum(table.view_of(), page) != std.bytes.load_u32_le(page, 22) { fail assets.damaged_sound("the OGG file has changed since it was written", "right checksums", "a wrong one at byte ${at}") }
+        if at == 0 {
+            let head = 27 + parts
+            if !holds(page, head, "\x01vorbis") || page.len() < head + 16 { fail assets.bad_sound("the OGG file does not hold Vorbis", "Vorbis", if holds(page, head, "OpusHead") { "Opus" } else { "something else" }) }
+            assets.check_sound_shape(page[head + 11].to_u32(), std.bytes.load_u32_le(page, head + 12))?
+        }
+        ended = page[5] & 4u8 != 0u8
+        at += size
+    }
+    if !ended { fail assets.damaged_sound("the OGG file lacks its end", "a last page marked as such", "none") }
+}
+
+priv fn ogg_table() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u32..256u32 {
+        let c = i << 24u32
+        for _ in 0..8 { c = (c << 1u32) ^ (if c & 0x8000_0000u32 != 0u32 { 0x04C1_1DB7u32 } else { 0u32 }) }
+        out.push(c)
+    }
+    out
+}
+
+/// The checksum itself, at bytes 22 to 25, counts as zero.
+priv fn ogg_sum(table: [u32], page: [u8]) -> u32 {
+    let crc = 0u32
+    for i in 0..page.len() {
+        let x = if i >= 22 && i < 26 { 0u32 } else { page[i].to_u32() }
+        crc = (crc << 8u32) ^ table[(((crc >> 24u32) ^ x) & 255u32).to_u64()]
+    }
+    crc
+}
+
+priv const MP3_REVISION: str = "baudio.mp3@f153bb35295dcac128cccc9c97d8434ab084b5e0"
+priv const MP3_LIMIT: u64 = 16777216
+@derive(Copy, std.Json)
+pub struct Mp3View { pub rate: u32, pub channels: u64, pub frames: u64 }
+
+priv fn mp3_error(path: str, reason: str) -> core.Diagnostic {
+    core.Diagnostic { code: "sound.bad_mp3", path: path.clone(), expected: "complete Layer III frames up to 16 MiB", actual: reason.clone(), message: "cannot decode MP3: ${reason}", did_you_mean: "Layer III", fix: "${reason}: re-encode with ffmpeg -i IN.mp3 -map 0:a:0 -map_metadata -1 -c:a libmp3lame -b:a 192k OUT.mp3" }
+}
+
+priv fn validate_mp3(b: [u8]) -> Mp3View fails { baudio.mp3.Error } {
+    if b.len() > MP3_LIMIT { fail .TooLarge }
+    let reader = baudio.mp3.Decoder.new(b)?
+    let info = reader.info()
+    let block = [0.0f32; 2304]
+    let frames = 0u64
+    while true {
+        let n = reader.read_into(mut block)?
+        if n == 0 { break }
+        for x in block[..n * info.format.channels] { if !x.is_finite() { fail .InvalidData } }
+        frames += n
+    }
+    if frames != info.frames { fail .InvalidData }
+    Mp3View { frames, channels: info.format.channels, rate: info.format.sample_rate }
+}
+
+priv fn check_source(enabled: bool, path: str, b: [u8]) -> Option<Mp3View> fails { core.Diagnostic } {
+    let mp3 = path.ends_with(".mp3")
+    let likely = holds(b, 0, "ID3") || (b.len() > 1 && b[0] == 255u8 && (b[1] & 0xE6u8) == 0xE2u8)
+    if !enabled && (mp3 || likely) { fail assets.mp3_disabled(path) }
+    let suffix = if likely { ".mp3" } else if holds(b, 0, "RIFF") { ".wav" } else if holds(b, 0, "OggS") { ".ogg" } else { "" }
+    if (mp3 || likely) && !suffix.is_empty() && !path.ends_with(suffix) {
+        let right = "${path[..path.len() - 4]}${suffix}"
+        fail core.Diagnostic { code: "sound.suffix", path: path.clone(), message: "sound suffix disagrees with file", expected: suffix, actual: path.clone(), did_you_mean: right.clone(), fix: "rename to ${right}" }
+    }
+    if mp3 { return .Some(try { validate_mp3(b)? } catch { e => fail mp3_error(path, "${e}") }) }
+    try { check_sound(b)? } catch { d => fail core.Diagnostic { path: path.clone(), ..d } }
+    .None
+}

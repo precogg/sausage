@@ -1,0 +1,154 @@
+/// The order in which everything happens.
+namespace game
+
+pub const HZ: u32 = 60u32
+priv const DT: f32 = 1.0f32 / 60.0f32
+priv const TICK: time.SimTime = time.SimTime { subticks: time.SUBTICKS_PER_SEC / 60i64 }
+/// How far the watcher reaches, and how much a blow takes.
+priv const REACH: f32 = 1.7f32
+priv const BLOW: i64 = 10i64
+
+/// At the start, after every reload and after an edit of a file in assets/, always with a new show.
+pub fn on_reload(mut s: GameState, mut show: GameShow) needs { platform.Render, platform.Assets, platform.Audio, platform.Physics } {
+    platform.Audio.stop_all(0.05f32)
+    try { s.take(read_level()?)?; s.refit_dummies()? } catch { d => show.problems.push(move d) }
+    s.areas.reserve(OVERLAPS)
+    s.physics.reserve(OVERLAPS)
+    if s.yard.ensure_room() is .Some(d) { show.problems.push(move d) }
+    show.yard.jump(s.yard)
+    show.dress(s)
+    // A tick puts these where they belong too, but none may come for a while: the editor (F4) holds the game.
+    s.follow_dummies(mut show)
+    s.hang(show)
+}
+/// What is on a joint goes where the pose has it, and the doors to where they stand.
+priv fn GameState.hang(mut s: GameState, show: GameShow) {
+    let _ = scene.apply_socket_links(s.links, { _, joint => show.figure.joint(joint) }, mut s.graph)
+    set_doors(s.level, s.things, s.nodes, mut s.graph)
+    s.graph.propagate()
+}
+
+/// After the state went to another moment. Hums go on, as every tick puts them where their things are.
+pub fn on_rewind(s: GameState, mut show: GameShow) needs { platform.Audio, platform.Haptics } { show.events.clear(); show.figure.pose(s); show.yard.jump(s.yard) }
+
+/// 60 times a second.
+pub fn tick(mut s: GameState, mut show: GameShow, input: platform.InputFrame) needs { platform.Audio, platform.Physics, platform.Assets } {
+    s.tick += 1u64
+    s.clocks.step(TICK)
+    let seat = input.seats[0]
+    let pressed = seat.buttons & (s.held ^ 0xffff_ffffu32)
+    s.held = seat.buttons
+    if pressed & platform.BTN_NORTH != 0u32 { s.show_lines = !s.show_lines }
+    if pressed & platform.BTN_EAST != 0u32 { s.yard.switch_on() }
+    if s.watcher() is .Some(me) {
+        s.walk(me, core.V3.new(seat.move_x, 0.0f32, seat.move_y))
+        if pressed & platform.BTN_SOUTH != 0u32 { s.strike(me) }
+        if pressed & platform.BTN_WEST != 0u32 { s.turn_switch(me) }
+    }
+
+    // Physics moves what is loose. What the game drives goes to where the graph had it after the last tick.
+    s.physics.drive(s.graph, s.nodes)
+    for d in s.dummies { d.doll.drive(d.plan, 1.0f32) }
+    s.yard.work(mut show.yard.pool)
+    platform.Physics.step(DT)
+    let _ = s.physics.read_back(s.nodes, mut s.graph)
+    s.yard.settle()
+    s.follow_dummies(mut show)
+    show.events.clear()
+    let _ = s.physics.step_sensors(TICK, mut show.events)
+
+    // Then the graph: joints and doors, all that is on something, and who is where.
+    show.figure.pose(s)
+    s.hang(show)
+    s.areas.follow(s.graph)
+    s.areas.step(s.clocks, mut show.events)
+    s.mind_doors()
+    s.mind_pads()
+    if s.watcher() is .Some(me) && marker(s.level, "way_out") is .Some(i) && s.level.entries[i].marker is .Some(m) { s.out = s.world_of(i).pos.distance(s.world_of(me).pos) <= m.radius }
+
+    show.hear(s)
+    show.sounds.tick(s.clocks)
+}
+
+/// The watcher goes where the stick points, and turns there.
+priv fn GameState.walk(mut s: GameState, me: u64, stick: core.V3) needs { platform.Physics } {
+    let .Person { v: p } = s.things[me].data else { return }
+    let speed = std.num.min(1.0f32, stick.len()) * p.speed
+    let way = stick.normalized().scale(speed)
+    // Whatever falls goes on falling.
+    let (now, body, at) = ([platform.BodyObs {}], s.physics.body_of(me), s.world_of(me))
+    let _ = platform.Physics.capture([body], mut now)
+    platform.Physics.flush([platform.BodyCmd { id: body, flags: platform.CMD_SET_VEL, ix: way.x, iy: now[0].vel_y, iz: way.z }])
+    if speed > 0.05f32 { at.rot = core.Quat.nlerp(at.rot, core.Quat.look_rotation(way.normalized(), core.V3 { y: 1.0f32 }), 0.25f32); let _ = s.graph.set_local(s.nodes[me], at) }
+    s.paced = if (speed > 0.05f32) == (s.pace > 0.05f32) { s.paced + DT } else { 0.0f32 }
+    s.pace = speed
+}
+
+/// Hits the nearest crate or dummy in front.
+priv fn GameState.strike(mut s: GameState, me: u64) needs { platform.Physics } {
+    let at = s.world_of(me)
+    let way = at.rot.forward()
+    let (best, near) = (Option.None<u64>, REACH)
+    for i in 0..s.things.len() {
+        let .Crate = s.things[i].data else { continue }
+        let to = s.world_of(i).pos.sub(at.pos)
+        if to.len() < near && to.normalized().dot(way) > 0.3f32 { best = .Some(i); near = to.len() }
+    }
+    if best is .Some(i) { s.hit(i, BLOW, way) }
+    for d in s.dummies {
+        let seen = [platform.BodyObs {}; 3]
+        if d.doll.bodies.len() < 3 { continue }
+        let _ = platform.Physics.capture(d.doll.bodies.view_of()[0..3], mut seen)
+        let to = seen[0].position().sub(at.pos)
+        if to.len() < REACH && to.normalized().dot(way) > 0.3f32 { push(seen[2].id, way.scale(40.0f32)) }
+    }
+}
+priv fn push(body: u32, by: core.V3) needs { platform.Physics } { platform.Physics.flush([platform.BodyCmd { id: body, flags: platform.CMD_IMPULSE, ix: by.x, iy: by.y, iz: by.z }]) }
+pub fn GameState.hit(mut s: GameState, i: u64, by: i64, way: core.V3) needs { platform.Physics } {
+    // Taken out and put back, so that its texts are not copied.
+    let d = std.mem.replace(mut s.things[i].data, .None)
+    s.things[i].data = match move d {
+        .Crate { v } => { let c = move v; let _ = c.hit(by); push(s.physics.body_of(i), way.scale(s.physics.things[i].made.mass * 1.5f32)); .Crate(move c) },
+        other => other,
+    }
+}
+
+/// The nearest lamp that has a switch.
+priv fn GameState.turn_switch(mut s: GameState, me: u64) {
+    let at = s.world_of(me).pos
+    let (best, near) = (Option.None<u64>, 2.5f32)
+    for i in 0..s.things.len() {
+        if !s.level.entries[i].tags.contains("switch") { continue }
+        let far = s.world_of(i).pos.distance(at)
+        if far < near { best = .Some(i); near = far }
+    }
+    if best is .Some(i) { s.flip(i) }
+}
+
+pub fn GameState.flip(mut s: GameState, i: u64) { if s.things[i].data is .Flame { v: f } { s.things[i].data = .Flame(sim.Flame { lit: !f.lit, ..f }) } }
+
+/// For the boxes that are drawn for the dummies.
+priv fn GameState.follow_dummies(s: GameState, mut show: GameShow) needs { platform.Physics } {
+    let first = 0u64
+    for d in s.dummies {
+        let end = first + d.doll.bodies.len()
+        if end <= show.straw.len() { let _ = platform.Physics.capture(d.doll.bodies.view_of(), mut show.straw.slice_mut(first, end)) }
+        first = end
+    }
+}
+
+priv fn GameState.mind_doors(mut s: GameState) {
+    for i in 0..s.level.entries.len() {
+        let .Door { v } = s.things[i].data else { continue }
+        let d = v
+        d.step(s.is_in(i), DT)
+        s.things[i].data = .Door(d)
+    }
+}
+/// Whether somebody is in the area of a thing.
+priv fn GameState.is_in(s: GameState, i: u64) -> bool { s.areas.overlaps().inside().any({ o => o.area == s.physics.things[i].area }) }
+
+/// Counts what lies on each pad.
+priv fn GameState.mind_pads(mut s: GameState) {
+    for i in 0..s.things.len() { if s.things[i].data is .Pad { v: p } { s.things[i].data = .Pad(sim.Pad { on_it: s.physics.count_in(i).to_u32(), ..p }) } }
+}

@@ -1,0 +1,155 @@
+namespace gpu_bgpu
+
+pub linear struct Session { priv device: bgpu.Device, priv surface: Option<bgpu.Surface>, priv state: u64 }
+priv struct State {
+    reads: platform.Reads = platform.Reads {}
+    staging: [Option<bgpu.Buffer>; 4] = [.None; 4]
+    screen: Option<Image> = .None
+    format: bgpu_types.TextureFormat = .Rgba8Unorm
+    width: u32
+    height: u32
+    uniforms: bgpu.Buffer
+    upload: std.bytes.Bytes = std.bytes.Bytes.new()
+    stats: Stats = Stats {}
+    error: str = ""
+    images: Table<Image> = Table {}
+    shaders: Table<Shader> = Table {}
+    buffers: Table<bgpu.Buffer> = Table {}
+    samplers: Table<bgpu.Sampler> = Table {}
+    groups: Vec<CachedGroup> = []
+    pipes: Table<Pipe> = Table {}
+    mips: Mips = Mips {}
+}
+
+@derive(Copy, std.Json)
+pub struct Stats {
+    pub submits: u64 = 0, pub draws: u64 = 0, pub readbacks: u64 = 0
+    /// Chains of smaller copies that were made, and what the device had to make for them: modules, samplers, layouts, pipelines, views and
+    /// groups. The second stands still once every target that is drawn to was drawn to once.
+    pub mip_chains: u64 = 0, pub mip_resources: u64 = 0
+}
+
+pub fn Stats.text(s: Stats) -> str { "${s.submits} submissions, ${s.draws} draws, ${s.readbacks} readbacks, ${s.mip_chains} mip chains with ${s.mip_resources} resources" }
+
+pub fn Session.stats(s: Session) -> Stats { std.hot.with_box<State, Stats>(s.state) { state => state.stats } }
+pub fn Session.read_stats(s: Session) -> platform.ReadStats { std.hot.with_box<State, platform.ReadStats>(s.state) { state => state.reads.stats } }
+
+pub fn Session.headless(width: u32, height: u32) -> Session needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let instance = bgpu.Instance.new()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let device = adapter.request_device()?
+    device.keep_errors()
+    errdefer device.close()
+    let screen = device.create_texture(size: .{ width, height, depth_or_array_layers: 1 }, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
+    let uniforms = device.create_buffer(size: 16777216, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.UNIFORM)
+    let image = Image { texture: screen, view: device.create_view(screen) }
+    let errors = device.take_errors()
+    if !errors.is_empty() { fail errors[0].clone() }
+    Session { device: move device, surface: .None, state: std.hot.box_new(State { screen: .Some(image), uniforms, width, height }) }
+}
+
+pub fn Session.close(move session: Session) needs { bgpu.Gpu, std.Log } {
+    let Session { device, state, surface } = move session
+    if std.os.target() is .Wasm {
+        let s = std.hot.box_take<State>(state)
+        for i in 0..4 { if s.reads.stats.state[i] != 0 { bgpu_hal.web.Js.capture_cancel(i.to_u32(), s.reads.tickets[i].generation) } }
+        std.hot.box_put(state, move s)
+    }
+    match move surface { .Some(window) => window.close(), .None => () }
+    device.close()
+    std.hot.box_drop<State>(state)
+}
+
+/// The caller owns the native window until the session closes.
+pub fn Session.window(handle: bgpu_core.WindowHandle, width: u32, height: u32) -> Session needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let display: Option<bgpu_types.RawDisplayHandle> = if handle.window is .Web && handle.display is .None { .Some(bgpu_types.RawDisplayHandle.Web) } else { handle.display }
+    let instance = bgpu.Instance.new(display: display)
+    defer instance.close()
+    let surface = instance.create_surface(handle)?
+    errdefer surface.close()
+    let adapter = instance.request_adapter(compatible_surface: .Some(surface))?
+    defer adapter.close()
+    let config = surface.get_default_config(adapter, width, height) ?? fail bgpu.Error { kind: .Unavailable, message: "no compatible surface configuration" }
+    let format = config.format.remove_srgb_suffix()
+    if surface.get_capabilities(adapter).formats.contains(format) { config.format = format }
+    if format != config.format { config.view_formats = [format] }
+    let device = adapter.request_device()?
+    errdefer device.close()
+    device.keep_errors()
+    surface.configure(device, config)
+    let uniforms = device.create_buffer(size: 16777216, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.UNIFORM)
+    let errors = device.take_errors()
+    if !errors.is_empty() { fail errors[0].clone() }
+    Session { device: move device, surface: .Some(move surface), state: std.hot.box_new(State { format, uniforms, width, height }) }
+}
+
+pub fn Session.resize(session: Session, width: u32, height: u32) -> bool needs { bgpu.Gpu, std.Log } {
+    if width == 0u32 || height == 0u32 { return false }
+    let s = std.hot.box_take<State>(session.state)
+    defer std.hot.box_put(session.state, move s)
+    if State.lost(mut s) { return false }
+    if session.surface is .Some(surface) {
+        let config = surface.get_configuration() ?? return false
+        config.width = width
+        config.height = height
+        surface.configure(session.device, config)
+        if !State.checked(mut s, session.device) { return false }
+    } else {
+        let texture = session.device.create_texture(size: .{ width, height, depth_or_array_layers: 1 }, format: s.format,
+            usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
+        let view = session.device.create_view(texture)
+        if !State.checked(mut s, session.device) { session.device.drop(view); session.device.drop(texture); return false }
+        forget_groups(mut s, session.device)
+        if s.screen is .Some(old) { session.device.drop(old.view); session.device.drop(old.texture) }
+        s.screen = .Some(Image { texture, view })
+    }
+    s.width = width
+    s.height = height
+    true
+}
+
+pub fn Session.native(handle: platform.NativeWindow, width: u32, height: u32) -> Session needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let raw: bgpu_core.WindowHandle = match handle {
+        .Win32 { hwnd, instance } => .{ display: .Some(.Windows), window: .Win32 { hwnd, hinstance: instance } },
+        .AppKit { view_id } => .{ display: .Some(.AppKit), window: .AppKit { ns_view: view_id } },
+        .Wayland { display, surface } => .{ display: .Some(.Wayland { display }), window: .Wayland { surface } },
+        .Xlib { display, window, screen } => .{ display: .Some(.Xlib { display, screen }), window: .Xlib { window } },
+    }
+    Session.window(raw, width, height)?
+}
+
+fn State.lost(mut s: State) -> bool needs { bgpu.Gpu } {
+    if std.os.target() is .Wasm && bgpu_hal.web.Js.lost() != 0u32 {
+        // All of it went with the device, and so did what it was made for.
+        s.mips = Mips {}
+        s.error = "gpu.device_lost\nWebGPU device lost"
+        return true
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct AsyncError {
+    pub label: str
+    pub code: str
+    pub message: str
+    pub pipeline: u32 = 0u32
+    pub frame: u64 = 0u64
+}
+
+/// One WebGPU device per host. Late errors never consume the synchronous failure slot.
+pub fn Session.take_async_errors(_s: Session) -> Vec<AsyncError> needs { bgpu.Gpu } {
+    if std.os.target() is .Wasm {
+        let bytes: Vec<u8> = []
+        let n = bgpu_hal.web.Js.errors(mut bytes)
+        if n == 0u32 { return [] }
+        bytes = Vec.filled(n.to_u64(), 0u8)
+        let _ = bgpu_hal.web.Js.errors(mut bytes)
+        return try { std.json.decode_bytes<Vec<AsyncError>>(bytes)? } catch {
+            std.json.Bad { .. } => [AsyncError { label: "host", code: "gpu.bad_errors", message: "invalid WebGPU error queue" }]
+        }
+    }
+    []
+}

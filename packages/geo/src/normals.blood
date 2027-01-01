@@ -1,0 +1,303 @@
+/// Which way faces look, and how light runs over their edges.
+namespace geo
+
+@derive(Copy, Eq, std.Json)
+pub enum NormalMode {
+    /// Every triangle by itself.
+    Flat
+    /// All that meet in one place share a normal.
+    Smooth
+    /// Smooth, but for edges where two faces turn by more than this many degrees.
+    Crease { angle_deg: f32 }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum WindingHint {
+    /// All face this way: ground, a wall, a sign.
+    Toward { dir: core.V3 }
+    AwayFrom { point: core.V3 }
+    /// Away from a line: a column, a pipe.
+    AwayFromAxis { point: core.V3, axis: core.V3 }
+    /// Closed shells, each outside out, whatever the winding of their faces was. A hollow in a solid is a shell too: make
+    /// it apart, and `flip` it.
+    Closed
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeKey { low: u32, high: u32 }
+
+/// The triangles along each edge. Side `i * 3 + k` goes from corner k of triangle i to the next corner.
+priv struct Edges { first: Map<EdgeKey, u32> = Map.new<EdgeKey, u32>(), next: Vec<u32> = [] }
+priv const NO_SIDE: u32 = 0xffffffffu32
+
+priv fn corner_at(b: MeshBuilder, side: u64) -> u32 {
+    let t = b.triangles[side / 3]
+    match side % 3 { 0 => t.a, 1 => t.b, _ => t.c }
+}
+priv fn next_corner(side: u64) -> u64 { if side % 3 == 2 { side - 2 } else { side + 1 } }
+
+/// Without what has no area.
+priv fn edges_of(b: MeshBuilder, places: [u32]) -> Edges {
+    let out = Edges { next: Vec.filled<u32>(b.triangles.len() * 3, NO_SIDE) }
+    for i in 0..b.triangles.len() {
+        if is_degenerate(b, b.triangles[i]) { continue }
+        for side in i * 3..i * 3 + 3 {
+            let (p, q) = (places[corner_at(b, side).to_u64()], places[corner_at(b, next_corner(side)).to_u64()])
+            let key = EdgeKey { low: std.num.min(p, q), high: std.num.max(p, q) }
+            out.next[side] = out.first.lookup(key) ?? NO_SIDE
+            out.first.insert(key, side.to_u32())
+        }
+    }
+    out
+}
+
+/// Edges that do not have a face on each side: 0 for a closed solid. Faces count as neighbours when their corners are in
+/// exactly the same places.
+pub fn MeshBuilder.open_edges(b: MeshBuilder) -> u32 {
+    count_bad_edges(b, false)
+}
+
+/// Count welded edges without exactly two faces of opposite winding.
+pub fn MeshBuilder.bad_shell_edges(b: MeshBuilder) -> u32 { count_bad_edges(b, true) }
+
+priv fn count_bad_edges(b: MeshBuilder, strict: bool) -> u32 {
+    let places = weld(b)
+    let edges = edges_of(b, places.view_of())
+    let open = 0u32
+    for first in edges.first.values_view() {
+        let (up, down, side) = (0u32, 0u32, first)
+        while side != NO_SIDE {
+            if places[corner_at(b, side.to_u64()).to_u64()] < places[corner_at(b, next_corner(side.to_u64())).to_u64()] { up += 1u32 } else { down += 1u32 }
+            side = edges.next[side.to_u64()]
+        }
+        if up != down || strict && up != 1u32 { open += 1u32 }
+    }
+    open
+}
+
+/// Cubic metres inside of closed shells. Below 0 when they are inside out, and without a meaning for open ones.
+pub fn MeshBuilder.signed_volume(b: MeshBuilder) -> f32 {
+    if b.vertices.is_empty() { return 0.0f32 }
+    let from = b.vertices[0].pos
+    let sum = 0.0f64
+    for t in b.triangles { sum += volume_from(b, t, from) }
+    sum.to_f32()
+}
+priv fn volume_from(b: MeshBuilder, t: Triangle, from: core.V3) -> f64 {
+    let p = b.vertices[t.a.to_u64()].pos.sub(from)
+    (p.dot(face_cross(b, t)) / 6.0f32).to_f64()
+}
+
+priv fn root_of(mut up: Vec<u32>, i: u64) -> u64 {
+    let at = i
+    while up[at].to_u64() != at {
+        up[at] = up[up[at].to_u64()]
+        at = up[at].to_u64()
+    }
+    at
+}
+priv fn join(mut up: Vec<u32>, i: u64, j: u64) {
+    let (p, q) = (root_of(mut up, i), root_of(mut up, j))
+    if p < q { up[q] = p.to_u32() } else { up[p] = q.to_u32() }
+}
+
+/// New normals for all of it, from its faces. Vertices are split where an edge is hard, and joined again where it is not;
+/// two that differ in their texture coordinates stay apart, but look the same.
+pub fn MeshBuilder.compute_normals(mut b: MeshBuilder, mode: NormalMode) fails { core.Diagnostic } {
+    if mode is .Crease(deg) {
+        if !(deg >= 0.0f32 && deg <= 180.0f32) { fail bad("bad_angle", "angle_deg", "a crease is an angle between two faces", "0 to 180", "${deg}", "40 keeps the edges of a box and rounds a cylinder") }
+    }
+    let n = b.triangles.len() * 3
+    let faces = [if is_degenerate(b, t) { core.V3.zero() } else { unit(face_cross(b, t)) } for t in b.triangles]
+    let group: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { group.push(i.to_u32()) }
+    if !(mode is .Flat) {
+        let places = weld(b)
+        match mode {
+            .Crease { angle_deg } => {
+                let least = std.f32.cos(angle_deg * PI / 180.0f32) - 1e-5f32
+                let edges = edges_of(b, places.view_of())
+                for first in edges.first.values_view() {
+                    let side = first
+                    while side != NO_SIDE {
+                        let other = edges.next[side.to_u64()]
+                        while other != NO_SIDE {
+                            let (s, o) = (side.to_u64(), other.to_u64())
+                            if faces[s / 3].dot(faces[o / 3]) >= least {
+                                let (s2, o2) = (next_corner(s), next_corner(o))
+                                let same = places[corner_at(b, s).to_u64()] == places[corner_at(b, o).to_u64()]
+                                join(mut group, s, if same { o } else { o2 })
+                                join(mut group, s2, if same { o2 } else { o })
+                            }
+                            other = edges.next[other.to_u64()]
+                        }
+                        side = edges.next[side.to_u64()]
+                    }
+                }
+            },
+            _ => {
+                let first = Vec.filled<u32>(b.vertices.len(), NO_SIDE)
+                for i in 0..n {
+                    let place = places[corner_at(b, i).to_u64()].to_u64()
+                    if first[place] == NO_SIDE { first[place] = i.to_u32() } else { join(mut group, i, first[place].to_u64()) }
+                }
+            },
+        }
+    }
+    let places = [v.pos for v in b.vertices]
+    let normals = corner_normals(b, places.view_of(), mut group)
+    // What each key makes of them, with the same edges, before the vertices are cut apart.
+    let turned: Vec<Vec<core.V3>> = []
+    for s in b.shapes {
+        let moved = [places[i].add(s.move_of(i).pos) for i in 0..places.len()]
+        turned.push(corner_normals(b, moved.view_of(), mut group))
+    }
+    let (corners, keys) = (Vec.with_capacity<Vertex>(n), Vec.with_capacity<u64>(n))
+    for i in 0..n {
+        corners.push(Vertex { normal: normals[i], ..b.vertices[corner_at(b, i).to_u64()] })
+        keys.push(root_of(mut group, i))
+    }
+    let made_of = recut(mut b, corners.view_of(), keys.view_of())
+    for k in 0..b.shapes.len() {
+        let moves = [ShapeMove { pos: b.shapes[k].move_of(v.to_u64()).pos, normal: turned[k][made_of[v.to_u64()]].sub(normals[made_of[v.to_u64()]]) } for v in 0u32..made_of.len().to_u32()]
+        b.shapes[k].moves = moves
+    }
+}
+
+/// The normal of each corner of each triangle with the vertices at `places`, from the faces of its group.
+priv fn corner_normals(b: MeshBuilder, places: [core.V3], mut group: Vec<u32>) -> Vec<core.V3> {
+    let n = b.triangles.len() * 3
+    let faces = Vec.with_capacity<core.V3>(b.triangles.len())
+    for t in b.triangles {
+        let (p, q, r) = (places[t.a.to_u64()], places[t.b.to_u64()], places[t.c.to_u64()])
+        faces.push(if is_thin(p, q, r) { core.V3.zero() } else { unit(q.sub(p).cross(r.sub(p))) })
+    }
+    // Each face counts by its angle at the corner, so that how a flat side is cut into triangles does not show.
+    let sums = Vec.filled<core.V3>(n, core.V3.zero())
+    for i in 0..n {
+        let at = places[corner_at(b, i).to_u64()]
+        let ahead = next_corner(i)
+        let (u, v) = (unit(places[corner_at(b, ahead).to_u64()].sub(at)), unit(places[corner_at(b, next_corner(ahead)).to_u64()].sub(at)))
+        let root = root_of(mut group, i)
+        sums[root] = sums[root].add(faces[i / 3].scale(std.f32.atan2(u.cross(v).len(), u.dot(v))))
+    }
+    let out = Vec.with_capacity<core.V3>(n)
+    for i in 0..n {
+        let sum = unit(sums[root_of(mut group, i)])
+        out.push(if sum != core.V3.zero() { sum } else if faces[i / 3] != core.V3.zero() { faces[i / 3] } else { core.V3.new(0.0f32, 1.0f32, 0.0f32) })
+    }
+    out
+}
+
+/// Turns it inside out.
+pub fn MeshBuilder.flip(mut b: MeshBuilder) {
+    turn_faces(mut b)
+    for v in mut b.vertices { v.normal = v.normal.scale(-1.0f32) }
+    turn_shape_normals(mut b, Vec.filled<bool>(b.vertices.len(), true).view_of())
+}
+priv fn turn_faces(mut b: MeshBuilder) {
+    for i in 0..b.triangles.len() {
+        let t = b.triangles[i]
+        b.triangles[i] = Triangle { a: t.a, b: t.c, c: t.b, group: t.group }
+    }
+}
+
+/// Turns the faces that look the wrong way, with their normals.
+pub fn MeshBuilder.enforce_winding(mut b: MeshBuilder, hint: WindingHint) fails { core.Diagnostic } {
+    let turn = match hint {
+        .Toward { dir } => {
+            check_direction("dir", dir)?
+            [face_cross(b, t).dot(dir) < 0.0f32 for t in b.triangles]
+        },
+        .AwayFrom { point } => {
+            check_points3("point", [point])?
+            [face_cross(b, t).dot(middle(b, t).sub(point)) < 0.0f32 for t in b.triangles]
+        },
+        .AwayFromAxis { point, axis } => {
+            check_points3("point", [point])?
+            check_direction("axis", axis)?
+            let along = unit(axis)
+            let turn = Vec.with_capacity<bool>(b.triangles.len())
+            for t in b.triangles {
+                let out = middle(b, t).sub(point)
+                turn.push(face_cross(b, t).dot(out.sub(along.scale(out.dot(along)))) < 0.0f32)
+            }
+            turn
+        },
+        .Closed => outside_out(b)?,
+    }
+    let (corners, keys) = (Vec.with_capacity<Vertex>(turn.len() * 3), Vec.with_capacity<u64>(turn.len() * 3))
+    for i in 0..turn.len() {
+        let t = b.triangles[i]
+        if turn[i] { b.triangles[i] = Triangle { a: t.a, b: t.c, c: t.b, group: t.group } }
+        let face = face_cross(b, b.triangles[i])
+        for side in i * 3..i * 3 + 3 {
+            let v = b.vertices[corner_at(b, side).to_u64()]
+            let wrong = turn[i] && v.normal.dot(face) < 0.0f32
+            corners.push(Vertex { normal: if wrong { v.normal.scale(-1.0f32) } else { v.normal }, ..v })
+            keys.push(if wrong { 1u64 } else { 0u64 })
+        }
+    }
+    let made_of = recut(mut b, corners.view_of(), keys.view_of())
+    if !b.shapes.is_empty() { turn_shape_normals(mut b, [keys[c] == 1u64 for c in made_of].view_of()) }
+}
+
+priv fn middle(b: MeshBuilder, t: Triangle) -> core.V3 {
+    b.vertices[t.a.to_u64()].pos.add(b.vertices[t.b.to_u64()].pos).add(b.vertices[t.c.to_u64()].pos).scale(1.0f32 / 3.0f32)
+}
+priv fn check_direction(field: str, d: core.V3) fails { core.Diagnostic } {
+    check_points3(field, [d])?
+    if d == core.V3.zero() { fail bad("no_direction", field, "${field} points nowhere", "a direction", std.json.encode(d), "use (0, 1, 0) for up") }
+}
+
+/// Which faces to turn. Goes from face to face over their edges, so that all of one shell agree, and then by its volume.
+priv fn outside_out(b: MeshBuilder) -> Vec<bool> fails { core.Diagnostic } {
+    let open = 0u32
+    let places = weld(b)
+    let edges = edges_of(b, places.view_of())
+    let beside = Vec.filled<u32>(b.triangles.len() * 3, NO_SIDE)
+    for first in edges.first.values_view() {
+        let (count, side) = (0u32, first)
+        while side != NO_SIDE { count += 1u32; side = edges.next[side.to_u64()] }
+        if count % 2u32 == 1u32 { open += 1u32 }
+        if count == 2u32 {
+            let other = edges.next[first.to_u64()]
+            beside[first.to_u64()] = other
+            beside[other.to_u64()] = first
+        }
+    }
+    if open > 0u32 { fail bad("open_shell", "hint", "${open} edges have a face on one side only, so there is no outside", "a closed shell", "${open} open edges", "close it with caps, or use the hint Toward or AwayFrom") }
+    let turn = Vec.filled<bool>(b.triangles.len(), false)
+    let seen = Vec.filled<bool>(b.triangles.len(), false)
+    let shell: Vec<u32> = []
+    for start in 0..b.triangles.len() {
+        if seen[start] { continue }
+        seen[start] = true
+        shell.clear()
+        shell.push(start.to_u32())
+        let next = 0u64
+        while next < shell.len() {
+            let i = shell[next].to_u64()
+            next += 1
+            for side in i * 3..i * 3 + 3 {
+                if beside[side] == NO_SIDE { continue }
+                let o = beside[side].to_u64()
+                // Two that agree go along their edge in opposite directions.
+                let agree = places[corner_at(b, side).to_u64()] != places[corner_at(b, o).to_u64()]
+                let want = if agree { turn[i] } else { !turn[i] }
+                if !seen[o / 3] {
+                    seen[o / 3] = true
+                    turn[o / 3] = want
+                    shell.push((o / 3).to_u32())
+                } else if turn[o / 3] != want {
+                    fail bad("one_sided", "hint", "the surface has only one side", "a shell with an inside and an outside", "a twisted band", "build it without the twist")
+                }
+            }
+        }
+        let from = b.vertices[b.triangles[start].a.to_u64()].pos
+        let volume = 0.0f64
+        for i in shell { volume += volume_from(b, b.triangles[i.to_u64()], from) * if turn[i.to_u64()] { -1.0f64 } else { 1.0f64 } }
+        if volume < 0.0f64 { for i in shell { turn[i.to_u64()] = !turn[i.to_u64()] } }
+    }
+    turn
+}

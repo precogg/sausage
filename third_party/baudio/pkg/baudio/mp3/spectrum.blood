@@ -1,0 +1,134 @@
+/// Scale factors, requantization and reordering from coded order to subband order.
+namespace baudio.mp3
+
+// Decode the four field widths and their partition row. MPEG-2/2.5
+// packs them as a mixed-radix number in one of three ranges.
+priv fn widths(h: Header, g: Granule, mut sizes: [u64]) -> u64 {
+    if h.mpeg1 {
+        let code = SCALE_BITS[g.compress].to_u64()
+        sizes[0] = code >> 2
+        sizes[1] = code >> 2
+        sizes[2] = code & 3
+        sizes[3] = code & 3
+        return 0
+    }
+    let row = if g.compress < 400 { 0u64 } else if g.compress < 500 { 1u64 } else { 2u64 }
+    let code = g.compress - (if row == 0 { 0u64 } else if row == 1 { 400u64 } else { 500u64 })
+    for i in 0..4 {
+        let index = 3 - i
+        let radix = RADICES[row * 4 + index].to_u64()
+        sizes[index] = code % radix
+        code /= radix
+    }
+    row + 1
+}
+
+priv fn factors(mut bits: Bits, h: Header, g: Granule, mut scales: [u64]) fails { Error } {
+    let sizes: [u64; 4] = [0, 0, 0, 0]
+    let row = widths(h, g, mut sizes)
+    let kind = if g.block != 2 { 0u64 } else if g.mixed { 1u64 } else { 2u64 }
+    let index = kind * 28 + row * 4
+    let at = 0u64
+    for i in 0..4 {
+        let count = PARTITIONS[index + i].to_u64()
+        // SCFSI refers to the previous granule of this channel.
+        if g.reuse & (8u64 >> i) == 0 {
+            for j in at..at + count { scales[j] = take(mut bits, sizes[i])? }
+        }
+        at += count
+    }
+    for j in at..scales.len() { scales[j] = 0 }
+}
+
+priv fn multiplier(g: Granule, factor: u64, subgain: u64) -> f64 {
+    let exponent = g.gain.to_f64() - 210.0 - (g.scale * factor + 8 * subgain).to_f64()
+    2.0f64.pow(exponent * 0.25)
+}
+
+priv fn spectrum(h: Header, g: Granule, scales: [u64], coded: [f64], mut dst: [f64]) {
+    let long = if g.block != 2 { 22u64 } else if !g.mixed { 0u64 } else if h.mpeg1 { 8u64 } else { 6u64 }
+    let at = 0u64
+    for band in 0..long {
+        let factor = scales[band]
+        if g.pre && band >= 11 && band < 21 { factor += PREAMP[band - 11].to_u64() }
+        let gain = multiplier(g, factor, 0)
+        let width = LONG_BANDS[h.rate_index * 22 + band].to_u64()
+        for i in at..at + width { dst[i] = coded[i] * gain }
+        at += width
+    }
+    if g.block == 2 {
+        let first = if g.mixed { 3u64 } else { 0u64 }
+        for band in first..13 {
+            let width = SHORT_BANDS[h.rate_index * 13 + band].to_u64()
+            for window in 0..3 {
+                let factor = scales[long + (band - first) * 3 + window]
+                let gain = multiplier(g, factor, g.subgain[window])
+                for i in 0..width {
+                    dst[at + i * 3 + window] = coded[at + window * width + i] * gain
+                }
+            }
+            at += width * 3
+        }
+    }
+}
+
+// MPEG-1 intensity positions in dr_mp3's g_pan. Position 7 disables
+// intensity for one band, which can still use mid/side coding.
+priv const PAN: [f64; 7] = [0.0, 0.2113248654051871, 0.3660254037844386, 0.5, 0.6339745962155614, 0.7886751345948129, 1.0]
+
+priv fn stereo_band(mut bins: [f64], start: u64, width: u64, stride: u64,
+                    position: u64, midside: bool, above: bool) -> bool {
+    let active = above
+    if active {
+        for j in 0..width {
+            if bins[576 + start + j * stride] != 0.0 { active = false }
+        }
+    }
+    for j in 0..width {
+        let i = start + j * stride
+        let left = bins[i]
+        let right = bins[576 + i]
+        if active && position < 7 {
+            bins[i] = left * PAN[position]
+            bins[576 + i] = left * PAN[6 - position]
+        } else if midside {
+            bins[i] = (left + right) * 0.7071067811865476
+            bins[576 + i] = (left - right) * 0.7071067811865476
+        }
+    }
+    active
+}
+
+// Walk down from the top of each window until the first coded right
+// band. The last band inherits the preceding band's intensity position.
+priv fn joint(h: Header, left: Granule, right: Granule, scales: [u64], mut bins: [f64]) fails { Error } {
+    if !h.intensity {
+        let _ = stereo_band(mut bins, 0, 576, 1, 7, h.midside, false)
+        return
+    }
+    if left.block != right.block || left.mixed != right.mixed { fail .InvalidSideInfo }
+    let at = 576u64
+    let above = true
+    let count = 22u64
+    if right.block == 2 {
+        count = if right.mixed { 8 } else { 0 }
+        let first = if right.mixed { 3u64 } else { 0u64 }
+        let high: [bool; 3] = [true, true, true]
+        for offset in 0..13 - first {
+            let band = 12 - offset
+            let width = SHORT_BANDS[h.rate_index * 13 + band].to_u64()
+            let index = count + (std.num.min(band, 11) - first) * 3
+            at -= 3 * width
+            for w in 0..3 {
+                high[w] = stereo_band(mut bins, at + w, width, 3, scales[index + w], h.midside, high[w])
+            }
+        }
+        above = high[0] && high[1] && high[2]
+    }
+    for offset in 0..count {
+        let band = count - 1 - offset
+        let width = LONG_BANDS[h.rate_index * 22 + band].to_u64()
+        at -= width
+        above = stereo_band(mut bins, at, width, 1, scales[std.num.min(band, 20)], h.midside, above)
+    }
+}

@@ -1,0 +1,276 @@
+/// Links that only so many can be on at once: who has a slot, and who waits for one. See ADR 0082, section 6.
+///
+/// Who comes first goes first. In each tick bodies ask, and `LinkPool.tick` at the start of the next one gives out what is free. So it
+/// does not matter in which order they ask.
+///
+/// A slot cannot get lost. Who does not ask any more, as it is gone or wants something else, is out of the line after
+/// `SILENT_TICKS`, and who is on a link is off it after the `timeout_ticks` of that.
+namespace nav
+
+/// How far somebody has got with a link.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub enum LinkPhase {
+    /// None is near.
+    None,
+    /// It has asked for a slot, and waits for it, or has it and walks up to the link.
+    Approaching,
+    /// It stands where the link begins and has its slot. The controller takes over with `NavAgent.begin_link`.
+    ReadyForHandoff,
+    /// The controller moves it. Nothing here steers it until `end_link`, `abort_link` or the timeout.
+    Traversing,
+}
+
+/// A body that has a slot of a link, or waits for one.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct LinkSeat {
+    pub link_id: u32 = 0u32
+    pub agent_id: u64 = 0u64
+    /// The tick in which it asked.
+    pub since: u64 = 0u64
+    /// The last one in which it did so again.
+    pub seen: u64 = 0u64
+    /// It has a slot, and since when it has had it, or has been on the link.
+    pub held: bool = false
+    pub on: bool = false
+    pub held_since: u64 = 0u64
+    /// Whom it waits for: the one before it in the line, or who has had a slot for longest. It is of the last `tick`.
+    pub behind: Option<u64> = .None
+    /// The slot that it has, and how many from there on: one, but for who is wider than a lane. 0 while it waits.
+    pub slot: u16 = 0u16
+    pub wide: u16 = 1u16
+    /// Which slots will do, a bit for each: those where it has ground.
+    pub fits: u32 = 0xffff_ffffu32
+}
+/// Lanes of a link, and metres that they take, at most.
+pub const MOST_LANES: u16 = 32u16
+pub const WIDEST_LINK: f32 = 255.0f32
+/// Who asked for a slot and then said nothing for so many ticks is out of the line.
+pub const SILENT_TICKS: u64 = 30u64
+/// For a link whose `timeout_ticks` is 0: there is always an end.
+pub const USUAL_LINK_TIMEOUT: u16 = 180u16
+priv fn timeout_of(l: OffMeshLink) -> u64 { (if l.timeout_ticks == 0u16 { USUAL_LINK_TIMEOUT } else { l.timeout_ticks }).to_u64() }
+
+/// All slots of the links of one mesh. One for all bodies, in the game's state.
+@derive(Eq, std.Json, core.HotState)
+pub struct LinkPool {
+    priv now: u64 = 0u64
+    /// By link, then by when they asked, then by id: so this is the line at each link.
+    priv seats: Vec<LinkSeat> = []
+}
+/// Memory for so many bodies. With more it asks for more.
+pub fn LinkPool.with_capacity(bodies: u32) -> LinkPool { LinkPool { seats: Vec.with_capacity<LinkSeat>(bodies.to_u64()) } }
+/// How many ticks it has seen.
+pub fn LinkPool.now(lp: LinkPool) -> u64 { lp.now }
+pub fn LinkPool.seats(lp: LinkPool) -> [LinkSeat] { lp.seats.view_of() }
+
+/// Whether anybody at all can take a link now.
+priv fn is_open_link(l: PlacedLink) -> bool { l.link.enabled && l.start_poly != NO_NODE && l.end_poly != NO_NODE }
+
+/// Once at the start of each tick, before any body asks. Takes back the slots of who is too late, or silent, and of links that are
+/// shut or have no ground, and gives those that are free to who has waited longest.
+pub fn LinkPool.tick(mut lp: LinkPool, m: NavMesh) {
+    lp.now += 1u64
+    let (kept, i) = (0u64, 0u64)
+    while i < lp.seats.len() {
+        let (id, first) = (lp.seats[i].link_id, kept)
+        let placed = m.link(id) ?? PlacedLink { link: OffMeshLink { enabled: false } }
+        let (open, limit, taken) = (is_open_link(placed), timeout_of(placed.link), 0u64)
+        while i < lp.seats.len() && lp.seats[i].link_id == id {
+            let s = lp.seats[i]
+            i += 1
+            let gone = if s.held && lp.now - s.held_since >= limit { true } else { !s.on && lp.now - s.seen > SILENT_TICKS }
+            if !open || gone { continue }
+            if s.held { taken += 1 }
+            lp.seats[kept] = s
+            kept += 1
+        }
+        let slots = if placed.link.slot_capacity == 0u16 { std.u64.MAX } else { placed.link.slot_capacity.to_u64() }
+        let (holder, since, full) = (Option.None<u64>, std.u64.MAX, false)
+        for k in first..kept {
+            let s = lp.seats[k]
+            // Whoever is behind one who has to wait waits too, or who is wide would never have a turn.
+            if !s.held && !full {
+                if (if taken < slots { free_slot(lp.seats.view_of()[first..kept], s, slots) } else { Option.None<u16> }) is .Some(slot) { s.held = true; s.held_since = lp.now; s.slot = slot; taken += 1 } else { full = true }
+            }
+            if s.held && s.held_since < since { since = s.held_since; holder = .Some(s.agent_id) }
+            s.behind = .None
+            lp.seats[k] = s
+        }
+        for k in first..kept { if !lp.seats[k].held { lp.seats[k].behind = holder; holder = .Some(lp.seats[k].agent_id) } }
+    }
+    lp.seats.truncate(kept)
+}
+
+/// The lowest slot that will do for `s` and that nobody of this link has.
+priv fn free_slot(line: [LinkSeat], s: LinkSeat, slots: u64) -> Option<u16> {
+    let (wide, at) = (std.num.max(s.wide, 1u16).to_u64(), 0u64)
+    while at + wide <= slots && at + wide <= 65535 {
+        let next = at
+        if at < 32 && (s.fits >> at.to_u32()) & 1u32 == 0u32 { next = at + 1 }
+        for o in line { if o.held && at < (o.slot + std.num.max(o.wide, 1u16)).to_u64() && o.slot.to_u64() < at + wide { next = std.num.max(next, (o.slot + std.num.max(o.wide, 1u16)).to_u64()) } }
+        if next == at { return .Some(at.to_u16()) }
+        at = next
+    }
+    .None
+}
+/// The first seat of a link, or where it would be.
+priv fn first_seat(lp: LinkPool, link_id: u32) -> u64 {
+    let (low, high) = (0u64, lp.seats.len())
+    while low < high { let mid = (low + high) / 2; if lp.seats[mid].link_id < link_id { low = mid + 1 } else { high = mid } }
+    low
+}
+priv fn seat_of(lp: LinkPool, link_id: u32, agent_id: u64) -> Option<u64> {
+    let i = first_seat(lp, link_id)
+    while i < lp.seats.len() && lp.seats[i].link_id == link_id { if lp.seats[i].agent_id == agent_id { return .Some(i) }; i += 1 }
+    .None
+}
+priv fn leave_seat(mut lp: LinkPool, seat: u64) {
+    for i in seat + 1..lp.seats.len() { lp.seats[i - 1] = lp.seats[i] }
+    lp.seats.truncate(lp.seats.len() - 1)
+}
+/// Asks for a slot, or goes on asking: say it in every tick until the body is on the link. True as soon as it has one. Who asks for the
+/// first time gets one in the next `tick` at the earliest.
+pub fn LinkPool.reserve(mut lp: LinkPool, link_id: u32, agent_id: u64) -> bool { reserve_lane(mut lp, link_id, agent_id, 1u16, 0xffff_ffffu32) }
+/// The same for who needs `wide` slots side by side, and only where the bit of the first one is in `fits`.
+priv fn reserve_lane(mut lp: LinkPool, link_id: u32, agent_id: u64, wide: u16, fits: u32) -> bool {
+    if seat_of(lp, link_id, agent_id) is .Some(i) {
+        lp.seats[i].seen = lp.now
+        if !lp.seats[i].held { lp.seats[i].wide = wide; lp.seats[i].fits = fits }
+        return lp.seats[i].held
+    }
+    // Behind all who asked before, and among those of this tick by id.
+    let at = first_seat(lp, link_id)
+    while at < lp.seats.len() && lp.seats[at].link_id == link_id && (lp.seats[at].since < lp.now || lp.seats[at].agent_id < agent_id) { at += 1 }
+    lp.seats.push(LinkSeat {})
+    let i = lp.seats.len() - 1
+    while i > at { lp.seats[i] = lp.seats[i - 1]; i -= 1 }
+    lp.seats[at] = LinkSeat { link_id, agent_id, since: lp.now, seen: lp.now, wide, fits }
+    false
+}
+/// It goes onto the link now, and its time there begins. False without a slot.
+pub fn LinkPool.begin(mut lp: LinkPool, link_id: u32, agent_id: u64) -> bool {
+    let .Some(i) = seat_of(lp, link_id, agent_id) else { return false }
+    if !lp.seats[i].held { return false }
+    if !lp.seats[i].on { lp.seats[i].on = true; lp.seats[i].held_since = lp.now }
+    true
+}
+/// Gives a slot back, or leaves the line. The slot goes to the next one in the next `tick`. False when it was not there.
+pub fn LinkPool.release(mut lp: LinkPool, link_id: u32, agent_id: u64) -> bool {
+    let .Some(i) = seat_of(lp, link_id, agent_id) else { return false }
+    leave_seat(mut lp, i)
+    true
+}
+/// For who is no more: gives back all that it has at once, and not only when it has been silent for long enough.
+pub fn LinkPool.forget(mut lp: LinkPool, agent_id: u64) {
+    let i = lp.seats.len()
+    while i > 0 { i -= 1; if lp.seats[i].agent_id == agent_id { leave_seat(mut lp, i) } }
+}
+pub fn LinkPool.holds(lp: LinkPool, link_id: u32, agent_id: u64) -> bool { if seat_of(lp, link_id, agent_id) is .Some(i) { lp.seats[i].held } else { false } }
+priv fn is_taken(lp: LinkPool, link_id: u32, slot: u16) -> bool {
+    for i in first_seat(lp, link_id)..lp.seats.len() {
+        let s = lp.seats[i]
+        if s.link_id != link_id { break }
+        if s.held && slot >= s.slot && slot < s.slot + std.num.max(s.wide, 1u16) { return true }
+    }
+    false
+}
+/// The slot that this one has.
+pub fn LinkPool.slot(lp: LinkPool, link_id: u32, agent_id: u64) -> Option<u16> { if seat_of(lp, link_id, agent_id) is .Some(i) { if lp.seats[i].held { return .Some(lp.seats[i].slot) } }; .None }
+/// How many have a slot of this link, and how many wait for one.
+pub fn LinkPool.count(lp: LinkPool, link_id: u32) -> (u32, u32) {
+    let (held, waiting) = (0u32, 0u32)
+    for i in first_seat(lp, link_id)..lp.seats.len() {
+        if lp.seats[i].link_id != link_id { break }
+        if lp.seats[i].held { held += 1u32 } else { waiting += 1u32 }
+    }
+    (held, waiting)
+}
+
+// -------- lanes --------
+
+/// To the side of a link, 1 long, for who looks from its start to its end: to the right of them, seen from above.
+priv fn beside_link(l: OffMeshLink) -> P2 {
+    let (x, z) = (l.end.x.to_f64() - l.start.x.to_f64(), l.end.z.to_f64() - l.start.z.to_f64())
+    let long = std.f64.sqrt(x * x + z * z)
+    // Straight up there is no side, so it is along x.
+    if long < 0.0001f64 { P2 { x: 1.0f64, z: 0.0f64 } } else { P2 { x: -z / long, z: x / long } }
+}
+/// How far to that side the middle of so many lanes is.
+priv fn lane_offset(l: OffMeshLink, slot: u16, wide: u16) -> f64 {
+    if l.slot_capacity == 0u16 { return 0.0f64 }
+    ((slot.to_f64() + std.num.max(wide, 1u16).to_f64() * 0.5f64) / l.slot_capacity.to_f64() - 0.5f64) * l.width.to_f64()
+}
+/// Where who has these lanes stands before the link, and where they come to stand behind it. `.None` when they have no room there, or cannot get
+/// straight to it from the middle of the link.
+priv fn lane_feet(m: NavMesh, w: Walker, l: PlacedLink, back: bool, slot: u16, wide: u16) -> Option<(core.V3, core.V3)> {
+    let (off, side, seen, feet) = (lane_offset(l.link, slot, wide), beside_link(l.link), Seen {}, [core.V3 {}; 2])
+    for i in 0..2 {
+        let end = back == (i == 0)
+        let .Some((poly, at)) = link_foot(m, w, l, end, mut seen) else { return .None }
+        if std.f64.abs(off) > 0.0001f64 {
+            let to = flat(if end { l.link.end } else { l.link.start })
+            to = P2 { x: to.x + side.x * off, z: to.z + side.z * off }
+            let .Clear { poly: there } = look_along(m, w, poly, at, to, mut seen) else { return .None }
+            // That is about what is between them, and takes the ends to have room.
+            if !is_free(m, w, there, to, mut seen) { return .None }
+            poly = there
+            at = to
+        }
+        feet[i] = on_ground(m.polys[poly.to_u64()], at)
+    }
+    .Some((feet[0], feet[1]))
+}
+/// How many lanes this body needs, and with which of them as the first it has room on both sides. Who has room in none, or is wider than the
+/// link, has all of them and goes in the middle.
+priv fn lanes_for(m: NavMesh, w: Walker, l: PlacedLink) -> (u16, u32) {
+    let n = l.link.slot_capacity
+    if l.link.width <= 0.0f32 || n == 0u16 { return (1u16, 0xffff_ffffu32) }
+    let need = std.f64.ceil(w.radius * 2.0f64 * n.to_f64() / l.link.width.to_f64() - 0.0001f64)
+    if !(need < n.to_f64()) { return (n, 1u32) }
+    let (wide, fits) = (std.num.max(need, 1.0f64).to_u16(), 0u32)
+    for k in 0u16..n - wide + 1u16 { if lane_feet(m, w, l, false, k, wide).is_some() { fits |= 1u32 << k.to_u32() } }
+    if fits == 0u32 { (n, 1u32) } else { (wide, fits) }
+}
+
+// -------- to look at --------
+
+/// One link with who is there.
+@derive(std.Json)
+pub struct LinkLine {
+    pub link_id: u32 = 0u32
+    /// Who has a slot, and for how many ticks since they got it or went onto the link.
+    pub held: Vec<u64> = []
+    /// Which one, and so many from there on.
+    pub slots: Vec<u16> = []
+    pub wide: Vec<u16> = []
+    pub ticks: Vec<u64> = []
+    /// Who waits, the next one first.
+    pub waiting: Vec<u64> = []
+}
+@derive(std.Json)
+pub struct LinkPoolView {
+    pub now: u64 = 0u64
+    /// Only links where somebody is.
+    pub links: Vec<LinkLine> = []
+}
+pub fn LinkPool.view(lp: LinkPool) -> LinkPoolView {
+    let v = LinkPoolView { now: lp.now }
+    for s in lp.seats {
+        if v.links.is_empty() || v.links[v.links.len() - 1].link_id != s.link_id { v.links.push(LinkLine { link_id: s.link_id }) }
+        let i = v.links.len() - 1
+        if s.held { v.links[i].held.push(s.agent_id); v.links[i].slots.push(s.slot); v.links[i].wide.push(s.wide); v.links[i].ticks.push(lp.now - s.held_since) } else { v.links[i].waiting.push(s.agent_id) }
+    }
+    v
+}
+/// As JSON.
+pub fn LinkPool.inspect(lp: LinkPool) -> str { std.json.encode(lp.view()) }
+/// One line.
+pub fn LinkPool.inspect_text(lp: LinkPool) -> str {
+    if lp.now == 0u64 { return "no tick yet: nobody gets a slot without one" }
+    if lp.seats.is_empty() { return "nobody at a link" }
+    std.text.join([line_text(l) for l in lp.view().links], "; ")
+}
+priv fn line_text(l: LinkLine) -> str {
+    let held = if l.held.is_empty() { "free" } else { "taken by ${std.text.join(["${id}" for id in l.held], " ")}" }
+    if l.waiting.is_empty() { "link ${l.link_id} ${held}" } else { "link ${l.link_id} ${held}, ${std.text.join(["${id}" for id in l.waiting], " ")} wait" }
+}

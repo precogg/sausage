@@ -1,0 +1,306 @@
+/// A game's own shaders over a rectangle (ADR 0117): what they are made of, how another one takes their place, and what each
+/// draw has to bring. pass_post_fx.blood and data_targets.blood draw with them.
+namespace render
+
+/// A pipeline draws to one format. A post effect has only the first.
+priv const DATA_FORMATS: [platform.PixelFormat; 4] = [.R8, .Rg8, .Rg16Float, .Rgba16Float]
+
+/// One generation of a shader.
+@derive(Copy)
+priv struct FxShader {
+    shader: platform.ShaderId = platform.ShaderId {}
+    takes: gpu.FxInterface = gpu.FxInterface {}
+    /// The file is missing or cannot be used: nobody knows what it would take.
+    stand_in: bool = false
+    /// Counts up with each reload that took.
+    generation: u32 = 1u32
+    made: [platform.PipelineId; 4] = [platform.PipelineId {}; 4]
+    /// The driver refused these: they are made again when somebody prepares them, or with the next shader, and not in each frame.
+    refused: [bool; 4] = [false; 4]
+    /// Whether the game has read that a stand-in is drawn.
+    told: bool = false
+}
+
+/// A replacement that is still being made.
+priv struct FxChange { raw: u32, use: gpu.FxUse, source: Vec<u8>, made: FxShader }
+
+pub struct FxShaders {
+    /// An id is a place, plus one.
+    priv post: Vec<Option<FxShader>> = []
+    priv data: Vec<Option<FxShader>> = []
+    priv changes: Vec<FxChange> = []
+    /// The scene as it is, with a mark. Made with the first post effect.
+    priv stand_in: platform.PipelineId = platform.PipelineId {}
+    /// What `set_frame_post_fx` gave for the next frame.
+    priv staged: Vec<platform.PostFxDraw> = []
+    /// Of those, what this frame draws.
+    priv now: Vec<PaneFx> = []
+    priv targets: Vec<DataTarget> = []
+    /// Draws to data targets have a graph of their own: its frames age no texture of the scene, and the scene's passes stay there to
+    /// look at.
+    priv graph: gpu.Graph
+    priv drawn: u64 = 0u64
+}
+
+priv fn wrong_use(want: gpu.FxUse, is: gpu.FxUse) -> core.Diagnostic {
+    let (part, call) = if want == .Post { ("post_fx", "add_post_fx") } else { ("data_fx", "add_data_fx") }
+    core.Diagnostic {
+        code: "shader.interface", message: "${call} takes a shader over another part", expected: "a shader that has #include \"${part}\"",
+        actual: match is { .Post => "one over post_fx", .Data => "one over data_fx", .None => "a surface, or another effect" },
+        fix: "include \"${part}\" in the shader and cook it again, or add it with the call for its part",
+    }
+}
+
+/// What a draw binds, whatever the shader uses of it.
+priv fn fx_offers(x: gpu.FxInterface) -> platform.ShaderDesc {
+    platform.ShaderDesc { stage: .Fragment, samplers: x.use.first_texture() + x.textures, storage_buffers: 0u32, uniform_buffers: if x.param_bytes > 0u32 { 2u32 } else { 1u32 } }
+}
+
+priv fn check_fx(want: gpu.FxUse, cooked: [u8]) -> gpu.FxInterface fails { core.Diagnostic } {
+    let own = gpu.shader_desc(cooked)?
+    let x = gpu.shader_fx(cooked)
+    if x.use != want { fail wrong_use(want, x.use) }
+    gpu.check_interface(fx_offers(x), own)?
+    x
+}
+
+/// Whether a cooked shader keeps to what shaders/post_fx.part.saus.wgsl offers. The driver may still refuse its code.
+pub fn check_post_fx(cooked: [u8]) -> gpu.FxInterface fails { core.Diagnostic } { check_fx(.Post, cooked)? }
+/// The same for shaders/data_fx.part.saus.wgsl.
+pub fn check_data_fx(cooked: [u8]) -> gpu.FxInterface fails { core.Diagnostic } { check_fx(.Data, cooked)? }
+
+priv fn fx_word(use: gpu.FxUse) -> str { if use == .Post { "post" } else { "data" } }
+priv fn fx_format(use: gpu.FxUse, k: u64) -> platform.PixelFormat { if use == .Post { HDR } else { DATA_FORMATS[k] } }
+
+/// Another thread makes it, as for every pipeline.
+priv fn build_fx_pipe(mut d: gpu.Device, raw: u32, use: gpu.FxUse, shader: platform.ShaderId, k: u64) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
+    let v = d.shader(FULLSCREEN_VERT)?
+    defer d.release_shader(v)
+    let format = fx_format(use, k)
+    d.pipeline(platform.PipelineDesc { vertex: v, fragment: shader, color: format }, [], "${fx_word(use)} fx ${raw}, to ${format.data_word()}")?
+}
+
+/// The shader, without any pipeline. What stands in for a file that is not there is a surface.
+priv fn build_fx(mut d: gpu.Device, use: gpu.FxUse, cooked: [u8]) -> FxShader needs { platform.Gpu } fails { core.Diagnostic } {
+    let missing: [u8] = MISSING_FRAG
+    if cooked == missing { return FxShader { takes: gpu.FxInterface { use }, stand_in: true } }
+    let takes = check_fx(use, cooked)?
+    FxShader { shader: d.shader_as(fx_offers(takes), cooked)?, takes }
+}
+
+priv fn release_fx(mut d: gpu.Device, x: FxShader) needs { platform.Gpu } {
+    for p in x.made { d.release_pipeline(p) }
+    d.release_shader(x.shader)
+}
+
+pub fn Renderer.fx_at(r: Renderer, use: gpu.FxUse, raw: u32) -> FxShader fails { core.Diagnostic } {
+    let all = if use == .Post { r.fx.post.view_of() } else { r.fx.data.view_of() }
+    let i = raw.to_u64()
+    if i > 0 && i <= all.len() && all[i - 1] is .Some(x) { return x }
+    fail gone("${fx_word(use)}_fx", raw, i > 0 && i <= all.len(), "add_${fx_word(use)}_fx")
+}
+
+pub fn Renderer.keep_fx(mut r: Renderer, use: gpu.FxUse, raw: u32, x: Option<FxShader>) {
+    let i = raw.to_u64() - 1
+    if use == .Post { r.fx.post[i] = x } else { r.fx.data[i] = x }
+}
+
+/// The mark of a post effect that cannot be drawn. It is there before one is needed.
+pub fn Renderer.want_stand_in(mut r: Renderer) needs { platform.Gpu } fails { core.Diagnostic } {
+    if r.fx.stand_in.valid() { return }
+    // With all that a pane's draw binds, whatever it reads of that.
+    let f = r.device.shader_as(fx_offers(check_fx(.Post, POST_MISSING_FRAG)?), POST_MISSING_FRAG)?
+    defer r.device.release_shader(f)
+    r.fx.stand_in = build_fx_pipe(mut r.device, 0u32, .Post, f, 0u64)?
+}
+
+pub fn Renderer.add_post_fx(mut r: Renderer, cooked: [u8]) -> platform.PostFxId needs { platform.Gpu } fails { core.Diagnostic } {
+    let x = build_fx(mut r.device, .Post, cooked)?
+    errdefer release_fx(mut r.device, x)
+    r.want_stand_in()?
+    let raw = r.fx.post.len().to_u32() + 1u32
+    if !x.stand_in { x.made[0] = build_fx_pipe(mut r.device, raw, .Post, x.shader, 0u64)? }
+    r.fx.post.push(.Some(x))
+    platform.PostFxId { raw }
+}
+
+/// Its pipelines follow when it is known what they draw to.
+pub fn Renderer.add_data_fx(mut r: Renderer, cooked: [u8]) -> platform.DataFxId needs { platform.Gpu } fails { core.Diagnostic } {
+    r.fx.data.push(.Some(build_fx(mut r.device, .Data, cooked)?))
+    platform.DataFxId { raw: r.fx.data.len().to_u32() }
+}
+
+pub fn Renderer.release_post_fx(mut r: Renderer, id: platform.PostFxId) needs { platform.Gpu } fails { core.Diagnostic } { r.release_fx(.Post, id.raw)? }
+pub fn Renderer.release_data_fx(mut r: Renderer, id: platform.DataFxId) needs { platform.Gpu } fails { core.Diagnostic } { r.release_fx(.Data, id.raw)? }
+
+pub fn Renderer.release_fx(mut r: Renderer, use: gpu.FxUse, raw: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    let x = r.fx_at(use, raw)?
+    if r.take_fx_change(use, raw) is .Some(c) { release_fx(mut r.device, c.made) }
+    release_fx(mut r.device, x)
+    r.keep_fx(use, raw, .None)
+}
+
+pub fn Renderer.take_fx_change(mut r: Renderer, use: gpu.FxUse, raw: u32) -> Option<FxChange> {
+    let .Some(i) = r.fx.changes.find_index({ x => x.raw == raw && x.use == use }) else { return .None }
+    if move try { r.fx.changes.remove(i)? } is .Ok(x) { .Some(move x) } else { .None }
+}
+
+/// As `change_effect` does: the old one is drawn with until every pipeline that it has is there for the new one too, and a
+/// mistake, however late it comes, leaves it. Asking again with the same shader looks how far that is.
+pub fn Renderer.reload_fx(mut r: Renderer, use: gpu.FxUse, raw: u32, source: [u8]) needs { platform.Gpu } fails { core.Diagnostic } {
+    let old = r.fx_at(use, raw)?
+    let made = FxShader {}
+    let begun = false
+    if r.take_fx_change(use, raw) is .Some(c) {
+        if c.source.view_of() == source { made = c.made; begun = true } else { release_fx(mut r.device, c.made) }
+    }
+    if !begun { made = build_fx(mut r.device, use, source)? }
+    made.generation = old.generation + 1u32
+    let ready = true
+    if !made.stand_in {
+        try {
+            for k in 0..old.made.len() {
+                // One that the old shader was refused counts as well: the new one may be there to mend it.
+                let wanted = old.made[k].valid() || old.refused[k] || use == .Post && k == 0
+                if !wanted { continue }
+                if !made.made[k].valid() { made.made[k] = build_fx_pipe(mut r.device, raw, use, made.shader, k)? }
+                ready = r.device.settle(mut made.made[k], true)? && ready
+            }
+        } catch { e => { release_fx(mut r.device, made); fail e } }
+    }
+    if !ready {
+        r.fx.changes.push(FxChange { raw, use, source: source.to_vec(), made })
+        fail gpu.cannot_wait()
+    }
+    release_fx(mut r.device, old)
+    r.keep_fx(use, raw, .Some(made))
+}
+
+/// For `prepare_pipeline`. A refused one is made again.
+pub fn Renderer.prepare_fx(mut r: Renderer, use: gpu.FxUse, raw: u32, format: platform.PixelFormat) -> platform.PrepareStep needs { platform.Gpu } fails { core.Diagnostic } {
+    let x = r.fx_at(use, raw)?
+    let k = if use == .Post { 0u64 } else { data_format_at(format)? }
+    // There is nothing to make of it, and a post effect draws the mark, which is there.
+    if x.stand_in {
+        if use == .Post { r.want_stand_in()?; return done(r.device.settle(mut r.fx.stand_in, r.at_once)?) }
+        return .Done
+    }
+    if !x.made[k].valid() {
+        x.refused[k] = false
+        x.made[k] = build_fx_pipe(mut r.device, raw, use, x.shader, k)?
+        r.keep_fx(use, raw, .Some(x))
+    }
+    try { done(r.device.settle(mut x.made[k], r.at_once)?) } catch { e => {
+        x.refused[k] = true
+        r.keep_fx(use, raw, .Some(x))
+        fail e
+    } }
+}
+
+priv fn data_format_at(f: platform.PixelFormat) -> u64 fails { core.Diagnostic } {
+    for k in 0..DATA_FORMATS.len() { if DATA_FORMATS[k] == f { return k } }
+    fail core.Diagnostic {
+        code: "texture.bad_format", field: "format", message: "a data target cannot have this format", expected: "R8, Rg8, Rg16Float or Rgba16Float", actual: std.json.encode(f), did_you_mean: match f { .Rg11b10Float => "Rgba16Float", .Rgba8 | .Rgba8Srgb => "Rgba16Float", _ => "" },
+        fix: "take one of the four: Rg16Float for a field with a direction, R8 for a mask",
+    }
+}
+
+priv fn fx_field(at: Option<u64>) -> str { if at is .Some(i) { "post_fx[${i}]." } else { "" } }
+
+/// Whether a draw brings just what its shader takes. The providers fill up a block that is too short, so this is the last place to
+/// notice. `at` is the place among the post effects of the frame, and none for a data draw: words for it are made only where there is
+/// a fault, as this runs in each frame.
+pub fn Renderer.check_fx_input(r: Renderer, at: Option<u64>, takes: gpu.FxInterface, textures: [u32], texture_count: u32, params: [f32], param_count: u32) fails { core.Diagnostic } {
+    if texture_count != takes.textures {
+        fail core.Diagnostic {
+            code: "fx.texture_count", field: "${fx_field(at)}textures", message: "the shader takes another number of textures", expected: "${takes.textures}", actual: "${texture_count}",
+            fix: "pass one texture for each that the shader declares, in the order of their slots",
+        }
+    }
+    if param_count * 4u32 != takes.param_bytes {
+        fail core.Diagnostic {
+            code: "fx.param_count", field: "${fx_field(at)}params", message: "the shader's block of parameters has another length", expected: "${takes.param_bytes / 4u32} numbers, which are ${takes.param_bytes / 16u32} vec4f", actual: "${param_count} numbers",
+            fix: "pass four numbers for each vec4f of the block, unused ones too",
+        }
+    }
+    for i in 0..params.len() {
+        if no_number(params[i]) { fail core.Diagnostic { code: "fx.bad_param", field: "${fx_field(at)}params[${i}]", message: "this is no finite number", expected: "a finite number", actual: "${params[i]}", fix: "look for a division by zero in what it is worked out from" } }
+    }
+    for i in 0..textures.len() {
+        let fine = if r.device.texture_desc(platform.TextureId { raw: textures[i] }) is .Some(d) { d.samples == 1u32 && d.usage & platform.TEX_SAMPLED != 0u32 && !(d.format is .None | .Depth32 | .DepthStencil | .Screen) } else { false }
+        if !fine { fail core.Diagnostic { code: "texture.unknown", field: "${fx_field(at)}textures[${i}]", message: "there is no such texture", expected: "the id of a loaded texture or of a target", actual: "${textures[i]}", fix: "load it first, and take the new id after a release or a reload" } }
+    }
+}
+
+// -------- to look at --------
+
+@derive(std.Json)
+pub struct FxShaderView {
+    pub id: u32 = 0u32
+    pub generation: u32 = 0u32
+    pub textures: u32 = 0u32
+    pub param_bytes: u32 = 0u32
+    pub stand_in: bool = false
+    /// Formats that it has a pipeline for, and those that the driver refused.
+    pub formats: Vec<str> = []
+    pub refused: Vec<str> = []
+    /// A reload is waiting for the driver.
+    pub changing: bool = false
+}
+
+@derive(std.Json)
+pub struct PaneFxView { pub pane: u32 = 0u32, pub fx: u32 = 0u32, pub generation: u32 = 0u32, pub stand_in: bool = false, pub clip: Vec<u32> = [] }
+
+@derive(std.Json)
+pub struct DataTargetView { pub texture: u32 = 0u32, pub width: u32 = 0u32, pub height: u32 = 0u32, pub format: str = "", pub levels: u32 = 1u32, pub bytes: u64 = 0u64 }
+
+/// The effects of a game's own (ADR 0117): what is loaded, which panes of the last frame had one, and the targets of numbers.
+@derive(std.Json)
+pub struct FxView {
+    pub post: Vec<FxShaderView> = []
+    pub data: Vec<FxShaderView> = []
+    pub panes: Vec<PaneFxView> = []
+    pub targets: Vec<DataTargetView> = []
+    pub target_bytes: u64 = 0u64
+    /// Draws to data targets since the renderer was opened, the ones that clear a new one included.
+    pub data_draws: u64 = 0u64
+}
+
+pub fn Renderer.shaders_view(r: Renderer, use: gpu.FxUse) -> Vec<FxShaderView> {
+    let all = if use == .Post { r.fx.post.view_of() } else { r.fx.data.view_of() }
+    let out: Vec<FxShaderView> = []
+    for i in 0..all.len() {
+        let .Some(x) = all[i] else { continue }
+        let id = i.to_u32() + 1u32
+        let v = FxShaderView { id, generation: x.generation, textures: x.takes.textures, param_bytes: x.takes.param_bytes, stand_in: x.stand_in, changing: r.fx.changes.any({ c => c.raw == id && c.use == use }) }
+        for k in 0..x.made.len() {
+            if x.made[k].valid() { v.formats.push(fx_format(use, k).data_word()) }
+            if x.refused[k] { v.refused.push(fx_format(use, k).data_word()) }
+        }
+        out.push(v)
+    }
+    out
+}
+
+pub fn Renderer.fx_view(r: Renderer) -> FxView {
+    FxView {
+        post: r.shaders_view(.Post), data: r.shaders_view(.Data), data_draws: r.fx.drawn,
+        panes: [PaneFxView { pane: p.at.to_u32(), fx: p.fx, generation: p.generation, stand_in: p.stand_in, clip: p.clip.to_vec() } for p in r.fx.now],
+        targets: [view_of_target(t) for t in r.fx.targets], target_bytes: r.data_bytes(),
+    }
+}
+
+/// A line for each.
+pub fn FxView.text(v: FxView) -> str {
+    let out: Vec<str> = []
+    for (kind, all) in [("post", v.post.view_of()), ("data", v.data.view_of())] {
+        for x in all {
+            let more = "${if x.stand_in { ", a stand-in" } else { "" }}${if x.changing { ", a new one is being made" } else { "" }}${if x.refused.is_empty() { "" } else { ", refused for ${std.text.join(x.refused, ", ")}" }}"
+            out.push("${kind} fx ${x.id}: generation ${x.generation}, ${x.textures} textures, ${x.param_bytes} bytes of parameters, pipelines for ${if x.formats.is_empty() { "nothing yet" } else { std.text.join(x.formats, ", ") }}${more}")
+        }
+    }
+    for p in v.panes { out.push("pane ${p.pane}: post fx ${p.fx}, generation ${p.generation}${if p.stand_in { ", a stand-in" } else { "" }}, ${p.clip[2]}x${p.clip[3]} at ${p.clip[0]}, ${p.clip[1]}") }
+    for t in v.targets { out.push("data target ${t.texture}: ${t.width}x${t.height} ${t.format}, ${t.levels} levels, ${t.bytes} bytes") }
+    if !v.targets.is_empty() { out.push("${v.target_bytes} bytes in data targets, ${v.data_draws} draws to them") }
+    std.text.join(out, "\n")
+}

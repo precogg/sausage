@@ -1,0 +1,170 @@
+namespace box3d
+
+// The solver takes twist about local Z. Sausage takes it about X.
+priv fn basis() -> core.Quat { core.Quat.from_axis_angle(core.V3 { y: 1.0f32 }, platform.HALF_TURN * 0.5f32) }
+
+priv fn join(mut s: State, d: platform.JointDesc) -> u32 fails { bbox3d.WorldError } {
+    let i = s.r.joints.find_index({ j => j.key == 0 && j.id != 0u32 }) ?? s.r.joints.len()
+    if i >= SLOT.to_u64() { fail .TooManyShapes }
+    let id = if i == s.r.joints.len() { (i + 1).to_u32() } else { s.r.joints[i].id }
+    if d.a == d.b { fail .InvalidInput }
+    if (d.a == 0u32 || d.b == 0u32) && s.r.anchor == 0 {
+        s.r.anchor = s.solver.create_body(bbox3d.BodyDef { body_type: .Static })?.to_u64()
+    }
+    let base = bbox3d.JointDef {
+        body_a: endpoint(s.r, d.a)?, body_b: endpoint(s.r, d.b)?, collide_connected: d.collide != 0u32,
+        local_frame_a: frame(d.pos_a, d.rot_a.mul(basis())), local_frame_b: frame(d.pos_b, d.rot_b.mul(basis())),
+    }
+    let limit = !box3d_api.free_axis(d.angle_min.x, d.angle_max.x)
+    let low = if limit { d.angle_min.x } else { 0.0f32 }
+    let high = if limit { d.angle_max.x } else { 0.0f32 }
+    let key = match d.kind {
+        .Fixed => s.solver.create_weld_joint(bbox3d.WeldJointDef { base })?,
+        .Hinge => s.solver.create_revolute_joint(bbox3d.RevoluteJointDef {
+            base, enable_limit: limit, lower_angle: low, upper_angle: high,
+        })?,
+        .SwingTwist => s.solver.create_spherical_joint(bbox3d.SphericalJointDef {
+            base, enable_cone_limit: true, cone_angle: d.angle_max.y, enable_twist_limit: limit,
+            lower_twist_angle: low, upper_twist_angle: high,
+        })?,
+        .SixDof => fail .InvalidInput,
+    }
+    let j = Link { id, key: key.to_u64(), desc: d }
+    if i == s.r.joints.len() { s.r.joints.push(move j) } else { s.r.joints[i] = move j }
+    id
+}
+
+priv fn bridge_add_joints(mut s: State, descs: [platform.JointDesc], mut out_ids: [u32]) -> u32 {
+    let n = 0u32
+    for i in 0..std.num.min(descs.len(), out_ids.len()) {
+        let d = descs[i]
+        out_ids[i] = 0u32
+        try { box3d_api.check_limits(d.kind, d.angle_min, d.angle_max)? } catch {
+            e => { count(mut s, "joints"); s.error = .Some(e.clone()); continue }
+        }
+        let id = try { join(mut s, d)? } catch { e => { reject(mut s, "joints", i, e); continue } }
+        out_ids[i] = id
+        n += 1u32
+    }
+    n
+}
+
+priv fn bridge_remove_joints(mut s: State, ids: [u32]) -> u32 {
+    let n = 0u32
+    for id in ids {
+        let key = link(s.r, id) ?? continue
+        s.solver.destroy_joint(key, true) ?? continue
+        s.r.joints[slot(id)] = Link { id: next_id(id) }
+        n += 1u32
+    }
+    n
+}
+
+priv fn bridge_drive_joints(mut s: State, drives: [platform.JointDrive]) {
+    for i in 0..drives.len() {
+        let d = drives[i]
+        let key = link(s.r, d.id) ?? continue
+        if !sound_drive(d) {
+            reject(mut s, "drives", i, bbox3d.WorldError.InvalidInput)
+            continue
+        }
+        let old = s.r.joints[slot(d.id)].drive
+        if old.id == d.id && old.motor == d.motor && old.rot == d.rot && old.spin == d.spin &&
+            old.body_space == d.body_space && old.frequency == d.frequency && old.damping == d.damping &&
+            old.max_torque == d.max_torque && old.friction == d.friction { continue }
+        s.solver.wake_joint_bodies(key) ?? continue
+        s.r.joints[slot(d.id)].drive = d
+    }
+}
+
+priv fn endpoint(r: Registry, id: u32) -> bbox3d.BodyId fails { bbox3d.WorldError } {
+    if id == 0u32 { return bbox3d.BodyId.from_u64(r.anchor) }
+    body(r, id)?
+}
+
+priv fn motor(mut w: bbox3d.World, r: Registry, j: Link, dt: f32) fails { bbox3d.WorldError } {
+    let d = j.desc
+    if d.kind == .Fixed { return }
+    let m = j.drive
+    let key = bbox3d.JointId.from_u64(j.key)
+    let on = m.motor != .Off && m.max_torque > 0.0f32
+    let cap = if on { m.max_torque } else { m.friction }
+    let spring = on && m.frequency > 0.0f32 && (m.motor == .Position || m.motor == .Both)
+    let velocity = on && (m.motor == .Velocity || m.motor == .Both)
+    let target = if m.body_space == 0u32 { m.rot } else { d.rot_a.conjugated().mul(m.rot).mul(d.rot_b) }
+    let spin = if velocity { m.spin } else { core.V3 {} }
+    let a = endpoint(r, d.a)?
+    let b = endpoint(r, d.b)?
+    let qa = quat(w.body_transform(a)?.q).mul(d.rot_a)
+    let qb = quat(w.body_transform(b)?.q)
+    if m.body_space != 0u32 { spin = qa.conjugated().rotate(qb.rotate(spin)) }
+    if d.kind == .Hinge {
+        let share = if spring && velocity { cap * 0.5f32 } else { cap }
+        w.enable_revolute_spring(key, spring)?
+        if spring {
+            w.set_max_revolute_spring_torque(key, share)?
+            w.set_revolute_spring_hertz(key, m.frequency)?
+            w.set_revolute_spring_damping_ratio(key, m.damping)?
+            w.set_revolute_target_angle(key, platform.JointObs { rot: target }.twist())?
+        }
+        w.enable_revolute_motor(key, velocity || (!on && cap > 0.0f32))?
+        w.set_max_revolute_motor_torque(key, share)?
+        w.set_revolute_motor_speed(key, spin.x)?
+        return
+    }
+    if spring {
+        // Implicit PD step in frame A. Only the torque-limited velocity motor applies the result.
+        let current = qa.conjugated().mul(qb.mul(d.rot_b))
+        let q = target.mul(current.conjugated())
+        let error = core.V3.new(q.x, q.y, q.z).scale(if q.w < 0.0f32 { -2.0f32 } else { 2.0f32 })
+        let speed = qa.conjugated().rotate(point(w.body_angular_velocity(b)?).sub(point(w.body_angular_velocity(a)?)))
+        let omega = 2.0f32 * platform.HALF_TURN * m.frequency
+        let k = omega * omega * dt
+        let c = 2.0f32 * m.damping * omega
+        spin = speed.add(error.scale(omega * omega).add(spin.sub(speed).scale(c)).scale(dt / (1.0f32 + dt * (k + c))))
+    }
+    w.enable_spherical_motor(key, (spring || velocity || !on) && cap > 0.0f32)?
+    w.set_max_spherical_motor_torque(key, cap)?
+    w.set_spherical_motor_velocity(key, vector(basis().conjugated().rotate(spin)))?
+}
+
+priv fn joint_obs(s: State, id: u32) -> platform.JointObs fails { bbox3d.WorldError } {
+    let key = link(s.r, id)?
+    let d = s.r.joints[slot(id)].desc
+    let a = if d.a == 0u32 { platform.BodyObs { rot_w: 1.0f32 } } else { observe(s, d.a)? }
+    let b = if d.b == 0u32 { platform.BodyObs { rot_w: 1.0f32 } } else { observe(s, d.b)? }
+    let qa = a.rotation().mul(d.rot_a)
+    let at_a = a.position().add(a.rotation().rotate(d.pos_a))
+    let at_b = b.position().add(b.rotation().rotate(d.pos_b))
+    // bbox3d reports torque for the final substep. Express it over the platform tick.
+    let torque = match d.kind {
+        .SwingTwist => point(s.solver.spherical_motor_torque(key)?).len(),
+        .Hinge => std.f32.abs(s.solver.revolute_motor_torque(key)?),
+        _ => 0.0f32,
+    }
+    let o = platform.JointObs {
+        id, a: d.a, b: d.b, kind: d.kind, frame: qa, at_a, at_b, gap: at_a.sub(at_b).len(),
+        rot: qa.conjugated().mul(b.rotation().mul(d.rot_b)), angle_min: d.angle_min, angle_max: d.angle_max,
+        motor_impulse: torque * s.r.dt,
+    }
+    let angle = o.twist()
+    o.over = std.num.max(0.0f32, std.num.max(angle - d.angle_max.x, d.angle_min.x - angle))
+    if d.kind == .SwingTwist { o.over = std.num.max(o.over, s.solver.spherical_cone_angle(key)? - d.angle_max.y) }
+    o
+}
+
+priv fn bridge_capture_joints(s: State, ids: [u32], mut out: [platform.JointObs]) -> u32 {
+    let n = 0u64
+    if ids.is_empty() {
+        for j in s.r.joints {
+            if n == out.len() { break }
+            if j.key == 0 { continue }
+            out[n] = joint_obs(s, j.id) ?? continue
+            n += 1
+        }
+    } else {
+        n = std.num.min(ids.len(), out.len())
+        for i in 0..n { out[i] = joint_obs(s, ids[i]) ?? platform.JointObs {} }
+    }
+    n.to_u32()
+}

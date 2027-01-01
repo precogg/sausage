@@ -1,0 +1,294 @@
+namespace netcode
+
+/// What the tests of the clock and of the inputs send as commands: a stick, a counter of presses, and where one looks.
+priv fn pad_plan(commands: u32 = 4u32) -> Plan fails { core.Diagnostic } {
+    Plan.open(Schema { command: [.Int { bits: 8u32 }, .Uint { bits: 8u32 }, .Angle { bits: 16u32 }], commands })?
+}
+
+@derive(Copy)
+priv struct Pause { from: u32 = 0u32, to: u32 = 0u32 }
+
+/// One link for a minute, and what goes wrong on it.
+@derive(Copy)
+priv struct Drive {
+    seed: u64 = 1u64
+    ticks: u32 = 3600u32
+    faults: netlab.Faults = netlab.Faults { rtt_ms: 100.0f32, jitter_ms: 20.0f32, drop_pct: 5.0f32 }
+    /// From this tick on, another round trip.
+    turn_at: u32 = 0xFFFFFFFFu32
+    then_rtt_ms: f32 = 0.0f32
+    /// The guest does nothing in every such tick: its clock is slow by that much. 0 for never.
+    guest_skips: u32 = 0u32
+    /// The guest, or the host, stands still for as long.
+    guest_stops: Pause = Pause {}
+    host_stops: Pause = Pause {}
+    /// Nothing arrives on either side for as long, and both go on.
+    link_stops: Pause = Pause {}
+}
+
+priv struct Driven {
+    /// Ticks after the first two seconds that had no command of their own.
+    repeated: u32 = 0u32
+    late_ticks: Vec<u32> = []
+    pressed: u32 = 0u32
+    counted: u32 = 0u32
+    /// The most presses that one tick of the host saw.
+    at_once: u32 = 0u32
+    /// Commands that were not the guest's for that tick.
+    wrong: u32 = 0u32
+    /// The guest's own actor: how often what it predicted for the tick of its newest command was, and was not, what came.
+    right: u32 = 0u32
+    off: u32 = 0u32
+    /// By tick of the link: how far the guest's command is ahead of the host's true tick.
+    leads: Vec<i64> = []
+    /// The least and the most that `drawn` moved in a tick, after two seconds.
+    slowest: f64 = 1000.0f64
+    fastest: f64 = 0.0f64
+    behind: f64 = 0.0f64
+    clock: ClockView = ClockView {}
+    input: InputView = InputView {}
+}
+
+priv const FIRST_TICK: u32 = 65000u32
+
+/// The state packet of slice 2 is not here: this one has its head, and where the actor is.
+priv fn drive(d: Drive) -> Driven fails { core.Diagnostic } {
+    let net = netlab.Network.new(2u32, d.seed)?
+    net.set_all(d.faults)?
+    net.connect(1u32, 0u32)?
+    net.advance(10_000_000u64)
+    let box_id = std.hot.box_new(move net)
+    defer std.hot.box_drop<netlab.Network>(box_id)
+    for node in 0u32..2u32 { provide { netlab.Chaos(box_id, node) } { while platform.Net.poll().kind != .None {} } }
+
+    let plan = pad_plan()?
+    let (dice, out) = (core.Rng.from_seed(d.seed + 77u64), Driven {})
+    let (row, w, into) = (plan.command.row(), BitWriter.sized(PACKET_BYTES.to_u64()), [0u8; 1180])
+    let (inbox, input, states) = (CommandInbox.open(plan, 2u32), TickInput.sized(plan, 4u32), Ack {})
+    let (clock, sent) = (Clock.start(FIRST_TICK, 60u32), SentCommands.open(plan))
+    // What the guest gave for each tick, what it predicted for it, and where the host then had the actor.
+    let (gave, predicted, truth) = (Vec.filled<i32>(4400u64, 1000i32), Vec.filled<i64>(4400u64, -1i64 << 40i64), Vec.filled<i64>(4400u64, 0i64))
+    let (tick, place, last_press, stick, state_tick, state_place) = (FIRST_TICK, 0i64, 0u32, 0i32, FIRST_TICK, 0i64)
+    let state_sequence = 0u32
+    let welcome = (d.faults.rtt_ms * 0.03f32).to_u32()
+    for i in 0u32..d.ticks {
+        if i == d.turn_at {
+            assert std.hot.with_box_mut<netlab.Network, bool>(box_id) { mut n => try { n.set_all(netlab.Faults { rtt_ms: d.then_rtt_ms, ..d.faults })?; true } catch { core.Diagnostic { .. } => false } }
+        }
+        if d.link_stops.to > 0u32 && (i == d.link_stops.from || i == d.link_stops.to) {
+            let faults = if i == d.link_stops.from { netlab.Faults { drop_pct: 100.0f32, ..d.faults } } else { d.faults }
+            assert std.hot.with_box_mut<netlab.Network, bool>(box_id) { mut n => try { n.set_all(faults)?; true } catch { core.Diagnostic { .. } => false } }
+        }
+        std.hot.with_box_mut<netlab.Network, ()>(box_id) { mut n => n.advance(6_000u64) }
+        let guest_runs = i >= welcome && !(i >= d.guest_stops.from && i < d.guest_stops.to) && (d.guest_skips == 0u32 || i % d.guest_skips != 0u32)
+        if guest_runs {
+            provide { netlab.Chaos(box_id, 1u32) } {
+                loop {
+                    let a = platform.Net.receive(mut into)
+                    if a.kind == .None { break }
+                    let (r, data) = (BitReader.new(), into[0u64..a.length.to_u64()])
+                    if r.get(data, 8u32) != TAG_STATE { continue }
+                    let sequence = widen(states.newest ?? 0u32, r.get(data, 16u32))
+                    let at = widen(state_tick, r.get(data, 16u32))
+                    let (newest, early) = (r.get(data, 16u32), early_from_bits(r.get(data, 8u32)))
+                    let x = r.get(data, 32u32).to_i64() - (1i64 << 31i64)
+                    if !r.done(data) || !states.take(sequence) { continue }
+                    clock.hear(at, newest, early)
+                    if at > state_tick { state_tick = at; state_place = x }
+                }
+                let before = clock.drawn()
+                clock.advance(1.0f32 / 60.0f32)
+                if i > 120u32 {
+                    out.slowest = std.f64.min(out.slowest, clock.drawn() - before)
+                    out.fastest = std.f64.max(out.fastest, clock.drawn() - before)
+                    out.behind = std.f64.max(out.behind, tick.to_f64() - clock.drawn())
+                }
+                // It stops pressing a second before the end, so that all can arrive.
+                if i + 60u32 < d.ticks {
+                    if dice.chance(0.1f32) { out.pressed += 1u32 }
+                    if dice.chance(0.3f32) { stick = (dice.next_u32() % 200u32).to_i32() - 100i32 }
+                }
+                let now = clock.command_tick()
+                row.clear()
+                row.put_int(stick)
+                row.put_uint(out.pressed & 255u32)
+                row.put_f32(1.0f32)
+                assert sent.put(now, 2u32, row) == .Fine { clamped: 0u32 }
+                sent.write(now, states, mut w)
+                platform.Net.send_unordered(0u32, CHANNEL_FLOW, w.bytes())
+                let k = (now - FIRST_TICK).to_u64()
+                if gave[k] == 1000i32 { gave[k] = stick }
+                let x = state_place
+                for j in 0u32..sent.unapplied(2u32, state_tick) {
+                    let t = sent.unapplied_at(2u32, state_tick, j, mut row)
+                    if t.is_none() { out.wrong += 1u32 }
+                    x += row.int().to_i64()
+                }
+                predicted[k] = x
+            }
+            out.leads.push(clock.view().command.to_i64() - tick.to_i64())
+        } else { out.leads.push(0i64) }
+        std.hot.with_box_mut<netlab.Network, ()>(box_id) { mut n => n.advance(10_667u64) }
+        if i >= d.host_stops.from && i < d.host_stops.to { continue }
+        provide { netlab.Chaos(box_id, 0u32) } {
+            loop {
+                let a = platform.Net.receive(mut into)
+                if a.kind == .None { break }
+                if a.kind == .Packet { let _ = inbox.read(1u32, tick, 0b0100u32, state_sequence, into[0u64..a.length.to_u64()]) }
+            }
+            input.clear(tick)
+            inbox.take(7u32, 1u32, 2u32, mut input)
+            if input.command(7u32, mut row) is .Some(info) {
+                let (x, press) = (row.int(), row.uint())
+                let now = press.wrapping_sub(last_press) & 255u32
+                last_press = press
+                out.counted += now
+                out.at_once = std.num.max(out.at_once, now)
+                place += x.to_i64()
+                let k = info.tick.wrapping_sub(FIRST_TICK).to_u64()
+                // A tick that the clock left out has the command of the one after it.
+                if info.repeated == 0u32 && k < 4400u64 && gave[k] != 1000i32 && gave[k] != x { out.wrong += 1u32 }
+                if info.repeated > 0u32 && i >= 120u32 { out.repeated += 1u32; out.late_ticks.push(i) }
+            }
+            let k = (tick - FIRST_TICK).to_u64()
+            truth[k] = place
+            if i >= 120u32 && predicted[k] > -1i64 << 40i64 { if predicted[k] == place { out.right += 1u32 } else { out.off += 1u32 } }
+            if tick % 2u32 == 0u32 {
+                let report = inbox.report(1u32)
+                state_sequence += 1u32
+                w.clear()
+                w.put(TAG_STATE, 8u32)
+                w.put(state_sequence, 16u32)
+                w.put(tick, 16u32)
+                w.put(report.tick, 16u32)
+                w.put(early_to_bits(report.early), 8u32)
+                w.put((place + (1i64 << 31i64)).to_u32(), 32u32)
+                platform.Net.send_unordered(0u32, CHANNEL_FLOW, w.bytes())
+            }
+        }
+        tick += 1u32
+    }
+    out.clock = clock.view()
+    out.input = inbox.view(1u32)
+    out
+}
+
+priv fn late_after(o: Driven, tick: u32) -> u32 { o.late_ticks.fold(0u32) { n, t => if t > tick { n + 1u32 } else { n } } }
+
+/// Ticks from `from` until the lead stays within one of where it is `ticks` later, on average over the last second.
+priv fn settled_after(leads: [i64], from: u64, ticks: u64) -> u64 {
+    let sum = 0i64
+    for i in from + ticks - 60u64..from + ticks { sum += leads[i] }
+    let mean = sum.to_f64() / 60.0f64
+    let last = from
+    for i in from..from + ticks { if std.f64.abs(leads[i].to_f64() - mean) > 1.0f64 { last = i + 1u64 } }
+    last - from
+}
+
+test "at 5 % loss and 20 ms of jitter hardly a tick repeats a command, and every press counts once" {
+    for seed in [1u64, 2u64, 3u64] {
+        let o = drive(Drive { seed })?
+        let _ = dbg("seed ${seed}: ${o.repeated} of 3480 repeated, ${o.pressed} presses, ${o.counted} counted, ${o.off} predictions off; drawn ${o.slowest} to ${o.fastest} a tick, at most ${o.behind} behind\n${o.clock.show()}${o.input.show()}")
+        // Half a percent is 17.4.
+        assert o.repeated <= 17u32 && o.wrong == 0u32 && o.input.malformed == 0u64
+        assert o.pressed > 250u32 && o.counted == o.pressed && o.at_once <= 4u32
+        // What the commands that a state lacks make of it is what the host makes of it, but for a repeated one.
+        assert o.right > 3000u32 && o.off <= 40u32 * o.repeated
+        assert settled_after(o.leads, 10u64, 600u64) <= 110u64
+        // The picture never jumps, and never goes back.
+        assert o.slowest > 0.8f64 && o.fastest < 1.2f64 && o.behind < 12.0f64
+    }
+}
+
+test "when the round trip changes, how far ahead the guest is follows within 2 s" {
+    for seed in [1u64, 2u64, 3u64] {
+        for (from, to) in [(40.0f32, 160.0f32), (160.0f32, 40.0f32)] {
+            for jitter_ms in [0.0f32, 20.0f32] {
+                let faults = netlab.Faults { rtt_ms: from, jitter_ms, drop_pct: 5.0f32 }
+                let o = drive(Drive { seed, ticks: 1800u32, turn_at: 900u32, then_rtt_ms: to, faults })?
+                let settled = settled_after(o.leads, 900u64, 600u64)
+                let _ = dbg("${from} to ${to} ms, jitter ${jitter_ms}, seed ${seed}: settled after ${settled} ticks, from ${o.leads[890]} to ${o.leads[1500]} ahead, ${o.repeated} repeated")
+                let moved = if to > from { o.leads[1500] - o.leads[890] } else { o.leads[890] - o.leads[1500] }
+                assert settled <= 120u64 && moved >= 2i64 && moved <= 5i64
+                assert o.counted == o.pressed && o.wrong == 0u32 && o.at_once <= 4u32 && o.slowest >= 0.0f64
+                // Before it, and once it has settled, only as many are late as on any link: half a percent of 1560.
+                assert o.late_ticks.fold(0u32) { n, t => if t < 900u32 || t > 1020u32 { n + 1u32 } else { n } } <= 7u32
+            }
+        }
+    }
+}
+
+test "a link much worse than that still loses no press" {
+    for seed in [1u64, 2u64] {
+        let o = drive(Drive { seed, faults: netlab.Faults { rtt_ms: 200.0f32, jitter_ms: 60.0f32, drop_pct: 20.0f32, duplicate_pct: 5.0f32, reorder_pct: 5.0f32 } })?
+        let _ = dbg("bad link, seed ${seed}: ${o.repeated} of 3480 repeated\n${o.clock.show()}${o.input.show()}")
+        assert o.counted == o.pressed && o.wrong == 0u32 && o.input.copies > 50u64 && o.slowest >= 0.0f64 && o.repeated < 350u32
+    }
+}
+
+test "a guest or a host that stood still for a second, or whose ticks are slow, is soon in step again" {
+    for seed in [1u64, 2u64] {
+        let o = drive(Drive { seed, ticks: 1500u32, guest_stops: Pause { from: 600u32, to: 660u32 } })?
+        assert o.counted == o.pressed && o.clock.jumps >= 1u32 && late_after(o, 720u32) <= 3u32
+        let o = drive(Drive { seed, ticks: 1500u32, host_stops: Pause { from: 600u32, to: 660u32 } })?
+        assert o.counted == o.pressed && late_after(o, 780u32) <= 3u32 && std.num.max(o.leads[900], o.leads[1400]) < 12i64
+        // One percent, which is a hundred times what two real clocks differ by.
+        let o = drive(Drive { seed, ticks: 1800u32, guest_skips: 100u32 })?
+        assert o.counted == o.pressed && o.repeated <= 30u32 && o.clock.ahead >= 12u32
+    }
+}
+
+test "after a silence the commands count again within a second, whether the host stood still or the link was dead" {
+    for seed in [1u64, 2u64, 3u64] {
+        // Longer than this, a dead link is no link any more: ENet gives up after 5 s.
+        for (seconds, dead) in [(1u32, true), (4u32, true), (1u32, false), (8u32, false)] {
+            let pause = Pause { from: 600u32, to: 600u32 + seconds * 60u32 }
+            let d = Drive { seed, ticks: pause.to + 600u32 }
+            let o = drive(if dead { Drive { link_stops: pause, ..d } } else { Drive { host_stops: pause, ..d } })?
+            let _ = dbg("${seconds} s, ${if dead { "the link was dead" } else { "the host stood still" }}, seed ${seed}: ${late_after(o, pause.to)} ticks repeated after it")
+            assert late_after(o, pause.to) <= (if dead { 12u32 } else { 24u32 }) && late_after(o, pause.to + 60u32) <= 3u32
+            assert o.counted == o.pressed && o.wrong == 0u32
+        }
+    }
+}
+
+test "what is drawn goes on for 45 ticks without a state, stands still, and never goes back" {
+    let c = Clock.start(1000u32, 60u32)
+    assert c.drawn() == 994.0f64 && !c.stalled()
+    c.hear(1002u32, 0u32, NOTHING_CAME)
+    assert c.estimate() == 1002.0f64 && c.drawn() == 996.0f64
+    for _ in 0..44 { c.advance(1.0f32 / 60.0f32) }
+    assert !c.stalled() && std.f64.abs(c.drawn() - 1040.0f64) < 0.01f64
+    for _ in 0..100 { c.advance(1.0f32 / 60.0f32) }
+    assert c.stalled() && std.f64.abs(c.estimate() - 1047.0f64) < 0.01f64 && c.silence() > 143.0f64
+    // The host stood still too: its time is far behind the picture's, which waits.
+    c.hear(1004u32, 0u32, NOTHING_CAME)
+    assert !c.stalled() && c.estimate() == 1004.0f64 && std.f64.abs(c.drawn() - 1041.0f64) < 0.01f64
+    // Five hundredths of the way, but an older one changes nothing.
+    c.hear(1014u32, 0u32, NOTHING_CAME)
+    assert std.f64.abs(c.estimate() - 1004.5f64) < 0.001f64
+    c.hear(1013u32, 0u32, NOTHING_CAME)
+    assert std.f64.abs(c.estimate() - 1004.5f64) < 0.001f64
+    let before = c.view()
+    for dt in [std.f32.NAN, std.f32.INFINITY, -1.0f32, 0.0f32] { c.advance(dt) }
+    assert c.view() == before && std.json.decode<ClockView>(std.json.encode(before))? == before && before.show().starts_with("clock: host at ")
+    assert Clock.start(3u32, 60u32).drawn() == 0.0f64
+}
+
+test "no numbers of a host make the clock trap or go back" (seed: u64) {
+    let dice = core.Rng.from_seed(seed)
+    for first in [0u32, 60000u32, 0xFFFFFFFFu32] {
+        let c = Clock.start(first, 60u32)
+        let (drawn, command) = (c.drawn(), 0u32)
+        for i in 0..4000 {
+            // Half of the reports are about a command there was.
+            let near = c.view().command.wrapping_sub(dice.next_u32() % 20u32)
+            c.hear(if dice.chance(0.5f32) { dice.next_u32() } else { first }, if i % 2 == 0 { near } else { dice.next_u32() }, (dice.next_u32() % 300u32).to_i32() - 150i32)
+            c.advance(1.0f32 / 60.0f32)
+            let now = c.command_tick()
+            assert c.drawn() >= drawn && now >= command && std.f64.is_finite(c.drawn())
+            drawn = c.drawn()
+            command = now
+        }
+    }
+}

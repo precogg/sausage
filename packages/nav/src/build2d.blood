@@ -1,0 +1,754 @@
+/// From outlines on the ground to convex polygons. See ADR 0082.
+///
+/// Every corner is moved to the nearest point of a grid of `GRAIN`. On it, which side of a line a point is on is an exact
+/// question, so nothing here depends on rounding: outlines may touch, overlap and lie on one another.
+namespace nav
+
+/// Corners are at whole multiples of this, about a millimetre. So a mesh covers what the outlines say to within `GRAIN`.
+pub const GRAIN: f32 = 0.0009765625f32
+/// Ground further than this from 0 along x, y or z is refused. Up to here an f32 has every multiple of `GRAIN`.
+pub const FARTHEST: f32 = 16384.0f32
+/// Corners of one outline, and pieces of edges in one layer, at most.
+pub const MOST_OUTLINE: u64 = 4096u64
+pub const MOST_EDGES: u64 = 400_000u64
+/// Corners of one polygon, at most.
+pub const MOST_CORNERS: u64 = 8u64
+
+/// A piece of level or evenly rising ground.
+@derive(Eq, std.Json)
+pub struct NavSurface {
+    /// In either direction, x and z. It may touch itself, but not cross itself.
+    pub outline: Vec<core.V2> = []
+    /// A place in its plane, not needed to be inside of the outline.
+    pub at: core.V3 = core.V3 {}
+    /// How much it rises for each metre along x, and along z.
+    pub slope: core.V2 = core.V2 {}
+    pub area_id: u8 = 0u8
+    pub flags: u32 = 0u32
+    /// Surfaces of one layer lie beside one another, and where they overlap the later one is there. Those of another layer
+    /// are above or below. Floors of a house, and the two roads of a bridge, are layers.
+    pub layer: u16 = 0u16
+}
+/// Level, at height `y`.
+pub fn NavSurface.flat(outline: [core.V2], y: f32) -> NavSurface { NavSurface { outline: outline.to_vec(), at: core.V3.new(0.0f32, y, 0.0f32) } }
+/// Rising from `from` to `to`, and level across.
+pub fn NavSurface.ramp(outline: [core.V2], from: core.V3, to: core.V3) -> NavSurface {
+    let (dx, dz) = (to.x - from.x, to.z - from.z)
+    let rise = (to.y - from.y) / (dx * dx + dz * dz)
+    NavSurface { outline: outline.to_vec(), at: from, slope: core.V2.new(dx * rise, dz * rise) }
+}
+
+/// Where nobody walks, such as a wall or a pillar, whichever surfaces of its layer are there.
+@derive(Eq, std.Json)
+pub struct NavObstacle {
+    pub outline: Vec<core.V2> = []
+    pub layer: u16 = 0u16
+}
+
+/// Another kind of ground, where there is ground already: a doorway, mud. It makes none. Its polygons are its own, also where it says the
+/// area that is there, so that they can be shut alone. Where two of one layer overlap the later one is there.
+@derive(Eq, std.Json)
+pub struct NavPaint {
+    pub outline: Vec<core.V2> = []
+    pub layer: u16 = 0u16
+    pub area_id: u8 = 0u8
+}
+
+priv fn bad_nav(code: str, path: str, field: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "nav.${code}", path: path.clone(), field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(),
+        fix: fix.clone(),
+    }
+}
+
+/// Convex polygons of all of these, as one tile. `replace_tile` puts it into a mesh. It has none when obstacles cover it all.
+pub fn NavTile.build(id: u32, surfaces: [NavSurface], obstacles: [NavObstacle], paints: [NavPaint]) -> NavTile fails { core.Diagnostic } {
+    for i in 0..surfaces.len() { check_surface("surfaces[${i}]", surfaces[i])? }
+    for i in 0..paints.len() { check_area_of("paints[${i}]", paints[i].area_id)? }
+    let layers = [s.layer for s in surfaces]
+    layers.sort()
+    let (tile, last) = (NavTile { id }, 0xffff_ffffu32)
+    for layer in layers {
+        if layer.to_u32() == last { continue }
+        last = layer.to_u32()
+        let edges: Vec<Edge> = []
+        for i in 0..surfaces.len() { if surfaces[i].layer == layer { add_outline(mut edges, "surfaces[${i}]", surfaces[i].outline.view_of(), i.to_u32())? } }
+        for i in 0..obstacles.len() { if obstacles[i].layer == layer { add_outline(mut edges, "obstacles[${i}]", obstacles[i].outline.view_of(), surfaces.len().to_u32())? } }
+        for i in 0..paints.len() { if paints[i].layer == layer { add_outline(mut edges, "paints[${i}]", paints[i].outline.view_of(), (surfaces.len() + 1 + i).to_u32())? } }
+        add_layer(mut tile, surfaces, paints, move edges)?
+    }
+    // One that is on no layer with ground does nothing, but may still be a mistake.
+    let nowhere: Vec<Edge> = []
+    for i in 0..obstacles.len() { if !layers.contains(obstacles[i].layer) { add_outline(mut nowhere, "obstacles[${i}]", obstacles[i].outline.view_of(), 0u32)? } }
+    for i in 0..paints.len() { if !layers.contains(paints[i].layer) { add_outline(mut nowhere, "paints[${i}]", paints[i].outline.view_of(), 0u32)? } }
+    tile
+}
+priv fn check_area_of(path: str, area_id: u8) fails { core.Diagnostic } {
+    if area_id.to_u32() >= AREAS { fail bad_nav("bad_area", path, "area_id", "there is no area ${area_id}", "0 to 31", "${area_id}", "areas are the bits of a mask; keep finer kinds of ground in flags") }
+}
+priv fn check_surface(path: str, s: NavSurface) fails { core.Diagnostic } {
+    if !s.slope.is_finite() || !s.at.is_finite() {
+        fail bad_nav("bad_slope", path, "at, slope", "the ground is at no height", "finite numbers", "${std.json.encode(s.at)}, ${std.json.encode(s.slope)}", "a ramp needs two places that are not above one another")
+    }
+    check_area_of(path, s.area_id)?
+    for p in s.outline {
+        let y = height_on(s, p.x, p.y)
+        // An outline that is no number is told by the check of outlines.
+        if p.is_finite() && !(std.f32.abs(y) <= FARTHEST) { fail bad_nav("too_far", path, "at, slope", "the ground is too high or too low at ${p.x}, ${p.y}", "within ${FARTHEST} of 0", "${y}", "make the slope less, or move the origin of the world nearer") }
+    }
+}
+priv fn height_on(s: NavSurface, x: f32, z: f32) -> f32 {
+    let y = s.at.y.to_f64() + (x.to_f64() - s.at.x.to_f64()) * s.slope.x.to_f64() + (z.to_f64() - s.at.z.to_f64()) * s.slope.y.to_f64()
+    y.to_f32()
+}
+/// Whether two can be one polygon: the same kind of ground in the same plane.
+priv fn same_ground(a: NavSurface, b: NavSurface) -> bool {
+    a.area_id == b.area_id && a.flags == b.flags && a.slope == b.slope && height_on(a, 0.0f32, 0.0f32) == height_on(b, 0.0f32, 0.0f32)
+}
+
+// -------- edges on the grid --------
+
+// In here a point is x and -z in grains, so that counter-clockwise is what it is for who looks from above. As a number of 64
+// bits it sorts by x and then by -z. Its parts are whole numbers up to 2^24 in f64, so `side` below is exact.
+
+priv const MIDDLE: f64 = 33554432.0f64
+priv fn point_at(u: f64, v: f64) -> u64 { (u + MIDDLE).to_u64() << 32u64 | (v + MIDDLE).to_u64() }
+priv fn u_of(p: u64) -> f64 { (p >> 32u64).to_f64() - MIDDLE }
+priv fn v_of(p: u64) -> f64 { (p & 0xffff_ffffu64).to_f64() - MIDDLE }
+
+/// Twice the area of a triangle: above 0 when c is left of the way from a to b.
+@inline
+priv fn side(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 { (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) }
+priv fn side_of(a: u64, b: u64, c: u64) -> f64 { side(u_of(a), v_of(a), u_of(b), v_of(b), u_of(c), v_of(c)) }
+/// How far along from a to b, times the squared length. Only for telling which is first.
+priv fn along(a: u64, b: u64, p: u64) -> f64 { (u_of(p) - u_of(a)) * (u_of(b) - u_of(a)) + (v_of(p) - v_of(a)) * (v_of(b) - v_of(a)) }
+
+/// From a to b, where a is the lower number.
+@derive(Copy)
+priv struct Edge {
+    a: u64
+    b: u64
+    /// Whose outline it is of.
+    owner: u32
+    /// How many times more that goes from a to b than back. What it goes around is on its left.
+    turn: i32
+}
+priv fn edge_between(a: u64, b: u64, owner: u32, turn: i32) -> Edge { if a < b { Edge { a, b, owner, turn } } else { Edge { a: b, b: a, owner, turn: -turn } } }
+
+/// Sorts them and makes one of those that lie on one another. Those that go as often back as forth are gone.
+priv fn tidy(mut edges: Vec<Edge>) {
+    edges.sort_by { p, q => if p.a != q.a { if p.a < q.a { .Less } else { .Greater } } else if p.b != q.b { if p.b < q.b { .Less } else { .Greater } } else if p.owner < q.owner { .Less } else if p.owner > q.owner { .Greater } else { .Equal } }
+    let (kept, i) = (0u64, 0u64)
+    while i < edges.len() {
+        let e = edges[i]
+        i += 1
+        while i < edges.len() && edges[i].a == e.a && edges[i].b == e.b && edges[i].owner == e.owner { e.turn += edges[i].turn; i += 1 }
+        if e.turn != 0i32 { edges[kept] = e; kept += 1 }
+    }
+    edges.truncate(kept)
+}
+
+/// A corner that has to be in an edge.
+@derive(Copy)
+priv struct Cut {
+    edge: u32
+    along: f64
+    at: u64
+}
+priv fn cut_at(mut cuts: Vec<Cut>, edges: [Edge], i: u64, p: u64) {
+    let e = edges[i]
+    if p != e.a && p != e.b { cuts.push(Cut { edge: i.to_u32(), along: along(e.a, e.b, p), at: p }) }
+}
+/// Where two edges cross, at the nearest point of the grid, and where a corner of one is in the other.
+priv fn meet(edges: [Edge], i: u64, j: u64, mut cuts: Vec<Cut>) {
+    let (e, f) = (edges[i], edges[j])
+    let (e0, e1, f0, f1) = (v_of(e.a), v_of(e.b), v_of(f.a), v_of(f.b))
+    if std.num.max(e0, e1) < std.num.min(f0, f1) || std.num.max(f0, f1) < std.num.min(e0, e1) { return }
+    let (c, d, a, b) = (side_of(e.a, e.b, f.a), side_of(e.a, e.b, f.b), side_of(f.a, f.b, e.a), side_of(f.a, f.b, e.b))
+    if (c > 0.0f64 && d < 0.0f64 || c < 0.0f64 && d > 0.0f64) && (a > 0.0f64 && b < 0.0f64 || a < 0.0f64 && b > 0.0f64) {
+        let t = a / (a - b)
+        let (u, v) = (u_of(e.a) + (u_of(e.b) - u_of(e.a)) * t, v_of(e.a) + (v_of(e.b) - v_of(e.a)) * t)
+        let p = point_at(std.f64.floor(u + 0.5f64), std.f64.floor(v + 0.5f64))
+        cut_at(mut cuts, edges, i, p)
+        cut_at(mut cuts, edges, j, p)
+        return
+    }
+    if c == 0.0f64 && is_within(e, f.a) { cut_at(mut cuts, edges, i, f.a) }
+    if d == 0.0f64 && is_within(e, f.b) { cut_at(mut cuts, edges, i, f.b) }
+    if a == 0.0f64 && is_within(f, e.a) { cut_at(mut cuts, edges, j, e.a) }
+    if b == 0.0f64 && is_within(f, e.b) { cut_at(mut cuts, edges, j, e.b) }
+}
+/// For a point in the line of the edge.
+priv fn is_within(e: Edge, p: u64) -> bool {
+    let at = along(e.a, e.b, p)
+    at > 0.0f64 && at < along(e.a, e.b, e.b)
+}
+
+/// Cuts edges until they meet only at their ends. A crossing moves to the grid by less than a grain, and that may make another
+/// one, so it goes round until there are none.
+priv fn cut_edges(mut edges: Vec<Edge>, path: str) fails { core.Diagnostic } {
+    let cuts: Vec<Cut> = []
+    for _ in 0..64 {
+        tidy(mut edges)
+        cuts.clear()
+        let n = edges.len()
+        for i in 0..n {
+            let end = edges[i].b >> 32u64
+            for j in i + 1..n {
+                // Sorted by where they begin along x.
+                if edges[j].a >> 32u64 > end { break }
+                meet(edges.view_of(), i, j, mut cuts)
+            }
+            if n + cuts.len() > MOST_EDGES { fail bad_nav("too_many_edges", path, "outline", "the outlines cross one another too often", "at most ${MOST_EDGES} pieces of edges in a layer", "more", "build it as several tiles") }
+        }
+        if cuts.is_empty() { return }
+        cuts.sort_by { p, q => if p.edge != q.edge { if p.edge < q.edge { .Less } else { .Greater } } else if p.along < q.along { .Less } else if p.along > q.along { .Greater } else { .Equal } }
+        for k in 0..cuts.len() {
+            // The part before the cut is new, and the edge goes on from there.
+            let (c, e) = (cuts[k], edges[cuts[k].edge.to_u64()])
+            let from = if k > 0 && cuts[k - 1].edge == c.edge { cuts[k - 1].at } else if e.turn == 0i32 { continue } else { e.a }
+            if from != c.at { edges.push(edge_between(from, c.at, e.owner, e.turn)) }
+            if k + 1 == cuts.len() || cuts[k + 1].edge != c.edge {
+                edges.push(edge_between(c.at, e.b, e.owner, e.turn))
+                // `tidy` takes the whole one away.
+                edges[c.edge.to_u64()].turn = 0i32
+            }
+        }
+    }
+    fail bad_nav("too_fine", path, "outline", "edges cross so flat that they cannot be told apart", "outlines with parts larger than ${GRAIN}", "crossings that move with every try", "leave out what is smaller than a millimetre")
+}
+
+/// Checks an outline and adds its edges, turned so that what it goes around is on their left.
+priv fn add_outline(mut edges: Vec<Edge>, path: str, outline: [core.V2], owner: u32) fails { core.Diagnostic } {
+    if outline.len() > MOST_OUTLINE { fail bad_nav("too_many_corners", path, "outline", "${outline.len()} corners are too many for one outline", "at most ${MOST_OUTLINE}", "${outline.len()}", "cut it into several, or leave out corners that nobody would miss") }
+    let ring = Vec.with_capacity<u64>(outline.len())
+    for i in 0..outline.len() {
+        let p = outline[i]
+        if !p.is_finite() { fail bad_nav("not_finite", "${path}.outline[${i}]", "outline", "a corner is no number", "finite x and z", "${p.x}, ${p.y}", "look for a division by zero before this call") }
+        if std.f32.abs(p.x) > FARTHEST || std.f32.abs(p.y) > FARTHEST { fail bad_nav("too_far", "${path}.outline[${i}]", "outline", "a corner is too far from 0", "within ${FARTHEST} of 0", "${p.x}, ${p.y}", "give metres, or move the origin of the world nearer") }
+        let at = point_at(std.f64.floor(p.x.to_f64() * 1024.0f64 + 0.5f64), std.f64.floor(p.y.to_f64() * -1024.0f64 + 0.5f64))
+        if ring.is_empty() || ring[ring.len() - 1] != at { ring.push(at) }
+    }
+    while ring.len() > 1 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+    let n = ring.len()
+    if n < 3 { fail bad_nav("too_few_corners", path, "outline", "${n} different corners go around nothing", "3 or more", "${n} of ${outline.len()} that are more than ${GRAIN} apart", "add corners, or leave this one out") }
+    let area = 0.0f64
+    for i in 1..n - 1 { area += side_of(ring[0], ring[i], ring[i + 1]) }
+    if area == 0.0f64 { fail bad_nav("no_area", path, "outline", "the corners go around nothing", "corners around an area", "${n} corners in a line, or two loops that cancel out", "move a corner to the side, or put the corners in order") }
+    let turn = if area > 0.0f64 { 1i32 } else { -1i32 }
+    if !is_simple(ring.view_of()) {
+        // It touches itself, which is fine, or crosses itself. Its own triangles know.
+        let own = [edge_between(ring[i], ring[(i + 1) % n], 0u32, turn) for i in 0..n]
+        cut_edges(mut own, path)?
+        let t = triangles_of(own.view_of(), path)?
+        let (_, _, low, high) = regions(t, own.view_of(), 1u32, 0u32)
+        if low < 0i32 || high > 1i32 { fail bad_nav("crossing_outline", path, "outline", "the outline crosses itself or goes around twice", "edges that do not cross", if low < 0i32 { "a loop that turns the other way" } else { "ground inside of it twice" }, "put the corners in the order they have around the shape, or make it two outlines") }
+    }
+    for i in 0..n { edges.push(edge_between(ring[i], ring[(i + 1) % n], owner, turn)) }
+}
+/// Whether its edges only meet at the corners between them.
+priv fn is_simple(ring: [u64]) -> bool {
+    let n = ring.len()
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n])
+        let c = ring[(i + 2) % n]
+        if side_of(a, b, c) == 0.0f64 && along(b, a, c) > 0.0f64 { return false }
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            let (p, q) = (ring[j], ring[(j + 1) % n])
+            if std.num.max(a, b) >> 32u64 < std.num.min(p, q) >> 32u64 || std.num.max(p, q) >> 32u64 < std.num.min(a, b) >> 32u64 { continue }
+            if std.num.max(v_of(a), v_of(b)) < std.num.min(v_of(p), v_of(q)) || std.num.max(v_of(p), v_of(q)) < std.num.min(v_of(a), v_of(b)) { continue }
+            let (s, t, u, v) = (side_of(a, b, p), side_of(a, b, q), side_of(p, q, a), side_of(p, q, b))
+            if !(s > 0.0f64 && t > 0.0f64 || s < 0.0f64 && t < 0.0f64 || u > 0.0f64 && v > 0.0f64 || u < 0.0f64 && v < 0.0f64) { return false }
+        }
+    }
+    true
+}
+
+// -------- triangles --------
+
+/// Triangles between points, counter-clockwise, of a box with all points in it. The last four points are the corners of the box.
+priv struct Triangles {
+    points: Vec<u64> = []
+    us: Vec<f64> = []
+    vs: Vec<f64> = []
+    /// Three for each: its corners, and across from each corner the triangle beyond that side, and whether the side has to stay.
+    corners: Vec<u32> = []
+    beyond: Vec<u32> = []
+    fixed: Vec<bool> = []
+    /// Some triangle at each point.
+    at: Vec<u32> = []
+}
+priv fn next3(s: u32) -> u32 { if s % 3u32 == 2u32 { s - 2u32 } else { s + 1u32 } }
+priv fn before3(s: u32) -> u32 { if s % 3u32 == 0u32 { s + 2u32 } else { s - 1u32 } }
+priv fn corner(t: Triangles, s: u32) -> u32 { t.corners[s.to_u64()] }
+priv fn turn_of(t: Triangles, a: u32, b: u32, c: u32) -> f64 {
+    let (i, j, k) = (a.to_u64(), b.to_u64(), c.to_u64())
+    side(t.us[i], t.vs[i], t.us[j], t.vs[j], t.us[k], t.vs[k])
+}
+/// The side of the triangle beyond side `s` that is the same edge.
+priv fn twin(t: Triangles, s: u32) -> u32 {
+    let (o, me) = (t.beyond[s.to_u64()] * 3u32, s / 3u32)
+    if t.beyond[o.to_u64()] == me { o } else if t.beyond[o.to_u64() + 1] == me { o + 1u32 } else { o + 2u32 }
+}
+/// Writes a triangle. `sides` are, across from each corner, what is beyond and whether that side is fixed.
+priv fn put(mut t: Triangles, tri: u32, corners: (u32, u32, u32), x: (u32, bool), y: (u32, bool), z: (u32, bool)) {
+    let i = tri.to_u64() * 3
+    t.corners[i] = corners.0
+    t.corners[i + 1] = corners.1
+    t.corners[i + 2] = corners.2
+    t.beyond[i] = x.0
+    t.beyond[i + 1] = y.0
+    t.beyond[i + 2] = z.0
+    t.fixed[i] = x.1
+    t.fixed[i + 1] = y.1
+    t.fixed[i + 2] = z.1
+    t.at[corners.0.to_u64()] = tri
+    t.at[corners.1.to_u64()] = tri
+    t.at[corners.2.to_u64()] = tri
+}
+priv fn across(t: Triangles, s: u32) -> (u32, bool) { (t.beyond[s.to_u64()], t.fixed[s.to_u64()]) }
+/// Tells the triangle beyond a side that it now has `new` there, and not `old`.
+priv fn tell(mut t: Triangles, tri: u32, old: u32, new: u32) {
+    if tri == NO_NODE { return }
+    for i in tri.to_u64() * 3..tri.to_u64() * 3 + 3 { if t.beyond[i] == old { t.beyond[i] = new; return } }
+}
+priv fn more_triangles(mut t: Triangles, n: u64) -> u32 {
+    let first = t.corners.len() / 3
+    for _ in 0..n * 3 { t.corners.push(0u32); t.beyond.push(NO_NODE); t.fixed.push(false) }
+    first.to_u32()
+}
+
+/// Whether d is within the circle through the corners of the triangle, by more than rounding could make up.
+priv fn in_circle(t: Triangles, a: u32, b: u32, c: u32, d: u32) -> bool {
+    let (i, j, k, l) = (a.to_u64(), b.to_u64(), c.to_u64(), d.to_u64())
+    let (ax, ay, bx, by, cx, cy) = (t.us[i] - t.us[l], t.vs[i] - t.vs[l], t.us[j] - t.us[l], t.vs[j] - t.vs[l], t.us[k] - t.us[l], t.vs[k] - t.vs[l])
+    let (al, bl, cl) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy)
+    let (p, q, r) = (al * (bx * cy - by * cx), bl * (cx * ay - cy * ax), cl * (ax * by - ay * bx))
+    p + q + r > 1.0e-13f64 * (al * (std.f64.abs(bx * cy) + std.f64.abs(by * cx)) + bl * (std.f64.abs(cx * ay) + std.f64.abs(cy * ax)) + cl * (std.f64.abs(ax * by) + std.f64.abs(ay * bx)))
+}
+/// Turns the edge at side `s`: the two triangles on it get the other diagonal. Corner 0 of both is then the one across from `s`.
+priv fn flip(mut t: Triangles, s: u32) {
+    let o = twin(t, s)
+    let (one, two) = (s / 3u32, o / 3u32)
+    let (p, a, b, q) = (corner(t, s), corner(t, next3(s)), corner(t, before3(s)), corner(t, o))
+    let (pa, bp, aq, qb) = (across(t, before3(s)), across(t, next3(s)), across(t, next3(o)), across(t, before3(o)))
+    put(mut t, one, (p, a, q), aq, (two, false), pa)
+    put(mut t, two, (p, q, b), qb, bp, (one, false))
+    tell(mut t, aq.0, two, one)
+    tell(mut t, bp.0, one, two)
+}
+/// Turns edges until no point is in the circle of a triangle beside it, beginning across from new points.
+priv fn settle_edges(mut t: Triangles, mut open: Vec<u32>) {
+    while open.len() > 0 {
+        let s = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        if t.beyond[s.to_u64()] == NO_NODE { continue }
+        let o = twin(t, s)
+        if !in_circle(t, corner(t, s), corner(t, next3(s)), corner(t, before3(s)), corner(t, o)) { continue }
+        flip(mut t, s)
+        open.push(s / 3u32 * 3u32)
+        open.push(o / 3u32 * 3u32)
+    }
+}
+
+priv fn spread_bits(x: u64) -> u64 {
+    let y = x & 0xffffu64
+    y = (y | y << 8u64) & 0x00ff_00ffu64
+    y = (y | y << 4u64) & 0x0f0f_0f0fu64
+    y = (y | y << 2u64) & 0x3333_3333u64
+    (y | y << 1u64) & 0x5555_5555u64
+}
+
+/// Triangles between the ends of all edges, with every edge as a side of some. The edges meet only at their ends.
+priv fn triangles_of(edges: [Edge], path: str) -> Triangles fails { core.Diagnostic } {
+    let t = Triangles {}
+    let ends = Vec.with_capacity<u64>(edges.len() * 2)
+    for e in edges { ends.push(e.a); ends.push(e.b) }
+    ends.sort()
+    for p in ends { if t.points.is_empty() || t.points[t.points.len() - 1] != p { t.points.push(p) } }
+    let n = t.points.len()
+    if n == 0 { return t }
+    let (u0, v0, u1, v1) = (MIDDLE, MIDDLE, -MIDDLE, -MIDDLE)
+    for p in t.points {
+        let (u, v) = (u_of(p), v_of(p))
+        t.us.push(u)
+        t.vs.push(v)
+        u0 = std.num.min(u0, u)
+        u1 = std.num.max(u1, u)
+        v0 = std.num.min(v0, v)
+        v1 = std.num.max(v1, v)
+    }
+    let size = std.num.max(u1 - u0, v1 - v0)
+    let wide = std.f64.floor(size * 0.125f64) + 16.0f64
+    for (u, v) in [(u0 - wide, v0 - wide), (u1 + wide, v0 - wide), (u1 + wide, v1 + wide), (u0 - wide, v1 + wide)] { t.us.push(u); t.vs.push(v) }
+    t.at = Vec.filled<u32>(n + 4, 0u32)
+    let _ = more_triangles(mut t, 2)
+    let (a, none) = (n.to_u32(), (NO_NODE, false))
+    put(mut t, 0u32, (a, a + 1u32, a + 2u32), none, (1u32, false), none)
+    put(mut t, 1u32, (a, a + 2u32, a + 3u32), none, none, (0u32, false))
+    // Neighbours one after the other, so that the next one is never far.
+    let order = [(spread_bits(((t.us[i] - u0) * 65535.0f64 / (size + 1.0f64)).to_u64()) | spread_bits(((t.vs[i] - v0) * 65535.0f64 / (size + 1.0f64)).to_u64()) << 1u64) << 32u64 | i for i in 0..n]
+    order.sort()
+    let (open, last) = (Vec.new<u32>(), 0u32)
+    for x in order { last = add_point(mut t, (x & 0xffff_ffffu64).to_u32(), last, mut open) }
+    let at = 0u64
+    while at < edges.len() {
+        let e = edges[at]
+        let (.Some(i), .Some(j)) = (index_of(t.points.view_of(), e.a), index_of(t.points.view_of(), e.b)) else { break }
+        if !add_edge(mut t, i, j) { fail bad_nav("too_fine", path, "outline", "an edge cannot be put between the others", "outlines with parts larger than ${GRAIN}", "an edge from ${u_of(e.a) / 1024.0f64}, ${v_of(e.a) / -1024.0f64}", "leave out what is smaller than a millimetre") }
+        while at < edges.len() && edges[at].a == e.a && edges[at].b == e.b { at += 1 }
+    }
+    t
+}
+priv fn index_of(sorted: [u64], x: u64) -> Option<u32> {
+    let (low, high) = (0u64, sorted.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if sorted[mid] < x { low = mid + 1 } else { high = mid }
+    }
+    if low < sorted.len() && sorted[low] == x { .Some(low.to_u32()) } else { .None }
+}
+
+/// Puts a point in, looking for its triangle from `from` on. Returns one at it.
+priv fn add_point(mut t: Triangles, p: u32, from: u32, mut open: Vec<u32>) -> u32 {
+    let (tri, on) = (from, NO_NODE)
+    loop {
+        let (go, s) = (NO_NODE, tri * 3u32)
+        on = NO_NODE
+        for i in s..s + 3u32 {
+            let d = turn_of(t, corner(t, next3(i)), corner(t, before3(i)), p)
+            if d < 0.0f64 { go = i; break }
+            if d == 0.0f64 { on = i }
+        }
+        if go == NO_NODE { break }
+        // Always nearer: in a triangulation where the circles are empty, a walk does not go round. It never leaves the box.
+        tri = t.beyond[go.to_u64()]
+    }
+    open.clear()
+    if on == NO_NODE {
+        let s = tri * 3u32
+        let (a, b, c) = (corner(t, s), corner(t, s + 1u32), corner(t, s + 2u32))
+        let (bc, ca, ab) = (across(t, s), across(t, s + 1u32), across(t, s + 2u32))
+        let two = more_triangles(mut t, 2)
+        let three = two + 1u32
+        put(mut t, tri, (p, a, b), ab, (two, false), (three, false))
+        put(mut t, two, (p, b, c), bc, (three, false), (tri, false))
+        put(mut t, three, (p, c, a), ca, (tri, false), (two, false))
+        tell(mut t, bc.0, tri, two)
+        tell(mut t, ca.0, tri, three)
+        for x in [tri, two, three] { open.push(x * 3u32) }
+    } else {
+        let o = twin(t, on)
+        let other = o / 3u32
+        // Two triangles, c a b and d b a, with p between a and b.
+        let (c, a, b, d) = (corner(t, on), corner(t, next3(on)), corner(t, before3(on)), corner(t, o))
+        let (bc, ca, ad, db) = (across(t, next3(on)), across(t, before3(on)), across(t, next3(o)), across(t, before3(o)))
+        let three = more_triangles(mut t, 2)
+        let four = three + 1u32
+        put(mut t, tri, (p, c, a), ca, (four, false), (three, false))
+        put(mut t, three, (p, b, c), bc, (tri, false), (other, false))
+        put(mut t, other, (p, d, b), db, (three, false), (four, false))
+        put(mut t, four, (p, a, d), ad, (other, false), (tri, false))
+        tell(mut t, bc.0, tri, three)
+        tell(mut t, ad.0, other, four)
+        for x in [tri, three, other, four] { open.push(x * 3u32) }
+    }
+    settle_edges(mut t, mut open)
+    t.at[p.to_u64()]
+}
+
+/// The corner of a triangle that is point `p`, as a side.
+priv fn corner_at(t: Triangles, tri: u32, p: u32) -> u32 {
+    let s = tri * 3u32
+    if corner(t, s) == p { s } else if corner(t, s + 1u32) == p { s + 1u32 } else { s + 2u32 }
+}
+/// The side from p to q, if there is one. The triangle is on its left.
+priv fn side_between(t: Triangles, p: u32, q: u32) -> Option<u32> {
+    let first = t.at[p.to_u64()]
+    for back in [false, true] {
+        let tri = first
+        loop {
+            let s = corner_at(t, tri, p)
+            if corner(t, next3(s)) == q { return .Some(before3(s)) }
+            tri = t.beyond[(if back { before3(s) } else { next3(s) }).to_u64()]
+            if tri == NO_NODE || tri == first { break }
+        }
+        if tri == first { break }
+    }
+    .None
+}
+/// Makes a line between two points a side of triangles, by turning the edges that cross it. False when that does not work out,
+/// which it always does for edges that meet nothing between their ends.
+priv fn add_edge(mut t: Triangles, a: u32, b: u32) -> bool {
+    let crossing: Vec<(u32, u32)> = []
+    if side_between(t, a, b).is_none() {
+        // The triangle at a that the line leaves through its far side.
+        let (first, tri) = (t.at[a.to_u64()], t.at[a.to_u64()])
+        let s = 0u32
+        loop {
+            s = corner_at(t, tri, a)
+            if turn_of(t, a, corner(t, next3(s)), b) > 0.0f64 && turn_of(t, a, b, corner(t, before3(s))) > 0.0f64 { break }
+            tri = t.beyond[next3(s).to_u64()]
+            if tri == first || tri == NO_NODE { return false }
+        }
+        // From one to the next until b: `right` and `left` are the ends of the edge that the line crosses.
+        let (right, left) = (corner(t, next3(s)), corner(t, before3(s)))
+        loop {
+            crossing.push((right, left))
+            let o = twin(t, s)
+            let far = corner(t, o)
+            if far == b { break }
+            let d = turn_of(t, a, b, far)
+            if d == 0.0f64 { return false }
+            if d > 0.0f64 { left = far; s = next3(o) } else { right = far; s = before3(o) }
+        }
+    }
+    let (at, fresh, tries) = (0u64, Vec.new<(u32, u32)>(), crossing.len() * crossing.len() * 4 + 64)
+    while at < crossing.len() {
+        let (p, q) = crossing[at]
+        at += 1
+        if at > tries { return false }
+        let .Some(s) = side_between(t, p, q) else { return false }
+        let (one, two) = (corner(t, s), corner(t, twin(t, s)))
+        let (x, y) = (turn_of(t, one, two, p), turn_of(t, one, two, q))
+        if !(x > 0.0f64 && y < 0.0f64 || x < 0.0f64 && y > 0.0f64) { crossing.push((p, q)); continue }
+        flip(mut t, s)
+        let (x, y) = (turn_of(t, a, b, one), turn_of(t, a, b, two))
+        if one != a && one != b && two != a && two != b && (x > 0.0f64 && y < 0.0f64 || x < 0.0f64 && y > 0.0f64) { crossing.push((one, two)) } else { fresh.push((one, two)) }
+    }
+    let .Some(s) = side_between(t, a, b) else { return false }
+    let o = twin(t, s)
+    t.fixed[s.to_u64()] = true
+    t.fixed[o.to_u64()] = true
+    // What was turned to make room, turned for the best again. Each turn makes the triangles strictly better, so it ends.
+    let again = true
+    while again {
+        again = false
+        for i in 0..fresh.len() {
+            let (p, q) = fresh[i]
+            let .Some(s) = side_between(t, p, q) else { continue }
+            if t.fixed[s.to_u64()] || t.beyond[s.to_u64()] == NO_NODE { continue }
+            let (one, two) = (corner(t, s), corner(t, twin(t, s)))
+            if in_circle(t, one, corner(t, next3(s)), corner(t, before3(s)), two) { flip(mut t, s); fresh[i] = (one, two); again = true }
+        }
+    }
+    true
+}
+
+/// Who each triangle is inside of: the last of `owners` whose outline goes around it, unless one of number `owners` does, which
+/// is for obstacles. `NO_NODE` is nobody. Then the last of the `paints` around it, whose numbers go on after that, from 1; 0 is none.
+/// Also the least and the most times that any outline goes around any triangle.
+priv fn regions(t: Triangles, edges: [Edge], owners: u32, paints: u32) -> (Vec<u32>, Vec<u32>, i32, i32) {
+    let n = t.corners.len() / 3
+    let (label, seen, around) = (Vec.filled<u32>(n, NO_NODE), Vec.filled<bool>(n, false), Vec.filled<i32>((owners + 1u32 + paints).to_u64(), 0i32))
+    let (paint, low, high) = (Vec.filled<u32>(if paints > 0u32 { n } else { 0u64 }, 0u32), 0i32, 0i32)
+    if n == 0 { return (label, paint, low, high) }
+    // From triangle to triangle, and back the same way: whoever crosses an edge goes into some outlines and out of others.
+    let start = t.at[t.points.len()]
+    let stack: Vec<(u32, u32)> = [(start, 0u32)]
+    seen[start.to_u64()] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (tri, i) = stack[top]
+        if i == 3u32 {
+            stack.truncate(top)
+            if top > 0 { let _ = cross_edge(t, edges, stack[top - 1].0 * 3u32 + stack[top - 1].1 - 1u32, 1i32, mut around) }
+            continue
+        }
+        stack[top] = (tri, i + 1u32)
+        let o = t.beyond[(tri * 3u32 + i).to_u64()]
+        if o == NO_NODE || seen[o.to_u64()] { continue }
+        seen[o.to_u64()] = true
+        let changed = cross_edge(t, edges, tri * 3u32 + i, -1i32, mut around)
+        label[o.to_u64()] = label[tri.to_u64()]
+        if paints > 0u32 { paint[o.to_u64()] = paint[tri.to_u64()] }
+        if changed {
+            let who = NO_NODE
+            for k in 0..owners.to_u64() { if around[k] > 0i32 { who = k.to_u32() } }
+            label[o.to_u64()] = if around[owners.to_u64()] > 0i32 { NO_NODE } else { who }
+            if paints > 0u32 {
+                paint[o.to_u64()] = 0u32
+                for k in 1u32..paints + 1u32 { if around[(owners + k).to_u64()] > 0i32 { paint[o.to_u64()] = k } }
+            }
+            for x in around { low = std.num.min(low, x); high = std.num.max(high, x) }
+        }
+        stack.push((o, 0u32))
+    }
+    (label, paint, low, high)
+}
+priv fn cross_edge(t: Triangles, edges: [Edge], s: u32, sign: i32, mut around: Vec<i32>) -> bool {
+    if !t.fixed[s.to_u64()] { return false }
+    let (p, q) = (t.points[corner(t, next3(s)).to_u64()], t.points[corner(t, before3(s)).to_u64()])
+    let (a, b, way) = if p < q { (p, q, sign) } else { (q, p, -sign) }
+    let (lo, high) = (0u64, edges.len())
+    while lo < high {
+        let mid = (lo + high) / 2
+        if edges[mid].a < a || edges[mid].a == a && edges[mid].b < b { lo = mid + 1 } else { high = mid }
+    }
+    while lo < edges.len() && edges[lo].a == a && edges[lo].b == b { around[edges[lo].owner.to_u64()] += edges[lo].turn * way; lo += 1 }
+    true
+}
+
+// -------- polygons --------
+
+/// Cuts one layer into polygons and adds them to the tile. The owners of the edges are surfaces, their count is the obstacles, and the
+/// paints come after it.
+priv fn add_layer(mut tile: NavTile, surfaces: [NavSurface], paints: [NavPaint], move edges: Vec<Edge>) fails { core.Diagnostic } {
+    cut_edges(mut edges, "surfaces")?
+    let t = triangles_of(edges.view_of(), "surfaces")?
+    let (label, paint, _, _) = regions(t, edges.view_of(), surfaces.len().to_u32(), paints.len().to_u32())
+    // Only the borders between different ground matter, without corners in a straight line. With those, once more: then every
+    // corner is one that somebody has to walk around, or where the ground changes.
+    let class = [i.to_u32() for i in 0..surfaces.len()]
+    for i in 0..surfaces.len() { for j in 0..i { if surfaces[i].layer == surfaces[j].layer && same_ground(surfaces[i], surfaces[j]) { class[i] = j.to_u32(); break } } }
+    let of = [if l == NO_NODE { NO_NODE } else { class[l.to_u64()] } for l in label]
+    // Ground with paint on it is one more kind, for each surface and each paint. Those kinds have the numbers after the surfaces.
+    let painted = Vec.new<(u32, u32)>()
+    for i in 0..paint.len() { if of[i] != NO_NODE && paint[i] != 0u32 && !painted.contains((of[i], paint[i])) { painted.push((of[i], paint[i])) } }
+    painted.sort()
+    for i in 0..paint.len() { if of[i] != NO_NODE && paint[i] != 0u32 { for k in 0..painted.len() { if painted[k] == (of[i], paint[i]) { of[i] = (surfaces.len() + k).to_u32(); break } } } }
+    let borders = straightened(borders_of(t, of.view_of()))
+    if borders.is_empty() { return }
+    tidy(mut borders)
+    let t = triangles_of(borders.view_of(), "surfaces")?
+    let (label, _, _, _) = regions(t, borders.view_of(), (surfaces.len() + painted.len()).to_u32(), 0u32)
+    let polygons = merged(t, label.view_of())
+    polygons.sort_by { p, q => if p.owner != q.owner { if p.owner < q.owner { .Less } else { .Greater } } else if p.first < q.first { .Less } else if p.first > q.first { .Greater } else { .Equal } }
+    // A corner has a vertex for each kind of ground, as they may differ in height.
+    let (vertex, owner_of) = (Vec.filled<u32>(t.points.len(), 0u32), Vec.filled<u32>(t.points.len(), NO_NODE))
+    for p in polygons {
+        let (of_surface, area_id) = if p.owner.to_u64() < surfaces.len() { (p.owner.to_u64(), surfaces[p.owner.to_u64()].area_id) } else { let (s, k) = painted[p.owner.to_u64() - surfaces.len()]; (s.to_u64(), paints[k.to_u64() - 1].area_id) }
+        let s = surfaces[of_surface]
+        for k in 0..p.n {
+            let i = p.corners[k].to_u64()
+            if owner_of[i] != p.owner {
+                owner_of[i] = p.owner
+                vertex[i] = tile.vertices.len().to_u32()
+                let (x, z) = ((t.us[i] / 1024.0f64).to_f32(), ((0.0f64 - t.vs[i]) / 1024.0f64).to_f32())
+                tile.vertices.push(core.V3.new(x, height_on(s, x, z), z))
+            }
+            tile.corners.push(vertex[i])
+        }
+        tile.polys.push(TilePoly { corners: p.n.to_u8(), area_id, layer: s.layer, flags: s.flags })
+    }
+}
+
+/// The sides between triangles of different owners, for each owner turned around it.
+priv fn borders_of(t: Triangles, label: [u32]) -> Vec<Border> {
+    let out: Vec<Border> = []
+    for s in 0u32..t.corners.len().to_u32() {
+        let o = t.beyond[s.to_u64()]
+        if o == NO_NODE { continue }
+        let (p, q) = (corner(t, next3(s)), corner(t, before3(s)))
+        let (mine, theirs) = (label[(s / 3u32).to_u64()], label[o.to_u64()])
+        if p < q && mine != theirs { out.push(Border { a: t.points[p.to_u64()], b: t.points[q.to_u64()], left: mine, right: theirs }) }
+    }
+    out
+}
+@derive(Copy)
+priv struct Border {
+    a: u64
+    b: u64
+    left: u32
+    right: u32
+}
+priv fn far(b: Border, p: u64) -> u64 { if b.a == p { b.b } else { b.a } }
+/// The same borders without the corners that have a straight border through them and nothing else.
+priv fn straightened(borders: Vec<Border>) -> Vec<Edge> {
+    let points = Vec.with_capacity<u64>(borders.len() * 2)
+    for b in borders { points.push(b.a); points.push(b.b) }
+    points.sort()
+    let kept = 0u64
+    for i in 0..points.len() { if i == 0 || points[i] != points[i - 1] { points[kept] = points[i]; kept += 1 } }
+    points.truncate(kept)
+    // For each point how many borders end there, and two of them.
+    let ends = Vec.filled<(u32, u32, u32)>(points.len(), (0u32, 0u32, 0u32))
+    for i in 0..borders.len() {
+        for p in [borders[i].a, borders[i].b] {
+            let k = (index_of(points.view_of(), p) ?? 0u32).to_u64()
+            let (n, one, two) = ends[k]
+            ends[k] = (n + 1u32, if n == 0u32 { i.to_u32() } else { one }, if n == 1u32 { i.to_u32() } else { two })
+        }
+    }
+    let plain = Vec.filled<bool>(points.len(), false)
+    for k in 0..points.len() {
+        let (n, one, two) = ends[k]
+        // Borders cannot fold back, so in a line is straight on.
+        if n == 2u32 { plain[k] = side_of(far(borders[one.to_u64()], points[k]), points[k], far(borders[two.to_u64()], points[k])) == 0.0f64 }
+    }
+    let (out, used) = (Vec.new<Edge>(), Vec.filled<bool>(borders.len(), false))
+    for i in 0..borders.len() {
+        for from in [borders[i].a, borders[i].b] {
+            if used[i] || plain[(index_of(points.view_of(), from) ?? 0u32).to_u64()] { continue }
+            let (at, e) = (from, i)
+            let b = borders[i]
+            loop {
+                used[e] = true
+                at = far(borders[e], at)
+                let k = (index_of(points.view_of(), at) ?? 0u32).to_u64()
+                if !plain[k] { break }
+                e = (if ends[k].1.to_u64() == e { ends[k].2 } else { ends[k].1 }).to_u64()
+            }
+            let (left, right) = if from == b.a { (b.left, b.right) } else { (b.right, b.left) }
+            if left != NO_NODE { out.push(edge_between(from, at, left, 1i32)) }
+            if right != NO_NODE { out.push(edge_between(from, at, right, -1i32)) }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Convex {
+    owner: u32
+    /// The lowest triangle in it.
+    first: u32
+    n: u64
+    corners: [u32; 8]
+}
+/// Joins triangles of one owner to convex polygons, across the longest sides first: Hertel and Mehlhorn's way, with up to
+/// `MOST_CORNERS` corners.
+priv fn merged(t: Triangles, label: [u32]) -> Vec<Convex> {
+    let (parts, into) = (Vec.with_capacity<Convex>(label.len()), Vec.with_capacity<u32>(label.len()))
+    for i in 0..label.len() {
+        let s = i.to_u32() * 3u32
+        parts.push(Convex { owner: label[i], first: i.to_u32(), n: 3, corners: [corner(t, s), corner(t, s + 1u32), corner(t, s + 2u32), 0u32, 0u32, 0u32, 0u32, 0u32] })
+        into.push(i.to_u32())
+    }
+    let sides: Vec<(f64, u32)> = []
+    for s in 0u32..t.corners.len().to_u32() {
+        let (o, p, q) = (t.beyond[s.to_u64()], corner(t, next3(s)), corner(t, before3(s)))
+        if p > q || o == NO_NODE || t.fixed[s.to_u64()] || label[(s / 3u32).to_u64()] == NO_NODE { continue }
+        let (du, dv) = (t.us[p.to_u64()] - t.us[q.to_u64()], t.vs[p.to_u64()] - t.vs[q.to_u64()])
+        sides.push((du * du + dv * dv, s))
+    }
+    sides.sort_by { p, q => if p.0 > q.0 { .Less } else if p.0 < q.0 { .Greater } else if p.1 < q.1 { .Less } else if p.1 > q.1 { .Greater } else { .Equal } }
+    for (_, s) in sides {
+        let (i, j) = (root(mut into, s / 3u32), root(mut into, t.beyond[s.to_u64()]))
+        let (a, b, p, q) = (parts[i.to_u64()], parts[j.to_u64()], corner(t, next3(s)), corner(t, before3(s)))
+        if i == j || a.n + b.n - 2 > MOST_CORNERS { continue }
+        // In a the side goes from p to q, and in b from q to p.
+        let (x, y) = (place_in(a, p), place_in(b, q))
+        let (before_p, after_q) = (a.corners[(x + a.n - 1) % a.n], a.corners[(x + 2) % a.n])
+        let (before_q, after_p) = (b.corners[(y + b.n - 1) % b.n], b.corners[(y + 2) % b.n])
+        if turn_of(t, before_p, p, after_p) < 0.0f64 || turn_of(t, before_q, q, after_q) < 0.0f64 { continue }
+        let c = Convex { first: std.num.min(a.first, b.first), n: 0, ..a }
+        for k in 0..a.n - 1 { c.corners[c.n] = a.corners[(x + 1 + k) % a.n]; c.n += 1 }
+        for k in 0..b.n - 1 { c.corners[c.n] = b.corners[(y + 1 + k) % b.n]; c.n += 1 }
+        parts[i.to_u64()] = c
+        into[j.to_u64()] = i
+    }
+    [parts[i] for i in 0..parts.len() if into[i].to_u64() == i && label[i] != NO_NODE]
+}
+priv fn root(mut into: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while into[at.to_u64()] != at {
+        into[at.to_u64()] = into[into[at.to_u64()].to_u64()]
+        at = into[at.to_u64()]
+    }
+    at
+}
+priv fn place_in(c: Convex, p: u32) -> u64 {
+    for i in 0..c.n { if c.corners[i] == p { return i } }
+    0
+}

@@ -1,0 +1,245 @@
+/// `sausage toolchain` and `sausage update`, and what happens when a game asks for a release that is not here (ADR 0104).
+namespace cli
+
+priv struct ReleaseArgs { words: Vec<str> = [], flags: Vec<str> = [] }
+priv fn ReleaseArgs.has(a: ReleaseArgs, flag: str) -> bool { a.flags.contains(flag) }
+
+priv const TOOLCHAIN_VERBS: [str; 5] = ["install", "list", "default", "use", "uninstall"]
+
+/// `most` words, and only these options.
+priv fn read_words(verb: str, args: [str], most: u64, flags: [str]) -> ReleaseArgs fails { core.Diagnostic } {
+    let out = ReleaseArgs {}
+    for a in args {
+        if a.starts_with("-") {
+            if flags.any({ f => f == a }) { out.flags.push(a.clone()); continue }
+            let near = core.suggest_closest(a, flags) ?? ""
+            fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage ${verb}", message: "`sausage ${verb}` has no option '${a}'", expected: std.text.join(flags.to_vec(), ", "), actual: a.clone(), did_you_mean: near.clone(), fix: if near.is_empty() { "take it out" } else { "write ${near}" } }
+        }
+        if out.words.len() == most { fail core.Diagnostic { code: "cli.unknown_arg", field: "sausage ${verb}", message: "this is one argument too many", actual: a.clone(), fix: "take it out" } }
+        out.words.push(a.clone())
+    }
+    out
+}
+
+/// The one version that a command is about. `v0.0.1` is clear enough here.
+priv fn version_in(verb: str, a: ReleaseArgs) -> str fails { core.Diagnostic } {
+    if a.words.is_empty() { fail core.Diagnostic { code: "cli.missing_arg", field: "sausage ${verb}", message: "`sausage ${verb}` needs a version", expected: "sausage ${verb} ${ENGINE_VERSION}", fix: "name one; `sausage toolchain list` has those that are installed" } }
+    check_version(a.words[0].strip_prefix("v") ?? a.words[0].clone(), "", "sausage ${verb}")?
+}
+
+/// 2 for what was asked wrongly or cannot be asked now, 3 for a release that is not there, and 1 for what went wrong.
+priv fn exit_for(d: core.Diagnostic) -> u8 {
+    if d.code == NOT_INSTALLED { 3u8 } else if d.code.starts_with("cli.") || d.code is "release.offline" | "release.bad_url" | "toolchain.bad_version" | "toolchain.has_path" | "toolchain.cannot_edit" | "toolchain.is_default" | "toolchain.no_project" { 2u8 } else { 1u8 }
+}
+
+priv fn is_offline() -> bool needs { std.sys.Env } { std.sys.Env.var("SAUSAGE_OFFLINE") == .Some("1") }
+priv fn on_windows() -> bool { std.path.host_flavor() is .Windows }
+
+pub fn run_toolchain(args: [str], json_out: bool) -> u8 needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let what = if args.is_empty() { "" } else { args[0].clone() }
+        if !TOOLCHAIN_VERBS.any({ v => v == what }) {
+            let near = core.suggest_closest(what, TOOLCHAIN_VERBS) ?? ""
+            fail core.Diagnostic { code: if what.is_empty() { "cli.missing_arg" } else { "cli.unknown_arg" }, field: "sausage toolchain", message: if what.is_empty() { "`sausage toolchain` needs to know what to do" } else { "there is no `sausage toolchain ${what}`" }, expected: std.text.join(TOOLCHAIN_VERBS.to_vec(), ", "), actual: what, did_you_mean: near, fix: "`sausage toolchain --help` tells what each of them does" }
+        }
+        let rest = args[1..]
+        let at = own_place()
+        match what {
+            "install" => toolchain_install(at, rest, json_out)?,
+            "list" => { let _ = read_words("toolchain list", rest, 0u64, [])?; toolchain_list(at, json_out) },
+            "default" => {
+                let version = version_in("toolchain default", read_words("toolchain default", rest, 1u64, [])?)?
+                at.recover(version)?
+                let _ = set_default(at, version, false, on_windows())?
+                say(InstallReport { version: version.clone(), path: at.toolchain(version), already: true, default: true }, "Sausage ${version} is the default now", json_out)
+            },
+            "use" => toolchain_use(at, rest, json_out)?,
+            _ => {
+                let version = version_in("toolchain uninstall", read_words("toolchain uninstall", rest, 1u64, [])?)?
+                uninstall_release(at, version, on_windows())?
+                say(InstallReport { version: version.clone(), path: at.toolchain(version) }, "Sausage ${version} is gone", json_out)
+            },
+        }
+        0u8
+    } catch { d => { emit_diag(d, json_out); exit_for(d) } }
+}
+
+priv fn say(r: InstallReport, text: str, json_out: bool) needs { std.sys.Stdio } {
+    if json_out { out_line(std.json.encode(r)); return }
+    out_line(text)
+    if !r.next.is_empty() {
+        out_line("Still to do:")
+        for line in r.next { out_line("  ${line}") }
+    }
+}
+
+/// Installs a release for somebody, makes it the default where there is none, and says what Blood it needs.
+priv fn bring(at: Place, version: str, force: bool) -> InstallReport needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    let r = install_release(at, own_source()?, version, .None, force, on_windows())?
+    r.default = set_default(at, version, true, on_windows())?
+    let need = pin_of(r.path).1
+    r.next = get_blood(need, look_for_blood(need, at.install), on_windows())
+    r
+}
+
+priv fn toolchain_install(at: Place, args: [str], json_out: bool) needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    let a = read_words("toolchain install", args, 1u64, ["--force", "--offline"])?
+    let version = version_in("toolchain install", a)?
+    at.recover(version)?
+    // One that is there already needs no network.
+    if (a.has("--offline") || is_offline()) && (a.has("--force") || !at.has(version)) { fail offline("`sausage toolchain install`") }
+    let r = bring(at, version, a.has("--force"))?
+    let first = if r.already { "" } else { "\nThe first build of a game gets some packages of Blood's own, so it needs the network once." }
+    say(r, "Sausage ${version} is ${if r.already { "installed already" } else { "installed" }} in ${r.path}${if r.default { ", and is the default" } else { "" }}${first}", json_out)
+}
+
+@derive(Eq, std.Json)
+pub struct ListedRelease {
+    pub version: str = ""
+    pub path: str = ""
+    /// The one that a command in this folder runs with.
+    pub active: bool = false
+    pub default: bool = false
+    /// Its makers took it back, as far as this machine has heard.
+    pub revoked: bool = false
+}
+@derive(std.Json)
+pub struct ListReport { pub ok: bool = true, pub root: str = "", pub releases: Vec<ListedRelease> = [] }
+
+pub fn list_releases(at: Place, active: str, taken_back: [str]) -> ListReport needs { std.sys.Fs } {
+    let default = at.default_version()
+    ListReport { root: at.install.clone(), releases: [ListedRelease { version: v.clone(), path: at.toolchain(v), active: v == active, default: v == default, revoked: taken_back.any({ t => t == v }) } for v in at.versions()] }
+}
+
+priv fn toolchain_list(at: Place, json_out: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let own = if at.release.is_empty() { "" } else { ENGINE_VERSION }
+    // What names no version that there can be runs nothing either.
+    let there = try { route(Glance { kind: .Project }, peek_engine_pin(slashes(std.sys.Fs.resolve(".") ?? ".")), read_wish(""), at)? } catch { core.Diagnostic { .. } => Route { missing: "?" } }
+    let active = if !there.missing.is_empty() { "" } else if there.exe.is_empty() { own } else { (std.path.file_name(std.path.parent(there.exe) ?? "") ?? "").strip_prefix("v") ?? "" }
+    let taken_back: Vec<str> = try { let s = own_source()?; [v.clone() for v in at.versions() if known_revoked(s, v)] } catch { core.Diagnostic { .. } => [] }
+    let r = list_releases(at, active, taken_back.view_of())
+    if json_out { out_line(std.json.encode(r)); return }
+    if r.releases.is_empty() { out_line("no release is installed in ${r.root}"); return }
+    for x in r.releases { out_line("${if x.active { "*" } else { " " }} ${x.version}${if x.default { " (default)" } else { "" }}${if x.revoked { " (taken back by its makers)" } else { "" }}") }
+}
+
+priv fn toolchain_use(at: Place, args: [str], json_out: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    let a = read_words("toolchain use", args, 1u64, ["--replace-path"])?
+    let version = version_in("toolchain use", a)?
+    let cwd = slashes(std.sys.Fs.resolve(".") ?? ".")
+    let project = ""
+    for dir in upward(cwd) { if file_exists(join_path(dir, "sausage.toml")) { project = dir.clone(); break } }
+    if project.is_empty() { fail core.Diagnostic { code: "toolchain.no_project", path: cwd, message: "this is no folder of a game", expected: "a sausage.toml here or above", fix: "go into the game's folder. `sausage toolchain default ${version}` is for all that has none" } }
+    at.recover(version)?
+    // Its files tell which Blood it needs.
+    if !at.has(version) { fail missing_version(at, version) }
+    let next = use_release(at, project, version, a.has("--replace-path"), look_for_blood(pin_of(at.toolchain(version)).1, at.install), on_windows())?
+    say(InstallReport { version: version.clone(), path: join_path(project, "sausage.toml"), already: true, next }, "${join_path(project, "sausage.toml")} asks for Sausage ${version}", json_out)
+}
+
+/// Writes the version into the game's file, and says what is to be done for Blood.
+pub fn use_release(at: Place, project: str, version: str, replace_path: bool, here: BloodHere, windows: bool) -> Vec<str> needs { std.sys.Fs } fails { core.Diagnostic } {
+    let file = join_path(project, "sausage.toml")
+    let text = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail by_hand(file, version, "the file cannot be read") }
+    let old = read_engine_pin(text, file) ?? EnginePin {}
+    let made = with_engine(text, file, version, replace_path)?
+    if made != text { try { std.sys.Fs.write(std.sys.Fs.resolve(file)?, std.bytes.of_str(made))? } catch { e => fail no_access(e, "cannot write the file") } }
+    let home = at.toolchain(version)
+    let before = if !old.path.is_empty() { join_path(project, old.path) } else if is_plain_version(old.version) { at.toolchain(old.version) } else { "" }
+    move_blood(pin_of(project).1, pin_of(home).1, fresh_packages(home, before, project).view_of(), here, windows)
+}
+
+@derive(Eq, std.Json)
+pub struct UpdateReport {
+    pub ok: bool = true
+    /// The default release; "" for none.
+    pub current: str = ""
+    pub latest: str = ""
+    pub available: bool = false
+    pub installed: bool = false
+    pub notes_url: str = ""
+    /// What changed between releases, for people and agents.
+    @std.Json(omit_empty: true) pub upgrade: str = ""
+    @std.Json(omit_empty: true) pub next: Vec<str> = []
+}
+
+/// Compares the default release with the latest, and gets that one unless `only_look`. It never goes back to an older one.
+pub fn update(at: Place, s: Source, only_look: bool, windows: bool) -> UpdateReport needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    let latest = fetch_policy(s)?
+    if latest.took_back(latest.version) { fail revoked(s, latest.version) }
+    let current = at.default_version()
+    let r = UpdateReport { current: current.clone(), latest: latest.version.clone(), available: current.is_empty() || version_order(latest.version, current) > 0i32, notes_url: latest.notes_url.clone() }
+    if !current.is_empty() && latest.took_back(current) { std.sys.Stdio.eprintln(taken_back_note(current)) }
+    if only_look || !r.available { return r }
+    let i = install_release(at, s, latest.version, .Some(latest.clone()), false, windows)?
+    let _ = set_default(at, latest.version, false, windows)?
+    r.installed = true
+    let notes = "${i.path}/share/migrations/UPGRADE.md"
+    if file_exists(notes) { r.upgrade = notes }
+    r
+}
+
+priv fn taken_back_note(version: str) -> str { "sausage: Sausage ${version} was taken back by its makers. `sausage update` looks for a later one" }
+
+pub fn run_update(args: [str], json_out: bool) -> u8 needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let look = args.any({ a => a == "--check" })
+    try {
+        let a = read_words("update", args, 0u64, ["--check", "--offline"])?
+        if a.has("--offline") || is_offline() { fail offline("`sausage update`") }
+        let at = own_place()
+        let r = update(at, own_source()?, look, on_windows())?
+        if r.installed { let need = pin_of(at.toolchain(r.latest)).1; r.next = get_blood(need, look_for_blood(need, at.install), on_windows()) }
+        if json_out { out_line(std.json.encode(r)) } else { out_line(r.text(look)) }
+        if look && r.available { 1u8 } else { 0u8 }
+    } catch { d => { emit_diag(d, json_out); if look { 2u8 } else { exit_for(d) } } }
+}
+
+pub fn UpdateReport.text(r: UpdateReport, look: bool) -> str {
+    if !r.available { return if r.current == r.latest { "Sausage ${r.current} is the latest" } else { "Sausage ${r.current} is newer than the latest that was released, ${r.latest}" } }
+    let had = if r.current.is_empty() { "no release is installed" } else { "you have ${r.current}" }
+    if look { return "Sausage ${r.latest} is there, and ${had}. `sausage update` gets it\n${r.notes_url}" }
+    let out = "Sausage ${r.latest} is installed and the default. A game stays with the release that it names, until `sausage toolchain use ${r.latest}` in its folder"
+    if !r.upgrade.is_empty() { out.push("\nWhat changed: ${r.upgrade}") }
+    if !r.next.is_empty() { out.push("\nStill to do:\n  ${std.text.join(r.next, "\n  ")}") }
+    out
+}
+
+/// What to do about a release that a game asks for and that is not here.
+@derive(Eq, Copy)
+pub enum Offer { Refuse, Ask, Install }
+
+/// Nothing is ever downloaded behind the back of somebody, or of a program that cannot answer.
+pub fn offer_for(offline: bool, auto: str, person: bool) -> Offer {
+    if offline || auto == "0" { .Refuse } else if auto == "1" { .Install } else if person { .Ask } else { .Refuse }
+}
+
+/// Set by services that build, and by programs that write code.
+priv const NO_PERSON: [str; 16] = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL", "CLAUDECODE", "CODEX_CI", "CODEX_SANDBOX", "CODEX_THREAD_ID", "CURSOR_AGENT", "ANTIGRAVITY_AGENT", "GEMINI_CLI", "AMP_CURRENT_THREAD_ID", "OPENCODE", "OPENCODE_SESSION_ID", "AGENT"]
+pub fn is_person() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(2i32) && !NO_PERSON.any({ n => std.sys.Env.var_non_empty(n) is .Some(_) })
+}
+
+/// Asks on the error stream, as what a command prints may be read by another program. Only a clear yes is one.
+pub fn asks(question: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("${question} [y/N] ")) ?? ()
+    let said = std.bytes.Bytes.new()
+    while said.len() < 64 && !said.view_of().any({ b => b == 10u8 }) { if (std.sys.Stdio.read_in(mut said) ?? 0u64) == 0u64 { break } }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(said.view_of()).trim()) is "y" | "yes"
+}
+
+/// Gets the release of `r` if it may, and fails if not.
+pub fn bring_missing(at: Place, r: Route, g: Glance) needs { Web, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    at.recover(r.missing)?
+    if at.has(r.missing) { return }
+    let how = offer_for(g.offline || is_offline(), std.sys.Env.var("SAUSAGE_TOOLCHAIN_AUTO") ?? "", !g.json && is_person())
+    let yes = match how { .Install => true, .Refuse => false, .Ask => asks("Sausage ${r.missing} is required by ${if r.file.is_empty() { "SAUSAGE_TOOLCHAIN" } else { r.file }}. Install now?") }
+    if !yes { fail not_installed(r, at, how == .Refuse && !g.offline && !is_offline() && std.sys.Env.var("SAUSAGE_TOOLCHAIN_AUTO") != .Some("0")) }
+    for line in bring(at, r.missing, false)?.next { std.sys.Stdio.eprintln("sausage: still to do: ${line}") }
+}
+
+/// Says so when this release was taken back. It runs all the same: a game must build without the network too.
+pub fn warn_revoked() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if own_place().release.is_empty() { return }
+    let s = try { own_source()? } catch { core.Diagnostic { .. } => return }
+    if known_revoked(s, ENGINE_VERSION) { std.sys.Stdio.eprintln(taken_back_note(ENGINE_VERSION)) }
+}

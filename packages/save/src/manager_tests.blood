@@ -1,0 +1,390 @@
+namespace save
+
+// Version 1 had `coins`; version 2 called it `gold`; version 3 added `items`.
+@derive(std.Json) priv struct Progress { pub gold: f64 = 0.0f64, pub items: Vec<str> = [] }
+@derive(Copy, std.Json) priv struct ProgressV1 { pub coins: f64 = 0.0f64 }
+@derive(Copy, std.Json) priv struct ProgressV2 { pub gold: f64 = 0.0f64 }
+@derive(std.Json) priv struct Menu { pub place: str = "", pub note: str = "" }
+
+impl SaveSchema for Progress {
+    fn current_version() -> u32 { 3u32 }
+    fn migrate(from_ver: u32, raw_json: str) -> str fails { core.Diagnostic } {
+        try {
+            if from_ver == 1u32 {
+                let old: ProgressV1 = std.json.decode(raw_json)?
+                return std.json.encode(ProgressV2 { gold: old.coins })
+            }
+            if from_ver == 2u32 {
+                let old: ProgressV2 = std.json.decode(raw_json)?
+                return std.json.encode(Progress { gold: old.gold, items: ["from v2"] })
+            }
+        } catch { std.json.Bad { .. } => fail core.Diagnostic { code: "game.bad_old_save" } }
+        fail no_migration(from_ver)
+    }
+}
+
+/// The same game, one version later.
+@derive(Copy, std.Json) priv struct NextProgress { pub gold: f64 = 0.0f64 }
+impl SaveSchema for NextProgress {
+    fn current_version() -> u32 { 4u32 }
+    fn migrate(_from_ver: u32, raw_json: str) -> str fails { core.Diagnostic } { raw_json.clone() }
+}
+
+priv fn menu(place: str) -> SlotSummary<Menu> {
+    SlotSummary { saved_at_unix_ms: 1700000000000u64, playtime_secs: 90u64, app_version: "1.2", meta: Menu { place: place.clone() } }
+}
+
+priv fn new_store() -> u64 {
+    std.hot.box_new<platform.MemorySaveStoreState>(platform.MemorySaveStoreState { paths: platform.StoragePaths { mode: .Headless, save: "/mem" } })
+}
+
+priv fn end_store(id: u64) { let _ = std.hot.box_into_inner<platform.MemorySaveStoreState>(id) }
+
+priv fn save_gold(mut m: SaveManager, slot: str, gold: f64) -> () needs { platform.SaveStore } fails { core.Diagnostic } {
+    m.request_save("default", slot, menu("cave"), Progress { gold })?
+    m.poll(0.1f32)
+}
+
+priv fn load_code(mut m: SaveManager, slot: str) -> str needs { platform.SaveStore } {
+    try { let _ = m.load<Progress>("default", slot)?; "" } catch { core.Diagnostic { code, .. } => code }
+}
+
+/// Puts a file into the store as another build of the game would have written it.
+priv fn put_file(slot: str, version: u32, body: str) -> () needs { platform.SaveStore } fails { core.Diagnostic } {
+    let head = std.json.encode(SlotStamp { slot: slot.clone(), schema_version: version })
+    let _ = platform.SaveStore.write_slot_atomic("default", slot, encode_container(version, head, body)?)
+}
+
+/// Flips one byte of a stored file, counted from the end when `from_end` is set.
+priv fn flip(id: u64, slot: str, at: u64, from_end: bool, backup: bool) {
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(id) { mut s =>
+        for i in 0u64..s.slots.len() {
+            if s.slots[i].slot != slot { continue }
+            if backup {
+                let b = s.slots[i].backup.clone() ?? []
+                let k = if from_end { b.len() - 1u64 - at } else { at }
+                b[k] = b[k] ^ 1u8
+                s.slots[i].backup = .Some(b)
+            } else {
+                let k = if from_end { s.slots[i].primary.len() - 1u64 - at } else { at }
+                s.slots[i].primary[k] = s.slots[i].primary[k] ^ 1u8
+            }
+        }
+    }
+}
+
+test "a save comes back as it was, under its canonical name" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        m.request_save(" Default ", "Slot1", menu("cave"), Progress { gold: 12.5f64, items: ["rope"] })?
+        m.poll(0.1f32)
+        assert m.is_idle() && m.indicator.last_outcome == .Saved && m.indicator.last_slot == "slot1"
+        let got = m.load<Progress>("default", "slot1")?
+        assert got.data.gold == 12.5f64 && got.data.items == ["rope"]
+        assert got.stamp == SlotStamp { slot: "slot1", schema_version: 3u32, saved_at_unix_ms: 1700000000000u64, playtime_secs: 90u64, app_version: "1.2" }
+        assert got.file_version == 3u32 && got.warning is .None
+        assert load_code(mut m, "empty") == "save.not_found"
+        assert load_code(mut m, "../slot1") == "save.bad_slot_name"
+        assert (try m.request_save("default", "../x", menu(""), Progress {})) is .Err(core.Diagnostic { code: "save.bad_slot_name", .. })
+        assert m.is_idle()
+    }
+    end_store(id)
+}
+
+test "a damaged save falls back to its backup and says so" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(id) { mut s => s.inject_corrupt_next = true }
+        save_gold(mut m, "a", 2.0f64)?
+        let got = m.load<Progress>("default", "a")?
+        assert got.data.gold == 1.0f64
+        assert got.warning is .Some(core.Diagnostic { code: "save.recovered_from_backup", severity: "warning", path: "default/a", .. })
+        assert m.last_diagnostic is .Some(core.Diagnostic { code: "save.recovered_from_backup", .. })
+        // Both files damaged.
+        flip(id, "a", 0u64, true, true)
+        assert load_code(mut m, "a") == "save.corrupt"
+    }
+    end_store(id)
+}
+
+test "a damaged first save has no backup and is corrupt, wherever the damage is" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        // Magic, schema version, summary length, summary text.
+        for at in [0u64, 12u64, 16u64, 40u64] {
+            let slot = "s${at}"
+            save_gold(mut m, slot, 1.0f64)?
+            flip(id, slot, at, false, false)
+            assert load_code(mut m, slot) == "save.corrupt"
+        }
+    }
+    end_store(id)
+}
+
+test "a damaged version number is damage, not a newer game" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        save_gold(mut m, "a", 2.0f64)?
+        // The top byte of the schema version: the file now claims version 16777219.
+        flip(id, "a", 15u64, false, false)
+        assert m.load<Progress>("default", "a")?.data.gold == 1.0f64
+    }
+    end_store(id)
+}
+
+test "a newer game's save is neither loaded nor written over" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        m.request_save("default", "a", menu("peak"), NextProgress { gold: 9.0f64 })?
+        m.poll(0.1f32)
+        // The backup is a sound version 3 file, and still is not used.
+        assert load_code(mut m, "a") == "save.future_version"
+        assert (try m.request_save("default", "a", menu(""), Progress {})) is .Err(core.Diagnostic { code: "save.future_version", .. })
+        assert m.is_idle() && m.load<NextProgress>("default", "a")?.data.gold == 9.0f64
+        let rows = m.list_summaries<Progress, Menu>("default")?
+        assert rows.len() == 1u64 && rows[0].summary is .None && rows[0].problem is .Some(core.Diagnostic { code: "save.future_version", .. })
+
+        // The newer file is the backup, and the main one is damaged.
+        m.request_save("default", "a", menu("peak"), NextProgress { gold: 10.0f64 })?
+        m.poll(0.1f32)
+        flip(id, "a", 0u64, false, false)
+        assert load_code(mut m, "a") == "save.future_version"
+        assert (try m.request_save("default", "a", menu(""), Progress {})) is .Err(core.Diagnostic { code: "save.future_version", .. })
+    }
+    end_store(id)
+}
+
+test "old saves go through every step in order" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        put_file("old", 1u32, "{\"coins\":7}")?
+        let got = m.load<Progress>("default", "old")?
+        assert got.data.gold == 7.0f64 && got.data.items == ["from v2"] && got.file_version == 1u32
+        put_file("mid", 2u32, "{\"gold\":8}")?
+        assert m.load<Progress>("default", "mid")?.data.gold == 8.0f64
+        put_file("ancient", 0u32, "{}")?
+        assert (try m.load<Progress>("default", "ancient")) is .Err(core.Diagnostic { code: "save.no_migration", path: "default/ancient", .. })
+        put_file("shape", 3u32, "{\"gold\":\"many\"}")?
+        assert (try m.load<Progress>("default", "shape")) is .Err(core.Diagnostic { code: "save.bad_payload", field: "gold", .. })
+    }
+    end_store(id)
+}
+
+test "the slot menu reads headers only, and keeps a row for a damaged slot" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        save_gold(mut m, "b", 2.0f64)?
+        // A summary longer than the first read.
+        let note = ""
+        for _i in 0u64..600u64 { note.push("0123456789") }
+        let long = menu("hall")
+        long.meta.note = note.clone()
+        m.request_save("default", "c", long, Progress {})?
+        m.poll(0.1f32)
+        // Damage in the payload is out of the menu's sight; damage in the summary is not.
+        flip(id, "a", 0u64, true, false)
+        flip(id, "b", 40u64, false, false)
+        let rows = m.list_summaries<Progress, Menu>("default")?
+        assert rows.len() == 3u64
+        assert rows[0].problem is .None && rows[2].problem is .None
+        assert rows[0].summary is .Some(a) && a.meta.place == "cave" && a.slot == "a" && a.playtime_secs == 90u64
+        assert rows[1].summary is .None && rows[1].problem is .Some(core.Diagnostic { code: "save.damaged_slot", .. })
+        assert rows[2].summary is .Some(c) && c.meta.note == note
+        assert m.list_summaries<Progress, Menu>("other")?.is_empty()
+    }
+    end_store(id)
+}
+
+/// A disk with a save in slot "a" that some other program has open.
+priv layer Shut: platform.SaveStore {
+    fn paths() -> platform.StoragePaths { platform.StoragePaths {} }
+    fn list_slots(profile: str) -> Vec<platform.SlotInfo> { [platform.SlotInfo { profile: profile.clone(), slot: "a", bytes: 900u64 }] }
+    fn read_header(_profile: str, _slot: str, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn read_slot(_profile: str, _slot: str) -> Option<Vec<u8>> { .None }
+    fn read_backup(_profile: str, _slot: str) -> Option<Vec<u8>> { .None }
+    fn write_slot_atomic(_profile: str, _slot: str, _data: [u8]) -> bool { true }
+    fn delete_slot(_profile: str, _slot: str) -> bool { false }
+    fn poll_status() -> platform.SaveStatus { .Ok }
+}
+
+test "a save that cannot be read is told as that, and is not written over" {
+    provide { Shut } {
+        let m = SaveManager.new()
+        assert load_code(mut m, "a") == "save.unreadable" && load_code(mut m, "b") == "save.not_found"
+        assert (try { save_gold(mut m, "a", 1.0f64)?; "" } catch { d => d.code }) == "save.unreadable"
+        save_gold(mut m, "b", 1.0f64)?
+        let rows = m.list_summaries<Progress, Menu>("default")?
+        assert rows[0].summary is .None && rows[0].problem is .Some(core.Diagnostic { code: "save.unreadable", .. })
+    }
+}
+
+test "a copy of a save is a save of its own slot" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        assert platform.SaveStore.write_slot_atomic("default", "b", platform.SaveStore.read_slot("default", "a") ?? [])
+        let rows = m.list_summaries<Progress, Menu>("default")?
+        assert rows[1].summary is .Some(s) && s.slot == "b" && s.meta.place == "cave"
+        assert m.load<Progress>("default", "b")?.stamp.slot == "b"
+    }
+    end_store(id)
+}
+
+test "writes to one slot coalesce, slots wait their turn, and a queued save can be loaded" {
+    let id = new_store()
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(id) { mut s => s.simulate_latency_ticks = 2u32 }
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        assert !m.is_idle() && m.indicator.active && m.indicator.last_outcome == .None
+        // "a" is being written. These two merge behind it, and "b" waits after them.
+        save_gold(mut m, "a", 2.0f64)?
+        save_gold(mut m, "b", 5.0f64)?
+        save_gold(mut m, "a", 3.0f64)?
+        let v = m.view()
+        assert v.in_flight == .Some("default/a") && v.pending_writes == ["default/a", "default/b"]
+        assert m.load<Progress>("default", "a")?.data.gold == 3.0f64
+        let rows = m.list_summaries<Progress, Menu>("default")?
+        assert rows.len() == 2u64 && rows[0].summary is .Some(_) && rows[1].summary is .Some(_)
+        assert (try m.delete("default", "a")) is .Err(core.Diagnostic { code: "save.busy", .. })
+
+        assert !m.drain(2u32) { platform.tick_memory_save_store(id) }
+        assert m.drain(20u32) { platform.tick_memory_save_store(id) }
+        assert std.hot.with_box<platform.MemorySaveStoreState, u32>(id) { s => s.writes_completed } == 3u32
+        assert m.load<Progress>("default", "a")?.data.gold == 3.0f64
+        assert m.load<Progress>("default", "b")?.data.gold == 5.0f64
+        assert m.delete("default", "a")? && !m.delete("default", "a")?
+        assert load_code(mut m, "a") == "save.not_found"
+    }
+    end_store(id)
+}
+
+test "a failed write is reported and leaves the old save alone" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(id) { mut s => s.inject_io_fail = true }
+        save_gold(mut m, "a", 2.0f64)?
+        assert m.is_idle() && m.indicator.last_outcome == .Failed && m.indicator.last_slot == "a"
+        assert m.last_diagnostic is .Some(core.Diagnostic { code: "save.write_failed", path: "default/a", actual: "injected io failure", .. })
+        assert m.load<Progress>("default", "a")?.data.gold == 1.0f64
+        save_gold(mut m, "a", 3.0f64)?
+        assert m.indicator.last_outcome == .Saved
+    }
+    end_store(id)
+    provide { platform.NullSaveStore } {
+        let m = SaveManager.new()
+        save_gold(mut m, "a", 1.0f64)?
+        assert m.is_idle() && m.indicator.last_outcome == .Failed
+    }
+}
+
+test "numbers that JSON cannot hold are refused before they reach the disk" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        assert (try m.request_save("default", "a", menu(""), Progress { gold: 0.0f64 / 0.0f64 })) is .Err(core.Diagnostic { code: "save.unreadable_data", field: "gold", .. })
+        assert m.is_idle() && !m.indicator.active
+    }
+    end_store(id)
+}
+
+test "the icon stays up for its shortest time" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        m.min_display_s = 0.5f32
+        save_gold(mut m, "a", 1.0f64)?
+        assert m.indicator.active && m.is_idle()
+        m.poll(0.25f32)
+        m.poll(0.0f32 / 0.0f32)
+        m.poll(-9.0f32)
+        assert m.indicator.active
+        m.poll(0.25f32)
+        assert !m.indicator.active && m.indicator.min_display_timer_s == 0.0f32
+    }
+    end_store(id)
+}
+
+test "the view is JSON that reads back" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        m.request_save("ann", "a", menu("cave"), Progress {})?
+        let waiting: SaveView = std.json.decode(std.json.encode(m.view()))?
+        assert waiting.profile == "ann" && waiting.paths.save == "/mem" && waiting.pending_writes == ["ann/a"] && waiting.last_write.active
+        m.poll(0.1f32)
+        let done: SaveView = std.json.decode(std.json.encode(m.view()))?
+        assert done.pending_writes.is_empty() && done.last_write.last_outcome == .Saved
+        assert done.slots.len() == 1u64 && done.slots[0].slot == "a" && done.slots[0].bytes > HEADER_LEN
+    }
+    end_store(id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_polls(mut m: SaveManager) -> () needs { platform.SaveStore } {
+    for _i in 0u32..120u32 { m.poll(0.016f32) }
+}
+
+test "poll allocates nothing while idle or while the store writes" {
+    let id = new_store()
+    std.hot.with_box_mut<platform.MemorySaveStoreState, ()>(id) { mut s => s.simulate_latency_ticks = 1u32 }
+    provide { platform.MemorySaveStore(id) } {
+        let m = SaveManager.new()
+        steady_polls(mut m)
+        save_gold(mut m, "a", 1.0f64)?
+        save_gold(mut m, "b", 1.0f64)?
+        steady_polls(mut m)
+        assert !m.is_idle()
+        assert m.drain(9u32) { platform.tick_memory_save_store(id) }
+        steady_polls(mut m)
+        assert m.is_idle() && !m.indicator.active
+    }
+    end_store(id)
+}
+
+priv fn last_told(mut m: SaveManager) -> str { let code = if m.last_diagnostic is .Some(d) { "${d.severity} ${d.code} ${d.path}" } else { "" }; m.last_diagnostic = .None; code }
+priv fn gold_in(b: Option<Vec<u8>>) -> f64 { try { std.json.decode<Progress>(open_file(b ?? [], 9u32)?.text)?.gold } catch { BadFrame.Damaged(_) | BadFrame.Newer(_) | std.json.Bad { .. } => 0.0f64 } }
+
+test "two copies of the game in one slot: both are saved, the one before is the backup, and it is told" {
+    let id = new_store()
+    provide { platform.MemorySaveStore(id) } {
+        let (a, b) = (SaveManager.new(), SaveManager.new())
+        save_gold(mut a, "a", 1.0f64)?
+        assert b.load<Progress>("default", "a")?.data.gold == 1.0f64
+        // One copy alone is never told of.
+        save_gold(mut a, "a", 2.0f64)?
+        save_gold(mut a, "a", 3.0f64)?
+        assert last_told(mut a) == ""
+        // The other played on from 1, and does not know of 3.
+        save_gold(mut b, "a", 10.0f64)?
+        assert last_told(mut b) == "warning save.changed_elsewhere default/a"
+        assert gold_in(platform.SaveStore.read_slot("default", "a")) == 10.0f64 && gold_in(platform.SaveStore.read_backup("default", "a")) == 3.0f64
+        // Once for each time that it happens.
+        save_gold(mut b, "a", 11.0f64)?
+        assert last_told(mut b) == ""
+        save_gold(mut a, "a", 4.0f64)?
+        assert last_told(mut a) == "warning save.changed_elsewhere default/a"
+        // Who loads the slot again has seen what is there, and a slot that was deleted is a new one.
+        assert b.load<Progress>("default", "a")?.data.gold == 4.0f64
+        save_gold(mut b, "a", 12.0f64)?
+        assert b.delete("default", "a")?
+        save_gold(mut a, "a", 5.0f64)?
+        save_gold(mut b, "a", 13.0f64)?
+        assert last_told(mut b) == "" && last_told(mut a) == ""
+    }
+    end_store(id)
+}

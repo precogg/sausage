@@ -1,0 +1,143 @@
+/// One tick of one virtual camera.
+namespace camera
+
+/// How far ahead `AimMode.MatchFollowForward` looks. Only a depth: it does not change the picture.
+priv const AHEAD: f32 = 10.0f32
+
+/// The eye, moved to where the confiner lets it be, and whether it had to.
+priv fn confine(c: Confiner, eye: core.V3) -> (core.V3, bool) {
+    let at = match c {
+        .None => eye,
+        .Aabb { min, max } => eye.max(min).min(max),
+        .PlaneBounds { planes } => {
+            let p = eye
+            // Each push may leave another plane, in a sharp corner for a few rounds.
+            for _ in 0..12 {
+                let moved = false
+                for i in 0..planes.len() {
+                    let depth = planes.at(i).signed_distance(p)
+                    if depth < -1.0e-5f32 {
+                        p = p.sub(planes.at(i).normal.scale(depth))
+                        moved = true
+                    }
+                }
+                if !moved { break }
+            }
+            p
+        },
+    }
+    (at, at != eye)
+}
+
+/// From the group's middle to the eye.
+priv fn group_side(offset: core.V3) -> core.V3 {
+    if offset.len_sq() > 1.0e-6f32 { offset.normalized() } else { core.V3.new(0.0f32, 0.5f32, 0.8660254f32) }
+}
+
+priv fn orbit_arm(yaw: f32, pitch: f32, dist: f32) -> core.V3 {
+    let (y, p) = (yaw * 0.017453292f32, pitch * 0.017453292f32)
+    core.V3.new(std.f32.sin(y) * std.f32.cos(p), std.f32.sin(p), std.f32.cos(y) * std.f32.cos(p)).scale(dist)
+}
+
+/// How far `x` is outside of -`most` to `most`.
+priv fn beyond(x: f32, most: f32) -> f32 { if x > most { x - most } else if x < -most { x + most } else { 0.0f32 } }
+
+/// Where to look from `eye` instead of at `look`, so that `goal` is within that part of the picture, turning no more than
+/// it takes. The answer is as deep as the goal.
+priv fn turned(eye: core.V3, look: core.V3, goal: core.V3, lens: Lens, aspect: f32, most_w: f32, most_h: f32) -> core.V3 {
+    let way = look.sub(eye)
+    if way.len_sq() < MIN_REACH * MIN_REACH { return goal }
+    let axes = platform.view_axes(way.normalized(), lens.roll_deg)
+    let to = goal.sub(eye)
+    let depth = to.dot(axes.forward)
+    if !(depth > MIN_REACH) { return goal }
+    let (tan_w, tan_h) = half_tangents(lens.fov_deg, aspect)
+    let (w, h) = (depth * tan_w, depth * tan_h)
+    let side = beyond(to.dot(axes.right) / w, most_w) * w
+    let lift = beyond(to.dot(axes.up) / h, most_h) * h
+    eye.add(axes.forward.scale(depth)).add(axes.right.scale(side)).add(axes.up.scale(lift))
+}
+
+priv fn to_goal(mut s: time.SpringV3, spec: SpringSpec, goal: core.V3, dt: time.SimTime, snap: bool) {
+    s.hz = spec.hz
+    s.zeta = spec.zeta
+    s.target = goal
+    if snap {
+        s.value = goal
+        s.velocity = core.V3 {}
+    } else if dt.is_positive() {
+        // No time would still round the last digit away.
+        let _ = s.step(dt)
+    }
+}
+
+priv fn step_zoom(mut z: time.Spring, f: GroupFraming, want: f32, dt: time.SimTime, snap: bool) {
+    z.hz = if want > z.value { f.zoom_out_hz } else { f.zoom_in_hz }
+    z.zeta = 1.0f32
+    z.target = want
+    if snap { z.value = want } else if dt.is_positive() { let _ = z.step(dt) }
+    let inside = std.num.clamp(z.value, f.min_dist, f.max_dist)
+    if snap || inside != z.value { z.velocity = 0.0f32 }
+    z.value = inside
+}
+
+priv fn advance_vcam(mut v: VirtualCamera, group: TargetGroup, aspect: f32, dt: time.SimTime, cut: bool) {
+    let s = v.state
+    let snap = cut || !s.primed
+    let (by_group, at_group) = (v.follow is .TargetGroup, v.aim is .LookAtGroup)
+
+    let side = group_side(v.follow_offset)
+    let frame = GroupFrame { centroid: s.centroid, dist: if s.primed { s.zoom.value } else { v.framing.min_dist } }
+    if by_group || at_group {
+        if group.frame(side, v.lens, aspect, v.framing) is .Some(seen) { frame = seen }
+        s.centroid = frame.centroid
+    }
+
+    // Ahead of what it looks at, or else of what it follows.
+    let ahead_of_group = at_group || by_group && !(v.aim is .LookAt)
+    let vel = if ahead_of_group { frame.vel } else { v.subject.vel }
+    let lead_goal = vel.scale(v.lookahead.time_secs).clamp_len(v.lookahead.max_dist)
+    to_goal(mut s.lead, SpringSpec { hz: v.lookahead.smooth_hz }, lead_goal, dt, snap)
+    let group_at = if ahead_of_group { frame.centroid.add(s.lead.value) } else { frame.centroid }
+    let subject_at = if ahead_of_group { v.subject.pos } else { v.subject.pos.add(s.lead.value) }
+
+    step_zoom(mut s.zoom, v.framing, frame.dist, dt, snap)
+    // The spring moves the pivot, and the arm is stiff: an orbit turns at once, and a zoom has a spring of its own.
+    let (pivot, arm) = match v.follow {
+        .Fixed { at } => (at, v.follow_offset),
+        .Point => (subject_at, v.follow_offset),
+        .TargetGroup => (group_at, side.scale(s.zoom.value)),
+        .Orbit { yaw, pitch, dist } => (subject_at.add(v.follow_offset), orbit_arm(yaw, pitch, dist)),
+    }
+    // A goal outside would stretch the spring, and the eye would stick to the wall for a while after it turned back.
+    let (goal_eye, held) = confine(v.confiner, pivot.add(arm))
+    to_goal(mut s.pivot, v.follow_spring, if held { goal_eye.sub(arm) } else { pivot }, dt, snap)
+    let (eye, stopped) = confine(v.confiner, s.pivot.value.add(arm))
+    s.clamped = held || stopped
+
+    let matches = v.aim is .MatchFollowForward
+    let goal = match v.aim {
+        .Fixed { at } => at,
+        .LookAt => subject_at,
+        .LookAtGroup => group_at,
+        .MatchFollowForward => {
+            let way = v.subject.forward.normalized()
+            eye.add((if way.len_sq() > 0.5f32 { way } else { core.V3 { z: -1.0f32 } }).scale(AHEAD))
+        },
+    }.add(v.aim_offset)
+    let zone = v.deadzone
+    let dead = zone.half_w > 0.0f32 || zone.half_h > 0.0f32 || zone.soft_w > 0.0f32 || zone.soft_h > 0.0f32
+    // These two are about the way it looks, which does not change just because the eye moves.
+    if (dead || matches) && !snap { s.aim.value = s.aim.value.add(eye.sub(s.eye)) }
+    let aim_goal = if dead && !snap { turned(eye, s.aim.value, goal, v.lens, aspect, zone.half_w, zone.half_h) } else { goal }
+    to_goal(mut s.aim, v.aim_spring, aim_goal, dt, snap)
+    if zone.soft_w > 0.0f32 || zone.soft_h > 0.0f32 {
+        let no_limit = 1.0e9f32
+        s.aim.value = turned(eye, s.aim.value, goal, v.lens, aspect, if zone.soft_w > 0.0f32 { zone.soft_w } else { no_limit }, if zone.soft_h > 0.0f32 { zone.soft_h } else { no_limit })
+    }
+
+    s.eye = eye
+    s.primed = true
+    s.pose = (CameraPose { eye, target: s.aim.value, fov_deg: v.lens.fov_deg, roll_deg: v.lens.roll_deg }).guarded(s.pose)
+    v.state = s
+}
