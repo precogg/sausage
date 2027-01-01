@@ -290,3 +290,22 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 - **It has no `TouchPad` and does not call `take_touches` yet.** No host gives fingers, and the round would lose the mouse that stands for one. Slice 6 does both, with the web template.
 
 **What proves it:** `touch_views_tests` in `input_ui` plays the table with two real views, the prompt, the real pad, a `SeatManager` and `HostTouches`, also a slider. It does so in nine ways: with 0, 1 and 3 draws between two ticks, with views that ran and with new ones, from saved states, and with a reload after every tick; all but the last leave the same state to the byte. `fingers_tests` in `ui` has what is inside one view: two buttons at once, dialogs, headings and empty stages, small buttons and a `Less` with a clip and at half scale, and seat 0 away. `play_tests` of the template tap through its menus and answer a lost pad in four ways. Ticks with fingers allocate nothing, by `@budget`. Nobody has touched a real screen yet.
+
+### Slice 5
+
+2027-01-01. `SAUSAGE_API_VERSION` and `BACKEND_ABI` stay. What is told goes over the lines of telemetry that there were, and the state of no game changes.
+
+**Other than written above:**
+
+- **The game tells whose its fingers are,** as the runner cannot know: `Fingers` is anywhere in a state, and zones and hit areas are only in the layout and the view. Last in its tick a game calls `TouchPad.tell`, `View.tell_touches` for each view, and `Fingers.tell` ([touch_told.blood](../../packages/platform/src/touch_told.blood)). They go over a channel of `platform.Telemetry`, `CHAN_TOUCH`, which only `sausage dev` listens to, and only while the game takes touches. In a game that ships they do nothing.
+- **A game that does not tell is told so.** Its fingers are in `state.json` without an owner, and `problem` has a warning, `touch.untold`. So it is when a finger is on the screen and the game's `Fingers` do not have it, which is the pre-mortem above: somebody forgot to copy them back.
+- **The `touch` part also has `ended`,** the last eight fingers that went up, each with its last owner. A tap is over before anybody can read whose it was. `areas` has what there is to press and where, by the name on it, so that an agent finds a button without a picture. Of each view and the pad 64 are told, and of all 128; `more_areas` says that there are others.
+- **It is there only while the game takes touches and there is a screen.** Without one, `state.json` has nothing new.
+- **`sausage touch` makes a screen with its first finger,** in the size of the window, with its scale and its insets. That takes the place of the window's own until `sausage touch off`. Its fingers have new numbers, as no host gives one twice. It answers three ticks later, when the owner is known, and `state.json` has it by then.
+- **It has five more words.** `play` takes the keys of a `TouchScript`, tick by tick, for what no row of commands can time. `off` takes the screen away. `show` and `hide` are the overlay, which is off until somebody asks for it. Alone, it prints the `touch` part.
+- **No tick hears of a finger while the game is held, loops, has stopped or is in its editor,** so these refuse it, with the command that ends them. After a jump in time a finger that was down counts no more until it is up, as those of a real screen, and `move` says so (`touch.ignored`).
+- **In the past there are fingers but no owners,** as a tick that runs again to get somewhere tells nothing. A loop plays its ticks, so it has both, and the overlay lies where the picture of another size does.
+
+**Not built:** a key of the deck for the overlay, and the mouse as a finger, which slice 13 has.
+
+**What proves it:** `tools/touch_round.test.ts` plays [examples/touch_round](../../examples/touch_round/README.md) under `sausage dev` with `sausage touch` alone: a button of a view, the stick and a button of the pad at once, a tap on the world, and one that the system takes. After each step it reads the owner from `state.json`. It plays the next round by a script, takes `take_touches` out of the game, and looks for the runner's words in the program that ships. `touch_part_tests` in `runner_core` has the ticks that a command reaches, each refusal, jumps, the window's own fingers after `off`, and the overlay. In `input` and `ui`, a finger that comes down in each area that was told is on just that. Telling and listening allocate nothing, by `@budget`.
