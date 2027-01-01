@@ -180,7 +180,7 @@ sausage/
 │   ├── gpu_bgpu/                 # Ring 2 (optional): Window-agnostic `platform.Gpu` over `bgpu` (Vulkan, D3D12, Metal, OpenGL, WebGPU) with async wasm32 validation (ADR 0114)
 │   ├── window_bgpu/              # Ring 2 (optional): Zero-C desktop Window/Input/Host over `bgpu-window` (ADR 0114)
 │   ├── web_host/                 # Ring 2 (optional): Step-driven browser host (Window, Input, Gamepad, Pointer Lock, IndexedDB SaveStore/OptionStore, Web Locks, optional packs, Web Crypto Random) (ADR 0114)
-│   ├── android_host/             # Ring 2 (optional): Android activity, lifecycle, flat window and log around one game thread (ADR 0120)
+│   ├── android_host/             # Ring 2 (optional): Android activity, lifecycle, flat window, gamepads, audio focus and log around one game thread (ADR 0120)
 │   ├── sdl3/                     # Ring 2: SDL3 static lib + SDL_GPU backend (or window-only) + multi-device input + windowing
 │   ├── host/                     # Ring 2 (dev only): Loads, swaps and rolls back game cdylibs for hot-reload
 │   ├── runner_core/              # Ring 2 (dev only): Backend-agnostic dev loop, DVR, tape, deck, editor IPC, pure-Blood virtual pads and `@indirect` backend contract (ADR 0114)
@@ -190,7 +190,7 @@ sausage/
 │   ├── box3d_dev/                # Ring 2 (dev only): Rule D reload bridge for `box3d_api.Direct` (ADR 0114)
 │   ├── guest/                    # Ring 2 (dev only): The same services inside a reloadable game library
 │   ├── audio/                    # Ring 2: Multi-bus SDL_AudioStream mixer + WAV/OGG/DSP + headless Audio Probe
-│   ├── audio_baudio_native/      # Ring 2 (optional): Native audio device output thread for `audio_baudio` (WASAPI, Core Audio, dlopen ALSA/PulseAudio) (ADR 0114)
+│   ├── audio_baudio_native/      # Ring 2 (optional): Native audio device output thread for `audio_baudio` (WASAPI, Core Audio, dlopen ALSA/PulseAudio, and AAudio on Android) (ADR 0114, ADR 0120)
 │   ├── audio_baudio_web/         # Ring 2 (optional): Browser AudioWorklet PCM sink via MessagePort for main-WASM `audio_baudio` (ADR 0114)
 │   ├── sfx/                      # Ring 1: Named sound cues, `.buses.toml` racks, `.mix.toml` snapshots and procedural synth (ADR 0021, ADR 0050)
 │   ├── vfx/                      # Ring 1: Particles, trails, decals and budgeted VFX batches (ADR 0022)

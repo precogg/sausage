@@ -86,7 +86,7 @@ for (const release of [false, true]) {
   need(run([join(tools, "zipalign"), "-c", "-v", "-P", "16", "4", apk]), "Verification successful");
   need(run([join(tools, "apksigner"), "verify", "--print-certs", apk]), release ? "CN=Proof" : "CN=Android Debug");
   const names = run(["unzip", "-v", apk]);
-  need(names, /Stored .*lib\/arm64-v8a\/libgame\.so/, /Stored .*assets\/boot\.patty/, "assets/licenses/bgpu-LICENSE", "assets/licenses/blood.txt");
+  need(names, /Stored .*lib\/arm64-v8a\/libgame\.so/, /Stored .*assets\/boot\.patty/, "assets/licenses/bgpu-LICENSE", "assets/licenses/baudio-LICENSE", "assets/licenses/blood.txt");
   if (names.includes("classes.dex")) fail("there is Java in it");
   run(["unzip", "-o", "-q", apk, "lib/arm64-v8a/libgame.so", "-d", out]);
   const elf = run([join(bin, "bin/llvm-readelf"), "-lW", "--dyn-syms", "-d", join(out, "lib/arm64-v8a/libgame.so")]);
