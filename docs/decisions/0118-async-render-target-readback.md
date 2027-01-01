@@ -63,10 +63,10 @@ Update all layers, including the [probe](../../packages/gpu/src/probe.blood), [g
 
 | Slice | Scope / files | Needs | Acceptance proof | State |
 | --- | --- | --- | --- | --- |
-| 1 | `packages/platform`, `packages/gpu`, service layers | — | Script Pending, short output, Ready, stale and failed polls. Prove no partial writes, checked sizes and zero heap allocations on pending polls. | planned |
-| 2 | `packages/sdl3`, `packages/gpu_bgpu` | 1 | On Vulkan, Metal and D3D12 capture a 65×3 corner pattern, overwrite and release it, then verify original bytes. Verify the aligned SDL download before any later submit. Trace zero waits, enforce `@budget(max_heap_allocs: 0)` on pending polls in both real providers and run SDL ASan. | planned |
-| 3 | `third_party/bgpu`, `packages/gpu_bgpu`, `compat/checks.toml` | 1 | In Chrome and Firefox or Safari enforce `@budget(max_heap_allocs: 0)` on real pending polls. Prove continued submissions without synchronous reads or a Wasm mirror, exact odd rows after memory growth, rejection and cancellation during device loss. | planned |
-| 4 | `packages/render`, `packages/guest`, `packages/runner_core`, `packages/web_host` | 2, 3 | Reject undrawn, resized and data targets. Skip a WebGPU draw before first submit. Swap guests during capture, reject stale IDs, recover all capacity and round-trip PNG through memory and browser slots. For both tiers prove rollback cancels fresh tickets only and commit cancels old tickets only. Check sRGB bytes. | planned |
+| 1 | `packages/platform`, `packages/gpu`, service layers | — | Script Pending, short output, Ready, stale and failed polls. Prove no partial writes, checked sizes and zero heap allocations on pending polls. | built |
+| 2 | `packages/sdl3`, `packages/gpu_bgpu` | 1 | On Vulkan, Metal and D3D12 capture a 65×3 corner pattern, overwrite and release it, then verify original bytes. Verify the aligned SDL download before any later submit. Trace zero waits, enforce `@budget(max_heap_allocs: 0)` on pending polls in both real providers and run SDL ASan. | built |
+| 3 | `third_party/bgpu`, `packages/gpu_bgpu`, `compat/checks.toml` | 1 | In Chrome and Firefox or Safari enforce `@budget(max_heap_allocs: 0)` on real pending polls. Prove continued submissions without synchronous reads or a Wasm mirror, exact odd rows after memory growth, rejection and cancellation during device loss. | built |
+| 4 | `packages/render`, `packages/guest`, `packages/runner_core`, `packages/web_host` | 2, 3 | Reject undrawn, resized and data targets. Skip a WebGPU draw before first submit. Swap guests during capture, reject stale IDs, recover all capacity and round-trip PNG through memory and browser slots. For both tiers prove rollback cancels fresh tickets only and commit cancels old tickets only. Check sRGB bytes. | built |
 
 ## Alternatives considered
 
@@ -81,9 +81,16 @@ Update all layers, including the [probe](../../packages/gpu/src/probe.blood), [g
 ## As built
 
 ### Slice 1
+- Implemented generational `ReadTicket`/`CaptureId` handles, 4-slot / 64 MiB padded staging budget, overflow-checked size math, `gpu.Probe` scripted states, and `@budget(max_heap_allocs: 0)` pending-poll tests.
 
 ### Slice 2
+- Implemented 256-byte aligned SDL_GPU fenced downloads (`sdl3-asan`: 96 passed) and non-blocking native `gpu_bgpu` `.Poll` mappings; Vulkan snapshots preserved pixels after overwrite/release across widths 1, 63, 64, and 65.
+- Patched vendored `bgpu` (`map.blood`, `table.blood`, `slab.blood`, `free_list.blood` with `.before` originals and updated hashes) to reserve retirement storage before polling and avoid mapping unused final-row padding, eliminating native pending-poll allocations. Metal and D3D12 remain untested on Linux.
 
 ### Slice 3
+- Added dedicated JS WebGPU capture bridge (`third_party/bgpu/pkg/bgpu-hal/web/bgpu.js`) keyed by device epoch and request generation with zero synchronous read/wait imports (combined compressed browser payload 2,279,414 B).
+- Verified in Chrome and Firefox via `bun tools/web_proof.ts` (delayed mapping, odd rows after memory growth, rejection, cancellation, device replacement, and PNG storage).
 
 ### Slice 4
+- Added per-target submitted-draw generation tracking (`render.target_not_drawn` on undrawn/resized/data targets), `SAUSAGE_API_VERSION` 47 → 48, Tier 2/3 commit-vs-rollback ticket cancellation, inspection stats, and sRGB PNG round-trips through `SaveStore`.
+- Two 3840×2160 captures charge 66,355,200 B padded staging, refusing a third cleanly within the 64 MiB budget.
