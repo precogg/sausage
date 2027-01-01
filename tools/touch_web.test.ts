@@ -34,7 +34,7 @@ let chrome: Chrome;
 let painter: Chrome;
 let server: ReturnType<typeof Bun.serve>;
 beforeAll(async () => {
-  if (!path) return;
+  if (!path) throw Error("no Chrome here: `bunx playwright install chromium`, or name its program in CHROME");
   mkdirSync(PICTURES, { recursive: true });
   if (!process.env.SAUSAGE_TOUCH_BUILT || !existsSync(join(WEB, "game.wasm"))) {
     for (const args of [["sync"], ["build", "--web"]]) {
@@ -206,7 +206,7 @@ const under = (s: Seen, p: Place): Place => ({
 const apart = (s: Seen, a: Place, b: Place) => Math.hypot(a.x - b.x, a.y - b.y) * s.chart.zoom * s.points;
 
 const play = (name: string, body: (p: Player) => Promise<void>, phone = UPRIGHT, start?: string, slow = false) =>
-  test.skipIf(!path)(name, async () => {
+  test(name, async () => {
     const p = await Player.open(phone, start, slow);
     try {
       await body(p);
