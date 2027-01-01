@@ -1,0 +1,155 @@
+/// Decode an in-memory stream once, in caller-sized blocks or as a whole clip.
+namespace baudio.mp3
+
+priv struct Engine {
+    priv filters: Filters
+    priv main: Vec<u8>
+    priv available: u64 = 0
+    priv scales: Vec<u64>
+    priv coded: Vec<f64>
+    priv bins: Vec<f64>
+    priv time: Vec<f64>
+    priv overlap: Vec<f64>
+    priv history: Vec<f64>
+    priv slot: u64 = 0
+}
+
+priv fn engine() -> Engine {
+    Engine {
+        filters: filters(), main: Vec.filled(2048, 0), scales: Vec.filled(78, 0),
+        coded: Vec.filled(576, 0.0), bins: Vec.filled(1152, 0.0), time: Vec.filled(36, 0.0),
+        overlap: Vec.filled(1152, 0.0), history: Vec.filled(2048, 0.0)
+    }
+}
+
+// Read only previously unconsumed whole bytes. Each payload has at most
+// 1441 bytes and main_data_begin reaches back at most 511 bytes.
+priv fn restore(mut e: Engine, side: Side, payload: [u8]) fails { Error } {
+    if side.back > e.available || payload.len() > e.main.len() - side.back { fail .InvalidReservoir }
+    let from = e.available - side.back
+    for i in 0..side.back { e.main[i] = e.main[from + i] }
+    let dst = e.main.slice_mut(side.back, side.back + payload.len())
+    let _ = std.slice.copy_from(mut dst, payload)
+    e.available = side.back + payload.len()
+}
+
+priv fn reconstruct(mut e: Engine, h: Header, frame: [u8], mut pcm: [f32]) fails { Error } {
+    let side = side_info(h, frame)?
+    restore(mut e, side, frame[h.payload..])?
+    let channels = h.format.channels
+    let granules = if h.mpeg1 { 2u64 } else { 1u64 }
+    let bits = Bits { data: e.main.view_of(), end: 0 }
+    for n in 0..granules {
+        for c in 0..channels {
+            let g = side.parts[n * channels + c]
+            bits.end += g.length
+            let scales = e.scales.slice_mut(c * 39, c * 39 + 39)
+            factors(mut bits, h, g, mut scales)?
+            let coded = e.coded.view_of_mut()
+            huffman(mut bits, g, mut coded)?
+            let bins = e.bins.slice_mut(c * 576, c * 576 + 576)
+            spectrum(h, g, scales, coded, mut bins)
+        }
+        if h.midside || h.intensity {
+            let both = e.bins.view_of_mut()
+            joint(h, side.parts[n * 2], side.parts[n * 2 + 1], e.scales.view_of()[39..], mut both)?
+        }
+        for c in 0..channels {
+            let bins = e.bins.slice_mut(c * 576, c * 576 + 576)
+            let overlap = e.overlap.slice_mut(c * 576, c * 576 + 576)
+            let time = e.time.view_of_mut()
+            hybrid(e.filters, side.parts[n * channels + c], mut bins, mut overlap, mut time)
+            let history = e.history.slice_mut(c * 1024, c * 1024 + 1024)
+            synthesis(e.filters, bins, mut history, e.slot, mut pcm[n * 576 * channels + c..], channels)
+        }
+        e.slot = (e.slot + 18) % 16
+    }
+    let used = (side.length + 7) / 8
+    let keep = std.num.min(511u64, e.available - used)
+    let start = e.available - keep
+    for i in 0..keep { e.main[i] = e.main[start + i] }
+    e.available = keep
+}
+
+/// Forward decoder borrowing the encoded bytes. Keep them alive and unchanged.
+pub struct Decoder {
+    priv stream: Stream
+    priv state: Engine
+    priv pcm: Vec<f32>
+    priv offset: u64 = 0
+    priv raw: u64 = 0
+    priv first: u64 = 0
+    priv limit: u64 = 0
+    priv failed: bool = false
+}
+
+priv fn decoder(stream: Stream) -> Decoder {
+    Decoder { stream, state: engine(), pcm: Vec.filled(2304, 0.0) }
+}
+
+/// Validate framing before allocating the fixed working storage.
+pub fn Decoder.new(data: [u8]) -> Decoder fails { Error } { decoder(scan(data)?) }
+
+pub fn Decoder.info(d: Decoder) -> Info { d.stream.info }
+
+priv fn next_frame(mut e: Engine, mut pcm: Vec<f32>, stream: Stream, offset: u64) -> Header fails { Error } {
+    let data = stream.audio[offset..]
+    let h = header(data)?
+    let dst = pcm.view_of_mut()
+    reconstruct(mut e, h, data[..h.size], mut dst)?
+    h
+}
+
+priv fn refill(mut d: Decoder) fails { Error } {
+    let info = d.stream.info
+    let h = next_frame(mut d.state, mut d.pcm, d.stream, d.offset)?
+    let frames = if h.mpeg1 { 1152u64 } else { 576u64 }
+    let first = std.num.min(frames, info.delay.saturating_sub(d.raw))
+    let limit = std.num.min(frames, (info.delay + info.frames).saturating_sub(d.raw))
+    d.first = first * info.format.channels
+    d.limit = limit * info.format.channels
+    d.offset += h.size
+    d.raw += frames
+}
+
+/// Read whole interleaved frames. A short read leaves the unused tail untouched.
+/// After a compressed data error discard this decoder and any partial output.
+pub fn Decoder.read_into(mut d: Decoder, mut output: [f32]) -> u64 fails { Error } {
+    if d.failed { fail .InvalidData }
+    let info = d.stream.info
+    let channels = info.format.channels
+    if output.len() % channels != 0 { fail .PartialFrame }
+    let written = 0u64
+    while true {
+        if d.first == d.limit {
+            if d.offset == d.stream.audio.len() { break }
+            // Also validate any final frames entirely covered by encoder padding.
+            if written == output.len() && d.raw < info.delay + info.frames { break }
+            d.failed = true
+            refill(mut d)?
+            d.failed = false
+        } else {
+            if written == output.len() { break }
+            let count = std.num.min(output.len() - written, d.limit - d.first)
+            let src = d.pcm.view_of()[d.first..d.first + count]
+            let _ = std.slice.copy_from(mut output[written..written + count], src)
+            d.first += count
+            written += count
+        }
+    }
+    written / channels
+}
+
+/// Decode to one interleaved f32 buffer of at most max_bytes and at most 256 MiB.
+pub fn decode(data: [u8], max_bytes: u64) -> baudio.Clip fails { Error } {
+    let stream = scan(data)?
+    let info = stream.info
+    let limit = std.num.min(max_bytes, 268435456u64)
+    if info.frames > limit / 4 / info.format.channels { fail .TooLarge }
+    let d = decoder(stream)
+    let samples = Vec.filled(info.frames * info.format.channels, 0.0f32)
+    let dst = samples.view_of_mut()
+    if d.read_into(mut dst)? != info.frames { fail .InvalidData }
+    let .Ok(clip) = try baudio.Clip.new(info.format, move samples) else { fail .InvalidData }
+    move clip
+}

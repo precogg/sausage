@@ -1,0 +1,189 @@
+/// Where a game keeps its files, and saves that survive a crash (ADR 0028). Nothing here needs a window.
+namespace sdl3
+
+/// A variable in UTF-8, on Windows too. Empty when it is not set.
+priv fn env(name: str) -> str needs { Raw } {
+    let key = std.bytes.of_str(name)
+    let none: [u8; 0] = []
+    let out = Vec.filled<u8>(Raw.storage_env(key, mut none), 0u8)
+    let n = Raw.storage_env(key, mut out.slice_mut(0, out.len()))
+    std.text.from_utf8_lossy(out.view_of()[0..std.num.min(n, out.len())])
+}
+
+/// What `save.StorageLayout` wants to know of this machine. Without `HOME`, as in a service, it is the user's home all the same.
+pub fn storage_env() -> save.StorageEnv needs { Raw } {
+    save.StorageEnv {
+        home: env("HOME"), xdg_config_home: env("XDG_CONFIG_HOME"), xdg_data_home: env("XDG_DATA_HOME"), xdg_cache_home: env("XDG_CACHE_HOME"),
+        xdg_state_home: env("XDG_STATE_HOME"), local_app_data: env("LOCALAPPDATA"), user_profile: env("USERPROFILE"), sausage_save_dir: env("SAUSAGE_SAVE_DIR"),
+    }
+}
+
+/// The folders of this game on this machine: the player's own with `.Ship`, and `.sausage/dev/` in `project_dir` with `.Dev`.
+/// `org`, `app_id` and `save_dir` are `[project] org`, `[project] id` and `--save-dir`. It creates nothing.
+pub fn find_storage(mode: platform.StorageMode, org: str, app_id: str, project_dir: str = "", save_dir: str = "") -> save.StorageLayout needs { Raw } fails { core.Diagnostic } {
+    let os: save.StorageOs = match Raw.storage_os() { 1u32 => .Windows, 2u32 => .MacOs, _ => .Linux }
+    save.StorageLayout.resolve(save.LayoutRequest {
+        mode, os, org: org.clone(), app_id: app_id.clone(), project_dir: project_dir.clone(), save_dir: save_dir.clone(), env: storage_env(),
+    })?
+}
+
+priv struct Disk { pub store: u64, pub paths: platform.StoragePaths }
+
+/// The save folder, and the thread that writes to it. Close it exactly once.
+pub linear struct SaveDisk { pub handle: u64 }
+
+/// What the player reads when the game runs twice, in English.
+pub const SECOND_COPY: str = "Another copy of this game is already running.\n\nBoth use the same saved games, and what one saves can replace what the other saved.\n\nClose one of the two, or play on and save in only one of them."
+
+/// What to do when another copy of the game already has the save folder open. Either way this one goes on.
+pub struct SecondCopy {
+    /// `--allow-second-copy`: whoever starts it knows, so nobody is told.
+    pub allowed: bool = false
+    /// For the player. In a game with several languages: `kit.format("save.second_copy").plain_text()`.
+    pub words: str = SECOND_COPY
+}
+
+/// Whether another copy of the game had the save folder open when this one opened it.
+@derive(Eq, std.Json)
+pub enum Copies { Alone, Another, Unknown(str) }
+
+/// Opens the folder `paths.save`, makes it if it is not there, and removes what a crash left unfinished in it more than a
+/// minute ago. Younger files may be those of another copy of the game.
+///
+/// When another copy has the folder open, the player is told in a small window over the game's, and the game goes on once it is
+/// closed. So open the `Session` first: without a window the words go to stderr alone and nobody waits, and the same with the
+/// project's own folders (`.Dev`), where a developer starts several on purpose.
+pub fn SaveDisk.open(paths: platform.StoragePaths, second: SecondCopy = SecondCopy {}) -> SaveDisk needs { Raw } fails { core.Diagnostic } {
+    if paths.save.is_empty() {
+        fail core.Diagnostic {
+            code: "save.no_folder", field: "save", message: "there is no folder to save in",
+            expected: "the paths of find_storage with .Ship or .Dev", actual: "an empty path", fix: "use platform.MemorySaveStore for headless runs",
+        }
+    }
+    let store = Raw.save_open(std.bytes.of_str(paths.save))
+    if store == 0u64 { fail last_error() ?? unknown_error() }
+    if copies_of(store, paths.save) is .Some(d) {
+        let another = d.code == "save.second_copy"
+        let words = if another && paths.mode == .Ship { second.words.clone() } else { "" }
+        if !another || !second.allowed { let _ = Raw.warn(std.bytes.of_str(words), std.bytes.of_str(d.format_human())) }
+    }
+    SaveDisk { handle: std.hot.box_new<Disk>(Disk { store, paths: paths.clone() }) }
+}
+
+pub fn SaveDisk.copies(d: SaveDisk) -> Copies needs { Raw } { read_copies(store_of(d.handle)) }
+
+priv fn read_copies(store: u64) -> Copies needs { Raw } {
+    match Raw.save_copies(store) {
+        0u32 => .Alone, 1u32 => .Another,
+        _ => {
+            let why = [0u8; 256]
+            let n = Raw.save_copies_error(store, mut why)
+            .Unknown(std.text.from_utf8_lossy(why[0..n]))
+        },
+    }
+}
+
+/// What there is to say about other copies. That it is unknown is for developers only: the player can do nothing about it.
+priv fn copies_of(store: u64, folder: str) -> Option<core.Diagnostic> needs { Raw } {
+    match read_copies(store) {
+        .Alone => .None,
+        .Another => .Some(core.Diagnostic {
+            code: "save.second_copy", severity: "warning", path: folder.clone(), message: "another copy of this game is running, and both save here: what one saves can replace what the other saved",
+            fix: "close one of them, or give one a --save-dir of its own; --allow-second-copy starts it without this warning",
+        }),
+        .Unknown(why) => .Some(core.Diagnostic {
+            code: "save.copies_unknown", severity: "warning", path: folder.clone(), message: "nobody would be told if the game ran twice: ${why}",
+            fix: "check that the save folder can be written to, and that its file system has locks",
+        }),
+    }
+}
+
+/// Finishes the writes that are left. False when the disk took more than 5 seconds; they may then be lost, but what they were
+/// to replace is whole.
+pub fn SaveDisk.close(move d: SaveDisk) -> bool needs { Raw } {
+    let SaveDisk { handle } = d
+    let store = store_of(handle)
+    std.hot.box_drop<Disk>(handle)
+    Raw.save_close(store) != 0u32
+}
+
+pub fn SaveDisk.stats(d: SaveDisk) -> SaveStats needs { Raw } {
+    let out = [SaveStats {}]
+    Raw.save_stats(store_of(d.handle), mut out)
+    out[0]
+}
+
+/// For tests: a disk that takes its time. Writes stay `.Pending` until this is off, or the store is closed.
+pub fn SaveDisk.hold(d: SaveDisk, on: bool) needs { Raw } { Raw.save_hold(store_of(d.handle), if on { 1u32 } else { 0u32 }) }
+
+priv fn store_of(handle: u64) -> u64 { std.hot.with_box<Disk, u64>(handle) { d => d.store } }
+
+/// What `save_read` or `save_list` left to be taken.
+priv fn taken(store: u64, len: u64) -> Option<Vec<u8>> needs { Raw } {
+    if len == NOTHING { return .None }
+    let out = Vec.filled<u8>(len, 0u8)
+    Raw.save_take(store, mut out.slice_mut(0, len))
+    .Some(out)
+}
+priv const NOTHING: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn read_save(handle: u64, profile: str, slot: str, backup: u32, most: u64) -> Option<Vec<u8>> needs { Raw } {
+    let store = store_of(handle)
+    taken(store, Raw.save_read(store, std.bytes.of_str(profile), std.bytes.of_str(slot), backup, most))
+}
+
+/// `platform.SaveStore` over an open `SaveDisk`. A write is copied and done by a thread: to a file of its own, which must reach
+/// the disk before it takes the slot's name, while the version before becomes the backup. A damaged save does not push out a
+/// good backup, and one that is there but cannot be read is not replaced. Whatever stops the machine, one of the two is whole.
+///
+/// `poll_status` is `.Pending` from the moment a write is accepted until all are done. `.Err` stays until the next writes begin.
+/// Reading does not wait for the writer and gives what the disk has. Names must be those of `save.slot_name`.
+pub layer SaveStore(handle: u64): platform.SaveStore needs { Raw } {
+    fn paths() -> platform.StoragePaths { std.hot.with_box<Disk, platform.StoragePaths>(handle) { d => d.paths.clone() } }
+    fn list_slots(profile: str) -> Vec<platform.SlotInfo> {
+        let store = store_of(handle)
+        let out: Vec<platform.SlotInfo> = []
+        let .Some(bytes) = taken(store, Raw.save_list(store, std.bytes.of_str(profile))) else { return out }
+        for line in std.text.from_utf8_lossy(bytes.view_of()).lines() {
+            let part = line.split(" ")
+            if part.len() != 3 { continue }
+            out.push(platform.SlotInfo { profile: profile.clone(), slot: part[0].clone(), bytes: std.num.parse_u64(part[1]) ?? 0u64, has_backup: part[2] == "1" })
+        }
+        out
+    }
+    fn read_header(profile: str, slot: str, max_bytes: u64) -> Option<Vec<u8>> { read_save(handle, profile, slot, 0u32, max_bytes) }
+    fn read_slot(profile: str, slot: str) -> Option<Vec<u8>> { read_save(handle, profile, slot, 0u32, NOTHING) }
+    fn read_backup(profile: str, slot: str) -> Option<Vec<u8>> { read_save(handle, profile, slot, 1u32, NOTHING) }
+    fn write_slot_atomic(profile: str, slot: str, data: [u8]) -> bool {
+        Raw.save_write(store_of(handle), std.bytes.of_str(profile), std.bytes.of_str(slot), data) != 0u32
+    }
+    fn delete_slot(profile: str, slot: str) -> bool { Raw.save_delete(store_of(handle), std.bytes.of_str(profile), std.bytes.of_str(slot)) != 0u32 }
+    fn second_copy() -> bool { Raw.save_copies(store_of(handle)) == 1u32 }
+    fn poll_status() -> platform.SaveStatus {
+        match Raw.save_status(store_of(handle)) {
+            0u32 => .Idle, 1u32 => .Pending, 2u32 => .Ok,
+            _ => {
+                let why = [0u8; 512]
+                let n = Raw.save_error(store_of(handle), mut why)
+                .Err(std.text.from_utf8_lossy(why[0..n]))
+            },
+        }
+    }
+}
+
+/// `options.toml` in the settings folder: `sdl3.OptionFile(folders.paths.config)`. A machine without the file, or where it
+/// cannot be read, has the options that the game begins with. A file that cannot be read, or is no TOML, is kept as
+/// `options.unread.toml` when the next one is saved, which has only what the game could read.
+pub layer OptionFile(folder: str): platform.OptionStore needs { std.sys.Fs } {
+    fn load() -> Option<str> { try { .Some(std.sys.Fs.read_text("${folder}/options.toml")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None } }
+    fn save(text: str) -> bool {
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            let path = "${folder}/options.toml"
+            let shut = try { let _ = toml.parse(core.unmarked(std.sys.Fs.read_text(path)?))?; false } catch { std.sys.IoError { .. } => std.sys.Fs.exists(path)?, std.Malformed { .. } | toml.Error { .. } => true }
+            if shut { std.sys.Fs.rename(path, "${folder}/options.unread.toml")? }
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}

@@ -1,0 +1,155 @@
+/// Nonblocking ALSA playback. The application owns the queue and schedules each write.
+namespace baudio.device.alsa
+
+// snd_pcm_open writes a pointer through its first argument. Only promote it to a
+// handle after both the return code and the 64-bit Linux pointer have been checked.
+@repr(C) @derive(Copy)
+priv struct Slot { priv pcm: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct Handle { priv raw: u64 }
+
+pub extern service Pcm {
+    @target(os: "linux") priv fn library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux") priv fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "linux") priv fn unload(lib: u64) -> i32 = "dlclose"
+    @indirect priv fn open(address: u64, mut slot: Slot, name: std.ffi.CStr, stream: i32, mode: i32) -> i32
+    @indirect priv fn configure(address: u64, pcm: Handle, sample: i32, access: i32, channels: u32, rate: u32,
+        resample: i32, latency_us: u32) -> i32
+    @indirect priv fn write(address: u64, pcm: Handle, @ptr data: [f32], frames: u64) -> i64
+    @indirect priv fn recover(address: u64, pcm: Handle, code: i32, silent: i32) -> i32
+    @indirect priv fn drain(address: u64, pcm: Handle) -> i32
+    @indirect priv fn close(address: u64, pcm: Handle) -> i32
+}
+
+priv struct Symbols {
+    library: u64 = 0
+    open: u64 = 0
+    configure: u64 = 0
+    write: u64 = 0
+    recover: u64 = 0
+    drain: u64 = 0
+    close: u64 = 0
+}
+
+priv fn resolve() -> Symbols needs { Pcm } fails { Error } {
+    if !std.os.linux() { fail .UnsupportedTarget }
+    let api = Symbols { library: Pcm.library(c"libasound.so.2",2) }
+    if api.library == 0 { fail .UnsupportedTarget }
+    errdefer { let _ = Pcm.unload(api.library) }
+    api.open = Pcm.symbol(api.library,c"snd_pcm_open")
+    if api.open == 0 { fail .UnsupportedTarget }
+    api.configure = Pcm.symbol(api.library,c"snd_pcm_set_params")
+    if api.configure == 0 { fail .UnsupportedTarget }
+    api.write = Pcm.symbol(api.library,c"snd_pcm_writei")
+    if api.write == 0 { fail .UnsupportedTarget }
+    api.recover = Pcm.symbol(api.library,c"snd_pcm_recover")
+    if api.recover == 0 { fail .UnsupportedTarget }
+    api.drain = Pcm.symbol(api.library,c"snd_pcm_drain")
+    if api.drain == 0 { fail .UnsupportedTarget }
+    api.close = Pcm.symbol(api.library,c"snd_pcm_close")
+    if api.close == 0 { fail .UnsupportedTarget }
+    move api
+}
+
+pub linear struct Output {
+    priv symbols: Symbols
+    priv pcm: Handle
+    priv format: baudio.Format
+    priv state: State = .Writing
+}
+
+@derive(Copy)
+priv enum State { Writing, Draining, Done }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnsupportedTarget
+    InvalidFormat
+    Open(i32)
+    Configure(i32)
+    FormatMismatch
+    Write(i64)
+    Recover(i32)
+    InvalidCount
+    Draining
+    Drain(i32)
+    Close(i32)
+}
+
+/// Request 16 ms of buffering and allow ALSA to resample when the PCM supports it.
+pub fn Output.open(format: baudio.Format, name: std.ffi.CStr) -> Output needs { Pcm } fails { Error } {
+    if !std.os.linux() { fail .UnsupportedTarget }
+    if format.channels == 0 || format.channels > 2 || format.sample_rate == 0 || format.sample_rate > 384000 {
+        fail .InvalidFormat
+    }
+    let symbols = resolve()?
+    errdefer { let _ = Pcm.unload(symbols.library) }
+    let slot = Slot { pcm: 0 }
+    let opened = Pcm.open(symbols.open, mut slot, name, 0, 1) // PLAYBACK, NONBLOCK
+    if opened < 0 || slot.pcm == 0 { fail .Open(opened) }
+    let pcm = Handle { raw: slot.pcm }
+    errdefer { let _ = Pcm.close(symbols.close, pcm) }
+    // SND_PCM_FORMAT_FLOAT_LE, SND_PCM_ACCESS_RW_INTERLEAVED
+    let rc = Pcm.configure(symbols.configure, pcm, 14, 3, format.channels.to_u32(), format.sample_rate, 1, 16000)
+    if rc < 0 { fail .Configure(rc) }
+    Output { symbols: move symbols, pcm, format }
+}
+
+/// Attempt one contiguous span. A short write leaves the remainder for the next call.
+pub fn Output.pump(mut out: Output, mut queue: baudio.device.Queue, limit: u64) -> u64
+    needs { Pcm } fails { Error } {
+    if !std.os.linux() { fail .UnsupportedTarget }
+    if !(out.state is .Writing) { fail .Draining }
+    if queue.format() != out.format { fail .FormatMismatch }
+    let samples = queue.peek(limit)
+    let frames = samples.len() / out.format.channels
+    if frames == 0 { return 0 }
+    let written = Pcm.write(out.symbols.write, out.pcm, samples, frames)
+    finish(out, mut queue, frames, written)?
+}
+
+priv fn finish(out: Output, mut queue: baudio.device.Queue, frames: u64, written: i64) -> u64
+    needs { Pcm } fails { Error } {
+    if !std.os.linux() { fail .UnsupportedTarget }
+    if written == -std.os.EPIPE.to_i64() {
+        let rc = Pcm.recover(out.symbols.recover, out.pcm, -std.os.EPIPE, 1)
+        if rc < 0 { fail .Recover(rc) }
+        return 0
+    }
+    commit(mut queue, frames, written)?
+}
+
+priv fn commit(mut queue: baudio.device.Queue, offered: u64, written: i64) -> u64 fails { Error } {
+    if written == -std.os.EAGAIN.to_i64() || written == -std.os.EINTR.to_i64() { return 0 }
+    if written < 0 { fail .Write(written) }
+    let count = written.to_u64()
+    if count > offered { fail .InvalidCount }
+    if (try queue.consume(count)) is .Err(_) { fail .InvalidCount }
+    count
+}
+
+priv fn drain_result(code: i32) -> bool fails { Error } {
+    if code == -std.os.EAGAIN || code == -std.os.EINTR { return false }
+    if code < 0 { fail .Drain(code) }
+    true
+}
+
+/// Finish playback after the queue is empty. Retry on later ticks until true, then close.
+pub fn Output.drain(mut out: Output) -> bool needs { Pcm } fails { Error } {
+    if !std.os.linux() { fail .UnsupportedTarget }
+    if out.state is .Done { return true }
+    out.state = .Draining
+    if !drain_result(Pcm.drain(out.symbols.drain, out.pcm))? { return false }
+    out.state = .Done
+    true
+}
+
+/// Release the handle. Call drain first to preserve the tail.
+pub fn Output.close(move out: Output) needs { Pcm } fails { Error } {
+    let Output { symbols, pcm, .. } = move out
+    defer { if std.os.linux() { let _ = Pcm.unload(symbols.library) } }
+    if !std.os.linux() { fail .UnsupportedTarget }
+    let rc = Pcm.close(symbols.close, pcm)
+    if rc < 0 { fail .Close(rc) }
+}

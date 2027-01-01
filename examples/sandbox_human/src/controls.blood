@@ -1,0 +1,170 @@
+namespace sandbox_human
+
+priv const STEP: f32 = 1.0f32 / 120.0f32
+
+/// Angles in degrees. The starting view looks down +Z with screen right at -X.
+@derive(Copy, std.Json)
+priv struct Controls {
+    yaw: f32 = 0.0f32
+    pitch: f32 = 17.0f32
+    zoom: f32 = 3.9f32
+    pad: bool = false
+    held: u32 = 0u32
+    pressed: u32 = 0u32
+    released: u32 = 0u32
+    buffer: f32 = 0.0f32
+    effort: f32 = 0.0f32
+    direction: core.V3 = core.V3 {}
+    pace: human.Pace = .Idle
+}
+
+priv fn stick(x: f32, y: f32) -> core.V3 {
+    let v = core.V3.new(x, 0.0f32, y)
+    let n = v.len()
+    if !v.is_finite() || n <= 0.14f32 { return core.V3 {} }
+    v.scale(std.num.min(1.0f32, (n - 0.14f32) / 0.86f32) / n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_controls(mut c: Controls, seat: platform.SeatInput, heading: core.V3) {
+    let buttons = seat.buttons
+    if (seat.mouse_buttons & platform.MOUSE_LEFT) != 0u32 { buttons |= platform.BTN_R1 }
+    if (seat.mouse_buttons & platform.MOUSE_RIGHT) != 0u32 { buttons |= platform.BTN_L1 }
+    c.pressed = buttons & ~c.held
+    c.released = c.held & ~buttons
+    c.held = buttons
+    let look = stick(seat.look_x, seat.look_y)
+    c.yaw = std.f32.rem_euclid(c.yaw + seat.mouse_dx * 0.16f32 + look.x * 195.0f32 * STEP, 360.0f32)
+    c.pitch = std.f32.clamp(c.pitch + seat.mouse_dy * 0.14f32 + look.z * 125.0f32 * STEP, -22.0f32, 68.0f32)
+    c.zoom = std.f32.clamp(c.zoom - seat.scroll_y * 0.35f32, 2.2f32, 6.5f32)
+    if (c.pressed & (platform.BTN_R3 | platform.BTN_SELECT)) != 0u32 {
+        c.yaw = std.f32.atan2(-heading.x, heading.z) * 57.29578f32
+        c.pitch = 17.0f32
+    }
+    let move_axis = stick(seat.move_x, seat.move_y)
+    let angle = c.yaw * 0.017453292f32
+    let forward = core.V3.new(-std.f32.sin(angle), 0.0f32, std.f32.cos(angle))
+    let right = forward.cross(core.V3 { y: 1.0f32 })
+    c.direction = right.scale(move_axis.x).sub(forward.scale(move_axis.z)).normalized()
+    c.effort = std.num.min(move_axis.len(), 1.0f32)
+    c.pace = if c.effort == 0.0f32 { .Idle } else if (c.held & (platform.BTN_R2 | platform.BTN_L3)) != 0u32 { .Run } else { .Walk }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn direct(mut c: Controls, mut actor: human.Active, f: human.Figure, mut m: human.Motion, hanging: bool) -> human.Balance needs { platform.Physics } fails { core.Diagnostic } {
+    if (c.pressed & platform.BTN_WEST) != 0u32 { m.wave() }
+    if (c.pressed & platform.BTN_EAST) != 0u32 {
+        c.buffer = 0.0f32
+        if hanging { actor.release_ledge() } else { actor.knock_down() }
+    }
+    if (c.pressed & platform.BTN_SOUTH) != 0u32 { c.buffer = 0.14f32 }
+    if c.buffer > 0.0f32 {
+        if (if hanging { actor.mantle() } else { actor.jump() }) {
+            c.buffer = 0.0f32
+            if (c.held & platform.BTN_SOUTH) == 0u32 { actor.release_jump() }
+        } else { c.buffer -= STEP }
+    }
+    if (c.released & platform.BTN_SOUTH) != 0u32 { actor.release_jump() }
+    actor.steer(f, mut m, c.pace, human.Steering { direction: c.direction, effort: c.effort, response: 1.5f32,
+        terrain_mask: 2u32, traversal_mask: 4u32, obstacle_mask: 8u32, guard_edges: true }, STEP)?
+}
+
+test "player controls map screen space, dead zone and button edges" {
+    let c = Controls {}
+    let front = core.V3 { z: 1.0f32 }
+    read_controls(mut c, platform.SeatInput { move_x: 0.10f32 }, front)
+    assert c.pace == .Idle && c.direction == core.V3.zero()
+    let seat = platform.SeatInput { move_y: -1.0f32, buttons: platform.BTN_R2 | platform.BTN_SOUTH }
+    read_controls(mut c, seat, front)
+    assert c.direction == front && c.pace == .Run && c.pressed == seat.buttons
+    read_controls(mut c, platform.SeatInput { mouse_dx: 562.5f32, ..seat }, front)
+    assert c.direction.x < -0.99f32 && c.pressed == 0u32
+    read_controls(mut c, platform.SeatInput { move_x: 0.57f32, buttons: platform.BTN_SELECT }, front)
+    assert c.direction.x < -0.99f32 && c.effort > 0.49f32 && c.effort < 0.51f32 && c.released == seat.buttons
+}
+
+test "player controls vary stride and consume a held jump once" {
+    provide { std.sys.Host, jolt.Raw } {
+        let f = human.wobbly()?
+        let world = jolt.World.open()
+        defer world.close()
+        provide { jolt.Live(world.handle) } {
+            let ids = [0u32]
+            let floor = platform.BodyDesc { motion: .Fixed, layer: 2u32, pos: core.V3 { y: -0.25f32 },
+                shape: platform.Shape.box(core.V3.new(20.0f32, 0.25f32, 20.0f32)) }
+            assert platform.Physics.add_bodies([floor], [], mut ids) == 1u32
+            let actor = f.stand(rig.Place {})
+            let m = f.motion()?
+            let c = Controls {}
+            let launches = 0u32
+            for k in 0..720u64 {
+                let seat = platform.SeatInput { move_y: if k < 220 { -0.57f32 } else { -1.0f32 },
+                    buttons: if k < 340 { 0u32 } else { platform.BTN_SOUTH } }
+                read_controls(mut c, seat, core.V3 { z: 1.0f32 })
+                let b = direct(mut c, mut actor, f, mut m, false)?
+                if k == 200 { assert b.desired.z > 0.30f32 && b.desired.z < 0.46f32 }
+                if k == 315 { assert b.desired.z > 0.70f32 }
+                if b.leap.impulse > 0.0f32 { launches += 1 }
+                platform.Physics.step(STEP)
+                actor.capture(f, m.pose)?
+            }
+            assert launches == 1 && actor.pose.root.z > 2.0f32
+            actor.doll.remove()
+        }
+    }
+}
+
+/// SDL seat buttons are held state. Preserve a tap shorter than one frame
+/// for exactly one simulation tick, using the physical keys from the seat map.
+priv fn first_seat(input: platform.InputFrame) -> platform.SeatInput {
+    let seat = input.seats[0]
+    for key in input.key_events() {
+        if !key.pressed || key.repeat { continue }
+        seat.buttons |= match key.scancode {
+            44u16 => platform.BTN_SOUTH, 8u16 => platform.BTN_EAST, 9u16 => platform.BTN_WEST,
+            21u16 => platform.BTN_NORTH, 43u16 => platform.BTN_SELECT,
+            _ => 0u32,
+        }
+    }
+    seat
+}
+
+test "player controls retain a between-frame tap only on the first step" {
+    let input = platform.InputFrame {}
+    let _ = input.push_key(platform.KeyEvent { scancode: 44u16, pressed: true })
+    let _ = input.push_key(platform.KeyEvent { scancode: 44u16 })
+    let _ = input.push_key(platform.KeyEvent { scancode: 21u16, pressed: true, repeat: true })
+    assert first_seat(input).buttons == platform.BTN_SOUTH
+    assert first_seat(input.after_tick()).buttons == 0u32
+}
+
+priv fn pad_hints(screen: sdl3.Session, input: platform.InputFrame, previous: bool) -> bool needs { sdl3.Raw } {
+    let seat = input.seats[0]
+    if input.key_count > 0u32 || seat.mouse_dx != 0.0f32 || seat.mouse_dy != 0.0f32 || seat.scroll_y != 0.0f32 { return false }
+    let pads = [platform.RawPadState {}; 8]
+    if screen.poll_raw_pads(mut pads) == 0u32 { return false }
+    for p in pads {
+        if p.connected == 0u32 { continue }
+        if p.buttons != 0u32 || stick(p.move_x, p.move_y).len_sq() > 0.0f32 || stick(p.look_x, p.look_y).len_sq() > 0.0f32 { return true }
+        break
+    }
+    previous
+}
+
+test "player controls support a virtual SDL gamepad and disconnect" {
+    provide { std.sys.Host, sdl3.Raw } {
+        let screen = sdl3.Session.open_without_gpu("pad", 32u32, 32u32)?
+        defer screen.close()
+        provide { sdl3.Input(screen.handle) } {
+            let pad = screen.attach_pad()?
+            pad.hold(platform.SeatInput { move_y: -1.0f32, look_x: 0.8f32, buttons: platform.BTN_SOUTH | platform.BTN_R2 })
+            let input = platform.Input.poll()
+            let c = Controls {}
+            assert pad_hints(screen, input, false)
+            read_controls(mut c, first_seat(input), core.V3 { z: 1.0f32 })
+            assert c.pace == .Run && c.yaw > 0.5f32 && (c.pressed & platform.BTN_SOUTH) != 0u32
+            pad.unplug()
+            assert !pad_hints(screen, platform.Input.poll(), true)
+        }
+    }
+}

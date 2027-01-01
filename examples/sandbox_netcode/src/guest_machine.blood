@@ -1,0 +1,191 @@
+/// A guest's machine: it has no match, only rows. It plays its own figures ahead of the host, draws the others as they were
+/// a little while ago, and tells of each fact once.
+namespace sandbox_netcode
+
+/// Of its own figure: where it thought that this would be after the host has run `tick`.
+@derive(Copy, Eq, std.Json)
+pub struct Foreseen { pub tick: u32 = 0u32, pub slot: u32 = 0u32, pub at: core.V3 = core.V3 {} }
+
+priv struct Local { player: Player, correction: netcode.Correction = netcode.Correction {}, shown: core.V3 = core.V3 {}, then: u32 = 0u32, ready: bool = false, left: bool = false }
+
+pub struct GuestMachine {
+    pub guest: netcode.Guest
+    pub node: u32
+    priv seed: u64
+    priv locals: Vec<Local>
+    priv command: netcode.Row
+    priv rows: Vec<netcode.Row>
+    priv message: netcode.Message = netcode.Message {}
+    priv crown: core.V3 = core.V3 {}
+    priv carrier: u32 = 0u32
+    /// All that it was told, and whether it has heard yet how that began.
+    pub told: Vec<Fact> = []
+    priv caught_up: bool = false
+    priv asked_at: u64 = 0u64
+    priv steps: u64 = 0u64
+    pub ticket: Vec<u8> = []
+    pub first_member: Option<u32> = .None
+    pub first_seats: Vec<Option<u32>> = []
+    /// Ticks since it was let in. It is `settled` after two seconds, and the picture counts from then on.
+    pub here: u32 = 0u32
+    pub settled: bool = false
+    /// What it drew in this tick, by figure and bone, and how. `drawn_at` is the tick of the host that this shows.
+    pub drawn_at: f64 = 0.0f64
+    pub drawn: Vec<core.V3>
+    pub how: Vec<netcode.Shown>
+    pub foreseen: Vec<Foreseen> = []
+    /// The longest that a correction ever was, in metres.
+    pub corrected: f32 = 0.0f32
+    pub commands_kept_back: u32 = 0u32
+}
+
+priv fn open_guest(node: u32, ticket: [u8]) -> netcode.Guest fails { core.Diagnostic } {
+    netcode.Guest.open(schema(), netcode.GuestOptions { content: CONTENT, code: CODE, name: "machine ${node}", ticket: ticket.to_vec() })?
+}
+
+/// With the ticket of an earlier run it comes back as the same member.
+pub fn GuestMachine.open(seed: u64, node: u32, players: u32, ticket: [u8]) -> GuestMachine fails { core.Diagnostic } {
+    let guest = open_guest(node, ticket)?
+    let (command, rows) = (guest.command_row(), [guest.row(k) for k in 0u32..KINDS])
+    GuestMachine {
+        guest, node, seed, command, rows, locals: [Local { player: Player.new(seed, node, k) } for k in 0u32..players],
+        drawn: Vec.filled<core.V3>(FIGURES.to_u64() * BONES, core.V3 {}), how: Vec.filled<netcode.Shown>(FIGURES.to_u64(), .Nothing),
+    }
+}
+/// Over another connection. What it was told it still knows.
+pub fn GuestMachine.dial_again(mut g: GuestMachine) fails { core.Diagnostic } {
+    g.guest = open_guest(g.node, g.ticket)?
+    g.here = 0u32
+    g.settled = false
+    for l in mut g.locals { l.ready = false; l.then = 0u32 }
+}
+
+/// The last of its players puts the pad down.
+pub fn GuestMachine.player_leaves(mut g: GuestMachine) {
+    let k = g.locals.len() - 1u64
+    g.locals[k].left = true
+    g.guest.unask(k.to_u32())
+}
+pub fn GuestMachine.wants_seat(g: GuestMachine, local: u64) -> bool { !g.locals[local].left }
+
+pub fn GuestMachine.seats(g: GuestMachine) -> Vec<Option<u32>> { [g.guest.seat(k) for k in 0u32..g.locals.len().to_u32()] }
+
+pub fn GuestMachine.tick(mut g: GuestMachine) needs { platform.Net, platform.Telemetry, platform.Keeper } {
+    g.steps += 1u64
+    let joining = g.guest.member().is_none()
+    g.guest.hear()
+    if joining && g.guest.member().is_some() {
+        g.ticket = g.guest.ticket()
+        if g.first_member.is_none() { g.first_member = g.guest.member() }
+    }
+    while g.guest.heard(mut g.message) { g.listen() }
+    if g.guest.member().is_some() { g.here += 1u32 }
+    // Whoever has no seat asks, and whoever has one and wants none gives it up. Again and again, as a host whose state went back
+    // has forgotten both.
+    if g.steps % 30u64 == 1u64 {
+        for k in 0u32..g.locals.len().to_u32() {
+            let (left, seated) = (g.locals[k.to_u64()].left, g.guest.seat(k).is_some())
+            if !left && !seated { g.guest.ask(k, 1u32) }
+            if left && seated { g.guest.unask(k) }
+        }
+    }
+    if g.first_seats.is_empty() { let now = g.seats(); if now.all({ s => s.is_some() }) { g.first_seats = move now } }
+    g.play()
+    g.guest.send()
+    g.guest.advance(1.0f32 / HZ.to_f32())
+    g.foresee()
+    g.draw()
+    g.tell_facts()
+}
+
+priv fn GuestMachine.listen(mut g: GuestMachine) needs { platform.Telemetry } {
+    if g.message.data.len() < 5u64 || g.message.data[0] != SAY_FACTS { return }
+    let from = get_u32(g.message.data, 1u64).to_u64()
+    if from > g.told.len() { return }
+    g.caught_up = true
+    for i in g.told.len() - from + 5u64..g.message.data.len() {
+        let b = g.message.data[i].to_u32()
+        g.hear_fact(fact_of(b & 7u32, b >> 3u32))
+    }
+}
+priv fn GuestMachine.hear_fact(mut g: GuestMachine, f: Fact) needs { platform.Telemetry } {
+    g.told.push(f)
+    tell(f, g.told.len())
+}
+
+priv fn GuestMachine.play(mut g: GuestMachine) {
+    for k in 0u32..g.locals.len().to_u32() {
+        let i = k.to_u64()
+        let .Some(slot) = g.guest.seat(k) else { g.locals[i].ready = false; continue }
+        if g.locals[i].left { g.locals[i].ready = false; continue }
+        if !g.locals[i].ready {
+            // Its counters go on from where its figure is.
+            if g.guest.newest(OWN, slot, mut g.rows[1]).is_none() { g.commands_kept_back += 1u32; continue }
+            let b = get_own(mut g.rows[1])
+            g.locals[i].player.jumps = b.jumps
+            g.locals[i].player.shoves = b.shoves
+            g.locals[i].shown = b.at
+            g.locals[i].correction = netcode.Correction {}
+            g.locals[i].ready = true
+        }
+        let sight = Sight { at: g.locals[i].shown, crown: g.crown, carrier: g.carrier, slot }
+        write_pad(g.locals[i].player.play(sight), mut g.command)
+        g.guest.command(k, g.command)
+    }
+}
+
+/// Its own figures, without waiting for the host.
+priv fn GuestMachine.foresee(mut g: GuestMachine) {
+    for k in 0u32..g.locals.len().to_u32() {
+        let i = k.to_u64()
+        if !g.locals[i].ready { continue }
+        let .Some(slot) = g.guest.seat(k) else { continue }
+        let .Some(then) = g.guest.newest(OWN, slot, mut g.rows[1]) else { continue }
+        let (b, last) = (get_own(mut g.rows[1]), then)
+        for n in 0u32..g.guest.unapplied(k, then) {
+            if g.guest.unapplied_at(k, then, n, mut g.command) is .Some(t) { last = t; let _ = b.step(read_pad(mut g.command)) }
+        }
+        if then != g.locals[i].then {
+            g.locals[i].correction.moved(g.locals[i].shown, b.at)
+            g.locals[i].then = then
+        }
+        g.locals[i].correction.settle(1.0f32 / HZ.to_f32())
+        g.guest.corrected(g.locals[i].correction.off)
+        g.locals[i].shown = b.at.add(g.locals[i].correction.off)
+        if g.settled {
+            g.foreseen.push(Foreseen { tick: last, slot, at: b.at })
+            g.corrected = std.num.max(g.corrected, g.locals[i].correction.off.len())
+        }
+    }
+}
+
+priv fn GuestMachine.draw(mut g: GuestMachine) {
+    g.settled = g.here > 120u32 && g.guest.state() == .Playing
+    g.drawn_at = g.guest.drawn()
+    for slot in 0u32..FIGURES {
+        let how = g.guest.sample(FIGURE, slot, 0.0f32, mut g.rows[0])
+        g.how[slot.to_u64()] = how
+        if how == .Nothing { continue }
+        for b in 0u64..BONES { g.drawn[slot.to_u64() * BONES + b] = g.rows[0].v3(); let _ = g.rows[0].quat() }
+    }
+    if g.guest.sample(CROWN, 0u32, 0.0f32, mut g.rows[2]) != .Nothing { g.crown = g.rows[2].v3(); g.carrier = g.rows[2].uint() }
+}
+
+/// The rows of facts come in any order, and count in the order of their numbers.
+priv fn GuestMachine.tell_facts(mut g: GuestMachine) needs { platform.Net, platform.Telemetry } {
+    if !g.caught_up { return }
+    loop {
+        let next = g.told.len().to_u32() + 1u32
+        if g.guest.newest(FACT, (next - 1u32) % RING, mut g.rows[3]).is_none() { return }
+        let number = g.rows[3].uint()
+        if number == next & 0xFFFFu32 { let deed = g.rows[3].uint(); g.hear_fact(fact_of(deed, g.rows[3].uint())); continue }
+        // Another has its place already, so it will not come as a row any more.
+        let ahead = (number + 0x10000u32 - (next & 0xFFFFu32)) & 0xFFFFu32
+        if ahead < 0x8000u32 && g.steps >= g.asked_at + 60u64 {
+            let data: Vec<u8> = [SAY_MISSING]
+            put_u32(mut data, next - 1u32)
+            if g.guest.say(data) { g.asked_at = g.steps }
+        }
+        return
+    }
+}

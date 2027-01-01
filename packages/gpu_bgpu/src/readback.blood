@@ -1,0 +1,59 @@
+namespace gpu_bgpu
+
+// The final row has no trailing texels. Mapping its unused tail would make bgpu
+// construct a list of uninitialized ranges while polling the fence.
+priv fn mapped_bytes(t: platform.ReadTicket) -> u64 { (t.height.to_u64() - 1) * t.pitch + t.width.to_u64() * 4 }
+
+fn start_copy(mut s: State, d: bgpu.Device, texture: bgpu.Texture, t: platform.ReadTicket) -> bool needs { bgpu.Gpu, std.Log, std.Unsafe } {
+    if std.os.target() is .Wasm {
+        // Flush queue writes. This mapping never enters bgpu-core's maintenance list.
+        let _ = d.submit([])
+        if !State.checked(mut s, d) { return false }
+        let raw = d.texture_as_hal(texture) ?? return false
+        return bgpu_hal.web.Js.capture_begin(bgpu_hal.web.capture_texture(raw), t.slot.to_u32(), t.generation, t.width, t.height, t.pitch.to_u32()) != 0u32
+    }
+    let buffer = d.create_buffer(size: t.pitch * t.height.to_u64(), usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let encoder = d.create_command_encoder()
+    encoder.copy_texture_to_buffer(texture.as_image_copy(), .{ buffer, layout: .{ bytes_per_row: .Some(t.pitch.to_u32()) } }, texture.size())
+    let sent = d.submit([encoder.finish()])
+    if !State.checked(mut s, d) || sent is .None { d.drop(buffer); return false }
+    let _ = d.map_async(buffer, .Read, 0, .Some(mapped_bytes(t)))
+    if !State.checked(mut s, d) { d.drop(buffer); return false }
+    s.staging[t.slot] = .Some(buffer)
+    true
+}
+
+fn read_progress(s: State, d: bgpu.Device, t: platform.ReadTicket) -> u32 needs { bgpu.Gpu, std.Log } {
+    if std.os.target() is .Wasm { return bgpu_hal.web.Js.capture_state(t.slot.to_u32(), t.generation) }
+    let b = s.staging[t.slot] ?? return 10u32
+    let .Ok(_) = try d.poll(.Poll) else { return 7u32 }
+    match d.map_status(b) { .Pending => 0u32, .Mapped(_) => 1u32, _ => 10u32 }
+}
+
+fn finish_read(mut s: State, d: bgpu.Device, t: platform.ReadTicket, failed: bool) needs { bgpu.Gpu, std.Log } {
+    if std.os.target() is .Wasm {
+        if failed { bgpu_hal.web.Js.capture_cancel(t.slot.to_u32(), t.generation) }
+    } else if s.staging[t.slot] is .Some(b) {
+        if d.map_status(b) is .Mapped(_) { d.unmap(b) }
+        d.drop(b)
+        s.staging[t.slot] = .None
+    }
+    s.reads.finish(t.slot, failed)
+}
+
+fn pump_reads(mut s: State, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    for i in 0..4 {
+        if s.reads.stats.state[i] != 3 { continue }
+        let t = s.reads.tickets[i]
+        if read_progress(s, d, t) != 0u32 { finish_read(mut s, d, t, false) }
+    }
+}
+
+fn collect(s: State, d: bgpu.Device, t: platform.ReadTicket, mut out: [u8]) -> bool needs { bgpu.Gpu } {
+    if std.os.target() is .Wasm { return bgpu_hal.web.Js.capture_copy(t.slot.to_u32(), t.generation, mut out) != 0u32 }
+    let b = s.staging[t.slot] ?? return false
+    let .Ok(bytes) = try d.read_mapped(b, 0, .Some(mapped_bytes(t))) else { return false }
+    let row = t.width.to_u64() * 4
+    for y in 0..t.height.to_u64() { for x in 0..row { out[y * row + x] = bytes[y * t.pitch + x] } }
+    true
+}

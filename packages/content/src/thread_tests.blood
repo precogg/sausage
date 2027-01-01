@@ -1,0 +1,189 @@
+/// The worker on a thread of its own, and what the game's thread pays for it.
+namespace content
+
+/// A pack that takes a few hundred steps.
+priv fn long_text() -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..400_000u64 { out.push_str("line ${i}\n") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "thread: a worker brings packs beside the frames of a game, on a real disk" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let packs = small_packs()
+        packs.push(content_dev.SmallPack { id: "big", files: [("big/a.data.txt", long_text())] })
+        let g = content_dev.SmallGame.ship(packs, "0f", t.path())?
+        let files = g.open()?
+        defer files.close()
+        let d = LocalDelivery.open(files, g.from, g.to)?
+        defer { assert d.close() }
+        d.start()?
+        // Twice is once.
+        d.start()?
+        provide { assets.Live(files.handle), Local(d.handle) } {
+            let (frames, seen) = (0u64, false)
+            Delivery.request_pack("big", SOON)?
+            Delivery.request_pack("storm", SOON)?
+            while frames < 20_000u64 {
+                if d.tend(files) { let _ = take(files)? }
+                if Delivery.pack_state("big") is .Downloading { seen = true }
+                if Delivery.pack_state("big") is .Resident && Delivery.pack_state("storm") is .Resident && Delivery.pack_state("fix_winter") is .Resident { break }
+                frames += 1
+                wait_ms(1i64)
+            }
+            assert seen && frames < 20_000u64 && text("big/a.data.txt").ends_with("line 399999\n") && text("rules/winter.data.txt") == "thin ice"
+        }
+        assert !(in_folder(g).contains(".part"))
+    }
+}
+priv fn wait_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000i64 }) }
+
+test "thread: whoever stops in the middle gets the worker back at once, and leaves nothing half done" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let g = content_dev.SmallGame.ship([content_dev.SmallPack { id: "base", install: .Required, files: [("a.data.txt", "a")] }, content_dev.SmallPack { id: "big", files: [("big/a.data.txt", long_text())] }], "0f", t.path())?
+        let files = g.open()?
+        defer files.close()
+        // On its own thread, and as a task of a program that would rather have one.
+        for as_task in [false, true] {
+            let d = LocalDelivery.open(files, g.from, g.to)?
+            let failure = provide { assets.Live(files.handle), Local(d.handle) } {
+                try {
+                    Delivery.request_pack("big", SOON)?
+                    if as_task {
+                        let work = d.work
+                        scope {
+                            let bringing = fork { bring(work) }
+                            wait_ms(3i64)
+                            bringing.cancel()
+                        }
+                    } else {
+                        d.start()?
+                        wait_ms(3i64)
+                    }
+                    ""
+                } catch { d => d.format_human() }
+            }
+            assert d.close() && failure == ""
+            assert !(in_folder(g).contains(".part"))
+            let _ = assets.remove_later(g.place("big"))
+        }
+    }
+}
+
+/// A source on a network drive: of a file that is as old as `GONE`, the read of the fifth piece does not come back until it is younger. A thread of its own may
+/// only have layers without a state, as it can outlive whoever provides them. The compiler sees to that.
+priv layer DriveThatGoes: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        while at == 4u64 * PIECE && std.sys.Fs.stat_fd(fd)?.modified.ns == GONE { wait_ms(1i64) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv const GONE: i64 = 1_000_000_000_000_000_000i64
+priv fn set_age(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } { let t = std.sys.FileTime.At { value: std.time.Timestamp { ns } }; std.sys.Fs.set_times(path, t, t)? }
+
+test "thread: a drive that hangs keeps nobody from closing, and a read that comes back late does no harm" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let g = content_dev.SmallGame.ship([content_dev.SmallPack { id: "base", install: .Required, files: [("a.data.txt", "a")] }, content_dev.SmallPack { id: "big", files: [("big/a.data.txt", long_text())] }], "0f", t.path())?
+        let source = "${g.from}/big.patty"
+        set_age(source, GONE)?
+        {
+            let files = g.open()?
+            defer files.close()
+            let d = LocalDelivery.open(files, g.from, g.to)?
+            let failure = provide { assets.Live(files.handle), Local(d.handle) } { try {
+                provide { DriveThatGoes } { d.start()? }
+                Delivery.request_pack("big", SOON)?
+                let there = false
+                for _ in 0..5000 {
+                    let _ = d.tend(files)
+                    there = if Delivery.pack_state("big") is .Downloading { done, .. } { done == 4u64 * PIECE } else { false }
+                    if there { break }
+                    wait_ms(1i64)
+                }
+                if there { "" } else { "it never came to the fifth piece" }
+            } catch { d => d.code.clone() } }
+            let from = std.sys.Clock.now()
+            let ended = d.close()
+            let took = (std.sys.Clock.now() - from) / 1_000_000u64
+            assert failure == "" && !ended && took >= 2000u64 && took < 3500u64
+            assert in_folder(g).contains(".part")
+        }
+        // The game is closed. Now the drive answers, and the thread puts its things away and ends.
+        set_age(source, 2 * GONE)?
+        for _ in 0..5000 { if !(in_folder(g).contains(".part")) { break }; wait_ms(1i64) }
+        assert in_folder(g) == "packs.lock"
+        // Nothing of it is in the way of the next one.
+        let files = g.open()?
+        defer files.close()
+        let d = LocalDelivery.open(files, g.from, g.to)?
+        defer { assert d.close() }
+        d.start()?
+        provide { assets.Live(files.handle), Local(d.handle) } {
+            Delivery.request_pack("big", SOON)?
+            for _ in 0..20_000 { if d.tend(files) && take(files)? { break }; wait_ms(1i64) }
+            assert text("big/a.data.txt").ends_with("line 399999\n")
+        }
+    }
+}
+
+test "thread: a delivery that was never started closes at once, and one that gets no thread says so and can go by steps" {
+    provide { std.sys.Host, std.sys.Threads.Denied } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close() ?? ()
+        let g = content_dev.SmallGame.ship(small_packs(), "0f", t.path())?
+        let files = g.open()?
+        defer files.close()
+        let d = LocalDelivery.open(files, g.from, g.to)?
+        assert (try { d.start()?; "" } catch { e => e.code }) == "content.no_thread"
+        let worker = d.worker()
+        let told = provide { assets.Live(files.handle), Local(d.handle) } {
+            try { Delivery.request_pack("glow", SOON)?; work(d, mut worker, files) } catch { e => e.code }
+        }
+        worker.close()
+        assert told.ends_with("glow arrived")
+        let from = std.sys.Clock.now()
+        assert d.close() && std.sys.Clock.now() - from < 1_000_000_000u64
+    }
+}
+
+/// A frame in which nothing happens to the packs: all that a game asks in it.
+@budget(max_heap_allocs: 0)
+priv fn quiet_frame(d: LocalDelivery, files: assets.Session, mut out: [ContentEvent]) -> bool needs { Delivery } {
+    let more = d.tend(files)
+    Delivery.poll(mut out) == 0u32 && !more && Delivery.pack_state("glow") is .Resident && Delivery.pack_state("storm") is .Downloading && Delivery.pack_state("none") is .Unknown
+}
+/// One in which a pack has come further.
+@budget(max_heap_allocs: 0)
+priv fn busy_frame(d: LocalDelivery, files: assets.Session, mut out: [ContentEvent]) -> bool needs { Delivery } {
+    !d.tend(files) && Delivery.poll(mut out) == 1u32 && out[0].state is .Downloading
+}
+
+test "thread: a frame has no heap for packs, also while one is on its way" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let g = small_game()?
+        let files = g.open()?
+        defer files.close()
+        let d = LocalDelivery.open(files, g.from, g.to)?
+        defer d.close()
+        let worker = d.worker()
+        defer worker.close()
+        provide { assets.Live(files.handle), Local(d.handle) } {
+            Delivery.request_pack("glow", SOON)?
+            let _ = work(d, mut worker, files)
+            assert take(files)?
+            Delivery.request_pack("storm", SOON)?
+            while !(Delivery.pack_state("storm") is .Downloading) { assert worker.step(16u64); let _ = news(d, files) }
+            let out = [ContentEvent {}; 8]
+            assert quiet_frame(d, files, mut out)
+            assert worker.step(16u64) && busy_frame(d, files, mut out) && quiet_frame(d, files, mut out)
+        }
+    }
+}

@@ -1,0 +1,157 @@
+/// Trusted, in-memory Layer III sources. Keep Player in the show, never in saved state.
+namespace audio_mp3
+
+pub const CLIP_BYTES: u64 = 67108864
+pub const FILE_BYTES: u64 = 16777216
+priv const BLOCK: u64 = 1152
+
+priv fn problem(key: str, reason: str) -> core.Diagnostic {
+    core.Diagnostic { code: "sound.mp3", path: key.clone(), message: "cannot play MP3", did_you_mean: "MPEG Layer III", expected: "a bounded mono or stereo Layer III file and mixer capacity", actual: reason.clone(), fix: "check audio limits or re-encode with ffmpeg -i IN.mp3 -c:a libmp3lame OUT.mp3" }
+}
+
+priv fn normalize(mut samples: [f32]) fails { baudio.mp3.Error } {
+    for x in mut samples {
+        if !x.is_finite() { fail .InvalidData }
+        x = x.clamp(-1.0f32, 1.0f32)
+    }
+}
+
+/// The owner must unload the returned id when it leaves.
+pub fn load(key: str, bytes: [u8], max_bytes: u64 = CLIP_BYTES) -> platform.SoundId needs { platform.Audio } fails { core.Diagnostic } {
+    if bytes.len() > FILE_BYTES { fail problem(key, "over 16 MiB compressed") }
+    let clip = try { baudio.mp3.decode(bytes, max_bytes)? } catch { e => fail problem(key, "${e}") }
+    let format = clip.format()
+    let id = platform.SoundId {}
+    if clip.peak() <= 1.0f32 {
+        id = platform.Audio.load_samples(clip.samples(), format.channels.to_u32(), format.sample_rate)
+    } else {
+        let samples = clip.samples().to_vec()
+        try { normalize(mut samples.view_of_mut())? } catch { e => fail problem(key, "${e}") }
+        id = platform.Audio.load_samples(samples, format.channels.to_u32(), format.sample_rate)
+    }
+    if !id.valid() { fail problem(key, "mixer refused clip") }
+    id
+}
+
+pub fn replace_clip(mut id: platform.SoundId, key: str, bytes: [u8], max_bytes: u64 = CLIP_BYTES) needs { platform.Audio } fails { core.Diagnostic } {
+    let next = load(key, bytes, max_bytes)?
+    if id.valid() { platform.Audio.unload_sound(id) }
+    id = next
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub key: str
+    pub bytes: u64
+    pub rate: u32
+    pub channels: u64
+    pub frames: u64
+    pub queued: u64 = 0
+    pub submitted: u64 = 0
+    pub underruns: u64 = 0
+    pub errors: u64 = 0
+    pub loops: u64 = 0
+}
+
+pub fn Stats.text(s: Stats) -> str {
+    "${s.key} ${s.bytes} bytes ${s.rate} Hz ${s.channels} channels ${s.frames} frames, ${s.queued} queued, ${s.submitted} submitted, ${s.underruns} underruns, ${s.errors} errors, ${s.loops} loops"
+}
+
+pub struct Player {
+    pub stats: Stats
+    pub stream: platform.StreamId
+    priv reader: baudio.mp3.Reader
+    priv block: Vec<f32>
+    priv capacity: u64
+    priv looping: bool
+    priv first: u64 = 0
+    priv end: u64 = 0
+    priv eof: bool = false
+    priv tail: bool = false
+}
+
+/// Restore the intended source frame independently of mixer read-ahead.
+pub fn Player.open(key: str, move bytes: Vec<u8>, desc: platform.StreamDesc = platform.StreamDesc {}, looping: bool = false, frame: u64 = 0) -> Player needs { platform.Audio } fails { core.Diagnostic } {
+    let size = bytes.len()
+    if size > FILE_BYTES { fail problem(key, "over 16 MiB compressed") }
+    let reader = try { baudio.mp3.Reader.open(move bytes)? } catch { e => fail problem(key, "${e}") }
+    let info = reader.info()
+    let channels = info.format.channels
+    let rate = info.format.sample_rate
+    if frame >= info.frames { fail problem(key, "frame outside track") }
+    let block = Vec.filled(BLOCK * channels, 0.0f32)
+    let left = frame
+    while left > 0 {
+        let dst = block.slice_mut(0, std.num.min(left, BLOCK) * channels)
+        let n = try { reader.read_into(mut dst)? } catch { e => fail problem(key, "${e}") }
+        if n == 0 { fail problem(key, "early EOF") }
+        left -= n
+    }
+    let stream = platform.Audio.open_pcm_stream(channels.to_u32(), rate, desc)
+    if !stream.valid() { fail problem(key, "mixer refused stream") }
+    let p = Player { stats: Stats { key: key.clone(), bytes: size, frames: info.frames, rate, channels }, stream, reader: move reader, block: move block, capacity: platform.Audio.stream_room(stream).to_u64(), looping }
+    for _ in 0..4 { if p.refill()? == 0 { break } }
+    move p
+}
+
+pub fn Player.reload(mut p: Player, desc: platform.StreamDesc = platform.StreamDesc {}, frame: u64 = 0) needs { platform.Audio, platform.Assets } fails { core.Diagnostic } {
+    let .Ok(bytes) = platform.Assets.try_read(p.stats.key) else { fail problem(p.stats.key, "asset unavailable") }
+    let next = Player.open(p.stats.key, move bytes, desc, p.looping, frame)?
+    p.close()
+    p = move next
+}
+
+pub fn Player.close(mut p: Player) needs { platform.Audio } {
+    if p.stream.valid() { platform.Audio.close_stream(p.stream, 0.0f32) }
+    p.stream = platform.StreamId {}
+    p.stats.queued = 0
+}
+
+/// One block at most. Leave a short write in the block until accepted.
+pub fn Player.refill(mut p: Player) -> u64 needs { platform.Audio } fails { core.Diagnostic } {
+    if !p.stream.valid() { return 0 }
+    let room = platform.Audio.stream_room(p.stream).to_u64()
+    let queued = p.capacity.saturating_sub(room)
+    if queued == 0 && p.stats.queued > 0 && !p.eof { p.stats.underruns += 1 }
+    p.stats.queued = queued
+    if room == 0 { return 0 }
+    let c = p.stats.channels
+    if p.first == p.end {
+        if p.eof { p.drain(); return 0 }
+        let dst = p.block.slice_mut(0, std.num.min(room, BLOCK) * c)
+        let result = try {
+            let n = p.reader.read_into(mut dst)?
+            normalize(mut dst[..n * c])?
+            n
+        } catch { e => {
+            p.stats.errors += 1
+            p.close()
+            fail problem(p.stats.key, "${e}")
+        } }
+        p.first = 0
+        p.end = result
+        if result == 0 {
+            if p.looping { p.reader.restart(); p.stats.loops += 1; return p.refill()? }
+            p.eof = true
+            p.drain()
+            return 0
+        }
+    }
+    let stop = std.num.min(p.end, p.first + room)
+    let accepted = platform.Audio.push_pcm(p.stream, p.block.view_of()[p.first * c..stop * c]).to_u64()
+    p.first += accepted
+    p.stats.submitted += accepted
+    p.stats.queued += accepted
+    accepted
+}
+
+/// A resampler can hold its last input until it has a right neighbour.
+/// Supply one silent frame, then retire when only that guard remains.
+priv fn Player.drain(mut p: Player) needs { platform.Audio } {
+    if p.stats.queued == 0 || p.tail && p.stats.queued == 1 { p.close(); return }
+    if !p.tail {
+        let zero = [0.0f32; 2]
+        p.tail = platform.Audio.push_pcm(p.stream, zero[..p.stats.channels]) == 1u32
+        if p.tail { p.stats.queued += 1 }
+    }
+}

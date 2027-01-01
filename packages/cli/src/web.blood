@@ -1,0 +1,134 @@
+namespace cli
+
+priv const WEB_PAGE: str = """
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Game</title>
+<style>
+  body { margin: 0; background: #111; color: white; }
+  canvas { display: block; width: 100vw; height: 100dvh; touch-action: none; }
+</style>
+<canvas data-raw-handle="1"></canvas>
+<script type="module">
+  import { start } from "./sausage.js";
+  try { await start(document.querySelector("canvas"), "./game.json"); }
+  catch (error) { document.body.textContent = String(error); throw error; }
+</script>
+</html>
+"""
+
+@derive(std.Json)
+priv struct WebPack { id: str, url: str, bytes: u64 }
+
+@derive(std.Json)
+priv struct WebGame {
+    wasm: str = "game.wasm"
+    game_id: str
+    build_id: str
+    rendezvous: str = ""
+    relay_only: bool = false
+    packs: Vec<WebPack> = []
+    optional: Vec<WebPack> = []
+}
+
+priv fn web_manifest(made: cook.ShipPacks, t: BuildTarget = BuildTarget { name: "web", entry: "web_app", backend: "wasm32" }) -> WebGame {
+    let game = WebGame { game_id: made.catalog.game_id.clone(), build_id: made.catalog.build_id.clone(), rendezvous: t.rendezvous.clone(), relay_only: t.relay_only }
+    let optional = [p.id.clone() for p in made.catalog.packs if p.install == .Optional]
+    for p in made.catalog.packs {
+        if p.install == .Patch && optional.contains(p.patches) { optional.push(p.id.clone()) }
+    }
+    for w in made.written {
+        let pack = WebPack { id: w.id.clone(), url: "packs/${w.id}.patty", bytes: w.bytes }
+        if optional.contains(w.id) { game.optional.push(pack) } else { game.packs.push(pack) }
+    }
+    game
+}
+
+priv fn web_files(engine: str, out: str, made: cook.ShipPacks, t: BuildTarget) needs { std.sys.Fs, std.sys.Process } fails { core.Diagnostic } {
+    let js = "${engine}/packages/web_host/dist/sausage.js"
+    if file_exists("${engine}/tools/build_web_runtime.ts") {
+        let cmd = std.sys.command("bun")
+        cmd.args = ["tools/build_web_runtime.ts"]
+        cmd.cwd = engine.clone()
+        let r = std.sys.Process.run_status(cmd) ?? fail no_runtime(js, "could not start bun")
+        if r.status != (.Code { code: 0u8 }) || !file_exists(js) { fail no_runtime(js, r.stderr) }
+    } else if !file_exists(js) { fail no_runtime(js, "missing runtime") }
+    try {
+        web_write("${out}/sausage.js", std.sys.Fs.read(js)?)?
+        web_write("${out}/index.html", WEB_PAGE)?
+        web_write("${out}/game.json", "${std.json.encode(web_manifest(made, t))}\n")?
+    } catch { e => fail not_written(e) }
+}
+
+/// A static host may serve the game as a different user.
+priv fn web_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.sys.AtomicFile.create(path, 0o644u32)?
+    try { out.write_all(bytes)? } catch { e => { out.abort(); fail e } }
+    out.commit()?
+}
+
+priv fn no_runtime(js: str, why: str) -> core.Diagnostic {
+    core.Diagnostic { code: "build.web_runtime", path: js.clone(), message: "cannot bundle the browser runtime",
+        expected: "sausage.js", actual: why.clone(), fix: "run bun tools/build_web_runtime.ts in the engine checkout or reinstall the engine release" }
+}
+
+priv fn web_mime(path: str) -> str {
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "application/javascript" }
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json" }
+    "application/octet-stream"
+}
+
+/// Keep URL paths separate from OS paths. No generated URL needs percent escapes.
+priv fn web_path(root: str, url: str) -> Option<str> needs { std.sys.Fs } {
+    let path = url.split("?")[0].clone()
+    if !path.starts_with("/") || path.contains("..") || path.contains("%") || path.contains("\\") || path.contains(":") || path.contains("\u{0}") { return .None }
+    let file = slashes(std.sys.Fs.resolve("${root}${if path == "/" { "/index.html" } else { path }}") ?? return .None)
+    if file.starts_with("${root}/") { .Some(file) } else { .None }
+}
+
+priv fn web_request(root: str, fd: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Browsers sometimes open a speculative connection without sending any request.
+    std.sys.Net.set_nonblocking(fd, true)?
+    let start = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 16384 && std.sys.Clock.now() - start < 1_000_000_000u64 {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096u64)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 }); continue },
+            e => fail e,
+        }
+        if n == 0 { return }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if !text.contains("\r\n\r\n") { continue }
+        let request = first_line(text).split(" ")
+        std.sys.Net.set_nonblocking(fd, false)?
+        if request.len() == 3 && request[0] is "GET" | "HEAD" && web_path(root, request[1]) is .Some(file) {
+            if (try std.sys.Fs.read(file)) is .Ok(data) {
+                std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: ${web_mime(file)}\r\nContent-Length: ${data.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?
+                if request[0] == "GET" { std.sys.Net.send(fd, data)? }
+                return
+            }
+        }
+        std.sys.Net.send(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        return
+    }
+}
+
+priv fn serve_web(dir: str, port: u16, json_out: bool) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { core.Diagnostic } {
+    try {
+        let root = slashes(std.sys.Fs.resolve(dir)?)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        out_line(if json_out { "{\"ok\":true,\"url\":${std.json.encode(url)}}" } else { url })
+        while true {
+            let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => continue }
+            web_request(root, fd) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        }
+        0u8
+    } catch { e => fail core.Diagnostic { code: "run.web_server", path: dir.clone(), message: "cannot serve the game on 127.0.0.1:${port}", actual: "${e.kind}", fix: "choose an available port with --port or use --port 0" } }
+}

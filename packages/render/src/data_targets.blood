@@ -1,0 +1,95 @@
+/// Targets of numbers that stay, and the draws that fill them (ADR 0117). Nothing of a scene is in it: no camera, no grade, no UI.
+/// Each draw is a submission of its own, in the order of the calls, through a graph that the scene knows nothing of.
+namespace render
+
+@derive(Copy)
+priv struct DataTarget { id: platform.TextureId, desc: platform.TextureDesc, bytes: u64 }
+
+priv fn view_of_target(t: DataTarget) -> DataTargetView {
+    DataTargetView { texture: t.id.raw, width: t.desc.width, height: t.desc.height, format: t.desc.format.data_word(), levels: platform.mip_levels(t.desc.width, t.desc.height, t.desc.mipmaps != 0u32), bytes: t.bytes }
+}
+
+pub fn Renderer.data_bytes(r: Renderer) -> u64 {
+    let sum = 0u64
+    for t in r.fx.targets { sum += t.bytes }
+    sum
+}
+
+/// All of its levels are 0 from the start, whatever was in that memory.
+pub fn Renderer.add_data_target(mut r: Renderer, width: u32, height: u32, format: platform.PixelFormat, mipmaps: bool) -> platform.TextureId needs { platform.Gpu } fails { core.Diagnostic } {
+    let _ = data_format_at(format)?
+    let bytes = platform.data_target_bytes(width, height, format, mipmaps) ?? fail core.Diagnostic {
+        code: "texture.bad_size", field: "width, height", message: "this is no size for a data target", expected: "1 to ${platform.DATA_TARGET_SIDE} texels each way", actual: "${width} by ${height}", fix: "make it smaller: how it is shown does not depend on its size",
+    }
+    let desc = platform.TextureDesc { width, height, format, mipmaps: if mipmaps { 1u32 } else { 0u32 }, usage: platform.TEX_TARGET | platform.TEX_SAMPLED }
+    let id = try { r.device.texture(desc, [])? } catch { e => fail core.Diagnostic { message: "${e.message}, for a data target of ${bytes} bytes", fix: if e.fix.is_empty() { "ask for fewer texels, a smaller format or no mipmaps" } else { e.fix.clone() }, ..e } }
+    errdefer r.device.release_texture(id)
+    r.fx.graph.begin()
+    r.fx.graph.pass(gpu.Pass { name: "data clear", color: id, clear_color: [0.0f32; 4] })
+    r.fx.graph.submit(mut r.device)?
+    r.fx.drawn += 1u64
+    r.fx.targets.push(DataTarget { id, desc, bytes })
+    id
+}
+
+/// Whether `id` was one, which is no longer.
+pub fn Renderer.drop_data_target(mut r: Renderer, id: platform.TextureId) -> bool {
+    let .Some(i) = r.fx.targets.find_index({ t => t.id == id }) else { return false }
+    let last = r.fx.targets.len() - 1
+    r.fx.targets[i] = r.fx.targets[last]
+    r.fx.targets.truncate(last)
+    true
+}
+
+pub fn Renderer.is_data_target(r: Renderer, id: platform.TextureId) -> bool { r.fx.targets.any({ t => t.id == id }) }
+
+/// Fills `target` with what the shader gives for each texel, and its mipmaps with it. Until it says `Drawn`, nothing was written.
+pub fn Renderer.render_shader_to(mut r: Renderer, target: platform.TextureId, shader: platform.DataFxId, textures: [platform.TextureId], params: [f32]) -> platform.DataDrawStatus needs { platform.Gpu } fails { core.Diagnostic } {
+    let .Some(at) = r.fx.targets.find_index({ t => t.id == target }) else {
+        let scene = r.targets.contains(target)
+        fail core.Diagnostic {
+            code: "render.unknown_target", field: "target", message: if scene { "that is a target for scenes, which a data effect does not fill" } else { "that is not a data target, or it was released" }, expected: "a live id from add_data_target", actual: "${target.raw}",
+            fix: if scene { "make the target with add_data_target" } else { "add the target first, and again after a reload of the game" },
+        }
+    }
+    let desc = r.fx.targets[at].desc
+    let x = r.fx_at(.Data, shader.raw)?
+    if x.stand_in {
+        fail core.Diagnostic {
+            code: "shader.missing", field: "shader", message: "this data effect has no shader, so nothing was written", expected: "a cooked shader over data_fx", actual: "the stand-in for a missing file",
+            fix: "see that the file is in assets/ and cooks: `sausage cook` says what is wrong with it",
+        }
+    }
+    let ids = [0u32; 4]
+    for i in 0..std.num.min(textures.len(), ids.len()) {
+        if textures[i] == target { fail core.Diagnostic { code: "gpu.feedback", field: "textures[${i}]", message: "the draw reads the target that it fills", expected: "another texture than the target", actual: "${target.raw}", fix: "keep two targets: read one, fill the other, and swap them after Drawn" } }
+        ids[i] = textures[i].raw
+    }
+    r.check_fx_input(.None, x.takes, ids[0..std.num.min(textures.len(), ids.len())], textures.len().to_u32(), params, params.len().to_u32())?
+    let k = data_format_at(desc.format)?
+    if x.refused[k] {
+        fail core.Diagnostic {
+            code: "pipeline.failed", field: "shader", message: "the driver refused this shader for ${desc.format.data_word()}, and the reason was told then", expected: "a shader that the driver takes", actual: "refused",
+            fix: "correct the shader, or try it again with prepare_pipeline",
+        }
+    }
+    if r.prepare_fx(.Data, shader.raw, desc.format)? != .Done { return .Pending }
+    let pipeline = if r.fx.data[shader.raw.to_u64() - 1] is .Some(now) { now.made[k] } else { platform.PipelineId {} }
+
+    r.fx.graph.begin()
+    let from = r.fx.graph.data.len()
+    for v in [desc.width.to_f32(), desc.height.to_f32(), 1.0f32 / desc.width.to_f32(), 1.0f32 / desc.height.to_f32()] { r.fx.graph.push(v) }
+    let size = r.fx.graph.since(from)
+    from = r.fx.graph.data.len()
+    for v in params { r.fx.graph.push(v) }
+    let given = r.fx.graph.since(from)
+    let first = r.fx.graph.bind([])
+    for t in textures { let _ = r.fx.graph.bind([platform.TextureBind { texture: t, sampler: r.linear }]) }
+    r.fx.graph.pass(gpu.Pass { name: "data fx", color: target })
+    r.fx.graph.draw(platform.DrawCall { pipeline, fragment_data: [size, given], first_bind: first, bind_count: x.takes.textures, count: 3u32 })
+    r.fx.graph.submit(mut r.device)?
+    r.fx.drawn += 1u64
+    // It may be the sky.
+    r.sky_changed(target)
+    .Drawn
+}

@@ -1,0 +1,149 @@
+namespace cli
+
+priv fn ask(id: str, message: str) -> Request { Request { id: id.clone(), cmd: "ask", message: message.clone() } }
+priv fn answered(id: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(join_path(".", "${ANSWERS}/${id}.json")) ?? "" }
+
+test "a request is taken once, and one that makes no sense is dropped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".sausage/dev")?
+        std.sys.write_text(LOOP_FILE, std.json.encode(ask("1", "Jump")))?
+        assert take_request(".") is .Some(_) && take_request(".") is .None
+        for text in ["play", "{}", "{\"id\":\"../x\",\"cmd\":\"stop\"}"] {
+            std.sys.write_text(LOOP_FILE, text)?
+            assert take_request(".") is .None && !file_exists(LOOP_FILE)
+        }
+    }
+}
+
+test "one ask at a time, and its answer waits for whoever comes back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(ANSWERS)?
+        let d = Dev {}
+        assert d.on_request(ask("0", "")).is_empty() && answered("0").contains("ask.nothing_asked")
+        assert d.on_request(ask("1", "Jump")).contains(".sausage/dev/takes/1")
+        // The same again, or `--wait`, joins it. Another has to wait.
+        assert d.on_request(ask("2", "Jump")).is_empty() && d.on_request(ask("3", "")).is_empty() && d.on_request(ask("4", "Run")).is_empty()
+        assert answered("1").is_empty() && answered("4").contains("ask.busy")
+        d.note(RunnerEvent { event: "asked", answer: "sent" }, "{\"take\":\"t\"}")
+        for id in ["1", "2", "3"] { assert answered(id) == "{\"ok\":true,\"event\":{\"take\":\"t\"}}" }
+        let _ = d.on_request(ask("5", ""))
+        assert answered("5") == answered("1") && d.waiting.is_empty()
+        // While the editor is open the runner refuses it, and the next one can ask.
+        let _ = d.on_request(ask("7", "Fly"))
+        d.note(RunnerEvent { event: "diagnostic", of: "ask", diagnostic: core.Diagnostic { code: "edit.is_open" } }, "")
+        assert answered("7").contains("edit.is_open") && d.asking.is_empty()
+        d.args.headless = true
+        assert d.on_request(ask("6", "Jump")).is_empty() && answered("6").contains("ask.no_window")
+    }
+}
+
+test "sausage ask reads its words and flags" {
+    let a = parse_ask_args(["Jump", "twice", "--timeout", "5"])?
+    assert a.words.len() == 2 && a.timeout == 5u64 && !a.wait
+    for bad in [["--timeout", "x"], ["--waitt", "x"]] {
+        let d = try { let _ = parse_ask_args(bad)?; core.Diagnostic {} } catch { d => d }
+        assert d.code == "cli.unknown_arg"
+    }
+}
+
+test "the end of a pass is told in short, and --find gets at the rest" {
+    let zeros = std.text.join(["0" for _ in 0..500u64], ",")
+    let state = "{\"tick\":210,\"round\":{\"hero\":{\"x\":5.5},\"dice\":15711513531582027513},\"rig\":{\"arm\":{\"reach\":2.5},\"all\":[${zeros}]},\"map\":[${zeros}]}"
+    let answer = read_answer("{\"ok\":true,\"event\":{\"event\":\"looped\",\"tape\":{\"mode\":\"Looping\",\"ticks\":60,\"passes\":1},\"end\":${state}}}")
+    let short = tell_pass(answer.event, "")
+    assert short.len() < 600u64
+    for words in ["1.0 s", "\n  tick: 210", "\n  round: {\"hero\":{\"x\":5.5},\"dice\":15711513531582027513}", "Too long to show: rig {2}, map [500]", TRACE_FILE] { assert short.contains(words) }
+    let found = tell_pass(answer.event, "arm reach")
+    assert found.contains("\n  rig.arm.reach: 2.5\n") && !found.contains("tick: 210")
+    assert tell_pass(answer.event, "nobody").contains("no path has `nobody`")
+    // Many small fields are told up to a number, and the rest is counted.
+    let many = tell_state("{${std.text.join(["\"f${i}\":${i}" for i in 0..100u64], ",")}}", "")
+    assert many.contains("f39: 39") && !many.contains("f40: 40") && many.contains("60 more fields")
+
+    assert parse_ask_args(["wait", "--find", "hero pos"], true)?.find == "hero pos"
+    for (bad, finds) in [(["wait", "--find"], true), (["--find", "x"], false)] {
+        let d = try { let _ = parse_ask_args(bad, finds)?; core.Diagnostic {} } catch { d => d }
+        assert d.code == "cli.unknown_arg"
+    }
+}
+
+test "a pass of older code is never taken for the newest edit's" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(ANSWERS)?
+        let pass = RunnerEvent { event: "looped", tape: DevTape { mode: .Looping, ticks: 9u64, passes: 1u64 } }
+        let start = RunnerEvent { event: "loop", tape: DevTape { mode: .Looping } }
+        // An edit is built, and the old code ends a pass before the new one arrives.
+        let d = Dev { behind: true, mode: .Looping }
+        d.note(pass, "{\"old\":1}")
+        assert d.outcome.is_empty()
+        d.note(RunnerEvent { event: "reloaded", report: DevReload { ok: true } }, "")
+        d.note(start, "{}")
+        d.note(pass, "{\"new\":1}")
+        assert d.outcome.contains("new")
+        // One that is refused stays the news, whatever the old code does.
+        d.behind = true
+        d.note(RunnerEvent { event: "reloaded", report: DevReload { diagnostics: [core.Diagnostic { code: "hot.trap" }] } }, "")
+        d.note(start, "{}")
+        d.note(pass, "{\"old\":2}")
+        assert d.outcome.contains("hot.trap")
+    }
+}
+
+test "whoever waits for a loop hears at once that the game is held, until the loop starts again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all(ANSWERS)?
+        let d = Dev { behind: true, mode: .Looping, answers: 1u64, newest: 1u64 }
+        assert d.on_request(Request { id: "1", cmd: "wait" }).is_empty() && d.on_request(Request { id: "2", cmd: "play" }).contains("play")
+        // An edit arrives while F8 holds the game. The line is as the runner writes it.
+        d.note(RunnerEvent { event: "reloaded", report: DevReload { ok: true } }, "")
+        let line = "{\"event\":\"loop\",\"tape\":{\"mode\":\"Looping\",\"ticks\":60,\"passes\":0},\"deferred\":true,\"tick\":412}"
+        let e = std.json.decode<RunnerEvent>(line)?
+        d.note(e, line)
+        let a = read_answer(answered("1"))
+        assert !a.ok && a.diagnostic.code == "loop.held" && a.diagnostic.message == "the game is held at tick 412; resume with F8 or `sausage request --resume`"
+        // It is no answer to a command that lets the game go on.
+        assert answered("2").is_empty() && d.waiting.len() == 1 && d.waiting[0].cmd == "play"
+        assert tell(e, false, 0u64).contains("held")
+        // Who comes while it is still held hears the same.
+        let _ = d.on_request(Request { id: "3", cmd: "wait" })
+        d.built = d.stamp()
+        d.art.seen = d.art_stamp()
+        d.settle()
+        assert answered("3") == answered("1")
+        // It goes on: the loop starts again, and the next one waits for its pass.
+        d.note(RunnerEvent { event: "loop", tape: DevTape { mode: .Looping } }, "{}")
+        assert d.outcome.is_empty() && answered("2").contains("\"ok\":true")
+        let _ = d.on_request(Request { id: "4", cmd: "wait" })
+        d.settle()
+        assert answered("4").is_empty()
+        d.note(RunnerEvent { event: "looped", tape: DevTape { mode: .Looping, ticks: 60u64, passes: 1u64 } }, "{\"new\":1}")
+        d.settle()
+        assert answered("4").contains("new")
+        // A build that failed stays the news, and a runner that names no tick is understood too.
+        d.behind = true
+        d.outcome = "failed"
+        let _ = d.on_request(Request { id: "5", cmd: "wait" })
+        d.note(RunnerEvent { event: "loop", deferred: true }, "{}")
+        assert d.outcome == "failed" && read_answer(answered("5")).diagnostic.message.starts_with("the game is held; resume")
+    }
+}
+
+test "a picture with the fights marked is a question of its own, so it never answers one for a plain picture" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(ANSWERS)?
+        let d = Dev {}
+        assert d.on_request(Request { id: "1", cmd: "look" }).contains("\"message\":\"look\",\"path\":\".sausage/dev/look.rgba\"")
+        assert d.on_request(Request { id: "3", cmd: "window" }).contains("\"message\":\"window\",\"path\":\".sausage/dev/window.rgba\"")
+        assert d.on_request(Request { id: "2", cmd: "fights" }).contains("\"message\":\"fights\",\"path\":\".sausage/dev/fights.rgba\"")
+        let line = "{\"event\":\"fights\",\"pictures\":\"x\",\"fights\":[{\"code\":\"render.z_fight\",\"message\":\"m\"}]}"
+        d.note(RunnerEvent { event: "fights" }, line)
+        assert d.waiting.len() == 2 && d.waiting[0].id == "1" && d.waiting[1].id == "3"
+        d.note(RunnerEvent { event: "window" }, "{\"event\":\"window\",\"covered\":32.0}")
+        assert d.waiting.len() == 1 && read_answer(std.sys.Fs.read_text("${ANSWERS}/3.json")?).event.covered == 32.0f32
+        let a = read_answer(std.sys.Fs.read_text("${ANSWERS}/2.json")?)
+        assert a.ok && a.event.fights.len() == 1 && a.event.fights[0].code == "render.z_fight"
+        // One that cannot be drawn is refused at once.
+        d.note(RunnerEvent { event: "diagnostic", of: "look", diagnostic: core.Diagnostic { code: "look.no_picture" } }, "")
+        assert d.waiting.is_empty() && !read_answer(std.sys.Fs.read_text("${ANSWERS}/1.json")?).ok
+    }
+}

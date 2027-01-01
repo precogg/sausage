@@ -1,0 +1,373 @@
+namespace netlab
+
+/// What a transport may do wrong.
+@derive(Copy, Eq)
+priv enum Flaw { None, LosesUnordered, SwapsReliable, LosesOnDrop, SaysNothingOfFailures, TellsTwice }
+
+/// What happens to the marker that the driver of side `from` sends after `phase`, and to nothing else.
+@derive(Copy, Eq)
+priv enum Mishap { None, Lost, Twice, Held }
+@derive(Copy)
+priv struct MarkFault { mishap: Mishap = .None, from: u32 = 0u32, phase: ContractPhase = .Done, ms: u64 = 0u64 }
+
+/// A marker on hold.
+priv struct LateMark { side: u32 = 0u32, peer: u32 = 0u32, data: Vec<u8> = [], waiting: bool = false }
+
+/// One end of a network, as one of two browser tabs has it: to ask about the other end is a mistake. Its `wait` is one too.
+priv layer OneEnd(box_id: u64, mine: u32, flaw: Flaw, fault: MarkFault, held: u64): Pair {
+    fn poll(side: u32) -> platform.NetEvent {
+        assert side == mine
+        let e = std.hot.with_box_mut<Network, platform.NetEvent>(box_id) { mut n => n.poll(side) }
+        if flaw == .SwapsReliable && e.kind == .Packet && e.data.len() == 7 { e.data[0] = e.data[0] ^ 1u8 }
+        e
+    }
+    fn receive(side: u32, mut into: [u8]) -> platform.NetArrival {
+        assert side == mine
+        received(std.hot.with_box_mut<Network, platform.NetEvent>(box_id) { mut n => n.poll(side) }, mut into)
+    }
+    fn send(side: u32, peer_id: u32, channel: u8, data: [u8], reliable: bool) {
+        assert side == mine
+        let hit = fault.mishap != .None && side == fault.from && marked(data) == place_of(fault.phase)
+        if hit && fault.mishap == .Lost { return }
+        if hit && fault.mishap == .Held {
+            let own = data.to_vec()
+            std.hot.with_box_mut<LateMark, ()>(held) { mut h => { h.side = side; h.peer = peer_id; h.data = own.clone(); h.waiting = true } }
+            return
+        }
+        std.hot.with_box_mut<Network, ()>(box_id) { mut n =>
+            if hit { n.send(side, peer_id, channel, data, reliable) }
+            n.send(side, peer_id, channel, data, reliable)
+            if flaw == .TellsTwice && data.len() == 64 { n.send(side, peer_id, channel, data, reliable) }
+        }
+    }
+    fn send_unordered(side: u32, peer_id: u32, channel: u8, data: [u8]) {
+        assert side == mine
+        if flaw == .LosesUnordered && data.len() == 1180 { return }
+        std.hot.with_box_mut<Network, ()>(box_id) { mut n => n.send_unordered(side, peer_id, channel, data) }
+    }
+    fn drop_peer(side: u32, peer_id: u32) {
+        assert side == mine
+        std.hot.with_box_mut<Network, ()>(box_id) { mut n =>
+            if flaw == .LosesOnDrop && n.peer_count(side) == 1u32 && peer_id != 0u32 && peer_id < 1000u32 { n.disconnect(1u32, 0u32) ?? () } else { n.drop_peer(side, peer_id) }
+        }
+    }
+    fn peer_count(side: u32) -> u32 { assert side == mine; std.hot.with_box<Network, u32>(box_id) { n => n.peer_count(side) } }
+    fn failed_sends(side: u32) -> u64 {
+        assert side == mine
+        if flaw == .SaysNothingOfFailures { return 0u64 }
+        std.hot.with_box<Network, u64>(box_id) { n => n.failed_sends(side) }
+    }
+    fn wait() { assert false }
+    fn hang_up() { assert mine == 1u32; std.hot.with_box_mut<Network, ()>(box_id) { mut n => n.disconnect(1u32, 0u32) ?? () } }
+    fn dial() {
+        assert mine == 1u32
+        std.hot.with_box_mut<Network, ()>(box_id) { mut n =>
+            loop { if n.poll(1u32).kind == .None { break } }
+            n.connect(1u32, 0u32) ?? ()
+        }
+    }
+}
+
+/// How the two tabs run: each is given a turn after so many milliseconds, and the dialer's is frozen for a while.
+priv struct Tabs {
+    listener_ms: u64 = 16u64
+    dialer_ms: u64 = 16u64
+    /// The two pages did not open at the same time, so their clocks differ.
+    ahead_ms: u64 = 0u64
+    frozen_from: u64 = 0u64
+    frozen_to: u64 = 0u64
+    rtt_ms: f32 = 0.0f32
+    drop_pct: f32 = 0.0f32
+    flaw: Flaw = .None
+    fault: MarkFault = MarkFault {}
+    /// The dialer's tab was never opened.
+    lonely: bool = false
+    limits: ContractLimits = ContractLimits { patience_ms: 2000u64, meet_ms: 3000u64, settle_ms: 200u64 }
+}
+
+@derive(Show)
+priv struct Verdict { listener: Vec<str>, dialer: Vec<str>, done: bool, turns: u32 }
+
+/// Both sides, each with a driver of its own, over a network that moves only between their turns.
+priv fn run_tabs(tabs: Tabs, minutes: u64 = 2u64) -> Verdict fails { core.Diagnostic } {
+    let n = Network.new(2u32, 7u64)?
+    n.set_all(Faults { rtt_ms: tabs.rtt_ms })?
+    if !tabs.lonely { n.connect(1u32, 0u32)? }
+    if tabs.drop_pct > 0.0f32 {
+        n.advance(1000u64)
+        n.set_all(Faults { rtt_ms: tabs.rtt_ms, drop_pct: tabs.drop_pct })?
+    }
+    let box_id = std.hot.box_new(move n)
+    defer std.hot.box_drop<Network>(box_id)
+    let held = std.hot.box_new(LateMark {})
+    defer std.hot.box_drop<LateMark>(held)
+    let held_for = 0u64
+    let (a, b) = (ContractDriver.side(0u32, tabs.limits), ContractDriver.side(1u32, tabs.limits))
+    let turns = 0u32
+    for ms in 0u64..minutes * 60_000u64 {
+        if a.done() && (b.done() || tabs.lonely) { break }
+        if ms % tabs.listener_ms == 0u64 {
+            turns += 1u32
+            provide { OneEnd(box_id, 0u32, tabs.flaw, tabs.fault, held) } { let _ = a.tick(ms) }
+        }
+        let frozen = ms >= tabs.frozen_from && ms < tabs.frozen_to
+        if !tabs.lonely && !frozen && ms % tabs.dialer_ms == 0u64 {
+            provide { OneEnd(box_id, 1u32, tabs.flaw, tabs.fault, held) } { let _ = b.tick(ms + tabs.ahead_ms) }
+        }
+        let waiting = std.hot.with_box<LateMark, bool>(held) { h => h.waiting }
+        if waiting {
+            held_for += 1u64
+            if held_for >= tabs.fault.ms {
+                let h = std.hot.with_box_mut<LateMark, LateMark>(held) { mut h => std.mem.replace(mut h, LateMark {}) }
+                std.hot.with_box_mut<Network, ()>(box_id) { mut n => n.send(h.side, h.peer, 0u8, h.data.view_of(), true) }
+            }
+        }
+        std.hot.with_box_mut<Network, ()>(box_id) { mut n => n.advance(1000u64) }
+    }
+    Verdict { listener: a.result(), dialer: b.result(), done: a.done() && (b.done() || tabs.lonely), turns }
+}
+
+priv fn kept(v: Verdict) -> bool {
+    if !v.listener.is_empty() || !v.dialer.is_empty() || !v.done { let _ = dbg("${v}") }
+    v.done && v.listener.is_empty() && v.dialer.is_empty()
+}
+
+test "two drivers, each with one side only, keep in step over the connection that they check" {
+    let v = run_tabs(Tabs { rtt_ms: 40.0f32 })?
+    assert kept(v) && v.turns > 50u32
+    // Also with no delay at all, when what one sends is there before the other's turn.
+    assert kept(run_tabs(Tabs {})?)
+}
+
+test "the two sides may run at any pace, on clocks that differ" {
+    assert kept(run_tabs(Tabs { listener_ms: 7u64, dialer_ms: 33u64, ahead_ms: 1_234_567u64, rtt_ms: 60.0f32 })?)
+    assert kept(run_tabs(Tabs { listener_ms: 50u64, dialer_ms: 3u64, rtt_ms: 25.0f32 })?)
+    assert kept(run_tabs(Tabs { listener_ms: 100u64, dialer_ms: 100u64, ahead_ms: 17u64, rtt_ms: 5.0f32 })?)
+}
+
+test "a tab that is frozen for a while in any phase does not break a promise" {
+    for k in 0u64..12u64 {
+        assert kept(run_tabs(Tabs { rtt_ms: 20.0f32, frozen_from: 40u64 + k * 150u64, frozen_to: 1540u64 + k * 150u64 })?)
+    }
+}
+
+test "a transport over which nothing arrives is noticed on both sides" {
+    let v = run_tabs(Tabs { rtt_ms: 20.0f32, drop_pct: 100.0f32 })?
+    assert v.done && v.listener.any({ b => b.contains("0 of 10 reliable packets arrived") || b.contains("one Connected") })
+    assert !v.dialer.is_empty()
+}
+
+test "a side whose other side never came gives up, and says so" {
+    let v = run_tabs(Tabs { lonely: true })?
+    assert v.done && v.listener == ["the listener did not hear one Connected with a peer id"]
+    // At 16 ms a turn, that is after `meet_ms`.
+    assert v.turns >= 180u32 && v.turns < 200u32
+}
+
+test "each flaw of a transport is found with one side in each driver" {
+    let v = run_tabs(Tabs { flaw: .LosesUnordered, rtt_ms: 10.0f32 })?
+    assert v.done && v.listener.any({ b => b.contains("unordered packet of 1180 bytes") })
+    let v = run_tabs(Tabs { flaw: .SwapsReliable, rtt_ms: 10.0f32 })?
+    assert v.done && v.listener.any({ b => b.contains("reliable packet 2 of 7 bytes") })
+    let v = run_tabs(Tabs { flaw: .TellsTwice, rtt_ms: 10.0f32 })?
+    assert v.done && !v.listener.is_empty()
+    let v = run_tabs(Tabs { flaw: .LosesOnDrop, rtt_ms: 10.0f32 })?
+    assert v.done && v.dialer.any({ b => b.contains("and then it was gone") || b.contains("did not hear what was sent before") })
+    let v = run_tabs(Tabs { flaw: .SaysNothingOfFailures, rtt_ms: 10.0f32 })?
+    assert v.done && v.listener.any({ b => b.contains("was not counted") })
+}
+
+test "one driver of both sides goes through every phase, and a step hears one event of a side at most" {
+    let n = Network.new(2u32, 7u64)?
+    n.set_all(Faults.link(30.0f32, 0.0f32))?
+    n.connect(1u32, 0u32)?
+    let box_id = std.hot.box_new(move n)
+    defer std.hot.box_drop<Network>(box_id)
+    let d = ContractDriver.both(ContractLimits { patience_ms: 2000u64, meet_ms: 2000u64, settle_ms: 100u64 })
+    let seen: Vec<ContractPhase> = [d.phase()]
+    let (now, steps) = (0u64, 0u32)
+    provide { ChaosPair(box_id) } {
+        while !d.done() && steps < 100_000u32 {
+            let before = d.view()
+            let step = d.step(now)
+            steps += 1u32
+            let after = d.view()
+            if after.phase == before.phase { for i in 0u64..2u64 { assert after.heard[i] <= before.heard[i] + 1u64 } }
+            else { seen.push(after.phase) }
+            assert (step == .Done) == d.done()
+            // A frame of a page: it is over before anything else moves.
+            if step == .Waiting { now += 16u64; for _ in 0..16 { Pair.wait() } }
+        }
+        // Done stays done, and asks nothing more of the transport.
+        assert d.done() && d.tick(now + 5000u64) && d.step(now) == .Done
+    }
+    assert d.result().is_empty()
+    assert seen == [.Meet, .Exchange, .Order, .Nowhere, .Receive, .Unordered, .Unsendable, .HangUp, .MeetAgain, .ListenerDrops, .AfterListener, .MeetLast, .DialerDrops, .AfterDialer, .Done]
+}
+
+test "a caller that was away for long did not use up the driver's patience" {
+    let n = Network.new(2u32, 7u64)?
+    let box_id = std.hot.box_new(move n)
+    defer std.hot.box_drop<Network>(box_id)
+    let d = ContractDriver.both(ContractLimits { patience_ms: 1000u64, meet_ms: 1000u64, settle_ms: 100u64 })
+    provide { ChaosPair(box_id) } {
+        assert !d.tick(50_000u64) && !d.tick(9_000_000u64) && d.view().waited_ms == 250u64
+        // Nor does a clock that goes back.
+        assert !d.tick(1u64) && d.view().waited_ms == 250u64
+        for k in 1u64..4u64 { let _ = d.tick(9_000_000u64 + k * 250u64) }
+    }
+    assert d.done() && d.result().len() == 1
+}
+
+test "a driver tells how far it is" {
+    let d = ContractDriver.side(1u32, ContractLimits {})
+    let v = d.view()
+    assert v.side == 1u32 && v.heard == [0u64] && !v.done && v.text().starts_with("the dialer: ") && v.text().contains("Meet")
+    assert std.json.encode(v).contains("\"phase\"")
+    assert (ContractView { side: 2u32, done: true, broken: ["x"] }).text() == "both sides: 1 promises broken"
+    assert (ContractView { side: 0u32, done: true }).text() == "the listener: every promise kept"
+}
+
+/// The phases after which both sides send a marker.
+priv const MARKED: [ContractPhase; 9] = [.Meet, .Exchange, .Order, .Nowhere, .Receive, .Unordered, .Unsendable, .MeetAgain, .MeetLast]
+
+test "a marker that is lost fails the side that waits for it, and a later one does not make up for it" {
+    for from in 0u32..2u32 {
+        for phase in MARKED {
+            let v = run_tabs(Tabs { rtt_ms: 10.0f32, fault: MarkFault { mishap: .Lost, from, phase } })?
+            let waits = if from == 0u32 { v.dialer.clone() } else { v.listener.clone() }
+            assert v.done && waits.any({ b => b.contains("not heard to be over with ${std.json.encode(phase)}") })
+        }
+    }
+    // The dialer goes only when the listener is ready for it.
+    let v = run_tabs(Tabs { rtt_ms: 10.0f32, fault: MarkFault { mishap: .Lost, from: 0u32, phase: .HangUp } })?
+    assert v.done && v.dialer == ["the listener was not heard to be ready for the dialer to go"]
+}
+
+test "a marker that is only late breaks nothing" {
+    // The listener sends no other marker within this time, so it is not overtaken.
+    for phase in [ContractPhase.Meet, .Exchange, .Order, .Receive, .Unordered, .HangUp] {
+        assert kept(run_tabs(Tabs { rtt_ms: 10.0f32, fault: MarkFault { mishap: .Held, from: 0u32, phase, ms: 100u64 } })?)
+    }
+}
+
+test "a marker that a later one overtakes, or that comes twice, is told as that" {
+    // The dialer wants nothing in Order, so its marker for that comes while the one before is held.
+    let v = run_tabs(Tabs { rtt_ms: 10.0f32, fault: MarkFault { mishap: .Held, from: 1u32, phase: .Exchange, ms: 500u64 } })?
+    assert v.done && v.dialer.is_empty() && v.listener == ["the marker after ${std.json.encode(ContractPhase.Exchange)} was lost or overtaken by a later one, on a reliable channel"]
+    for from in 0u32..2u32 {
+        for phase in MARKED {
+            // The one that hears it drops the other at once then, and hears no copy.
+            if (from == 0u32 && phase == .MeetLast) || (from == 1u32 && phase == .MeetAgain) { continue }
+            let v = run_tabs(Tabs { rtt_ms: 10.0f32, fault: MarkFault { mishap: .Twice, from, phase } })?
+            let (hears, other) = if from == 0u32 { (v.dialer.clone(), v.listener.clone()) } else { (v.listener.clone(), v.dialer.clone()) }
+            assert v.done && other.is_empty() && hears == ["the marker after ${std.json.encode(phase)} came twice, on a reliable channel"]
+        }
+    }
+}
+
+/// How often each side was asked for an event.
+priv struct Asked { count: Vec<u32> = [0u32, 0u32] }
+
+/// Counts `poll` and `receive`, which both take an event.
+priv layer Pair.Counted(asked: u64): Pair needs { Pair } {
+    fn poll(side: u32) -> platform.NetEvent { std.hot.with_box_mut<Asked, ()>(asked) { mut a => { a.count[side.to_u64()] += 1u32 } }; Pair.poll(side) }
+    fn receive(side: u32, mut into: [u8]) -> platform.NetArrival { std.hot.with_box_mut<Asked, ()>(asked) { mut a => { a.count[side.to_u64()] += 1u32 } }; Pair.receive(side, mut into) }
+    fn send(side: u32, peer_id: u32, channel: u8, data: [u8], reliable: bool) { Pair.send(side, peer_id, channel, data, reliable) }
+    fn send_unordered(side: u32, peer_id: u32, channel: u8, data: [u8]) { Pair.send_unordered(side, peer_id, channel, data) }
+    fn drop_peer(side: u32, peer_id: u32) { Pair.drop_peer(side, peer_id) }
+    fn peer_count(side: u32) -> u32 { Pair.peer_count(side) }
+    fn failed_sends(side: u32) -> u64 { Pair.failed_sends(side) }
+    fn wait() { Pair.wait() }
+    fn hang_up() { Pair.hang_up() }
+    fn dial() { Pair.dial() }
+}
+
+/// The most that one step asked a side, over a whole run. `alone` is with two drivers.
+priv fn most_asked(alone: bool) -> u32 fails { core.Diagnostic } {
+    let n = Network.new(2u32, 7u64)?
+    n.connect(1u32, 0u32)?
+    let box_id = std.hot.box_new(move n)
+    defer std.hot.box_drop<Network>(box_id)
+    let asked = std.hot.box_new(Asked {})
+    defer std.hot.box_drop<Asked>(asked)
+    let limits = ContractLimits { patience_ms: 2000u64, meet_ms: 2000u64, settle_ms: 50u64 }
+    let drivers: Vec<ContractDriver> = if alone { [ContractDriver.side(0u32, limits), ContractDriver.side(1u32, limits)] } else { [ContractDriver.both(limits)] }
+    let most = 0u32
+    provide { ChaosPair(box_id), Pair.Counted(asked) } {
+        for now in 0u64..20_000u64 {
+            if drivers.all({ d => d.done() }) { break }
+            for k in 0..drivers.len() {
+                loop {
+                    std.hot.with_box_mut<Asked, ()>(asked) { mut a => { a.count = [0u32, 0u32] } }
+                    let step = drivers[k].step(now)
+                    let count = std.hot.with_box<Asked, Vec<u32>>(asked) { a => a.count.clone() }
+                    most = std.num.max(most, std.num.max(count[0], count[1]))
+                    if step != .Busy { break }
+                }
+            }
+            Pair.wait()
+        }
+    }
+    assert drivers.all({ d => d.done() && d.result().is_empty() })
+    most
+}
+
+test "no step asks a side for more than one event, in any phase and from one to the next" {
+    assert most_asked(false)? == 1u32
+    assert most_asked(true)? == 1u32
+}
+
+/// Copies of the unordered packets, by when they come after the first and to which side. The quiet of 100 ms is never over
+/// for both sides before the last, but would be for one.
+priv const COPIES: [(u64, u32); 5] = [(80u64, 0u32), (160u64, 0u32), (170u64, 1u32), (265u64, 1u32), (350u64, 0u32)]
+priv struct Copier { now: u64 = 0u64, first: Vec<platform.NetEvent> = [], from: u64 = 0u64, given: u64 = 0u64 }
+
+priv layer Pair.Copies(copier: u64): Pair needs { Pair } {
+    fn poll(side: u32) -> platform.NetEvent {
+        let e = Pair.poll(side)
+        std.hot.with_box_mut<Copier, platform.NetEvent>(copier) { mut c =>
+            // The first that comes to the dialer, and the empty one that comes to the listener on channel 1.
+            if side == 1u32 && e.data == packet(510u64, 6u64) && c.from == 0u64 { c.first.push(e.clone()); c.from = c.now }
+            if side == 0u32 && e.data == packet(501u64, 5u64) && e.channel == 1u8 { c.first.push(e.clone()) }
+            if e.kind != .None || c.from == 0u64 || c.first.len() < 2 || c.given == COPIES.len() { return e.clone() }
+            let (after, to) = COPIES[c.given]
+            if to != side || c.now < c.from + after { return e.clone() }
+            c.given += 1u64
+            let copy = if (c.first[0].data.len() == 6) == (side == 1u32) { c.first[0].clone() } else { c.first[1].clone() }
+            copy
+        }
+    }
+    fn receive(side: u32, mut into: [u8]) -> platform.NetArrival { Pair.receive(side, mut into) }
+    fn send(side: u32, peer_id: u32, channel: u8, data: [u8], reliable: bool) { Pair.send(side, peer_id, channel, data, reliable) }
+    fn send_unordered(side: u32, peer_id: u32, channel: u8, data: [u8]) { Pair.send_unordered(side, peer_id, channel, data) }
+    fn drop_peer(side: u32, peer_id: u32) { Pair.drop_peer(side, peer_id) }
+    fn peer_count(side: u32) -> u32 { Pair.peer_count(side) }
+    fn failed_sends(side: u32) -> u64 { Pair.failed_sends(side) }
+    fn wait() { std.hot.with_box_mut<Copier, ()>(copier) { mut c => { c.now += 1u64 } }; Pair.wait() }
+    fn hang_up() { Pair.hang_up() }
+    fn dial() { Pair.dial() }
+}
+
+test "copies of unordered packets that come to one side and then the other keep both listening" {
+    let n = Network.new(2u32, 7u64)?
+    n.connect(1u32, 0u32)?
+    let box_id = std.hot.box_new(move n)
+    defer std.hot.box_drop<Network>(box_id)
+    let copier = std.hot.box_new(Copier { now: 1u64 })
+    defer std.hot.box_drop<Copier>(copier)
+    let d = ContractDriver.both(ContractLimits { patience_ms: 2000u64, meet_ms: 2000u64, settle_ms: 100u64 })
+    let (now, unordered) = (0u64, 0u64)
+    provide { ChaosPair(box_id), Pair.Copies(copier) } {
+        while !d.tick(now) && now < 60_000u64 {
+            if d.phase() == .Unordered { unordered += 1u64 }
+            now += 1u64
+            Pair.wait()
+        }
+    }
+    for b in d.result() { let _ = dbg(b.clone()) }
+    assert d.done() && d.result().is_empty()
+    assert std.hot.with_box<Copier, u64>(copier) { c => c.given } == COPIES.len()
+    // 350 ms to the last copy, and the quiet after it.
+    assert unordered >= 445u64 && unordered <= 460u64
+}

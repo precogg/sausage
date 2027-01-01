@@ -1,0 +1,484 @@
+/// A small place outdoors at true size, to see and to measure what ADR 0045 adds to a frame: a paved square with a terrace and
+/// a house, a road of lamps, trees and people from 3 to 150 m away, and hills behind.
+///     blood run --release examples/render_proof -- --look together /tmp/out.png     one set of effects
+///     blood run --release examples/render_proof -- --look all FOLDER                every set, each in its own picture
+///     blood run --release examples/render_proof -- --look-bench                     what each costs the GPU
+namespace render_proof
+
+/// What `--look` knows. Each has one thing on, but for the last ones.
+pub const LOOKS: [str; 36] = [
+    "off", "sky_gradient", "sky_panorama", "fog_distance", "fog_height", "cascades", "contact", "occlusion", "creases", "bloom", "streak", "dof", "shafts",
+    "filmic", "neutral", "agx", "aces", "grade", "lens", "fxaa", "msaa8", "fsr", "sharp", "lamps",
+    "view_depth", "view_normals", "view_occlusion", "view_contact", "view_cascades", "view_bloom", "view_clipping",
+    "together", "together_low", "night", "sunward", "split",
+]
+
+/// For `LOOKS`: what a frame is asked for, and what the machine is.
+pub struct Shot3d {
+    pub views: Vec<platform.Viewport> = []
+    pub world: platform.Environment = platform.Environment {}
+    pub post: Vec<platform.PostProcess> = []
+    pub quality: platform.RenderQuality = platform.RenderQuality {}
+    pub light: platform.SceneLight = platform.SceneLight {}
+    /// With 40 lamps, and their bulbs lit.
+    pub night: bool = false
+}
+
+pub struct Place {
+    pub boxes: Vec<platform.DrawBox> = []
+    pub meshes: Vec<platform.DrawMesh> = []
+    /// Of `meshes`, the bulbs of the lamps.
+    pub bulbs: Vec<u64> = []
+    pub particles: Vec<platform.DrawParticle> = []
+    pub decals: Vec<platform.DrawDecal> = []
+    pub lamps: Vec<platform.PointLight> = []
+    pub panorama: platform.TextureId = platform.TextureId {}
+    pub lut: platform.TextureId = platform.TextureId {}
+}
+
+/// Where the sun stands in every picture by day, and in the panorama.
+priv const SUN: platform.SceneLight = platform.SceneLight { sun: core.Color { r: 1.0f32, g: 0.93f32, b: 0.80f32 }, sun_energy: 1.7f32, sun_pitch_deg: 28.0f32, sun_yaw_deg: 125.0f32, ambient_energy: 0.6f32 }
+priv const TURN: f32 = 6.2831853f32
+
+/// Rings of (radius, height) around the y axis. `soft` joins their normals; without it each step has its own.
+pub fn lathe(rings: [(f32, f32)], around: u32, soft: bool) -> std.bytes.Bytes {
+    let steps = rings.len() - 1
+    let out = std.bytes.Bytes.new()
+    let indices = steps.to_u32() * around * 6u32
+    for x in [render.MESH_MAGIC, steps.to_u32() * 2u32 * (around + 1u32), indices, indices, 0u32] { out.push_u32_le(x) }
+    for k in 0..steps {
+        for end in 0u64..2u64 {
+            let i = k + end
+            let (from, to) = if soft { (if i == 0 { 0u64 } else { i - 1 }, std.num.min(i + 1, steps)) } else { (k, k + 1) }
+            let (out_by, up_by) = (rings[to].0 - rings[from].0, rings[to].1 - rings[from].1)
+            for a in 0u32..around + 1u32 {
+                let turn = a.to_f32() / around.to_f32()
+                let (s, c) = (std.f32.sin(turn * TURN), std.f32.cos(turn * TURN))
+                let n = core.V3.new(s * up_by, -out_by, c * up_by).normalized()
+                push_vertex(mut out, core.V3.new(s * rings[i].0, rings[i].1, c * rings[i].0), n, turn, rings[i].1, 0u8)
+            }
+        }
+    }
+    for k in 0u32..steps.to_u32() {
+        for a in 0u32..around {
+            let i = k * 2u32 * (around + 1u32) + a
+            let above = i + around + 1u32
+            for j in [i, i + 1u32, above, i + 1u32, above + 1u32, above] { out.push_u32_le(j) }
+        }
+    }
+    out
+}
+
+/// Between 0 and 1, the same for the same place.
+priv fn speck(x: u32, y: u32) -> f32 {
+    let h = x.wrapping_mul(374761393u32).wrapping_add(y.wrapping_mul(668265263u32))
+    h = (h ^ (h >> 13u32)).wrapping_mul(1274126177u32)
+    ((h ^ (h >> 16u32)) & 0xffffu32).to_f32() / 65535.0f32
+}
+
+/// Specks blended over a grid that repeats after `wide` cells from left to right.
+priv fn cloudy(x: f32, y: f32, wide: u32) -> f32 {
+    let (cx, cy) = (x.to_u32(), y.to_u32())
+    let (fx, fy) = (x - cx.to_f32(), y - cy.to_f32())
+    let (u, v) = (fx * fx * (3.0f32 - 2.0f32 * fx), fy * fy * (3.0f32 - 2.0f32 * fy))
+    let (l, r) = (cx % wide, (cx + 1u32) % wide)
+    let top = speck(l, cy) * (1.0f32 - u) + speck(r, cy) * u
+    let low = speck(l, cy + 1u32) * (1.0f32 - u) + speck(r, cy + 1u32) * u
+    top * (1.0f32 - v) + low * v
+}
+
+priv fn mixed(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] { [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k] }
+
+/// A day with the sun of `SUN`, thin clouds and dull green ground, `width` by half of it. Its middle column is toward -Z, and
+/// to the right of it is +X.
+pub fn day_sky(width: u32) -> Vec<u8> {
+    let height = width / 2u32
+    let (pitch, yaw) = (SUN.sun_pitch_deg * TURN / 360.0f32, SUN.sun_yaw_deg * TURN / 360.0f32)
+    let sun = core.V3.new(std.f32.sin(yaw) * std.f32.cos(pitch), std.f32.sin(pitch), std.f32.cos(yaw) * std.f32.cos(pitch))
+    let out = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4)
+    for y in 0u32..height {
+        let down = (y.to_f32() + 0.5f32) / height.to_f32()
+        let (up, flat) = (std.f32.cos(down * TURN * 0.5f32), std.f32.sin(down * TURN * 0.5f32))
+        for x in 0u32..width {
+            let u = (x.to_f32() + 0.5f32) / width.to_f32()
+            let turn = (u - 0.5f32) * TURN
+            let near_sun = std.f32.sin(turn) * flat * sun.x + up * sun.y - std.f32.cos(turn) * flat * sun.z
+            let c = if up >= 0.0f32 { mixed([0.80f32, 0.88f32, 0.94f32], [0.22f32, 0.44f32, 0.80f32], std.f32.pow(up, 0.55f32)) } else { mixed([0.52f32, 0.56f32, 0.50f32], [0.26f32, 0.31f32, 0.20f32], std.num.min(1.0f32, -up * 4.0f32)) }
+            if up > 0.0f32 {
+                let cloud = cloudy(u * 12.0f32, down * 24.0f32, 12u32) * 0.5f32 + cloudy(u * 32.0f32, down * 60.0f32, 32u32) * 0.3f32 + cloudy(u * 80.0f32, down * 140.0f32, 80u32) * 0.2f32
+                c = mixed(c, [0.97f32, 0.97f32, 0.98f32], std.f32.clamp((cloud - 0.5f32) * 3.5f32, 0.0f32, 0.85f32) * std.num.min(1.0f32, up * 5.0f32))
+                c = mixed(c, [1.0f32, 0.95f32, 0.82f32], std.f32.clamp((near_sun - 0.93f32) / 0.07f32, 0.0f32, 1.0f32) * 0.6f32)
+                if near_sun > 0.9994f32 { c = [1.0f32, 1.0f32, 1.0f32] }
+            }
+            for v in c { out.push((v * 255.0f32 + 0.5f32).to_u8()) }
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+/// A 256x16 table that makes shadows teal and light amber.
+priv fn teal_and_amber() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for g in 0u32..16u32 { for b in 0u32..16u32 { for r in 0u32..16u32 {
+        let c = [r.to_f32() / 15.0f32, g.to_f32() / 15.0f32, b.to_f32() / 15.0f32]
+        let bright = c[0] * 0.3f32 + c[1] * 0.6f32 + c[2] * 0.1f32
+        let to = mixed([0.0f32, 0.10f32, 0.14f32], [1.0f32, 0.88f32, 0.66f32], bright)
+        for v in mixed(c, to, 0.35f32) { out.push((v * 255.0f32 + 0.5f32).to_u8()) }
+        out.push(255u8)
+    } } }
+    out
+}
+
+priv fn block(x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32, c: [f32; 3]) -> platform.DrawBox {
+    platform.DrawBox { pos_x: x, pos_y: y, pos_z: z, hx, hy, hz, r: c[0], g: c[1], b: c[2] }
+}
+
+priv fn thing(mesh: u32, material: u32, x: f32, y: f32, z: f32, scale: f32, c: [f32; 3], glow: f32 = 0.0f32) -> platform.DrawMesh {
+    platform.DrawMesh { mesh, material, pos_x: x, pos_y: y, pos_z: z, scale, param_0: c[0], param_1: c[1], param_2: c[2], param_3: glow }
+}
+
+/// `sky_width` is that of the panorama: 2048 to look at, less for tests.
+pub fn Place.new(sky_width: u32) -> Place needs { platform.Render, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let surface = platform.Render.add_surface(std.sys.Fs.read("examples/render_proof/shaders/place.shader")?.view_of()).raw
+    // Only the outline takes its color from it.
+    let ink = platform.Render.load_rgba([70u8, 58u8, 52u8, 255u8], 1u32, false).raw
+    let matte = platform.Render.add_material(platform.MaterialDesc { surface, tex_0: ink }).raw
+    let gloss = platform.Render.add_material(platform.MaterialDesc { surface, tex_0: ink, p0: 0.6f32, p1: 0.5f32, p2: 0.2f32 }).raw
+    let mirror = platform.Render.add_material(platform.MaterialDesc { surface, p1: 6.0f32, p2: 0.0f32, flags: platform.MAT_NO_OUTLINE }).raw
+    let glass = platform.Render.add_material(platform.MaterialDesc { surface, p0: 1.0f32, p1: 1.0f32, p2: 0.0f32, p3: 0.22f32, flags: platform.MAT_TRANSPARENT | platform.MAT_DOUBLE_SIDED }).raw
+    let bare = platform.Render.add_material(platform.MaterialDesc { surface, flags: platform.MAT_NO_OUTLINE | platform.MAT_NO_SHADOW }).raw
+    let globe = platform.Render.load_mesh(ball(24u32, 32u32).view_of()).raw
+    let leaves = platform.Render.load_mesh(ball(10u32, 14u32).view_of()).raw
+    let body = platform.Render.load_mesh(lathe([(0.0f32, 0.0f32), (0.13f32, 0.01f32), (0.14f32, 0.08f32), (0.13f32, 0.45f32), (0.18f32, 0.85f32), (0.16f32, 1.08f32), (0.21f32, 1.36f32), (0.16f32, 1.48f32), (0.06f32, 1.53f32), (0.0f32, 1.58f32)], 20u32, true).view_of()).raw
+    let column = platform.Render.load_mesh(lathe([(0.0f32, 0.0f32), (0.42f32, 0.0f32), (0.42f32, 0.16f32), (0.32f32, 0.28f32), (0.27f32, 3.1f32), (0.40f32, 3.3f32), (0.40f32, 3.5f32), (0.0f32, 3.5f32)], 28u32, false).view_of()).raw
+    let post = platform.Render.load_mesh(lathe([(0.0f32, 0.0f32), (0.11f32, 0.0f32), (0.09f32, 0.25f32), (0.05f32, 0.35f32), (0.045f32, 3.1f32), (0.0f32, 3.1f32)], 12u32, false).view_of()).raw
+    let trunk = platform.Render.load_mesh(lathe([(0.0f32, 0.0f32), (0.30f32, 0.0f32), (0.17f32, 0.5f32), (0.12f32, 2.6f32), (0.0f32, 2.6f32)], 10u32, false).view_of()).raw
+    let card = platform.Render.load_mesh(sheet(0u32).view_of()).raw
+    let p = Place { panorama: platform.Render.load_rgba(day_sky(sky_width), sky_width, false), lut: platform.Render.load_png(observe.Canvas { width: 256u32, height: 16u32, rgba: teal_and_amber() }.encode_png()?.view_of(), false, false) }
+
+    let (stone, plaster, wood) = ([0.74f32, 0.70f32, 0.62f32], [0.88f32, 0.83f32, 0.74f32], [0.45f32, 0.31f32, 0.20f32])
+    p.boxes.push(block(0.0f32, -0.5f32, 0.0f32, 150.0f32, 0.5f32, 150.0f32, [0.40f32, 0.52f32, 0.28f32]))
+    p.boxes.push(block(-1.5f32, 0.0f32, -78.0f32, 2.6f32, 0.015f32, 70.0f32, [0.50f32, 0.47f32, 0.43f32]))
+    for i in 0u32..12u32 { for k in 0u32..10u32 {
+        let shade = if (i + k) % 2u32 == 0u32 { 1.0f32 } else { 0.88f32 }
+        p.boxes.push(block(i.to_f32() * 2.0f32 - 11.0f32, 0.0f32, k.to_f32() * 2.0f32 - 7.0f32, 0.985f32, 0.04f32, 0.985f32, [stone[0] * shade, stone[1] * shade, stone[2] * shade]))
+    } }
+    // The terrace, its steps, its columns and its roof.
+    p.boxes.push(block(8.0f32, 0.6f32, -11.0f32, 6.0f32, 0.6f32, 4.0f32, stone))
+    for i in 0u32..6u32 { p.boxes.push(block(8.0f32, 0.1f32 + i.to_f32() * 0.1f32, -5.3f32 - i.to_f32() * 0.15f32, 3.0f32, 0.1f32 + i.to_f32() * 0.1f32, 1.8f32 - i.to_f32() * 0.3f32 + i.to_f32() * 0.15f32, plaster)) }
+    for i in 0u32..5u32 { for z in [-7.7f32, -14.3f32] { p.meshes.push(thing(column, matte, 2.8f32 + i.to_f32() * 2.6f32, 1.2f32, z, 1.0f32, [0.92f32, 0.90f32, 0.84f32])) } }
+    p.boxes.push(block(8.0f32, 4.95f32, -11.0f32, 6.3f32, 0.25f32, 4.2f32, plaster))
+    p.boxes.push(block(8.0f32, 5.35f32, -11.0f32, 5.7f32, 0.15f32, 3.7f32, [0.66f32, 0.35f32, 0.25f32]))
+    // A wall with a cap, open where the road goes through.
+    for (x, half) in [(-21.0f32, 16.0f32), (17.5f32, 15.5f32)] {
+        p.boxes.push(block(x, 1.4f32, -17.0f32, half, 1.4f32, 0.22f32, [0.70f32, 0.55f32, 0.44f32]))
+        p.boxes.push(block(x, 2.87f32, -17.0f32, half, 0.07f32, 0.32f32, stone))
+    }
+    // The house: a door, windows that are lit, a roof of two slopes and a chimney.
+    p.boxes.push(block(-10.0f32, 1.7f32, -11.0f32, 3.0f32, 1.7f32, 2.6f32, plaster))
+    p.boxes.push(block(-9.9f32, 1.05f32, -8.38f32, 0.5f32, 1.05f32, 0.05f32, wood))
+    for side in [-1.0f32, 1.0f32] { p.boxes.push(platform.DrawBox { rot_x: side * 0.2873479f32, rot_w: 0.9578263f32, ..block(-10.0f32, 4.15f32, -11.0f32 + side * 1.45f32, 3.3f32, 0.09f32, 1.9f32, [0.62f32, 0.28f32, 0.20f32]) }) }
+    p.boxes.push(block(-11.8f32, 4.7f32, -11.9f32, 0.3f32, 0.9f32, 0.3f32, [0.55f32, 0.36f32, 0.30f32]))
+    for x in [-11.9f32, -8.0f32] {
+        p.boxes.push(block(x, 1.95f32, -8.40f32, 0.62f32, 0.57f32, 0.05f32, wood))
+        p.meshes.push(platform.DrawMesh { ..thing(card, bare, x, 1.45f32, -8.33f32, 0.5f32, [1.0f32, 0.78f32, 0.42f32], 3.5f32) })
+    }
+    // Crates and a bench, for corners.
+    for (x, y, z, h) in [(-5.6f32, 0.44f32, -7.2f32, 0.4f32), (-5.1f32, 0.44f32, -6.2f32, 0.4f32), (-5.4f32, 1.14f32, -6.8f32, 0.3f32)] { p.boxes.push(platform.DrawBox { rot_y: 0.15f32, rot_w: 0.98868f32, ..block(x, y, z, h, h, h, [0.70f32, 0.52f32, 0.32f32]) }) }
+    p.boxes.push(block(-7.5f32, 0.46f32, 1.5f32, 0.9f32, 0.04f32, 0.22f32, wood))
+    for x in [-8.2f32, -6.8f32] { p.boxes.push(block(x, 0.23f32, 1.5f32, 0.05f32, 0.2f32, 0.2f32, wood)) }
+
+    // People, the nearest 3 m from the first camera and the farthest 150 m.
+    let coats = [[0.78f32, 0.22f32, 0.20f32], [0.20f32, 0.42f32, 0.74f32], [0.92f32, 0.72f32, 0.18f32], [0.24f32, 0.56f32, 0.34f32], [0.55f32, 0.30f32, 0.62f32], [0.90f32, 0.90f32, 0.88f32]]
+    let i = 0u64
+    for (x, y, z) in [
+        (-2.6f32, 0.04f32, 9.2f32), (-0.4f32, 0.04f32, 6.6f32), (1.6f32, 0.04f32, 2.6f32), (0.7f32, 0.04f32, 2.1f32), (-3.6f32, 0.04f32, -2.2f32), (6.6f32, 0.83f32, -5.35f32), (4.0f32, 1.2f32, -9.0f32), (9.7f32, 1.2f32, -8.8f32),
+        (-1.8f32, 0.0f32, -13.0f32), (-0.6f32, 0.0f32, -28.0f32), (-2.4f32, 0.0f32, -44.0f32), (-0.5f32, 0.0f32, -62.0f32), (-2.8f32, 0.0f32, -88.0f32), (-1.2f32, 0.0f32, -114.0f32), (-1.9f32, 0.0f32, -137.0f32),
+    ] {
+        p.meshes.push(thing(body, matte, x, y, z, 1.0f32, coats[i % 6]))
+        i += 1
+        p.meshes.push(thing(globe, matte, x, y + 1.68f32, z, 0.125f32, [0.86f32, 0.66f32, 0.52f32]))
+    }
+    // Trees along the road, a few on the meadow, and hills behind.
+    for i in 0u32..26u32 {
+        let side = if i % 2u32 == 0u32 { -1.0f32 } else { 1.0f32 }
+        let (x, z) = (-1.5f32 + side * (8.0f32 + speck(i, 3u32) * 16.0f32), -23.0f32 - (i / 2u32).to_f32() * 9.0f32 - speck(i, 5u32) * 5.0f32)
+        let size = 0.85f32 + speck(i, 9u32) * 0.6f32
+        p.meshes.push(thing(trunk, matte, x, 0.0f32, z, size, wood))
+        let green = [0.26f32 + speck(i, 1u32) * 0.12f32, 0.46f32 + speck(i, 2u32) * 0.1f32, 0.20f32]
+        for (dx, dy, dz, r) in [(0.0f32, 3.9f32, 0.0f32, 1.7f32), (1.0f32, 3.1f32, 0.4f32, 1.2f32), (-0.9f32, 3.3f32, -0.5f32, 1.25f32)] { p.meshes.push(thing(leaves, matte, x + dx * size, dy * size, z + dz * size, r * size, green)) }
+    }
+    for (x, z, r) in [(-150.0f32, -250.0f32, 120.0f32), (-20.0f32, -330.0f32, 150.0f32), (130.0f32, -270.0f32, 130.0f32), (260.0f32, -160.0f32, 130.0f32)] { p.meshes.push(thing(globe, bare, x, -r * 0.72f32, z, r, [0.36f32, 0.50f32, 0.32f32])) }
+
+    // Things that shine, mirror and glow.
+    p.meshes.push(thing(globe, mirror, 3.6f32, 0.64f32, 3.4f32, 0.6f32, [0.10f32, 0.10f32, 0.11f32]))
+    p.meshes.push(thing(globe, gloss, -5.2f32, 0.49f32, 4.4f32, 0.45f32, [0.80f32, 0.20f32, 0.16f32]))
+    for (x, c) in [(4.9f32, [1.0f32, 0.25f32, 0.15f32]), (5.5f32, [0.2f32, 1.0f32, 0.35f32]), (6.1f32, [0.25f32, 0.45f32, 1.0f32])] { p.meshes.push(thing(globe, bare, x, 0.26f32, 1.6f32, 0.22f32, c, 6.0f32)) }
+    // Three panes of glass in a row, one behind the other from the first camera.
+    let tints = [[0.55f32, 0.85f32, 0.75f32], [0.75f32, 0.80f32, 0.95f32], [0.95f32, 0.80f32, 0.60f32]]
+    for i in 0u64..3u64 { p.meshes.push(platform.DrawMesh { rot_y: 0.17f32, rot_w: 0.98544f32, ..thing(card, glass, 1.9f32 + i.to_f32() * 0.5f32, 0.04f32, 0.6f32 - i.to_f32() * 1.0f32, 0.95f32, tints[i]) }) }
+
+    // Two rows of lamps down the road, their bulbs, and two spotlights on the terrace.
+    for i in 0u32..38u32 {
+        let (x, z) = (if i % 2u32 == 0u32 { -4.9f32 } else { 1.9f32 }, 7.0f32 - (i / 2u32).to_f32() * 7.5f32)
+        let warm = if i / 2u32 % 4u32 == 3u32 { [0.55f32, 0.75f32, 1.0f32] } else { [1.0f32, 0.72f32, 0.42f32] }
+        p.meshes.push(thing(post, matte, x, 0.0f32, z, 1.0f32, [0.16f32, 0.17f32, 0.19f32]))
+        p.bulbs.push(p.meshes.len())
+        p.meshes.push(thing(leaves, bare, x, 3.22f32, z, 0.15f32, warm))
+        p.lamps.push(platform.PointLight { x, y: 3.2f32, z, radius: 10.0f32, color: core.Color.rgb(warm[0], warm[1], warm[2]), energy: 5.0f32 })
+    }
+    for (x, c) in [(4.2f32, core.Color.rgb(0.35f32, 0.55f32, 1.0f32)), (11.8f32, core.Color.rgb(1.0f32, 0.35f32, 0.55f32))] { p.lamps.push(platform.PointLight { x, y: 0.3f32, z: -5.0f32, radius: 14.0f32, color: c, energy: 14.0f32, dir_x: 0.0f32, dir_y: 0.55f32, dir_z: -1.0f32, cone_deg: 26.0f32, softness: 0.6f32 }) }
+
+    // Smoke of the chimney, a fire on the square, and dust over the ground.
+    let puff = platform.Render.load_rgba(soft_dot(64u32), 64u32, false).raw
+    for i in 0u32..26u32 {
+        let k = i.to_f32() / 26.0f32
+        p.particles.push(platform.DrawParticle { pos_x: -11.8f32 + k * k * 3.0f32 + speck(i, 1u32) * 0.3f32, pos_y: 5.7f32 + k * 4.5f32, pos_z: -11.9f32 + speck(i, 2u32) * 0.4f32, size: 0.5f32 + k * 1.8f32, r: 0.80f32, g: 0.80f32, b: 0.82f32, a: 0.35f32 * (1.0f32 - k), tex: puff })
+    }
+    for i in 0u32..40u32 {
+        let k = speck(i, 7u32)
+        p.particles.push(platform.DrawParticle { pos_x: -4.2f32 + (speck(i, 8u32) - 0.5f32) * 0.5f32 * (1.0f32 - k), pos_y: 0.2f32 + k * 1.1f32, pos_z: 1.3f32 + (speck(i, 9u32) - 0.5f32) * 0.4f32, size: 0.5f32 - k * 0.35f32, r: 1.0f32, g: 0.55f32 - k * 0.3f32, b: 0.12f32, a: 0.5f32, tex: puff, blend: .Additive })
+    }
+    for i in 0u32..14u32 { p.particles.push(platform.DrawParticle { pos_x: -9.0f32 + speck(i, 11u32) * 14.0f32, pos_y: 0.35f32, pos_z: -3.0f32 - speck(i, 12u32) * 12.0f32, size: 2.4f32, r: 0.85f32, g: 0.80f32, b: 0.70f32, a: 0.10f32, tex: puff }) }
+    for i in 0u32..4u32 { p.meshes.push(platform.DrawMesh { rot_x: 0.6532815f32, rot_y: 0.2705981f32 * (i.to_f32() - 1.5f32), rot_z: 0.2705981f32, rot_w: 0.6532815f32, ..thing(trunk, matte, -4.5f32 + i.to_f32() * 0.2f32, 0.12f32, 1.0f32, 0.32f32, wood) }) }
+
+    // Stains on the ground, a ring on the square, and a mark on the wall of the house.
+    for i in 0u32..7u32 { p.decals.push(platform.DrawDecal { pos_x: -9.0f32 + i.to_f32() * 2.6f32, pos_z: 6.5f32 - speck(i, 20u32) * 11.0f32, hx: 0.5f32 + speck(i, 21u32), hy: 0.2f32, hz: 0.5f32 + speck(i, 22u32) * 0.8f32, r: 0.10f32, g: 0.10f32, b: 0.09f32, a: 0.55f32, tex: puff }) }
+    let ring = platform.Render.load_rgba(ring_of(128u32), 128u32, false).raw
+    p.decals.push(platform.DrawDecal { pos_x: -1.0f32, pos_z: 4.0f32, hx: 2.6f32, hy: 0.2f32, hz: 2.6f32, r: 0.92f32, g: 0.92f32, b: 0.88f32, a: 0.85f32, tex: ring })
+    p.decals.push(platform.DrawDecal { rot_x: 0.70710678f32, rot_w: 0.70710678f32, pos_x: -6.99f32, pos_y: 1.9f32, pos_z: -9.4f32, hx: 0.5f32, hy: 0.5f32, hz: 0.5f32, r: 0.15f32, g: 0.35f32, b: 0.75f32, a: 0.9f32, tex: ring, normal_fade: 0.0f32 })
+    p
+}
+
+/// White, and thinner toward the edge.
+priv fn soft_dot(size: u32) -> Vec<u8> { dotted(size) { far => (1.0f32 - far) * (1.0f32 - far) * (1.0f32 + 2.0f32 * far) } }
+priv fn ring_of(size: u32) -> Vec<u8> { dotted(size) { far => ((0.065f32 - (far - 0.865f32).abs()) * size.to_f32() * 0.25f32 + 0.5f32).clamp(0.0f32, 1.0f32) } }
+
+/// `alpha` is given how far a pixel is from the middle, 1 at the edge.
+priv fn dotted(size: u32, alpha: f32 -> f32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0u32..size { for x in 0u32..size {
+        let (dx, dy) = ((x.to_f32() + 0.5f32) / size.to_f32() * 2.0f32 - 1.0f32, (y.to_f32() + 0.5f32) / size.to_f32() * 2.0f32 - 1.0f32)
+        let a = alpha(std.num.min(1.0f32, std.f32.sqrt(dx * dx + dy * dy)))
+        for _ in 0..3 { out.push(255u8) }
+        out.push((a * 255.0f32).to_u8())
+    } }
+    out
+}
+
+priv fn seen_from(eye: core.V3, target: core.V3, fov_deg: f32) -> platform.Camera {
+    platform.Camera { eye_x: eye.x, eye_y: eye.y, eye_z: eye.z, target_x: target.x, target_y: target.y, target_z: target.z, fov_deg }
+}
+
+/// The square with the terrace, the house and the road; toward the sun; the steps from near; and one person.
+priv fn wide_view() -> platform.Camera { seen_from(core.V3.new(-1.6f32, 2.1f32, 12.2f32), core.V3.new(-0.6f32, 1.6f32, 0.0f32), 52.0f32) }
+priv fn sun_view() -> platform.Camera { seen_from(core.V3.new(-4.0f32, 1.7f32, 1.5f32), core.V3.new(3.2f32, 4.4f32, -3.9f32), 60.0f32) }
+priv fn steps_view() -> platform.Camera { seen_from(core.V3.new(5.0f32, 2.1f32, 0.6f32), core.V3.new(7.6f32, 1.3f32, -8.0f32), 50.0f32) }
+priv fn house_view() -> platform.Camera { seen_from(core.V3.new(-4.6f32, 1.8f32, -2.4f32), core.V3.new(-8.8f32, 1.6f32, -9.5f32), 55.0f32) }
+
+/// Everything of the world that is good by day.
+priv fn fine_day(p: Place) -> platform.Environment {
+    platform.Environment {
+        sky: platform.Sky { kind: .Panorama, panorama: p.panorama, light: 0.8f32, haze_amount: 0.6f32, haze_deg: 8.0f32 },
+        fog: platform.Fog { mode: .Distance, begin: 25.0f32, end: 320.0f32, amount: 0.85f32, color: core.Color.rgb(0.74f32, 0.82f32, 0.90f32), sun_glow_amount: 0.4f32 },
+        shadows: platform.Shadows { distance: 150.0f32, contact: 0.25f32 }, occlusion: platform.Occlusion { amount: 1.0f32 },
+        outlines: platform.Outlines { crease: 0.35f32 }, seconds: 3.0f32,
+    }
+}
+
+priv fn fine_lens() -> platform.PostProcess {
+    platform.PostProcess {
+        tonemap: .Filmic, exposure: 1.25f32, white: 5.0f32, bloom: 0.5f32, sun_shafts: 0.5f32, dof_blur: 5.0f32, dof_distance: 9.0f32, dof_range: 7.0f32,
+        saturation: 1.08f32, contrast: 1.04f32, grain: 0.08f32, vignette: 0.25f32, aberration: 0.8f32,
+    }
+}
+
+priv fn night_world() -> platform.Environment {
+    platform.Environment {
+        sky: platform.Sky { kind: .Gradient, zenith: core.Color.rgb(0.03f32, 0.05f32, 0.13f32), horizon: core.Color.rgb(0.12f32, 0.15f32, 0.27f32), ground: core.Color.rgb(0.04f32, 0.05f32, 0.07f32), light: 0.8f32 },
+        fog: platform.Fog { mode: .Height, density: 0.012f32, falloff: 5.0f32, color: core.Color.rgb(0.13f32, 0.17f32, 0.28f32) },
+        shadows: platform.Shadows { distance: 120.0f32 }, occlusion: platform.Occlusion { amount: 1.0f32 }, seconds: 3.0f32,
+    }
+}
+
+/// One of `LOOKS` for a picture of that size.
+pub fn Place.shot(p: Place, name: str, width: u32, height: u32) -> Shot3d fails { core.Diagnostic } {
+    if !LOOKS.to_vec().contains(name) {
+        fail core.Diagnostic { code: "proof.unknown_look", message: "there is no look ${name}", expected: std.text.join(LOOKS.to_vec(), ", "), actual: name.clone(), fix: "name one of them, or all" }
+    }
+    let (w, h) = (width.to_f32(), height.to_f32())
+    let post = platform.PostProcess {}
+    let world = platform.Environment { seconds: 3.0f32 }
+    let camera = wide_view()
+    let s = Shot3d { light: SUN }
+    let base = platform.PostProcess { tonemap: .Filmic, exposure: 1.25f32, white: 5.0f32 }
+    match name {
+        "sky_gradient" => world.sky = platform.Sky { kind: .Gradient, light: 0.8f32 },
+        "sky_panorama" => world.sky = fine_day(p).sky,
+        "fog_distance" => world.fog = platform.Fog { mode: .Distance, begin: 10.0f32, end: 160.0f32 },
+        "fog_height" => world.fog = platform.Fog { mode: .Height, density: 0.05f32, falloff: 2.5f32, sun_glow_amount: 0.6f32 },
+        "cascades" => world.shadows = platform.Shadows { distance: 150.0f32 },
+        "contact" => { world.shadows = platform.Shadows { distance: 150.0f32, contact: 0.3f32 }; camera = steps_view() }
+        "occlusion" => { world.occlusion = platform.Occlusion { amount: 1.0f32 }; camera = house_view() }
+        "creases" => { world.outlines = platform.Outlines { crease: 0.8f32 }; camera = steps_view() }
+        "bloom" => post.bloom = 0.8f32,
+        "streak" => { post.bloom = 0.8f32; post.bloom_streak = 1.0f32 }
+        "dof" => { post.dof_blur = 10.0f32; post.dof_distance = 5.7f32; post.dof_range = 1.0f32 }
+        "shafts" => { post.sun_shafts = 1.0f32; camera = sun_view() }
+        "filmic" => post = base,
+        "neutral" => post = platform.PostProcess { tonemap: .Neutral, exposure: 1.1f32 },
+        "agx" => post = platform.PostProcess { tonemap: .Agx, exposure: 1.4f32 },
+        "aces" => post = platform.PostProcess { tonemap: .Aces, exposure: 1.0f32 },
+        "grade" => post = platform.PostProcess { lut: p.lut, saturation: 1.15f32, contrast: 1.1f32, temperature: 0.15f32, lift: core.V3.new(0.0f32, 0.01f32, 0.02f32), gain: core.V3.new(1.04f32, 1.0f32, 0.96f32), ..base },
+        "lens" => post = platform.PostProcess { grain: 0.25f32, vignette: 0.6f32, aberration: 5.0f32 },
+        "fxaa" => s.quality.anti_aliasing = .Fxaa,
+        "msaa8" => s.quality.anti_aliasing = .Msaa8,
+        "fsr" => { s.quality.render_scale = 67u32; s.quality.sharpness = 0.4f32 }
+        "sharp" => s.quality.sharpness = 0.8f32,
+        "lamps" => s.night = true,
+        "view_depth" => post.view = .Depth,
+        "view_normals" => post.view = .Normals,
+        "view_occlusion" => { world.occlusion = platform.Occlusion { amount: 1.0f32 }; post.view = .Occlusion; camera = house_view() }
+        "view_contact" => { world.shadows = platform.Shadows { distance: 150.0f32, contact: 0.3f32 }; post.view = .ContactShadows; camera = steps_view() }
+        "view_cascades" => { world.shadows = platform.Shadows { distance: 150.0f32 }; post.view = .Cascades }
+        "view_bloom" => { post.bloom = 0.8f32; post.view = .Bloom }
+        "view_clipping" => post.view = .Clipping,
+        "together" => { world = fine_day(p); post = fine_lens() }
+        "together_low" => { world = fine_day(p); post = fine_lens(); s.quality = level(.Low) }
+        "night" => { world = night_world(); post = platform.PostProcess { exposure: 1.3f32, bloom: 0.7f32, sun_shafts: 0.0f32, vignette: 0.3f32, ..base }; s.night = true }
+        "sunward" => { world = fine_day(p); post = platform.PostProcess { dof_blur: 0.0f32, sun_shafts: 0.9f32, ..fine_lens() }; camera = sun_view() }
+        "split" => {
+            world = fine_day(p)
+            let cameras = [wide_view(), sun_view(), steps_view(), house_view()]
+            for i in 0u64..4u64 {
+                let (left, top) = ((i % 2).to_f32() * std.f32.floor(w * 0.5f32), (i / 2).to_f32() * std.f32.floor(h * 0.5f32))
+                s.views.push(platform.Viewport { rect: core.Rect.new(left, top, if left == 0.0f32 { std.f32.floor(w * 0.5f32) } else { w - left }, if top == 0.0f32 { std.f32.floor(h * 0.5f32) } else { h - top }), camera: cameras[i] })
+            }
+            s.post = [fine_lens(), platform.PostProcess { sun_shafts: 1.0f32, bloom: 1.0f32, bloom_streak: 1.0f32, ..base }, platform.PostProcess { lut: p.lut, vignette: 0.7f32, ..base }, platform.PostProcess { tonemap: .Agx, exposure: 1.3f32, grain: 0.3f32, saturation: 0.3f32 }].to_vec()
+        }
+        _ => {}
+    }
+    if s.night { s.light = platform.SceneLight { sky: core.Color.rgb(0.05f32, 0.07f32, 0.14f32), ambient: core.Color.rgb(0.30f32, 0.36f32, 0.55f32), ambient_energy: 0.35f32, sun: core.Color.rgb(0.55f32, 0.65f32, 1.0f32), sun_energy: 0.18f32, sun_pitch_deg: 50.0f32, sun_yaw_deg: 40.0f32 } }
+    if s.views.is_empty() { s.views.push(platform.Viewport { rect: core.Rect.new(0.0f32, 0.0f32, w, h), camera }) }
+    if s.post.is_empty() { s.post.push(post) }
+    s.world = world
+    s
+}
+
+/// What a menu would set for a slow, a middling and a fast machine.
+pub fn level(l: platform.Level) -> platform.RenderQuality {
+    let q = platform.RenderQuality { shadows: l, occlusion: l }
+    match l {
+        .Off => platform.RenderQuality { anti_aliasing: .Off, contact_shadows: false, bloom: false, depth_of_field: false, sun_shafts: false, anisotropy: 1u32, ..q },
+        .Low => platform.RenderQuality { anti_aliasing: .Fxaa, render_scale: 75u32, contact_shadows: false, depth_of_field: false, sun_shafts: false, anisotropy: 2u32, ..q },
+        .Medium => platform.RenderQuality { anti_aliasing: .Msaa2, sun_shafts: false, ..q },
+        .High => q,
+    }
+}
+
+/// Set its quality before. The shot can be drawn any number of times.
+pub fn Place.draw(mut p: Place, s: Shot3d) -> bool needs { platform.Render } {
+    for i in p.bulbs { p.meshes[i].param_3 = if s.night { 7.0f32 } else { 0.0f32 } }
+    platform.Render.set_frame_light(s.light)
+    platform.Render.set_frame_look(s.world, s.post)
+    platform.Render.set_frame_lights(if s.night { p.lamps.view_of() } else { p.lamps.view_of()[0..0] })
+    platform.Render.set_frame_extras(p.particles, [], [], p.decals, [])
+    platform.Render.render_frame(s.views, p.boxes, p.meshes, [], [], [])
+}
+
+/// Of one look at one size, in milliseconds.
+@derive(std.Json)
+pub struct LookCost {
+    pub look: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    /// From batch to batch of frames: the middle one, and the ones a tenth from either end.
+    pub gpu: f64 = 0.0
+    pub best: f64 = 0.0
+    pub worst: f64 = 0.0
+    /// What the program needs to describe a frame. The GPU works at the same time, so a frame takes as long as the longer one.
+    pub cpu: f64 = 0.0
+    pub passes: u32 = 0u32
+}
+
+/// The looks that `--look-bench` measures; those that have only another camera or show something else are left out.
+/// Shafts cost nothing where the sun is not seen, so they are measured from a camera that sees it, and so is `off_sunward` to compare them with.
+priv const MEASURED: [str; 22] = [
+    "off", "sky_gradient", "sky_panorama", "fog_distance", "fog_height", "cascades", "contact", "occlusion", "creases", "bloom", "dof", "filmic", "lens", "fxaa", "msaa8", "fsr", "lamps", "off_sunward", "shafts",
+    "together_low", "together_medium", "together_high",
+]
+priv const BATCH: u64 = 10
+priv const BATCHES: u64 = 30
+
+/// Waits until the GPU has done all that it was given: a read of one small texture comes after it, and returns only then.
+priv fn settle(tiny: platform.TextureId) needs { platform.Gpu } {
+    let out = [0u8; 64]
+    let _ = platform.Gpu.read_texture(tiny, mut out)
+}
+
+/// All of `MEASURED`, or the one named `only`, at one size, all but two from the first camera. Frames go in batches, with a wait for the GPU at the end of each.
+pub fn bench(width: u32, height: u32, only: str) -> Vec<LookCost> needs { sdl3.Raw, std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let names = [name.clone() for name in MEASURED if only == "" || name == only]
+    if names.is_empty() { fail core.Diagnostic { code: "proof.unknown_look", message: "no look ${only} is measured", expected: std.text.join(MEASURED.to_vec(), ", "), actual: only.clone(), fix: "name one of them, or none for all" } }
+    let screen = sdl3.Session.open("look bench", width, height, true, render.shader_formats())?
+    defer screen.close()
+    let out: Vec<LookCost> = []
+    provide { sdl3.Gpu(screen.handle) } {
+        let session = render.Session.open(render.Look {})?
+        defer session.close()
+        provide { render.Live(session.handle) } {
+            let place = Place.new(1024u32)?
+            let tiny = platform.Render.add_target(4u32, 4u32)
+            for name in names {
+                let shot = place.shot(if name.starts_with("together") { "together" } else if name == "off_sunward" { "off" } else { name }, width, height)?
+                match name { "together_low" => shot.quality = level(.Low), "together_medium" => shot.quality = level(.Medium), _ => {} }
+                shot.views[0].camera = if name == "shafts" || name == "off_sunward" { sun_view() } else { wide_view() }
+                let _ = platform.Render.set_quality(shot.quality)
+                // The first ones make textures and wake the GPU up.
+                for _ in 0..40 { let _ = place.draw(shot) }
+                settle(tiny)
+                let times: Vec<f64> = []
+                let cpu = 0.0
+                for _ in 0..BATCHES {
+                    let from = sdl3.ticks_ns()
+                    for _ in 0..BATCH { let _ = place.draw(shot) }
+                    cpu += (sdl3.ticks_ns() - from).to_f64() / 1.0e6
+                    settle(tiny)
+                    times.push((sdl3.ticks_ns() - from).to_f64() / 1.0e6 / BATCH.to_f64())
+                }
+                if session.last_error() is .Some(d) { fail d }
+                times.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                let tenth = BATCHES / 10
+                out.push(LookCost { look: name.clone(), width, height, gpu: times[BATCHES / 2], best: times[tenth], worst: times[BATCHES - 1 - tenth], cpu: cpu / (BATCH * BATCHES).to_f64(), passes: screen.stats().passes })
+            }
+        }
+    }
+    out
+}
+
+/// Draws looks into PNGs of 1600x900. `name` is one of `LOOKS`, or `all` for all of them with `to` as the folder.
+pub fn show_looks(name: str, to: str) needs { sdl3.Raw, std.sys.Fs, std.sys.Stdio } fails { core.Diagnostic, std.sys.IoError } {
+    let (width, height) = (1600u32, 900u32)
+    let screen = sdl3.Session.open("look", width, height, true, render.shader_formats())?
+    defer screen.close()
+    say_driver(screen)?
+    provide { sdl3.Gpu(screen.handle) } {
+        let session = render.Session.open(render.Look {})?
+        defer session.close()
+        provide { render.Live(session.handle) } {
+            let place = Place.new(2048u32)?
+            let names = if name == "all" { LOOKS.to_vec() } else { [name.clone()].to_vec() }
+            if name == "all" { std.sys.Fs.make_dir_all(to)? }
+            for n in names {
+                let shot = place.shot(n, width, height)?
+                let drawn = platform.Render.set_quality(shot.quality) && place.draw(shot)
+                if session.last_error() is .Some(d) { fail d }
+                if !drawn || screen.stats().refused > 0u32 { fail core.Diagnostic { code: "proof.not_drawn", message: "${n} was not drawn whole", fix: "see what the GPU refused" } }
+                let png = observe.Canvas { width, height, rgba: screen.read_pixels() }.encode_png()?
+                std.sys.Fs.write_atomic(if name == "all" { "${to}/${n}.png" } else { "${to}" }, png.view_of())?
+                std.sys.Stdio.write_out(std.bytes.of_str("${n}: ${std.text.join([p.name.clone() for p in session.describe().passes], " ")}\n"))?
+            }
+        }
+    }
+}

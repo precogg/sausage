@@ -1,0 +1,528 @@
+/// Commands on their way to the tick that uses them (ADR 0079, section 6): `SentCommands` on a guest, `CommandInbox` on the
+/// host, and `TickInput`, which is all that a tick of the game sees of the network.
+///
+/// **A press has to be a counter.** Put "jump was pressed 7 times" in a command (`.Uint { bits: 8 }`, put as `presses & 255`),
+/// not "jump was pressed", and act on the difference to the last command that the tick saw. Commands get lost, are used
+/// twice, and two ticks can share one: a counter then loses no press and doubles none. The schema cannot check this.
+///
+/// The guest, once a tick, after its `Clock`:
+///
+///     let tick = clock.command_tick()
+///     sent.put(tick, 0u32, row)                                   // for each of its players
+///     sent.write(tick, states_that_came, mut w)                   // an `Ack`; also without players
+///     platform.Net.send_unordered(host, netcode.CHANNEL_FLOW, w.bytes())
+///
+/// The host, before each tick:
+///
+///     inbox.put(0u32, 0u32, tick, my_row)                         // its own players are member 0
+///     match inbox.read(member, tick, players, newest_state, data) {     // for each packet with `TAG_INPUT`
+///         .Fresh { ack } => { .. }                                // which states came: for the snapshots
+///         .Copy | .Broken => {},                                  // `Broken` counts against the member
+///     }
+///     input.clear(tick)
+///     inbox.take(seat, member, local, mut input)                  // for each seat that somebody holds
+///     let report = inbox.report(member)                           // into the next state packet, for the guest's clock
+///
+/// And the tick: `if input.command(seat, mut row) is .Some(info) { .. }`.
+///
+/// The seats are the game's, so this knows only members and their players, `local` 0 to 3.
+namespace netcode
+
+/// The host keeps the commands of this many ticks for each player: the one that is next and those after it.
+pub const COMMAND_WINDOW: u32 = 32u32
+/// The guest keeps its own for longer than any useful round trip.
+priv const SENT_TICKS: u32 = 64u32
+
+// -------- what one tick takes from the network --------
+
+/// Which command a seat got for the tick.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct CommandInfo {
+    pub seat: u32 = 0u32
+    /// The tick it was made for. Older than the tick that gets it when `repeated` is above 0.
+    pub tick: u32 = 0u32
+    /// 0 for the tick's own command. Else none came in time, and this is how many ticks in a row had to use the last one
+    /// again. What a stale command is worth is for the game to say: it could let go of a stick after 15.
+    pub repeated: u32 = 0u32
+}
+
+/// Everything that the network does to one tick. A tick that reads this and nothing else of the network gives the same state
+/// when it runs again. Plain data: keep it for a replay. Make one and use it for all ticks.
+@derive(Eq, std.Json, core.HotState)
+pub struct TickInput {
+    pub tick: u32 = 0u32
+    pub news: Vec<MemberNews> = []
+    pub commands: Vec<CommandInfo> = []
+    /// The rows of `commands`, one after the other, `width` values each.
+    priv values: Vec<Value> = []
+    priv width: u32 = 0u32
+}
+
+pub fn TickInput.new() -> TickInput { TickInput {} }
+/// With room for that many seats, so that no tick uses the heap.
+pub fn TickInput.sized(plan: Plan, seats: u32) -> TickInput {
+    let width = plan.command.fields.len()
+    TickInput {
+        news: Vec.with_capacity<MemberNews>(seats.to_u64()), commands: Vec.with_capacity<CommandInfo>(seats.to_u64()),
+        values: Vec.with_capacity<Value>(seats.to_u64() * width),
+    }
+}
+
+/// Empty, for that tick.
+pub fn TickInput.clear(mut t: TickInput, tick: u32) {
+    t.tick = tick
+    t.news.clear()
+    t.commands.clear()
+    t.values.clear()
+    t.width = 0u32
+}
+
+/// One command more, for a game or a test that makes its own. All rows of a `TickInput` have as many values as the first, and
+/// a seat has one command: false when that is not so, and nothing changed.
+pub fn TickInput.put(mut t: TickInput, info: CommandInfo, row: Row) -> bool {
+    if t.commands.is_empty() { t.width = row.len() }
+    if row.len() != t.width { return false }
+    for c in t.commands { if c.seat == info.seat { return false } }
+    t.commands.push(info)
+    for v in row.values { t.values.push(v) }
+    true
+}
+
+/// The command of that seat, ready to be read from its first value. `.None` for a seat that nobody has sent one for yet, and
+/// `row` is then empty.
+pub fn TickInput.command(t: TickInput, seat: u32, mut row: Row) -> Option<CommandInfo> {
+    row.clear()
+    for i in 0u64..t.commands.len() {
+        if t.commands[i].seat != seat { continue }
+        let (from, to) = (i * t.width.to_u64(), (i + 1u64) * t.width.to_u64())
+        // Only one that was put together by hand can be too short.
+        if to > t.values.len() { return .None }
+        for k in from..to { row.put(t.values[k]) }
+        return .Some(t.commands[i])
+    }
+    .None
+}
+
+// -------- commands by player and tick --------
+
+/// The commands of the last `depth` ticks for each player, as steps. The first one for a tick stays.
+priv struct CommandRing {
+    depth: u64
+    size: u64
+    ticks: Vec<Option<u32>>
+    steps: Vec<u32>
+}
+
+priv fn command_ring(players: u32, depth: u32, size: u32) -> CommandRing {
+    let slots = players.to_u64() * depth.to_u64()
+    CommandRing { depth: depth.to_u64(), size: size.to_u64(), ticks: Vec.filled<Option<u32>>(slots, .None), steps: Vec.filled<u32>(slots * size.to_u64(), 0u32) }
+}
+@inline
+priv fn CommandRing.slot(r: CommandRing, player: u64, tick: u32) -> u64 { player * r.depth + tick.to_u64() % r.depth }
+priv fn CommandRing.has(r: CommandRing, player: u64, tick: u32) -> bool { r.ticks[r.slot(player, tick)] == .Some(tick) }
+priv fn CommandRing.at(r: CommandRing, player: u64, tick: u32) -> [u32] {
+    let from = r.slot(player, tick) * r.size
+    r.steps[from..from + r.size]
+}
+priv fn CommandRing.set(mut r: CommandRing, player: u64, tick: u32, steps: [u32]) {
+    let slot = r.slot(player, tick)
+    r.ticks[slot] = .Some(tick)
+    for i in 0u64..r.size { r.steps[slot * r.size + i] = steps[i] }
+}
+priv fn CommandRing.forget(mut r: CommandRing, player: u64) { for i in player * r.depth..(player + 1u64) * r.depth { r.ticks[i] = .None } }
+
+// -------- the guest --------
+
+/// The commands of a guest's players: what goes into its packets, and what its prediction runs again.
+pub struct SentCommands {
+    priv plan: RowPlan
+    priv in_packet: u32
+    priv ring: CommandRing
+    /// The newest tick of each player.
+    priv newest: Vec<Option<u32>>
+    priv sequence: u32 = 0u32
+    priv steps: Vec<u32>
+}
+
+pub fn SentCommands.open(plan: Plan) -> SentCommands {
+    SentCommands {
+        plan: plan.command.clone(), in_packet: plan.schema.commands, ring: command_ring(MAX_LOCALS, SENT_TICKS, plan.command.size),
+        newest: Vec.filled<Option<u32>>(MAX_LOCALS.to_u64(), .None), steps: plan.command.steps(),
+    }
+}
+
+/// The packets are counted on from there, which the welcome says.
+priv fn count_on(mut s: SentCommands, from: u32) { s.sequence = from }
+
+/// What that player does in `tick`, from `Clock.command_tick`.
+///
+/// - The tick has one already, as two ticks share a number: the first stays, here as on the host.
+/// - Ticks before it have none, as the clock left some out, or the player is new: they get this one too.
+///
+/// A row that is not `Fine` changes nothing, and the host uses the last one again. `RowPlan.problem` says what is wrong.
+pub fn SentCommands.put(mut s: SentCommands, tick: u32, local: u32, row: Row) -> Packed requires local < MAX_LOCALS {
+    let packed = s.plan.pack(row, mut s.steps)
+    if !(packed is .Fine) { return packed }
+    let player = local.to_u64()
+    // As many as go out with this one. All since the player's last, if that is known, as the host plays each of those ticks.
+    let from = tick - std.num.min(tick, s.in_packet - 1u32)
+    if s.newest[player] is .Some(last) && last < tick && tick - last < SENT_TICKS { from = std.num.min(from, last + 1u32) }
+    for back in 0u32..tick - from + 1u32 {
+        if !s.ring.has(player, tick - back) { s.ring.set(player, tick - back, s.steps) }
+    }
+    s.newest[player] = .Some(tick)
+    packed
+}
+
+/// That player gave up its seat.
+pub fn SentCommands.leave(mut s: SentCommands, local: u32) requires local < MAX_LOCALS {
+    s.ring.forget(local.to_u64())
+    s.newest[local.to_u64()] = .None
+}
+
+/// The input packet for this tick, instead of what was in `w`: `states` are the state packets that came, and then the last
+/// commands of each player that has one for `tick`. Send it every tick, also when nobody plays: it keeps the link alive, and
+/// the host's answer sets the clock.
+pub fn SentCommands.write(mut s: SentCommands, tick: u32, states: Ack, mut w: BitWriter) {
+    s.sequence = s.sequence.wrapping_add(1u32)
+    let players = 0u32
+    for local in 0u64..MAX_LOCALS.to_u64() { if s.ring.has(local, tick) { players += 1u32 } }
+    let count = if players == 0u32 { 0u32 } else { std.num.min(s.in_packet, tick_plus(tick, 1u32)) }
+    w.clear()
+    w.put(TAG_INPUT, 8u32)
+    w.put(s.sequence, 16u32)
+    w.put(states.newest ?? 0u32, 16u32)
+    w.put(states.before, 32u32)
+    w.put(tick, 16u32)
+    w.put(players, 3u32)
+    w.put(count, 4u32)
+    // Without it, "none yet" would look like the first one.
+    w.put_flag(states.newest.is_some())
+    for local in 0u32..MAX_LOCALS {
+        let player = local.to_u64()
+        if !s.ring.has(player, tick) { continue }
+        w.put(local, 2u32)
+        s.plan.write(s.ring.at(player, tick), mut w)
+        for back in 1u32..count { s.plan.write_delta(s.ring.at(player, tick - back + 1u32), s.ring.at(player, tick - back), mut w) }
+    }
+}
+
+/// How many commands of that player the state of tick `state` does not have yet. The host does not wait and does not go back,
+/// so these are the ones for later ticks: what came too late for its tick will never be in a state.
+pub fn SentCommands.unapplied(s: SentCommands, local: u32, state: u32) -> u32 requires local < MAX_LOCALS {
+    let .Some(newest) = s.newest[local.to_u64()] else { return 0u32 }
+    let n = 0u32
+    for tick in first_unapplied(newest, state)..newest.to_u64() + 1u64 { if s.ring.has(local.to_u64(), tick.to_u32()) { n += 1u32 } }
+    n
+}
+
+/// One of them, the oldest at 0, and the tick it is for. Each is one tick of the player. `.None` after the last.
+pub fn SentCommands.unapplied_at(s: SentCommands, local: u32, state: u32, index: u32, mut row: Row) -> Option<u32> requires local < MAX_LOCALS {
+    let .Some(newest) = s.newest[local.to_u64()] else { return .None }
+    let n = 0u32
+    for tick in first_unapplied(newest, state)..newest.to_u64() + 1u64 {
+        let tick = tick.to_u32()
+        if !s.ring.has(local.to_u64(), tick) { continue }
+        if n == index {
+            s.plan.unpack(s.ring.at(local.to_u64(), tick), mut row)
+            return .Some(tick)
+        }
+        n += 1u32
+    }
+    .None
+}
+priv fn first_unapplied(newest: u32, state: u32) -> u64 {
+    let kept = newest.to_u64() + 1u64
+    std.num.max(state.to_u64() + 1u64, kept - std.num.min(kept, SENT_TICKS.to_u64()))
+}
+
+// -------- the host --------
+
+/// No packet of the member came yet. This is the least number that `early_to_bits` holds.
+pub const NOTHING_CAME: i32 = -128i32
+
+/// What each state packet tells a guest about its commands, for `Clock.hear`. It is about the newest that came, also when that
+/// was too late to be used: a guest that is late has to know by how much.
+@derive(Copy, Eq, std.Json)
+pub struct CommandReport {
+    pub tick: u32 = 0u32
+    /// How many ticks before its turn it came. 0 is just in time, below 0 is too late.
+    pub early: i32 = NOTHING_CAME
+}
+
+/// `early` in the 8 bits that a state packet has for it, and back.
+pub fn early_to_bits(early: i32) -> u32 { (clamp_early(early.to_i64()).to_i64() & 255i64).to_u32() }
+pub fn early_from_bits(bits: u32) -> i32 {
+    let n = (bits & 255u32).to_i32()
+    if n > 127i32 { n - 256i32 } else { n }
+}
+priv fn clamp_early(n: i64) -> i32 { std.num.max(NOTHING_CAME.to_i64(), std.num.min(127i64, n)).to_i32() }
+
+/// What became of the packets and commands of one member.
+@derive(Eq, std.Json)
+pub struct InputView {
+    pub member: u32 = 0u32
+    /// Those that were used.
+    pub packets: u64 = 0u64
+    pub copies: u64 = 0u64
+    pub malformed: u64 = 0u64
+    /// Commands that first came when their tick had run.
+    pub late: u64 = 0u64
+    /// Commands for a tick beyond the window.
+    pub too_early: u64 = 0u64
+    /// For a player that the member does not have. Some are usual while a seat is given or left.
+    pub unseated: u64 = 0u64
+    /// Ticks of its players that had to use an older command again.
+    pub repeated: u64 = 0u64
+    pub report: CommandReport = CommandReport {}
+}
+
+pub fn InputView.show(v: InputView) -> str {
+    let last = if v.report.early == NOTHING_CAME { "none yet" } else { "last for ${v.report.tick}, ${v.report.early} early" }
+    "input of member ${v.member}: ${v.packets} packets, ${v.copies} copies, ${v.malformed} malformed; commands: ${last}, ${v.late} late, ${v.too_early} too early, ${v.unseated} unseated, ${v.repeated} repeated\n"
+}
+
+/// What `CommandInbox.read` made of a packet.
+@derive(Copy, Eq, std.Json)
+pub enum InputPacket {
+    /// Not an input packet of this schema. Nothing of it was used.
+    Broken
+    /// It came before, or so long after newer ones that nobody can tell. Nothing of it was used.
+    Copy
+    /// Its commands are in the inbox, and these state packets came. An `Ack` is only a claim: it may name what was never sent.
+    Fresh { ack: Ack }
+}
+
+priv struct InputFlow { came: Ack = Ack {}, view: InputView = InputView {} }
+
+/// The commands that wait for their tick, for all players of all members. Its size is fixed when it opens.
+pub struct CommandInbox {
+    priv plan: RowPlan
+    priv in_packet: u32
+    priv members: u32
+    priv flows: Vec<InputFlow>
+    /// A player is `member * MAX_LOCALS + local`.
+    priv ring: CommandRing
+    /// What each player's last tick used.
+    priv used: Vec<u32>
+    priv infos: Vec<Option<CommandInfo>>
+    /// A packet is read into these before any of it counts.
+    priv read_locals: Vec<u32>
+    priv read_steps: Vec<u32>
+    priv newer: Vec<u32>
+    priv steps: Vec<u32>
+    priv row: Row
+}
+
+/// `members` counts the host, which is member 0.
+pub fn CommandInbox.open(plan: Plan, members: u32) -> CommandInbox {
+    let (size, players) = (plan.command.size.to_u64(), members * MAX_LOCALS)
+    let flows: Vec<InputFlow> = []
+    for member in 0u32..members { flows.push(InputFlow { view: InputView { member } }) }
+    CommandInbox {
+        plan: plan.command.clone(), in_packet: plan.schema.commands, members, flows, ring: command_ring(players, COMMAND_WINDOW, plan.command.size),
+        used: Vec.filled<u32>(players.to_u64() * size, 0u32), infos: Vec.filled<Option<CommandInfo>>(players.to_u64(), .None),
+        read_locals: Vec.with_capacity<u32>(MAX_LOCALS.to_u64()), read_steps: Vec.filled<u32>((MAX_LOCALS * MAX_COMMANDS).to_u64() * size, 0u32),
+        newer: plan.command.steps(), steps: plan.command.steps(), row: plan.command.row(),
+    }
+}
+
+/// Takes an input packet of `member`, from its first byte.
+///
+/// - `tick`: the one that runs next. Its commands can still come.
+/// - `players`: the member's own, bit 0 for `local` 0. Commands for others are left out.
+/// - `newest_state`: the sequence of the last state packet that went to it, to complete the 16 bits of the acknowledgement.
+pub fn CommandInbox.read(mut b: CommandInbox, member: u32, tick: u32, players: u32, newest_state: u32, data: [u8]) -> InputPacket requires member < b.members {
+    let m = member.to_u64()
+    let r = BitReader.new()
+    if r.get(data, 8u32) != TAG_INPUT { r.refuse() }
+    let sequence = r.get(data, 16u32)
+    let state = r.get(data, 16u32)
+    let before = r.get(data, 32u32)
+    let newest = widen(tick, r.get(data, 16u32))
+    let seats = r.get_upto(data, 3u32, MAX_LOCALS)
+    let count = r.get_upto(data, 4u32, b.in_packet)
+    let any_state = r.get_flag(data)
+    if (seats == 0u32) != (count == 0u32) { r.refuse() }
+    b.read_locals.clear()
+    let next_local = 0u32
+    for seat in 0u32..seats {
+        let local = r.get(data, 2u32)
+        // In order, so that no player is in it twice.
+        if local < next_local { r.refuse() }
+        next_local = local + 1u32
+        b.read_locals.push(local)
+        for back in 0u32..count {
+            if back == 0u32 { b.plan.read(mut r, data, mut b.steps) } else { b.plan.read_delta(mut r, data, b.newer, mut b.steps) }
+            let from = (seat * MAX_COMMANDS + back).to_u64() * b.steps.len()
+            for i in 0u64..b.steps.len() {
+                b.read_steps[from + i] = b.steps[i]
+                b.newer[i] = b.steps[i]
+            }
+        }
+    }
+    if !r.done(data) { b.flows[m].view.malformed += 1u64; return .Broken }
+
+    let sequence = widen(b.flows[m].came.newest ?? sequence, sequence)
+    if !b.flows[m].came.take(sequence) { b.flows[m].view.copies += 1u64; return .Copy }
+    b.flows[m].view.packets += 1u64
+    let report = b.flows[m].view.report
+    // Only the newest packet: one that was overtaken came late, but its commands came with the other. And only the first
+    // with that tick, as the clock sends some twice.
+    if b.flows[m].came.newest == .Some(sequence) && (report.early == NOTHING_CAME || report.tick != newest) {
+        // -128 is taken.
+        let early = std.num.max(-127i32, clamp_early(newest.to_i64() - tick.to_i64()))
+        b.flows[m].view.report = CommandReport { tick: newest, early }
+    }
+    for seat in 0u32..seats {
+        let local = b.read_locals[seat.to_u64()]
+        if players >> local & 1u32 == 0u32 { b.flows[m].view.unseated += 1u64; continue }
+        for back in 0u32..count {
+            if back > newest { break }
+            let from = (seat * MAX_COMMANDS + back).to_u64() * b.steps.len()
+            for i in 0u64..b.steps.len() { b.steps[i] = b.read_steps[from + i] }
+            b.keep(member, local, tick, newest - back, back == 0u32)
+        }
+    }
+    .Fresh { ack: Ack { newest: if any_state { .Some(widen(newest_state, state)) } else { .None }, before: if any_state { before } else { 0u32 } } }
+}
+
+/// `b.steps` is what the player does in tick `wanted`. The first one for a tick stays.
+priv fn CommandInbox.keep(mut b: CommandInbox, member: u32, local: u32, tick: u32, wanted: u32, first: bool) {
+    let player = (member * MAX_LOCALS + local).to_u64()
+    if b.ring.has(player, wanted) { return }
+    if wanted < tick {
+        b.flows[member.to_u64()].view.late += 1u64
+        // No tick asks for it any more, but its copies are then known and not counted. Never in the place of a later one.
+        if (b.ring.ticks[b.ring.slot(player, wanted)] ?? 0u32) > wanted { return }
+    } else if wanted - tick >= COMMAND_WINDOW {
+        // It comes again in the next packets, and counts once.
+        if first { b.flows[member.to_u64()].view.too_early += 1u64 }
+        return
+    }
+    b.ring.set(player, wanted, b.steps)
+}
+
+/// What a player on the host's own machine does in `tick`, which is the next to run: no packet and no delay, but the same
+/// numbers and the same rules. A row that is not `Fine` changes nothing.
+pub fn CommandInbox.put(mut b: CommandInbox, member: u32, local: u32, tick: u32, row: Row) -> Packed requires member < b.members && local < MAX_LOCALS {
+    let packed = b.plan.pack(row, mut b.steps)
+    if packed is .Fine { b.keep(member, local, tick, tick, true) }
+    packed
+}
+
+/// Puts the command of a player into `out`, for `out.tick` and as that seat's: the tick's own, or else the player's last one,
+/// counted in `repeated`. Nothing for a player who never sent one. Once a tick for each seat that a member holds.
+pub fn CommandInbox.take(mut b: CommandInbox, seat: u32, member: u32, local: u32, mut out: TickInput) requires member < b.members && local < MAX_LOCALS {
+    let player = (member * MAX_LOCALS + local).to_u64()
+    let from = player * b.ring.size
+    if b.ring.has(player, out.tick) {
+        let steps = b.ring.at(player, out.tick)
+        for i in 0u64..steps.len() { b.used[from + i] = steps[i] }
+        b.infos[player] = .Some(CommandInfo { seat, tick: out.tick })
+    } else {
+        let .Some(last) = b.infos[player] else { return }
+        b.infos[player] = .Some(CommandInfo { seat, tick: last.tick, repeated: tick_plus(last.repeated, 1u32) })
+        b.flows[member.to_u64()].view.repeated += 1u64
+    }
+    b.plan.unpack(b.used[from..from + b.ring.size], mut b.row)
+    if b.infos[player] is .Some(info) { let _ = out.put(info, b.row) }
+}
+
+/// For the member's next state packet.
+pub fn CommandInbox.report(b: CommandInbox, member: u32) -> CommandReport requires member < b.members { b.flows[member.to_u64()].view.report }
+
+/// The player left its seat. Who sits there next does not start with its last command.
+pub fn CommandInbox.leave(mut b: CommandInbox, member: u32, local: u32) requires member < b.members && local < MAX_LOCALS {
+    let player = (member * MAX_LOCALS + local).to_u64()
+    b.ring.forget(player)
+    b.infos[player] = .None
+}
+
+/// The member has a new connection, so its packets count from the start again. What its players did last stays, and is
+/// repeated until they send more. `leave` each of them when the member is gone for good.
+///
+/// `from` is for a member that begins anew over the connection it has: `CommandInbox.later` of before, which its welcome tells
+/// it. All packets with a lower number are of its last self, and are then copies.
+pub fn CommandInbox.reconnect(mut b: CommandInbox, member: u32, from: u32 = 0u32) requires member < b.members {
+    for local in 0u32..MAX_LOCALS { b.ring.forget((member * MAX_LOCALS + local).to_u64()) }
+    b.flows[member.to_u64()].came = if from == 0u32 { Ack {} } else { Ack { newest: .Some(from), before: 0xFFFFFFFFu32 } }
+    b.flows[member.to_u64()].view.report = CommandReport {}
+}
+
+/// A number far above those of all packets that can still be on their way from the member. 0 when none ever came.
+pub fn CommandInbox.later(b: CommandInbox, member: u32) -> u32 requires member < b.members {
+    // A quarter of the way around the 16 bits, so that `widen` knows them from the ones that follow.
+    // It counts its packets itself, so the last there is must not trap.
+    if b.flows[member.to_u64()].came.newest is .Some(newest) { tick_plus(newest, 16384u32) } else { 0u32 }
+}
+
+/// Another member has this place now, or none: nothing of the last one is left, its counters neither.
+pub fn CommandInbox.forget(mut b: CommandInbox, member: u32) requires member < b.members {
+    for local in 0u32..MAX_LOCALS { b.leave(member, local) }
+    b.flows[member.to_u64()] = InputFlow { view: InputView { member } }
+}
+
+pub fn CommandInbox.view(b: CommandInbox, member: u32) -> InputView requires member < b.members { b.flows[member.to_u64()].view.clone() }
+
+// -------- over a reload: see note.blood --------
+
+/// Of the commands that wait, those for so many ticks. A guest's clock sends none earlier (`MOST_EARLY`).
+priv const NOTED_TICKS: u32 = 8u32
+/// Of one player: its place in the inbox and its `local`, the command that its last tick used, and those that wait.
+priv struct NotedCommands { place: u32, local: u32, last: Option<CommandInfo> = .None, used: Vec<u32> = [], waiting: Vec<(u32, Vec<u32>)> = [] }
+
+/// Each player's after a 1, and a 0 at the end. What does not fit any more is left out: those players send again soon.
+priv fn write_commands(b: CommandInbox, now: u32, mut w: BitWriter) {
+    let most = (1u32 + 8u32 + 2u32 + 65u32 + NOTED_TICKS).to_u64() + b.plan.bits.to_u64() * (NOTED_TICKS + 1u32).to_u64()
+    for place in 0u32..b.members {
+        for local in 0u32..MAX_LOCALS {
+            let player = (place * MAX_LOCALS + local).to_u64()
+            let waits = 0u32
+            for i in 0u32..NOTED_TICKS { if b.ring.has(player, tick_plus(now, i + 1u32)) { waits = waits | 1u32 << i } }
+            if b.infos[player].is_none() && waits == 0u32 { continue }
+            if w.room() < most + 1u64 { break }
+            w.put_flag(true)
+            w.put(place, 8u32)
+            w.put(local, 2u32)
+            w.put_flag(b.infos[player].is_some())
+            if b.infos[player] is .Some(info) {
+                w.put(info.tick, 32u32)
+                w.put(info.repeated, 32u32)
+                b.plan.write(b.used[player * b.ring.size..(player + 1u64) * b.ring.size], mut w)
+            }
+            w.put(waits, NOTED_TICKS)
+            for i in 0u32..NOTED_TICKS { if waits >> i & 1u32 == 1u32 { b.plan.write(b.ring.at(player, tick_plus(now, i + 1u32)), mut w) } }
+        }
+    }
+    w.put_flag(false)
+}
+priv fn read_commands(plan: RowPlan, now: u32, mut r: BitReader, data: [u8]) -> Vec<NotedCommands> {
+    let out: Vec<NotedCommands> = []
+    while r.get_flag(data) {
+        let c = NotedCommands { place: r.get_upto(data, 8u32, MAX_MEMBERS), local: r.get(data, 2u32) }
+        if r.get_flag(data) {
+            c.last = .Some(CommandInfo { tick: r.get(data, 32u32), repeated: r.get(data, 32u32) })
+            c.used = plan.steps()
+            plan.read(mut r, data, mut c.used)
+        }
+        let waits = r.get(data, NOTED_TICKS)
+        for i in 0u32..NOTED_TICKS {
+            if waits >> i & 1u32 == 0u32 { continue }
+            let steps = plan.steps()
+            plan.read(mut r, data, mut steps)
+            c.waiting.push((tick_plus(now, i + 1u32), steps))
+        }
+        out.push(move c)
+    }
+    out
+}
+/// Before the first packet of the new host.
+priv fn resume_commands(mut b: CommandInbox, c: NotedCommands) {
+    let player = (c.place * MAX_LOCALS + c.local).to_u64()
+    if c.last is .Some(info) {
+        b.infos[player] = .Some(info)
+        for i in 0u64..c.used.len() { b.used[player * b.ring.size + i] = c.used[i] }
+    }
+    for (tick, steps) in c.waiting { b.ring.set(player, tick, steps) }
+}

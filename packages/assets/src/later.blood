@@ -1,0 +1,273 @@
+/// Optional packs that come after the game was installed (ADR 0089, section 5). Nothing may be written beside a program that was
+/// installed or signed, so they lie in a folder of the player's own:
+///
+///     let files = assets.Session.open_own(start.mods(folders), start.later_packs(folders))?
+///
+/// Without the second argument a game looks for none there. What is in the folder came from outside, and is a stranger's until it was
+/// looked at: only the pack that the catalog names by its digest is taken, and only once each byte of it was compared with that. The
+/// file is named after the digest, so no file ever takes the place of one that is open, and two builds of a game share the folder.
+///
+/// Nothing that is wrong there ends the game. Such a pack counts as one that is not there, and `pack_problems` says why. Who brings
+/// packs is packages/content; this only reads them.
+namespace assets
+
+/// Where they are.
+@derive(Eq, std.Json)
+pub struct LaterPacks {
+    /// It may be missing. Empty: none are looked for.
+    pub folder: str = ""
+}
+
+/// Something that is wrong with a pack that came later. `pack_id` is empty when it is with all of them.
+@derive(Eq, std.Json)
+pub struct PackProblem { pub pack_id: str = "", pub what: core.Diagnostic = core.Diagnostic {} }
+pub fn PackProblem.format_human(p: PackProblem) -> str { "${if p.pack_id.is_empty() { "packs" } else { "pack ${p.pack_id}" }}: ${p.what.format_human()}" }
+/// Whether an update of the pack ends it.
+pub fn PackProblem.asks_update(p: PackProblem) -> bool { !p.pack_id.is_empty() && (p.what.code == OTHER_BUILD || p.what.code == MISSING) }
+
+/// A pack that a game can do without, and that may come while it runs.
+@derive(Eq, std.Json)
+pub struct LaterPack {
+    pub id: str = ""
+    /// Its name in the folder of `LaterPacks`.
+    pub file: str = ""
+    pub bytes: u64 = 0u64
+    /// 64 hexadecimal digits.
+    pub digest: str = ""
+    /// As `CatalogPack.store_id`.
+    pub store_id: u64 = 0u64
+    /// The others that have to be there before the game has any use for it: what it needs, and what patches one of them.
+    pub with: Vec<str> = []
+}
+
+/// What a library knows of them.
+pub struct LaterState {
+    pub folder: str = ""
+    pub problems: Vec<PackProblem> = []
+    /// Those that nobody has asked for yet.
+    pub fresh: Vec<PackProblem> = []
+    /// Packs that gave something else than what the catalog names while the game ran, for who can bring them again.
+    pub lost: Vec<str> = []
+    /// Packs that are left out, as what is here of them is from another build of the game, or lacks a patch.
+    pub others: Vec<str> = []
+    /// `hold_sim`, and what waits for its end.
+    pub hold: bool = false
+    pub held: Vec<str> = []
+}
+priv const MOST_LATER_PROBLEMS: u64 = 100u64
+
+pub fn LaterState.note(mut s: LaterState, id: str, what: core.Diagnostic) {
+    let p = PackProblem { pack_id: id.clone(), what: what.clone() }
+    if s.problems.len() >= MOST_LATER_PROBLEMS || s.problems.contains(p) { return }
+    s.problems.push(p.clone())
+    s.fresh.push(p)
+}
+
+// --- which ones ---
+
+/// Whether a pack may come later: one that the game can do without, and what patches such a one.
+pub fn Catalog.may_come_later(c: Catalog, id: str) -> bool {
+    let at = id.clone()
+    // A patch of a patch. Who wrote a circle gets an end too.
+    for _ in 0..c.packs.len() {
+        let x = c.packs.find({ p => p.id == at }) ?? return false
+        if x.install == .Optional { return true }
+        if x.install != .Patch { return false }
+        at = x.patches.clone()
+    }
+    false
+}
+
+/// All that may come later, in the order of the catalog.
+pub fn Catalog.later_packs(c: Catalog) -> Vec<LaterPack> {
+    let out: Vec<LaterPack> = []
+    for x in c.packs { if c.may_come_later(x.id) { out.push(LaterPack { id: x.id.clone(), file: x.later_file(), bytes: x.total_bytes, digest: x.pack_digest.clone(), store_id: x.store_id, with: c.come_with(x.id) }) } }
+    out
+}
+
+priv fn Catalog.come_with(c: Catalog, id: str) -> Vec<str> {
+    let all = [id.clone()].to_vec()
+    let i = 0u64
+    while i < all.len() {
+        for x in c.packs {
+            if all.contains(x.id) || !c.may_come_later(x.id) { continue }
+            let needed = c.packs.any({ p => p.id == all[i] && (p.depends.contains(x.id) || p.patches == x.id) })
+            if needed || x.install == .Patch && x.patches == all[i] { all.push(x.id.clone()) }
+        }
+        i += 1
+    }
+    let _ = all.remove(0) ?? ""
+    all
+}
+
+/// The name of its file in the folder of `LaterPacks`. The digest is in it, so that another build's pack has another name.
+pub fn CatalogPack.later_file(x: CatalogPack) -> str { "${x.id}-${x.pack_digest[0..32]}${PACK_ENDING}" }
+
+/// The pack and the build that a file in that folder says it is of, by its name alone. None for a file that nobody here wrote.
+pub fn later_file_of(name: str) -> Option<(str, str)> {
+    if !name.ends_with(PACK_ENDING) || name.len() < PACK_ENDING.len() + 34 { return .None }
+    let cut = name.len() - PACK_ENDING.len() - 33
+    let id = name[0..cut].clone()
+    let mark = name[cut + 1..name.len() - PACK_ENDING.len()].clone()
+    if !name[cut..].starts_with("-") || !is_hex(mark, 32u64) { return .None }
+    try { check_game_pack(id)?; .Some((id, mark)) } catch { core.Diagnostic { .. } => .None }
+}
+
+/// The name of a file in that folder that has this pack as another build of the game has it. None when the right one is there too.
+pub fn LaterPack.other_build_in(p: LaterPack, folder: str) -> Option<str> needs { std.sys.Fs } {
+    if folder.is_empty() { return .None }
+    let all = std.sys.Fs.list(folder) ?? []
+    if all.any({ e => e.name == p.file }) { return .None }
+    for e in all { if later_file_of(e.name) is .Some((id, _)) { if id == p.id { return .Some(e.name.clone()) } } }
+    .None
+}
+
+// --- looking at one ---
+
+/// What a file in the folder of `LaterPacks` is.
+pub enum LaterFile {
+    Missing
+    /// It is there, and somebody has to look at all of it: nobody did since it was written.
+    Unseen
+    /// It is the one that the catalog names, and nobody has written to it since that was seen.
+    Whole
+}
+
+/// What is known without reading the pack. Next to one that was looked at lies a small file, which says how long it was then, when it
+/// was written and which file it is.
+pub fn LaterPack.look(p: LaterPack, folder: str) -> LaterFile needs { std.sys.Fs } {
+    let path = "${folder}/${p.file}"
+    let s = stamp_of(path) ?? return .Missing
+    if s.kind == .File && s.len == p.bytes && (std.sys.Fs.read_text(seen_path(path)) ?? "") == seen_text(s, p.digest) { .Whole } else { .Unseen }
+}
+
+/// The note that a pack was looked at.
+priv fn seen_path(path: str) -> str { "${path}.seen" }
+priv fn seen_text(s: std.sys.Stat, digest: str) -> str { "1 ${s.len} ${s.modified.ns} ${s.changed.ns} ${s.inode_hi} ${s.inode} ${digest}\n" }
+
+/// Notes that all of the file at `path` was looked at when it was `seen`. When that cannot be written, the next start looks again.
+pub fn LaterPack.mark_whole(p: LaterPack, folder: str, seen: std.sys.Stat) needs { std.sys.Fs } {
+    let path = "${folder}/${p.file}"
+    let now = stamp_of(path) ?? return
+    if now.kind != .File || now.file_id() != seen.file_id() || now.len != seen.len || now.modified != seen.modified { return }
+    std.sys.Fs.write(seen_path(path), std.bytes.of_str(seen_text(now, p.digest))) ?? ()
+}
+/// From here on nobody takes it for whole before it was looked at again.
+pub fn LaterPack.forget_whole(p: LaterPack, folder: str) needs { std.sys.Fs } { std.sys.Fs.remove(seen_path("${folder}/${p.file}")) ?? () }
+/// Takes away the file, and the note. False when it is still there: on Windows nobody can remove one that is open.
+pub fn remove_later(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(seen_path(path)) ?? ()
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+}
+
+/// The pack that is open as `file`, if it is the very one that the catalog names. Its table says what each piece of it has to be, so
+/// that `PackCheck` can see the rest.
+pub fn LaterPack.open(p: LaterPack, file: std.os.Fd, path: str) -> Pack needs { std.sys.Fs } fails { core.Diagnostic } {
+    let len = std.sys.Fs.size(file) ?? fail unreadable(path)
+    if len != p.bytes { fail not_the_one(path, "it has another size", "${p.bytes} bytes", "${len}") }
+    let found = Pack.open(file, path)?
+    if found.meta.id != p.id { fail not_the_one(path, "it is another pack", p.id, shown(found.meta.id)) }
+    let digest = digest_text(found.digest)
+    if digest != p.digest { fail not_the_one(path, "it is from another build of the game", p.digest, digest) }
+    found
+}
+priv fn not_the_one(path: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: "content.not_the_pack", path: path.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: "get the pack again" }
+}
+
+/// Looks at all of a pack, a part at a time, so that whoever does it can stop between two.
+pub struct PackCheck {
+    priv pack: Pack
+    /// The pieces as they lie in the file, how many were looked at, and where the last one ended.
+    priv order: Vec<u32>
+    priv next: u64 = 0u64
+    priv end: u64 = HEADER_BYTES
+}
+pub fn PackCheck.of(move pack: Pack) -> PackCheck { let order = pack.chunks_by_place(); PackCheck { pack: move pack, order: move order } }
+/// How far it is, in bytes of the file.
+pub fn PackCheck.done(c: PackCheck) -> u64 { c.end }
+
+/// Looks at `most` bytes more, or at one piece if that is longer. True once there is nothing left. The table is signed by the digest
+/// and has the SHA-256 of each piece, so a piece that has it is what `sausage build` wrote. Between two there is nothing but zeros.
+pub fn PackCheck.step(mut c: PackCheck, file: std.os.Fd, most: u64) -> bool needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let from = c.end
+    while c.next < c.order.len() {
+        if c.end - from >= most { return false }
+        let k = c.pack.chunk(c.order[c.next].to_u64())
+        c.pack.zeros_between(file, c.end, k.at)?
+        if std.crypto.sha256(std.sys.Fs.read_exact_at(file, c.pack.start + k.at, k.stored.to_u64())?) != k.sha256 { fail bad("damaged", "byte ${k.at}", "a piece of the pack is not what it was", "the bytes with the SHA-256 in the table", "others") }
+        c.end = k.at + k.stored.to_u64()
+        c.next += 1
+    }
+    c.pack.zeros_between(file, c.end, c.pack.header.toc_offset)?
+    c.end = c.pack.bytes
+    true
+}
+priv fn Pack.zeros_between(p: Pack, file: std.os.Fd, from: u64, to: u64) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let out: Vec<core.Diagnostic> = []
+    p.check_gap(file, from, to, mut out)
+    if !out.is_empty() { fail out[0].clone() }
+}
+
+/// What came of looking at all of a file at once.
+pub enum Looked { Whole, Bad(core.Diagnostic), Unread(core.Diagnostic) }
+
+/// Reads all of it, which takes about a second and a half for a gigabyte.
+pub fn LaterPack.look_at_all(p: LaterPack, folder: str) -> Looked needs { std.sys.Fs } {
+    let path = "${folder}/${p.file}"
+    try { p.read_all(folder, path)?; .Whole } catch {
+        std.sys.IoError { .. } => .Unread(unreadable(path)),
+        d => if d.code == "pack.io_error" { .Unread(d) } else { .Bad(d) },
+    }
+}
+priv fn LaterPack.read_all(p: LaterPack, folder: str, path: str) needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    let named = std.sys.Fs.stat(path)?
+    // A link may name any file, and to open a pipe would wait for ever.
+    if named.kind != .File { fail not_the_one(path, "it is no plain file", "a file", "something else") }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let before = std.sys.Fs.stat_fd(file)?
+    if before.file_id() != named.file_id() { fail changing(path) }
+    let c = PackCheck.of(p.open(file, path)?)
+    while !c.step(file, std.u64.MAX)? {}
+    let after = std.sys.Fs.stat_fd(file)?
+    if after.len != before.len || after.modified != before.modified { fail changing(path) }
+    p.mark_whole(folder, after)
+}
+priv fn changing(path: str) -> core.Diagnostic { core.Diagnostic { code: "pack.io_error", path: path.clone(), message: "the pack changes while it is read", expected: "a file that stays as it is", actual: "another one", fix: "wait until it is there as a whole" } }
+
+// --- for who brings them ---
+
+/// The packs that may come while the game runs. None for a program that has its one pack in itself.
+pub fn Session.later_packs(s: Session) -> Vec<LaterPack> { std.hot.with_box<Library, Vec<LaterPack>>(s.handle) { l => if l.shipped is .Some(x) { x.catalog.later_packs() } else { [] } } }
+/// Whether the files of a pack can be read now. No heap.
+pub fn Session.has_pack(s: Session, id: str) -> bool { std.hot.with_box<Library, bool>(s.handle) { l => l.has_pack(id) } }
+pub fn Library.has_pack(l: Library, id: str) -> bool { l.now.mounts.any({ m => m.origin != .Mod && m.pack_id == id && !l.mods.lost.contains(m.id) }) }
+/// Whether a pack is left out because what is here of it is from another build of the game (`content.build_mismatch`) or lacks its
+/// patch (`content.missing_pack`), beside the program or in the player's folder. As it was when the game last looked at the files.
+/// No heap.
+pub fn Session.needs_update(s: Session, id: str) -> bool { std.hot.with_box<Library, bool>(s.handle) { l => l.later.others.any({ x => x == id }) } }
+/// What was told of it then.
+pub fn Session.update_problem(s: Session, id: str) -> Option<core.Diagnostic> { std.hot.with_box<Library, Option<core.Diagnostic>>(s.handle) { l => if l.later.problems.find({ p => p.pack_id == id && p.asks_update() }) is .Some(p) { .Some(p.what) } else { .None } } }
+/// Packs whose files gave something else than the catalog names, since the last time this was asked. Nothing is read from one any
+/// more, and nobody takes its file again before all of it was looked at.
+pub fn Session.take_lost_packs(s: Session) -> Vec<str> { std.hot.with_box_mut<Library, Vec<str>>(s.handle) { mut l => std.mem.take(mut l.later.lost) } }
+
+/// All that is wrong with packs that came later. None of it is a reason to end the game.
+pub fn Session.pack_problems(s: Session) -> Vec<PackProblem> { std.hot.with_box<Library, Vec<PackProblem>>(s.handle) { l => l.later.problems.clone() } }
+/// Adds one that somebody else found.
+pub fn Session.note_pack_problem(s: Session, id: str, what: core.Diagnostic) { std.hot.with_box_mut<Library, ()>(s.handle) { mut l => l.later.note(id, what) } }
+/// Those that were not told yet, for the console or a log. It may be asked in each frame.
+pub fn Session.take_pack_problems(s: Session) -> Vec<PackProblem> { std.hot.with_box_mut<Library, Vec<PackProblem>>(s.handle) { mut l => std.mem.take(mut l.later.fresh) } }
+
+/// While this is on, no file comes or goes that counts for the simulation (`platform.Assets.sim_digest`): `stage` leaves out a pack
+/// that has one, and `held_packs` names it. The first `stage` after it is off takes it. A pack that is cosmetic with all that it
+/// has comes at any time.
+///
+/// Have it on for as long as a session with other players goes on, since all of them have to have the same rules:
+/// `files.hold_sim(state.online.running())`. Without it `netcode` ends the session as `netcode.files_changed` when such a pack comes.
+pub fn Session.hold_sim(s: Session, on: bool) { std.hot.with_box_mut<Library, ()>(s.handle) { mut l => l.later.hold = on } }
+/// What waits for the end of that.
+pub fn Session.held_packs(s: Session) -> Vec<str> { std.hot.with_box<Library, Vec<str>>(s.handle) { l => l.later.held.clone() } }
+/// Whether one waits that `stage` would take now. No heap.
+pub fn Session.held_can_come(s: Session) -> bool { std.hot.with_box<Library, bool>(s.handle) { l => !l.later.hold && !l.later.held.is_empty() } }

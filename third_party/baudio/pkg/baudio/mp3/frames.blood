@@ -1,0 +1,183 @@
+/// Strict Layer III framing. No byte search or resynchronization.
+namespace baudio.mp3
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidHeader
+    UnsupportedLayer
+    UnsupportedBitrate
+    UnsupportedStereo
+    UnsupportedEmphasis
+    UnsupportedBlock
+    Truncated
+    InvalidTag
+    FormatChange
+    InvalidSideInfo
+    InvalidReservoir
+    InvalidData
+    PartialFrame
+    TooLarge
+}
+
+/// All timing fields count PCM frames, excluding the Xing/Info frame.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    pub format: baudio.Format
+    pub frames: u64
+    pub delay: u64
+    pub padding: u64
+}
+
+@derive(Copy)
+priv struct Header {
+    priv format: baudio.Format
+    priv size: u64
+    priv side: u64
+    priv payload: u64
+    priv rate_index: u64
+    priv mpeg1: bool
+    priv midside: bool
+    priv intensity: bool
+}
+
+priv const BITRATE: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+priv const LOW_BITRATE: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+priv const RATE: [u64; 3] = [44100, 48000, 32000]
+
+priv fn header(data: [u8]) -> Header fails { Error } {
+    if data.len() < 4 { fail .Truncated }
+    if data[0] != 255 || data[1] & 224 != 224 { fail .InvalidHeader }
+    let version = (data[1] >> 3) & 3
+    let index = (data[2] >> 4).to_u64()
+    let frequency = ((data[2] >> 2) & 3).to_u64()
+    if version == 1 || frequency == 3 || index == 15 { fail .InvalidHeader }
+    if data[1] & 6 != 2 { fail .UnsupportedLayer }
+    if index == 0 { fail .UnsupportedBitrate }
+    if data[3] & 3 != 0 { fail .UnsupportedEmphasis }
+    let mode = data[3] >> 6
+    let intensity = mode == 1 && data[3] & 16 != 0
+    if intensity && version != 3 { fail .UnsupportedStereo }
+    let mono = mode == 3
+    let mpeg1 = version == 3
+    let rate = RATE[frequency] / (if mpeg1 { 1u64 } else if version == 2 { 2u64 } else { 4u64 })
+    let slots = if mpeg1 { 144000 * BITRATE[index] } else { 72000 * LOW_BITRATE[index] }
+    let size = slots / rate + ((data[2] >> 1) & 1).to_u64()
+    let side = if data[1] & 1 == 0 { 6u64 } else { 4u64 }
+    let extra = if mpeg1 { if mono { 17u64 } else { 32u64 } } else if mono { 9u64 } else { 17u64 }
+    if size < side + extra { fail .InvalidHeader }
+    if size > data.len() { fail .Truncated }
+    // The first two MPEG-2.5 rates share one scalefactor table.
+    let table = frequency + (if mpeg1 { 6u64 } else if version == 2 { 3u64 } else { 0u64 })
+    Header {
+        format: .{ channels: if mono { 1 } else { 2 }, sample_rate: rate.to_u32() },
+        size, side, payload: side + extra, rate_index: table.saturating_sub(1),
+        mpeg1, intensity, midside: mode == 1 && data[3] & 32 != 0
+    }
+}
+
+priv fn skip_id3(data: [u8]) -> u64 fails { Error } {
+    if data.len() < 3 || !std.bytes.eq(data[..3], "ID3") { return 0 }
+    if data.len() < 10 { fail .Truncated }
+    if data[3] < 2 || data[3] > 4 || data[4] == 255 { fail .InvalidTag }
+    let size = 0u64
+    for byte in data[6..10] {
+        if byte > 127 { fail .InvalidTag }
+        size = size * 128 + byte.to_u64()
+    }
+    let footer = data[3] == 4 && data[5] & 16 != 0
+    let end = size + (if footer { 20u64 } else { 10u64 })
+    if end > data.len() { fail .Truncated }
+    if footer && !std.bytes.eq(data[end - 10..end - 7], "3DI") { fail .InvalidTag }
+    end
+}
+
+@derive(Copy)
+priv struct Tag {
+    priv count: Option<u64> = .None
+    priv delay: u64 = 0
+    priv padding: u64 = 0
+}
+
+// Frame counts are consistency checks only. Determine storage from physical frames.
+priv fn xing(first: Header, frame: [u8]) -> Option<Tag> fails { Error } {
+    let payload = frame[first.payload..]
+    if payload.len() < 4 || (!std.bytes.eq(payload[..4], "Xing") && !std.bytes.eq(payload[..4], "Info")) {
+        return .None
+    }
+    // A real Huffman bitstream and its unused trailing bits can also start with "Info".
+    // Only a self-contained frame with no coded audio can serve as timing metadata.
+    let side = side_info(first, frame)?
+    if side.length != 0 || side.back != 0 { return .None }
+    if payload.len() < 8 { fail .InvalidTag }
+    let flags = std.bytes.load_u32_be(payload, 4)
+    if flags > 15 { fail .InvalidTag }
+    let at = 8u64
+    let tag = Tag {}
+    if flags & 1 != 0 {
+        if payload.len() < 12 { fail .InvalidTag }
+        tag.count = .Some(std.bytes.load_u32_be(payload, at).to_u64())
+        at += 4
+    }
+    if flags & 2 != 0 { at += 4 }
+    if flags & 4 != 0 { at += 100 }
+    if flags & 8 != 0 { at += 4 }
+    if at > payload.len() { fail .InvalidTag }
+    let extension = payload[at..]
+    if extension.len() >= 4 && (std.bytes.eq(extension[..4], "LAME") ||
+       std.bytes.eq(extension[..4], "Lavc") || std.bytes.eq(extension[..4], "Lavf")) {
+        if extension.len() < 24 { fail .InvalidTag }
+        let packed = std.bytes.load_u24_be(extension, 21).to_u64()
+        if packed != 0 {
+            tag.delay = (packed >> 12) + 529
+            tag.padding = (packed & 4095).saturating_sub(529)
+        }
+    }
+    .Some(tag)
+}
+
+@derive(Copy)
+priv struct Stream {
+    priv info: Info
+    priv audio: [u8]
+}
+
+priv fn scan(data: [u8]) -> Stream fails { Error } {
+    // All subsequent offset sums and PCM counts fit even at the smallest frame size.
+    if data.len() > 268435456 { fail .TooLarge }
+    let start = skip_id3(data)?
+    let first = header(data[start..])?
+    let tag = Tag {}
+    if (xing(first, data[start..start + first.size])?) is .Some(metadata) {
+        tag = metadata
+        start += first.size
+    }
+    let end = data.len()
+    let at = start
+    let count = 0u64
+    while at < end {
+        if end - at == 128 && std.bytes.eq(data[at..at + 3], "TAG") {
+            end = at
+            break
+        }
+        let h = header(data[at..])?
+        if h.format != first.format { fail .FormatChange }
+        at += h.size
+        count += 1
+    }
+    if count == 0 { fail .Truncated }
+    if tag.count is .Some(expected) {
+        if count != expected { fail .InvalidTag }
+    }
+    let total = count * (if first.mpeg1 { 1152u64 } else { 576u64 })
+    if total <= tag.delay + tag.padding { fail .InvalidTag }
+    let info = Info {
+        format: first.format, frames: total - tag.delay - tag.padding, delay: tag.delay, padding: tag.padding
+    }
+    Stream { info, audio: data[start..end] }
+}
+
+/// Check the frame chain and gapless metadata. Compressed contents are checked on decode.
+pub fn probe(data: [u8]) -> Info fails { Error } {
+    let stream = scan(data)?
+    stream.info
+}

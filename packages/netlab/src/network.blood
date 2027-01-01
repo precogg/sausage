@@ -1,0 +1,741 @@
+/// A network of up to 16 nodes inside one process, that does what ENet does with the datagrams that get through (ADR 0062).
+/// Each try of each datagram is an event on the caller's clock: a reliable packet is sent again when its wait is over, and
+/// acknowledged by a datagram the other way that may be lost too; the receiver sequences each channel as `peer.c` does. So a
+/// reliable packet is handed over once, whole, and in the order of its channel; an unreliable one may be lost, and one that
+/// comes late or twice is dropped, unless it was sent unordered. Nothing moves until `advance`, so the same seed and the same calls give the same packets
+/// at the same times on every machine.
+namespace netlab
+
+pub const MAX_NODES: u32 = 16u32
+/// ENet sends a bigger unreliable packet reliably, in pieces, and so does this: its MTU of 1376 less its headers.
+pub const PIECE_BYTES: u64 = platform.MAX_UNORDERED
+/// What IPv4, UDP and ENet add to each datagram, near enough, in `LinkStats.wire_bytes`.
+pub const DATAGRAM_OVERHEAD: u64 = 40u64
+/// One acknowledgement more in a datagram: ENet acknowledges each piece of a big packet.
+pub const ACK_BYTES: u64 = 8u64
+/// A reliable command that is not acknowledged ends the connection as ENet's do (`protocol.c`): when its wait is due and
+/// already 32 times the first, once this long has passed since the earliest wait that ran out, or after `TIMEOUT_MAX_US` in any
+/// case.
+pub const TIMEOUT_US: u64 = 5_000_000u64
+pub const TIMEOUT_MAX_US: u64 = 30_000_000u64
+pub const TIMEOUT_LIMIT: u64 = 32u64
+/// A side that has had no acknowledgement for this long, and waits for none, sends a ping, as ENet does: so a connection over
+/// which nothing gets through ends, whatever is sent over it.
+pub const PING_US: u64 = 500_000u64
+
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// What one direction of a link carried.
+@derive(Eq, std.Json)
+pub struct LinkStats {
+    pub from: u32 = 0u32
+    pub to: u32 = 0u32
+    /// Packets the game gave it, and their bytes.
+    pub sent: u64 = 0u64
+    pub sent_bytes: u64 = 0u64
+    /// Packets handed to `to`; an unordered one that came twice counts twice.
+    pub delivered: u64 = 0u64
+    pub delivered_bytes: u64 = 0u64
+    /// Datagrams of unreliable and unordered packets that were lost.
+    pub lost: u64 = 0u64
+    /// Unreliable packets that arrived late or twice, and that `to` dropped, as ENet drops them.
+    pub discarded: u64 = 0u64
+    /// Reliable commands sent again when their wait was over: packets, pings and the handshake.
+    pub resent: u64 = 0u64
+    /// Datagrams of the game's packets that arrived twice, and that were held back.
+    pub duplicated: u64 = 0u64
+    pub reordered: u64 = 0u64
+    /// Everything that went out, every copy, try, acknowledgement and ping, with `DATAGRAM_OVERHEAD` each.
+    pub wire_bytes: u64 = 0u64
+}
+
+/// Datagrams, and the timers of a side.
+@derive(Copy, Eq)
+priv enum What { Connect, Verify, Ping, Reliable, Unreliable, Unordered, Disconnect, Ack, Retry, PingDue }
+
+/// Where a side of a connection is, as ENet's peer states, but fewer. One that is `Leaving` dropped the other: its game has
+/// heard so already, and what it had sent reliably is still on its way.
+@derive(Copy, Eq)
+priv enum Side { Idle, Dialing, Accepting, Connected, Leaving }
+
+/// How the game sends a packet.
+@derive(Copy, Eq)
+priv enum How { Reliable, Unreliable, Unordered }
+
+priv struct Event {
+    at: u64
+    /// Which of two at the same time comes first: the order they were made in.
+    order: u64
+    what: What
+    /// The link a datagram goes over, or the link of the side a timer is for.
+    link: u64
+    /// The connection it belongs to: one from before a disconnect is dropped.
+    epoch: u32
+    /// The reliable command it carries, acknowledges or waits for; the time a ping was due for.
+    seq: u64
+    channel: u8
+    rsn: u32
+    usn: u32
+    data: Vec<u8>
+}
+
+/// A reliable command not yet acknowledged.
+priv struct Waiting {
+    seq: u64
+    what: What
+    channel: u8
+    rsn: u32
+    data: Vec<u8>
+    sent_at: u64
+    rto: u64
+    limit: u64
+}
+
+priv struct Held {
+    channel: u8
+    rsn: u32
+    usn: u32
+    data: Vec<u8>
+}
+
+/// One direction, `from` to `to`: what `from` sends, and what `to` has received of it.
+priv struct Link {
+    faults: Faults = Faults {}
+    rng: core.Rng = core.Rng {}
+    stats: LinkStats = LinkStats {}
+    /// `from`'s side of the connection.
+    side: Side = .Idle
+    /// The same in both directions; one more at each connect and disconnect.
+    epoch: u32 = 0u32
+    /// What `from` calls `to`, while it is connected.
+    peer: u32 = 0u32
+    out_rsn: Vec<u32> = []
+    out_usn: Vec<u32> = []
+    next_seq: u64 = 1u64
+    waiting: Vec<Waiting> = []
+    earliest: u64 = NEVER
+    last_ack: u64 = 0u64
+    ping_at: u64 = NEVER
+    /// What `to` has handed over of each channel, and holds until it may.
+    in_rsn: Vec<u32> = []
+    in_usn: Vec<u32> = []
+    held_reliable: Vec<Held> = []
+    held_unreliable: Vec<Held> = []
+}
+
+pub struct Network {
+    priv nodes: u32
+    priv channels: u32
+    priv now_us: u64 = 0u64
+    /// The time of the event being worked out; `now_us` outside of that.
+    priv clock: u64 = 0u64
+    priv order: u64 = 0u64
+    /// `nodes * nodes`, by `from * nodes + to`.
+    priv links: Vec<Link> = []
+    priv events: Vec<Event> = []
+    /// What each node will hear, in order, from `heads` on.
+    priv ready: Vec<Vec<platform.NetEvent>> = []
+    priv heads: Vec<u64> = []
+    priv next_peer: Vec<u32> = []
+    priv failed: Vec<u64> = []
+}
+
+/// `nodes` that are not connected yet. Each pair has dice of its own from `seed`, so what one link does moves no other's.
+pub fn Network.new(nodes: u32, seed: u64, channels: u32 = 2u32) -> Network fails { core.Diagnostic } {
+    if nodes < 2u32 || nodes > MAX_NODES {
+        fail core.Diagnostic {
+            code: "netlab.bad_limit", field: "nodes", message: "a network cannot have ${nodes} nodes",
+            expected: "2 to ${MAX_NODES}", actual: "${nodes}", fix: "pick a number in that range",
+        }
+    }
+    if channels == 0u32 || channels > 255u32 {
+        fail core.Diagnostic {
+            code: "netlab.bad_limit", field: "channels", message: "a network cannot have ${channels} channels",
+            expected: "1 to 255", actual: "${channels}", fix: "pick a number in that range",
+        }
+    }
+    let root = core.Rng.from_seed(seed)
+    let n = Network { nodes, channels }
+    let zero = Vec.filled<u32>(channels.to_u64(), 0u32)
+    for from in 0u32..nodes {
+        for to in 0u32..nodes {
+            n.links.push(Link {
+                rng: root.fork((from * MAX_NODES + to).to_u64()),
+                stats: LinkStats { from, to },
+                out_rsn: zero.clone(), out_usn: zero.clone(), in_rsn: zero.clone(), in_usn: zero.clone(),
+            })
+        }
+        n.ready.push(Vec.new<platform.NetEvent>())
+        n.heads.push(0u64)
+        n.next_peer.push(1u32)
+        n.failed.push(0u64)
+    }
+    n
+}
+
+pub fn Network.nodes(n: Network) -> u32 { n.nodes }
+pub fn Network.now_us(n: Network) -> u64 { n.now_us }
+
+priv fn Network.at(n: Network, from: u32, to: u32) -> u64 { (from * n.nodes + to).to_u64() }
+/// The same pair the other way.
+priv fn Network.back(n: Network, i: u64) -> u64 { (i % n.nodes.to_u64()) * n.nodes.to_u64() + i / n.nodes.to_u64() }
+priv fn Network.from_of(n: Network, i: u64) -> u32 { (i / n.nodes.to_u64()).to_u32() }
+priv fn Network.to_of(n: Network, i: u64) -> u32 { (i % n.nodes.to_u64()).to_u32() }
+
+priv fn Network.check_pair(n: Network, a: u32, b: u32) fails { core.Diagnostic } {
+    for (field, v) in [("from", a), ("to", b)] {
+        if v >= n.nodes {
+            fail core.Diagnostic {
+                code: "netlab.bad_node", field: field.clone(), message: "the network has no node ${v}",
+                expected: "0 to ${n.nodes - 1u32}", actual: "${v}", fix: "nodes are numbered from 0; the host is usually 0",
+            }
+        }
+    }
+    if a == b {
+        fail core.Diagnostic {
+            code: "netlab.bad_node", field: "to", message: "node ${a} cannot be linked to itself",
+            expected: "another node", actual: "${b}", fix: "link two different nodes",
+        }
+    }
+}
+
+/// From now on, for what `from` sends to `to`: new packets, and the next try of those still waiting. Datagrams on their way
+/// keep the faults they left with.
+pub fn Network.set_faults(mut n: Network, from: u32, to: u32, faults: Faults) fails { core.Diagnostic } {
+    n.check_pair(from, to)?
+    faults.check()?
+    let i = n.at(from, to)
+    n.links[i].faults = faults
+}
+
+/// The same both ways.
+pub fn Network.set_link(mut n: Network, a: u32, b: u32, faults: Faults) fails { core.Diagnostic } {
+    n.set_faults(a, b, faults)?
+    n.set_faults(b, a, faults)?
+}
+
+/// Every link, both ways.
+pub fn Network.set_all(mut n: Network, faults: Faults) fails { core.Diagnostic } {
+    faults.check()?
+    for l in mut n.links { l.faults = faults }
+}
+
+pub fn Network.faults(n: Network, from: u32, to: u32) -> Faults { n.links[n.at(from, to)].faults }
+
+priv fn ms_us(ms: f32) -> u64 { if ms > 0.0f32 { (ms * 1000.0f32 + 0.5f32).to_u64() } else { 0u64 } }
+
+/// Half the round trip, give or take the jitter, by a die from 0 to 1.
+priv fn late(one_way: f64, spread: f64, d: f32) -> u64 { std.num.max(0.0f64, one_way + (d.to_f64() * 2.0f64 - 1.0f64) * spread + 0.5f64).to_u64() }
+
+priv fn event_before(a: Event, b: Event) -> bool {
+    if a.at != b.at { return a.at < b.at }
+    let ta = if a.what is .Retry | .PingDue { 1u64 } else { 0u64 }
+    let tb = if b.what is .Retry | .PingDue { 1u64 } else { 0u64 }
+    if ta != tb { return ta < tb }
+    a.order < b.order
+}
+
+priv fn Network.schedule(mut n: Network, at: u64, what: What, link: u64, epoch: u32, seq: u64, channel: u8, rsn: u32, usn: u32, move data: Vec<u8>) {
+    n.order += 1u64
+    let order = n.order
+    n.events.push(Event { at, order, what, link, epoch, seq, channel, rsn, usn, data })
+    let i = n.events.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if !event_before(n.events[i], n.events[p]) { break }
+        n.events.swap(i, p)
+        i = p
+    }
+}
+
+priv fn Network.pop_due(mut n: Network, now: u64) -> Option<Event> {
+    if n.events.is_empty() || n.events[0].at > now { return .None }
+    let last = n.events.len() - 1u64
+    if last > 0u64 { n.events.swap(0u64, last) }
+    let e = try { n.events.pop()? } catch { std.NotFound { .. } => { return .None } }
+    let len = n.events.len()
+    let i = 0u64
+    loop {
+        let l = i * 2u64 + 1u64
+        if l >= len { break }
+        let r = l + 1u64
+        let s = if r < len && event_before(n.events[r], n.events[l]) { r } else { l }
+        if !event_before(n.events[s], n.events[i]) { break }
+        n.events.swap(i, s)
+        i = s
+    }
+    .Some(e)
+}
+
+/// One datagram over link `i`, now, with `extra` bytes more than its data. The dice are thrown six times for each,
+/// whatever the faults.
+priv fn Network.transmit(mut n: Network, i: u64, what: What, seq: u64, channel: u8, rsn: u32, usn: u32, data: [u8], extra: u64 = 0u64) {
+    let f = n.links[i].faults
+    let dice = [0.0f32; 6]
+    for d in mut dice { d = n.links[i].rng.f32_01() }
+    let (d_drop, d_late, d_dup, d_dup_late, d_hold, d_hold_by) = (dice[0], dice[1], dice[2], dice[3], dice[4], dice[5])
+    let len = data.len()
+    let pieces = std.num.max(1u64, (len + PIECE_BYTES - 1u64) / PIECE_BYTES)
+    let datagram = len + pieces * DATAGRAM_OVERHEAD + extra
+    n.links[i].stats.wire_bytes += datagram
+    // A packet in pieces is lost when any piece is.
+    let drop = 1.0f64 - std.f64.pow(1.0f64 - f.drop_pct.to_f64() / 100.0f64, pieces.to_f64())
+    if d_drop.to_f64() < drop {
+        if what is .Unreliable | .Unordered { n.links[i].stats.lost += 1u64 }
+        return
+    }
+    let one_way = ms_us(f.rtt_ms * 0.5f32).to_f64()
+    let spread = (f.jitter_ms * 1000.0f32).to_f64()
+    let game = what is .Reliable | .Unreliable | .Unordered
+    let held = if d_hold * 100.0f32 < f.reorder_pct {
+        if game { n.links[i].stats.reordered += 1u64 }
+        ms_us(std.num.max(f.rtt_ms, 20.0f32) * (0.5f32 + d_hold_by))
+    } else { 0u64 }
+    let (clock, epoch) = (n.clock, n.links[i].epoch)
+    n.schedule(clock + late(one_way, spread, d_late) + held, what, i, epoch, seq, channel, rsn, usn, data.to_vec())
+    if d_dup * 100.0f32 < f.duplicate_pct {
+        if game { n.links[i].stats.duplicated += 1u64 }
+        n.links[i].stats.wire_bytes += datagram
+        n.schedule(clock + late(one_way, spread, d_dup_late), what, i, epoch, seq, channel, rsn, usn, data.to_vec())
+    }
+}
+
+/// A reliable command from `from` over link `i`: sent now, and again each time its wait is over, until it is acknowledged.
+priv fn Network.command(mut n: Network, i: u64, what: What, channel: u8, rsn: u32, move data: Vec<u8>) {
+    let f = n.links[i].faults
+    let rto = ms_us(std.num.max(f.rtt_ms + 4.0f32 * f.jitter_ms, 1.0f32))
+    let seq = n.links[i].next_seq
+    n.links[i].next_seq += 1u64
+    n.transmit(i, what, seq, channel, rsn, 0u32, data.view_of())
+    let (clock, epoch) = (n.clock, n.links[i].epoch)
+    n.links[i].waiting.push(Waiting { seq, what, channel, rsn, data, sent_at: clock, rto, limit: TIMEOUT_LIMIT * rto })
+    n.schedule(clock + rto, .Retry, i, epoch, seq, 0u8, 0u32, 0u32, [])
+}
+
+priv fn Network.hear(mut n: Network, node: u32, move e: platform.NetEvent) { n.ready[node.to_u64()].push(e) }
+
+/// `from` of link `i` is connected: it gives the other a peer id and hears so.
+priv fn Network.connected(mut n: Network, i: u64) {
+    let me = n.from_of(i)
+    let peer = n.next_peer[me.to_u64()]
+    n.next_peer[me.to_u64()] = peer + 1u32
+    n.links[i].side = .Connected
+    n.links[i].peer = peer
+    n.links[i].earliest = NEVER
+    n.links[i].last_ack = n.clock
+    n.hear(me, platform.NetEvent { kind: .Connected, peer_id: peer })
+    n.ping_later(i)
+}
+
+priv fn Network.ping_later(mut n: Network, i: u64) {
+    let at = n.links[i].last_ack + PING_US
+    n.links[i].ping_at = at
+    let epoch = n.links[i].epoch
+    n.schedule(at, .PingDue, i, epoch, at, 0u8, 0u32, 0u32, [])
+}
+
+/// What `me` has received of `peer` and not yet handed over is lost.
+priv fn Network.forget_packets(mut n: Network, me: u32, peer: u32) {
+    let k = me.to_u64()
+    let head = n.heads[k]
+    let queue = std.Vec.replace(mut n.ready, k, []) ?? []
+    let kept = Vec.new<platform.NetEvent>()
+    let at = 0u64
+    for e in move queue {
+        if at >= head && !(e.kind == .Packet && e.peer_id == peer) { kept.push(e) }
+        at += 1u64
+    }
+    let _ = std.Vec.replace(mut n.ready, k, move kept) ?? []
+    n.heads[k] = 0u64
+}
+
+/// `from`'s side of link `i` forgets the connection, as `enet_peer_reset` does: what it had received and not yet handed over
+/// is lost, unless `keep`. It hears `Disconnected` if it had heard `Connected`, or was dialing (with peer 0, as the shim says it); a listener
+/// that had not finished hears nothing, and neither does one that is leaving.
+priv fn Network.reset(mut n: Network, i: u64, keep: bool = false) {
+    let me = n.from_of(i)
+    let side = n.links[i].side
+    let peer = if side == .Connected { n.links[i].peer } else { 0u32 }
+    let b = n.back(i)
+    n.links[i].side = .Idle
+    n.links[i].peer = 0u32
+    n.links[i].waiting.clear()
+    n.links[i].earliest = NEVER
+    n.links[i].ping_at = NEVER
+    for x in mut n.links[i].out_rsn { x = 0u32 }
+    for x in mut n.links[i].out_usn { x = 0u32 }
+    for x in mut n.links[b].in_rsn { x = 0u32 }
+    for x in mut n.links[b].in_usn { x = 0u32 }
+    n.links[b].held_reliable.clear()
+    n.links[b].held_unreliable.clear()
+    if side == .Connected && !keep { n.forget_packets(me, peer) }
+    if side == .Connected || side == .Dialing { n.hear(me, platform.NetEvent { kind: .Disconnected, peer_id: peer }) }
+}
+
+/// `from` dials `to`, as `net.Endpoint.connect` does: a handshake of reliable commands that may be lost and sent again. On a
+/// link without faults the dialer hears `Connected` a round trip later, the listener half of one after that; when nothing gets
+/// through, the dialer hears `Disconnected` after ENet's timeout and the listener nothing. Each side gives the other a new
+/// peer id, also when they were connected before.
+pub fn Network.connect(mut n: Network, from: u32, to: u32) fails { core.Diagnostic } {
+    n.check_pair(from, to)?
+    let (ab, ba) = (n.at(from, to), n.at(to, from))
+    // Over ENet it would dial from a new socket, whatever the old one still has to do.
+    if n.links[ab].side == .Leaving { n.reset(ab) }
+    if n.links[ab].side != .Idle {
+        fail core.Diagnostic {
+            code: "netlab.already_connected", field: "to", message: "node ${from} is connected or connecting to ${to} already",
+            expected: "nodes that are not connected", actual: "${from} and ${to}", fix: "disconnect them first to connect them again",
+        }
+    }
+    n.clock = n.now_us
+    // The listener still has the old connection, which would time out: it ends now instead.
+    if n.links[ba].side != .Idle { n.reset(ba) }
+    let epoch = n.links[ab].epoch + 1u32
+    n.links[ab].epoch = epoch
+    n.links[ba].epoch = epoch
+    n.links[ab].side = .Dialing
+    n.command(ab, .Connect, 0u8, 0u32, [])
+    n.settle()
+}
+
+/// Both sides hear `Disconnected` now; what was on its way between them, or received and not yet handed over, is lost.
+pub fn Network.disconnect(mut n: Network, a: u32, b: u32) fails { core.Diagnostic } {
+    n.check_pair(a, b)?
+    let (ab, ba) = (n.at(a, b), n.at(b, a))
+    if n.links[ab].side == .Idle && n.links[ba].side == .Idle {
+        fail core.Diagnostic {
+            code: "netlab.not_connected", field: "to", message: "nodes ${a} and ${b} are not connected",
+            expected: "two connected nodes", actual: "${a} and ${b}", fix: "connect them first, or check which pair you meant",
+        }
+    }
+    n.clock = n.now_us
+    n.reset(ab)
+    n.reset(ba)
+    let epoch = n.links[ab].epoch + 1u32
+    n.links[ab].epoch = epoch
+    n.links[ba].epoch = epoch
+    n.settle()
+}
+
+/// As `platform.Net.drop_peer`, and as `packages/net` does it: `node` hears `Disconnected` next and no more of the peer. Once
+/// what it sent reliably before is acknowledged, a reliable command tells the other side, which keeps what it received: ENet
+/// reads that command only after the game has polled the rest. 0, or a peer there is not, does nothing.
+pub fn Network.drop_peer(mut n: Network, node: u32, peer_id: u32) {
+    if node >= n.nodes || peer_id == 0u32 { return }
+    n.clock = n.now_us
+    for other in 0u32..n.nodes {
+        let i = n.at(node, other)
+        if other == node || n.links[i].side != .Connected || n.links[i].peer != peer_id { continue }
+        n.forget_packets(node, peer_id)
+        n.links[i].side = .Leaving
+        n.links[i].peer = 0u32
+        n.links[i].ping_at = NEVER
+        n.hear(node, platform.NetEvent { kind: .Disconnected, peer_id })
+        if n.links[i].waiting.is_empty() { n.command(i, .Disconnect, 0u8, 0u32, []) }
+        break
+    }
+    n.settle()
+}
+
+/// Lets time pass: every datagram, wait and ping due by then is worked out, each at its own time.
+pub fn Network.advance(mut n: Network, dt_us: u64) {
+    n.now_us += dt_us
+    n.settle()
+}
+
+/// Works out what is due, earliest first, and of two at the same time a datagram before a timer: an acknowledgement that
+/// comes just as the wait ends is in time. Every call that changes the network ends with it, so whoever polls or asks first,
+/// and in which order, changes nothing.
+priv fn Network.settle(mut n: Network) {
+    loop {
+        let .Some(e) = n.pop_due(n.now_us) else { break }
+        n.clock = e.at
+        n.happen(e)
+    }
+    n.clock = n.now_us
+}
+
+priv fn Network.happen(mut n: Network, move e: Event) {
+    let i = e.link
+    match e.what {
+        .Retry => n.retry(i, e.epoch, e.seq),
+        .PingDue => {
+            if e.epoch != n.links[i].epoch || n.links[i].ping_at != e.seq || n.links[i].side != .Connected { return }
+            n.links[i].ping_at = NEVER
+            if n.links[i].waiting.is_empty() { n.command(i, .Ping, 0u8, 0u32, []) }
+        },
+        _ => n.arrive(e),
+    }
+}
+
+/// The wait of command `seq` of link `i` is over: as `enet_protocol_check_timeouts`, the timeout is tested before the wait
+/// doubles, and a try is only counted when it is made.
+priv fn Network.retry(mut n: Network, i: u64, epoch: u32, seq: u64) {
+    if epoch != n.links[i].epoch { return }
+    let .Some(w) = n.links[i].waiting.find_index({ w => w.seq == seq }) else { return }
+    let now = n.clock
+    let sent_at = n.links[i].waiting[w].sent_at
+    n.links[i].earliest = std.num.min(n.links[i].earliest, sent_at)
+    let since = now - n.links[i].earliest
+    let (rto, limit) = (n.links[i].waiting[w].rto, n.links[i].waiting[w].limit)
+    if since >= TIMEOUT_MAX_US || (rto >= limit && since >= TIMEOUT_US) {
+        n.reset(i)
+        return
+    }
+    n.links[i].stats.resent += 1u64
+    n.links[i].waiting[w].rto = rto * 2u64
+    n.links[i].waiting[w].sent_at = now
+    let (what, channel, rsn) = (n.links[i].waiting[w].what, n.links[i].waiting[w].channel, n.links[i].waiting[w].rsn)
+    let data = n.links[i].waiting[w].data.clone()
+    n.transmit(i, what, seq, channel, rsn, 0u32, data.view_of())
+    n.schedule(now + rto * 2u64, .Retry, i, epoch, seq, 0u8, 0u32, 0u32, [])
+}
+
+/// A datagram that came over link `i` to its `to`, whose own side is the link back.
+priv fn Network.arrive(mut n: Network, move e: Event) {
+    let i = e.link
+    let b = n.back(i)
+    if e.epoch != n.links[b].epoch { return }
+    let side = n.links[b].side
+    match e.what {
+        .Connect => { if side == .Idle { n.links[b].side = .Accepting; n.command(b, .Verify, 0u8, 0u32, []) } },
+        .Verify => {
+            if side == .Dialing {
+                // It acknowledges the dialer's Connect.
+                let waiting = std.mem.take(mut n.links[b].waiting)
+                waiting.retain { w => w.what != .Connect }
+                n.links[b].waiting = waiting
+                n.connected(b)
+            }
+            if n.links[b].side == .Connected { n.transmit(b, .Ack, e.seq, 0u8, 0u32, 0u32, []) }
+        },
+        .Ack => {
+            if side == .Idle { return }
+            n.links[b].last_ack = n.clock
+            n.links[b].earliest = NEVER
+            // Any acknowledgement, also a second one, puts off the next ping, as `lastReceiveTime` does.
+            let done = match n.links[b].waiting.find_index({ w => w.seq == e.seq }) {
+                .Some(w) => (try { std.Vec.swap_remove(mut n.links[b].waiting, w)? } catch { std.NotFound { .. } => { return } }).what,
+                .None => What.Ack,
+            }
+            if side == .Leaving {
+                if done == .Disconnect { n.reset(b) } else if n.links[b].waiting.is_empty() { n.command(b, .Disconnect, 0u8, 0u32, []) }
+                return
+            }
+            if done == .Verify && side == .Accepting { n.connected(b) } else if side == .Connected { n.ping_later(b) }
+        },
+        .Disconnect => {
+            if side == .Idle { return }
+            n.transmit(b, .Ack, e.seq, 0u8, 0u32, 0u32, [])
+            n.reset(b, true)
+        },
+        .Unordered => {
+            if side != .Connected { return }
+            let Event { channel, data, .. } = e
+            n.deliver(i, channel, move data)
+        },
+        .Ping => { if side is .Connected | .Leaving { n.transmit(b, .Ack, e.seq, 0u8, 0u32, 0u32, []) } },
+        .Reliable => {
+            // Not before the receiver has heard `Connected`; unacknowledged, it comes again.
+            if !(side is .Connected | .Leaving) { return }
+            // One acknowledgement for each piece, together in one datagram.
+            let pieces = std.num.max(1u64, (e.data.len() + PIECE_BYTES - 1u64) / PIECE_BYTES)
+            n.transmit(b, .Ack, e.seq, 0u8, 0u32, 0u32, [], (pieces - 1u64) * ACK_BYTES)
+            if side == .Leaving { return }
+            let c = e.channel.to_u64()
+            if e.rsn <= n.links[i].in_rsn[c] || n.links[i].held_reliable.any({ h => h.channel == e.channel && h.rsn == e.rsn }) { return }
+            let Event { channel, rsn, data, .. } = e
+            n.links[i].held_reliable.push(Held { channel, rsn, usn: 0u32, data })
+            n.dispatch(i, channel)
+        },
+        .Unreliable => {
+            if side != .Connected { return }
+            let c = e.channel.to_u64()
+            let (in_rsn, in_usn) = (n.links[i].in_rsn[c], n.links[i].in_usn[c])
+            let twice = n.links[i].held_unreliable.any({ h => h.channel == e.channel && h.rsn == e.rsn && h.usn == e.usn })
+            // `enet_peer_queue_incoming_command`: late or twice in its reliable sequence, or of one already passed.
+            if e.rsn < in_rsn || (e.rsn == in_rsn && e.usn <= in_usn) || twice { n.links[i].stats.discarded += 1u64; return }
+            let Event { channel, rsn, usn, data, .. } = e
+            if rsn == in_rsn {
+                n.links[i].in_usn[c] = usn
+                n.deliver(i, channel, move data)
+            } else {
+                // It waits for the reliable packet it was sent after.
+                n.links[i].held_unreliable.push(Held { channel, rsn, usn, data })
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Hands over the reliable packets of a channel that are next, and then the unreliable ones that waited for them.
+priv fn Network.dispatch(mut n: Network, i: u64, channel: u8) {
+    let c = channel.to_u64()
+    let moved = false
+    loop {
+        let next = n.links[i].in_rsn[c] + 1u32
+        let .Some(k) = n.links[i].held_reliable.find_index({ h => h.channel == channel && h.rsn == next }) else { break }
+        let h = try { std.Vec.swap_remove(mut n.links[i].held_reliable, k)? } catch { std.NotFound { .. } => { break } }
+        n.links[i].in_rsn[c] = next
+        n.links[i].in_usn[c] = 0u32
+        moved = true
+        let Held { data, .. } = h
+        n.deliver(i, channel, move data)
+    }
+    if !moved { return }
+    loop {
+        let in_rsn = n.links[i].in_rsn[c]
+        let (best, best_rsn, best_usn) = (NEVER, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+        for k in 0..n.links[i].held_unreliable.len() {
+            let h = n.links[i].held_unreliable[k]
+            if h.channel != channel || h.rsn > in_rsn { continue }
+            if h.rsn < best_rsn || (h.rsn == best_rsn && h.usn < best_usn) { best = k; best_rsn = h.rsn; best_usn = h.usn }
+        }
+        if best == NEVER { break }
+        let h = try { std.Vec.swap_remove(mut n.links[i].held_unreliable, best)? } catch { std.NotFound { .. } => { break } }
+        if h.rsn < in_rsn || h.usn <= n.links[i].in_usn[c] { n.links[i].stats.discarded += 1u64; continue }
+        n.links[i].in_usn[c] = h.usn
+        let Held { data, .. } = h
+        n.deliver(i, channel, move data)
+    }
+}
+
+priv fn Network.deliver(mut n: Network, i: u64, channel: u8, move data: Vec<u8>) {
+    let to = n.to_of(i)
+    let peer = n.links[n.back(i)].peer
+    n.links[i].stats.delivered += 1u64
+    n.links[i].stats.delivered_bytes += data.len()
+    n.hear(to, platform.NetEvent { kind: .Packet, peer_id: peer, channel, data })
+}
+
+/// The next thing `node` hears, or `None`.
+pub fn Network.poll(mut n: Network, node: u32) -> platform.NetEvent {
+    if node >= n.nodes { return platform.NetEvent {} }
+    let k = node.to_u64()
+    let head = n.heads[k]
+    if head >= n.ready[k].len() {
+        if head > 0u64 { n.ready[k].clear(); n.heads[k] = 0u64 }
+        return platform.NetEvent {}
+    }
+    let e = std.Vec.replace(mut n.ready[k], head, platform.NetEvent {}) ?? platform.NetEvent {}
+    // The last one unread: what was read goes.
+    if head + 1u64 == n.ready[k].len() { n.ready[k].clear(); n.heads[k] = 0u64 } else { n.heads[k] = head + 1u64 }
+    e
+}
+
+/// The same, with a packet's bytes in the front of `into`, as `platform.Net.receive` gives them.
+pub fn Network.receive(mut n: Network, node: u32, mut into: [u8]) -> platform.NetArrival { received(n.poll(node), mut into) }
+
+priv fn received(e: platform.NetEvent, mut into: [u8]) -> platform.NetArrival {
+    let length = e.data.len()
+    if length <= into.len() { for k in 0..length { into[k] = e.data[k] } }
+    platform.NetArrival { kind: e.kind, peer_id: e.peer_id, channel: e.channel, length: length.to_u32() }
+}
+
+pub fn Network.peer_count(n: Network, node: u32) -> u32 {
+    if node >= n.nodes { return 0u32 }
+    let count = 0u32
+    for other in 0u32..n.nodes { if other != node && n.links[n.at(node, other)].side == .Connected { count += 1u32 } }
+    count
+}
+
+/// As `platform.Net` sends: peer 0 is everyone. A send with nowhere to go, or on a channel there is not, is counted in
+/// `failed_sends`, as `net.Endpoint.stats` counts it.
+pub fn Network.send(mut n: Network, node: u32, peer_id: u32, channel: u8, data: [u8], reliable: bool) {
+    n.put(node, peer_id, channel, data, if reliable { .Reliable } else { .Unreliable })
+}
+
+/// As `platform.Net.send_unordered`: a packet that is lost, late or twice as its datagram is. ENet would drop the copy, and
+/// Steam's relay may not; so does the harsher.
+pub fn Network.send_unordered(mut n: Network, node: u32, peer_id: u32, channel: u8, data: [u8]) {
+    n.put(node, peer_id, channel, data, .Unordered)
+}
+
+priv fn Network.put(mut n: Network, node: u32, peer_id: u32, channel: u8, data: [u8], how: How) {
+    if node >= n.nodes { return }
+    n.clock = n.now_us
+    let found = peer_id == 0u32
+    for other in 0u32..n.nodes {
+        if other == node { continue }
+        let i = n.at(node, other)
+        if n.links[i].side != .Connected || (peer_id != 0u32 && n.links[i].peer != peer_id) { continue }
+        found = true
+        if channel.to_u32() >= n.channels || (how == .Unordered && data.len() > platform.MAX_UNORDERED) { n.failed[node.to_u64()] += 1u64; continue }
+        let c = channel.to_u64()
+        n.links[i].stats.sent += 1u64
+        n.links[i].stats.sent_bytes += data.len()
+        if how == .Unordered {
+            n.transmit(i, .Unordered, 0u64, channel, 0u32, 0u32, data)
+        } else if how == .Reliable || data.len() > PIECE_BYTES {
+            n.links[i].out_rsn[c] += 1u32
+            n.links[i].out_usn[c] = 0u32
+            let rsn = n.links[i].out_rsn[c]
+            n.command(i, .Reliable, channel, rsn, data.to_vec())
+        } else {
+            n.links[i].out_usn[c] += 1u32
+            let (rsn, usn) = (n.links[i].out_rsn[c], n.links[i].out_usn[c])
+            n.transmit(i, .Unreliable, 0u64, channel, rsn, usn, data)
+        }
+    }
+    if !found { n.failed[node.to_u64()] += 1u64 }
+    n.settle()
+}
+
+pub fn Network.failed_sends(n: Network, node: u32) -> u64 { if node < n.nodes { n.failed[node.to_u64()] } else { 0u64 } }
+
+pub fn Network.stats(n: Network, from: u32, to: u32) -> LinkStats { n.links[n.at(from, to)].stats }
+
+/// What a link is doing, for a person or a tool.
+@derive(Eq, std.Json)
+pub struct LinkView {
+    pub from: u32 = 0u32
+    pub to: u32 = 0u32
+    /// `from` has heard it is connected.
+    pub open: bool = false
+    /// What `from` calls `to`, while open.
+    pub peer_id: u32 = 0u32
+    pub faults: Faults = Faults {}
+    pub stats: LinkStats = LinkStats {}
+    /// Datagrams on their way to `to`, and reliable commands of `from`'s waiting to be acknowledged.
+    pub in_flight: u64 = 0u64
+    pub waiting: u64 = 0u64
+}
+
+@derive(Eq, std.Json)
+pub struct NetworkView {
+    pub now_us: u64 = 0u64
+    pub nodes: u32 = 0u32
+    pub channels: u32 = 0u32
+    /// Of every link that carried something.
+    pub links: Vec<LinkView> = []
+    pub failed_sends: Vec<u64> = []
+}
+
+pub fn Network.view(n: Network) -> NetworkView {
+    let out = NetworkView { now_us: n.now_us, nodes: n.nodes, channels: n.channels, failed_sends: n.failed.clone() }
+    for from in 0u32..n.nodes {
+        for to in 0u32..n.nodes {
+            let i = n.at(from, to)
+            let l = n.links[i]
+            if from == to || (l.stats.wire_bytes == 0u64 && l.side == .Idle) { continue }
+            let in_flight = n.events.fold(0u64) { c, e => if e.link == i && !(e.what is .Retry | .PingDue) { c + 1u64 } else { c } }
+            out.links.push(LinkView {
+                from, to, open: l.side == .Connected, peer_id: l.peer, faults: l.faults, stats: l.stats, in_flight, waiting: l.waiting.len(),
+            })
+        }
+    }
+    out
+}
+
+/// One line for each link, as `sausage` prints things.
+pub fn NetworkView.show(v: NetworkView) -> str {
+    let out = "network at ${v.now_us / 1000u64} ms, ${v.nodes} nodes, ${v.channels} channels\n"
+    for l in v.links {
+        let s = l.stats
+        out.push("  ${l.from} -> ${l.to} ${if l.open { "open" } else { "closed" }} peer ${l.peer_id}")
+        out.push(" rtt ${l.faults.rtt_ms} ms jitter ${l.faults.jitter_ms} ms drop ${l.faults.drop_pct} % dup ${l.faults.duplicate_pct} % reorder ${l.faults.reorder_pct} %")
+        out.push(" | sent ${s.sent} (${s.sent_bytes} B) delivered ${s.delivered} lost ${s.lost} dropped late ${s.discarded} resent ${s.resent} dup ${s.duplicated} held ${s.reordered} in flight ${l.in_flight} waiting ${l.waiting}\n")
+    }
+    for i in 0..v.failed_sends.len() { if v.failed_sends[i] > 0u64 { out.push("  node ${i} failed sends ${v.failed_sends[i]}\n") } }
+    out
+}

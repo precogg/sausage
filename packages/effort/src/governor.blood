@@ -1,0 +1,301 @@
+/// Shares out what a frame has left among those that have work which can wait. The game asks for each part, and says what became of it:
+///
+///     let f = s.effort.begin_frame(clock, active_us)
+///     if f.enter(effort.ASSETS, s.store.wants_pump()) is .Some(e) {
+///         let r = s.store.pump(assets.PumpLimit { time_ns: e.time_ns, items: e.items, bytes: e.bytes, allow_oversized_first: e.allow_oversized_first })
+///         f.leave(move e, r.used(), r.copied_bytes, r.uploaded_bytes, r.made_progress())
+///     }
+///     s.effort.end_frame(move f)
+///
+/// Once for each picture, and not for each tick. The governor belongs into what the game shows, never into its state: with `Wall` it goes
+/// by the clock of the machine. Nothing here takes memory in a frame.
+namespace effort
+
+/// So many stages at most.
+pub const MOST_STAGES: u64 = 16u64
+
+/// One of those who share a frame. The engine's own are below, and `EffortGovernor.stage` gives a name to one of the game's.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct Stage { priv at: u32 = 0u32 }
+pub const ASSETS: Stage = Stage { at: 0u32 }
+pub const NAV: Stage = Stage { at: 1u32 }
+pub const SCENE: Stage = Stage { at: 2u32 }
+pub const TRANSFER: Stage = Stage { at: 3u32 }
+priv const OWN: [str; 4] = ["assets", "nav", "scene", "transfer"]
+
+// On `platform.CHAN_JOBS`. packages/observe has their names.
+pub const SPAN_COMMIT_TOTAL: u16 = 0u16
+/// Of the first stage. The other three follow, and then one for all of the game's.
+pub const SPAN_ASSETS: u16 = 1u16
+pub const SPAN_CUSTOM: u16 = 5u16
+pub const METRIC_BUDGET_MS: u16 = 0u16
+pub const METRIC_SPENT_MS: u16 = 1u16
+pub const METRIC_OVERRUN_MS: u16 = 2u16
+pub const METRIC_UPLOAD_KIB: u16 = 3u16
+pub const METRIC_DEFERRED_STAGES: u16 = 4u16
+pub const METRIC_STARVED_GRANTS: u16 = 5u16
+pub const METRIC_QUEUED_JOBS: u16 = 6u16
+pub const METRIC_STALE_DROPS: u16 = 7u16
+
+/// What a stage wants no more than, whatever the frame has left. Without one it may take all of it. `Zero` rests the stage.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct EffortCap {
+    pub time_ns: core.Limit = .Unlimited
+    pub items: core.Limit = .Unlimited
+    pub bytes: core.Limit = .Unlimited
+}
+
+/// What a stage may do now. Give it back with `EffortFrame.leave`.
+@derive(Eq)
+pub struct EffortSlice {
+    pub stage: Stage = Stage {}
+    /// Always `Unlimited` with `EffortClock.CountOnly`.
+    pub time_ns: core.Limit = .Unlimited
+    pub items: core.Limit = .Zero
+    pub bytes: core.Limit = .Zero
+    /// One thing that is larger than `bytes` may go, if it is the first. Only for a stage that has waited too long.
+    pub allow_oversized_first: bool = false
+}
+
+/// What a frame did, and what it had for that.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct EffortTotals {
+    pub clock: EffortClock = .Wall
+    /// What the game had taken of the frame when the work began.
+    pub active_us: u64 = 0u64
+    /// `Unlimited` with `CountOnly`.
+    pub budget_ns: core.Limit = .Zero
+    /// 0 with `CountOnly`, unless somebody records the channel `jobs`.
+    pub spent_ns: u64 = 0u64
+    pub items: u64 = 0u64
+    pub copied_bytes: u64 = 0u64
+    pub uploaded_bytes: u64 = 0u64
+    /// Stages that had work and got nothing done.
+    pub deferred: u32 = 0u32
+    /// 1 when a stage that had waited too long got something done with what it was given for that.
+    pub starved_grants: u32 = 0u32
+    /// See `EffortFrame.note_queue`.
+    pub queued_jobs: u64 = 0u64
+    pub stale_drops: u64 = 0u64
+}
+
+/// The same for one stage.
+@derive(Copy, Eq, std.Json, core.HotState)
+pub struct StageSample {
+    pub entered: bool = false
+    pub waiting: bool = false
+    pub granted: bool = false
+    pub forced: bool = false
+    pub progress: bool = false
+    pub spent_ns: u64 = 0u64
+    pub items: u64 = 0u64
+    pub copied_bytes: u64 = 0u64
+    pub uploaded_bytes: u64 = 0u64
+}
+
+@derive(std.Json, core.HotState)
+priv struct StageState {
+    name: str = ""
+    /// Frames one after the other in which it had work and got nothing done.
+    skipped: u32 = 0u32
+    last: StageSample = StageSample {}
+}
+
+@derive(std.Json, core.HotState)
+pub struct EffortGovernor {
+    priv mode: EffortMode = .Gameplay
+    priv cores: u32 = 1u32
+    priv profile: EffortProfile = EffortProfile {}
+    priv stages: Vec<StageState> = []
+    /// Where the search for a stage that waited too long begins.
+    priv next: u32 = 0u32
+    priv frames: u64 = 0u64
+    priv last: EffortTotals = EffortTotals {}
+}
+
+/// For play. It takes nothing, so that a field of the game's show may begin with it.
+pub fn EffortGovernor.new() -> EffortGovernor { EffortGovernor.for_mode(.Gameplay, 1u32) }
+
+/// `cores` of the machine, for `EffortProfile.compute_workers`.
+pub fn EffortGovernor.for_mode(mode: EffortMode, cores: u32) -> EffortGovernor {
+    EffortGovernor { mode, cores, profile: EffortProfile.for_mode(mode, cores), stages: [StageState { name: n.clone() } for n in OWN] }
+}
+
+/// The numbers of `mode` from the next frame on. A profile that was set before is gone.
+pub fn EffortGovernor.set_mode(mut g: EffortGovernor, mode: EffortMode) {
+    if g.mode == mode { return }
+    g.mode = mode
+    g.profile = EffortProfile.for_mode(mode, g.cores)
+}
+pub fn EffortGovernor.mode(g: EffortGovernor) -> EffortMode { g.mode }
+
+/// The game's own numbers, until the next `set_mode` with another mode. One that makes no sense is refused, and nothing changes.
+pub fn EffortGovernor.set_profile(mut g: EffortGovernor, p: EffortProfile) fails { core.Diagnostic } {
+    p.check()?
+    g.profile = p
+}
+pub fn EffortGovernor.profile(g: EffortGovernor) -> EffortProfile { g.profile }
+
+/// The stage of this name, which is there from now on. The same name gives the same stage.
+pub fn EffortGovernor.stage(mut g: EffortGovernor, name: str) -> Stage fails { core.Diagnostic } {
+    let word = std.text.ascii_lower_str(name.trim())
+    if word.is_empty() { fail core.Diagnostic { code: "effort.no_name", field: "stage", message: "a stage needs a name", expected: "a word", actual: name.clone(), fix: "name it after its work, such as \"terrain\"" } }
+    g.keep_own()
+    for i in 0..g.stages.len() { if g.stages[i].name == word { return Stage { at: i.to_u32() } } }
+    if g.stages.len() >= MOST_STAGES {
+        fail core.Diagnostic {
+            code: "effort.too_many_stages", field: "stage", message: "there is no room for another stage", expected: "${MOST_STAGES} at most, the engine's ${OWN.len()} included",
+            actual: word, fix: "let work of the same kind share a stage: it may be entered more than once in a frame",
+        }
+    }
+    g.stages.push(StageState { name: word })
+    Stage { at: (g.stages.len() - 1).to_u32() }
+}
+
+/// One that was made without `new` has no stages yet.
+priv fn EffortGovernor.keep_own(mut g: EffortGovernor) { while g.stages.len() < OWN.len() { g.stages.push(StageState { name: OWN[g.stages.len()].clone() }) } }
+
+/// Forgets who waited how long. For `on_rewind`: the ticks that come now did not follow those before them.
+pub fn EffortGovernor.restart(mut g: EffortGovernor) {
+    for s in mut g.stages { s.skipped = 0u32; s.last = StageSample {} }
+    g.next = 0u32
+    g.last = EffortTotals {}
+}
+
+/// One frame. Never keep it: `end_frame` takes it, and one that is let go of counts for nothing.
+pub struct EffortFrame {
+    priv profile: EffortProfile
+    priv total: EffortTotals
+    /// Whether the clock is read at all: always with `Wall`, else only for the measurements.
+    priv timed: bool
+    priv stages: [StageSample; 16] = [StageSample {}; 16]
+    /// The stage that waited too long, counted from 1, and 0 when there is none or it had its turn.
+    priv starved: u32 = 0u32
+    /// The one whose slice is out, also from 1, and since when.
+    priv out: u32 = 0u32
+    priv out_since: u64 = 0u64
+}
+
+/// Once for each picture, however many ticks it had. `active_us`: how many microseconds the game has taken of this frame, so far. With
+/// `CountOnly` it says nothing.
+pub fn EffortGovernor.begin_frame(mut g: EffortGovernor, clock: EffortClock, active_us: u64) -> EffortFrame needs { platform.Telemetry } {
+    g.keep_own()
+    let budget_ns = if clock == .Wall { g.profile.time_for(active_us) } else if g.profile.commit_us.is_zero() { core.Limit.Zero } else { core.Limit.Unlimited }
+    let f = EffortFrame { profile: g.profile, total: EffortTotals { clock, active_us, budget_ns }, timed: clock == .Wall || platform.Telemetry.channel_enabled(platform.CHAN_JOBS) }
+    let n = std.num.min(g.stages.len(), MOST_STAGES)
+    for i in 0..n {
+        let at = (g.next.to_u64() + i) % n
+        if g.stages[at].skipped < g.profile.starve_after { continue }
+        // The next search begins behind it, so that two of them take turns.
+        f.starved = at.to_u32() + 1u32
+        g.next = ((at + 1) % n).to_u32()
+        break
+    }
+    platform.Telemetry.span_begin(platform.CHAN_JOBS, SPAN_COMMIT_TOTAL)
+    f
+}
+
+/// What `stage` may do now, or none: when it has nothing to do, or the frame has nothing left for it. Say `waiting: false` too, or
+/// leave the call out; both forget how long it waited. A stage may enter more than once in a frame.
+pub fn EffortFrame.enter(mut f: EffortFrame, stage: Stage, waiting: bool, cap: EffortCap = EffortCap {}) -> Option<EffortSlice> needs { platform.Telemetry } {
+    let now = if f.timed { std.perf.now_ns() } else { 0u64 }
+    let e = enter_at(mut f, stage, waiting, cap, now)
+    if e is .Some(_) { platform.Telemetry.span_begin(platform.CHAN_JOBS, span_of(stage)) }
+    e
+}
+priv fn span_of(s: Stage) -> u16 { std.num.min(SPAN_ASSETS + s.at.to_u16(), SPAN_CUSTOM) }
+
+priv fn enter_at(mut f: EffortFrame, stage: Stage, waiting: bool, cap: EffortCap, now: u64) -> Option<EffortSlice> {
+    // The one before it was not given back.
+    if f.out != 0u32 { count(mut f, 0u64, 0u64, 0u64, false, now) }
+    let at = stage.at.to_u64()
+    if at >= MOST_STAGES { return .None }
+    f.stages[at].entered = true
+    if !waiting || cap.time_ns.is_zero() || cap.items.is_zero() || cap.bytes.is_zero() { return .None }
+    f.stages[at].waiting = true
+    let p = f.profile
+    // Who is paused stays so, however long it takes.
+    if f.total.budget_ns.is_zero() && (f.total.clock != .Wall || p.commit_us.is_zero()) || p.commit_items.is_zero() || p.upload_bytes.is_zero() { return .None }
+    let forced = f.starved == stage.at + 1u32
+    let time = rest(f.total.budget_ns, f.total.spent_ns)
+    let items = rest(p.commit_items, f.total.items)
+    let bytes = rest(p.upload_bytes, std.num.max(f.total.copied_bytes, f.total.uploaded_bytes))
+    let spent = time.is_zero() || items.is_zero() || bytes.is_zero()
+    if spent && !forced { return .None }
+    if forced {
+        f.starved = 0u32
+        f.stages[at].forced = true
+        // One thing, and it is the smallest budget that a frame ever has.
+        if time.is_zero() { time = .AtMost(std.num.max(p.floor_us * 1_000u64, 1u64)) }
+        if spent { items = .AtMost(1u64) }
+        if bytes.is_zero() { bytes = .AtMost(1u64) }
+    }
+    f.stages[at].granted = true
+    f.out = stage.at + 1u32
+    f.out_since = now
+    .Some(EffortSlice { stage, time_ns: if f.total.clock == .Wall { smaller(time, cap.time_ns) } else { .Unlimited }, items: smaller(items, cap.items), bytes: smaller(bytes, cap.bytes), allow_oversized_first: forced })
+}
+
+/// What is left of it after `used`.
+priv fn rest(l: core.Limit, used: u64) -> core.Limit { if l is .AtMost(_) { core.Limit.at_most(l.left(used)) } else { l } }
+/// The smaller one of both.
+priv fn smaller(l: core.Limit, other: core.Limit) -> core.Limit { if l.left(0u64) <= other.left(0u64) { l } else { other } }
+
+/// Gives the slice back, with what was done. `made_progress` is whether something was done, or nothing was there after all. Without it the
+/// stage has waited one frame more, and gets its turn after `EffortProfile.starve_after` of them.
+pub fn EffortFrame.leave(mut f: EffortFrame, move slice: EffortSlice, items_done: u32, copied_bytes: u64, uploaded_bytes: u64, made_progress: bool) needs { platform.Telemetry } {
+    // It is of another frame, or somebody else has entered since then.
+    if f.out != slice.stage.at + 1u32 { return }
+    count(mut f, items_done.to_u64(), copied_bytes, uploaded_bytes, made_progress, if f.timed { std.perf.now_ns() } else { 0u64 })
+    platform.Telemetry.span_end(platform.CHAN_JOBS, span_of(slice.stage))
+}
+
+priv fn count(mut f: EffortFrame, items: u64, copied: u64, uploaded: u64, progress: bool, now: u64) {
+    let at = f.out.to_u64() - 1u64
+    let ns = if now > f.out_since { now - f.out_since } else { 0u64 }
+    f.out = 0u32
+    f.stages[at].spent_ns += ns
+    f.stages[at].items += items
+    f.stages[at].copied_bytes += copied
+    f.stages[at].uploaded_bytes += uploaded
+    f.stages[at].progress = f.stages[at].progress || progress
+    f.total.spent_ns += ns
+    f.total.items += items
+    f.total.copied_bytes += copied
+    f.total.uploaded_bytes += uploaded
+}
+
+/// For the measurements: jobs that wait or have begun, and those that ended because nobody wanted them any more. Of several queues it adds up.
+pub fn EffortFrame.note_queue(mut f: EffortFrame, queued: u64, stale: u64) {
+    f.total.queued_jobs += queued
+    f.total.stale_drops += stale
+}
+
+/// Ends the frame, and remembers who got nothing done.
+pub fn EffortGovernor.end_frame(mut g: EffortGovernor, move f: EffortFrame) needs { platform.Telemetry } {
+    let now = if f.timed { std.perf.now_ns() } else { 0u64 }
+    let t = close(mut g, move f, now)
+    platform.Telemetry.span_end(platform.CHAN_JOBS, SPAN_COMMIT_TOTAL)
+    if !platform.Telemetry.channel_enabled(platform.CHAN_JOBS) { return }
+    let budget = if t.budget_ns is .AtMost(n) { n } else { 0u64 }
+    let over = if t.budget_ns is .AtMost(n) && t.spent_ns > n { t.spent_ns - n } else { 0u64 }
+    let values = [ms(budget), ms(t.spent_ns), ms(over), (t.uploaded_bytes.to_f64() / 1024.0f64).to_f32(), t.deferred.to_f32(), t.starved_grants.to_f32(), t.queued_jobs.to_f32(), t.stale_drops.to_f32()]
+    for i in 0..values.len() { platform.Telemetry.counter(platform.CHAN_JOBS, i.to_u16(), values[i]) }
+}
+priv fn ms(ns: u64) -> f32 { (ns.to_f64() / 1.0e6f64).to_f32() }
+
+priv fn close(mut g: EffortGovernor, move f: EffortFrame, now: u64) -> EffortTotals {
+    if f.out != 0u32 { count(mut f, 0u64, 0u64, 0u64, false, now) }
+    for i in 0..std.num.min(g.stages.len(), MOST_STAGES) {
+        let s = f.stages[i]
+        // Who did not come has nothing to wait for, and holds up nobody.
+        let kept = s.entered && s.waiting && !s.progress
+        g.stages[i].skipped = if !kept { 0u32 } else if g.stages[i].skipped < std.u32.MAX { g.stages[i].skipped + 1u32 } else { std.u32.MAX }
+        g.stages[i].last = s
+        if kept { f.total.deferred += 1u32 }
+        if s.forced && s.progress { f.total.starved_grants += 1u32 }
+    }
+    g.frames += 1u64
+    g.last = f.total
+    f.total
+}

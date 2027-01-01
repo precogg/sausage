@@ -1,0 +1,210 @@
+/// The note from which a new `Host` or `Guest` goes on when `sausage dev` loads the game anew (ADR 0086, section 2). Both write
+/// it into `platform.Keeper` at the end of each live `hear` and `send`, and read it at the first.
+///
+/// **It has the tickets of all members in it.** It goes into the keeper and nowhere else: no log, view, take or diagnostic. What
+/// may be shown is `NoteView`.
+///
+/// A host's note has the session's tick, who the members are, who is connected without a welcome, for each row whether it is there
+/// and its `life`, and for each player its last command and those that wait for their tick: without them a seat has none in the
+/// first tick, unless a packet comes in that very tick. All else is made again. A guest's has its ticket, its peer and how long to
+/// wait.
+///
+///     "NOTE" · version u16 · side u8                                                       the same in every version
+///     host:  schema u64 · content u64 · the files' digest, 32 bytes · each kind's hash u32 · session tick · game's tick · steps · next member · accounts kept out · members · strangers · rows · commands
+///     guest: ticket · peer · patience
+namespace netcode
+
+/// One more whenever anything after the first 7 bytes changes. 4: the digest of the files, and which members have others.
+pub const NOTE_VERSION: u32 = 4u32
+/// No note is longer. 63 members with the longest names and 4096 rows fit, and then as many players' commands as there is room.
+pub const MAX_NOTE_BYTES: u64 = 16384u64
+priv const NOTE_MARK: u32 = 0x45544F4Eu32
+priv const NOTE_OF_HOST: u32 = 1u32
+priv const NOTE_OF_GUEST: u32 = 2u32
+priv const GUEST_NOTE_BYTES: u64 = 64u64
+
+/// What may be known of a note.
+@derive(Copy, Eq, std.Json)
+pub struct NoteView {
+    /// Whether anybody keeps it. Only so under `sausage dev`.
+    pub kept: bool = false
+    pub bytes: u32 = 0u32
+    /// This side went on from a note.
+    pub resumed: bool = false
+    /// What the last tick was given, on the tape (tape.blood).
+    pub tick_bytes: u32 = 0u32
+}
+pub fn NoteView.show(v: NoteView) -> str {
+    if !v.kept { return "nothing is kept over a reload" }
+    "${v.bytes} bytes are kept over a reload, and ${v.tick_bytes} of the last tick for a loop or a take${if v.resumed { "; it went on from such a note" } else { "" }}"
+}
+
+/// Not for a log, like all that follows.
+priv struct NotedMember {
+    member: Member
+    /// Of the next state packet, and of the newest input packet.
+    state: u32
+    input: Option<u32>
+}
+/// Connected, and without an answer. `waits` for one that said its hello.
+@derive(Copy)
+priv struct NotedStranger { peer: u32, since: u64, account: u64, waits: bool }
+@derive(Copy)
+priv struct NotedRow { used: bool, there: bool, life: u32 }
+priv struct HostNote { edition: Edition, now: u32, game_tick: u32, steps: u32, next: u32, kept_out: Vec<u64> = [], members: Vec<NotedMember>, strangers: Vec<NotedStranger> = [], rows: Vec<NotedRow>, commands: Vec<NotedCommands> = [] }
+priv struct GuestNote { ticket: Vec<u8> = [], peer: Option<u32> = .None, patience_s: u32 = HOST_SILENCE_S }
+
+// -------- writing: no heap --------
+
+priv fn begin_note(mut w: BitWriter, side: u32) {
+    w.clear()
+    w.put(NOTE_MARK, 32u32)
+    w.put(NOTE_VERSION, 16u32)
+    w.put(side, 8u32)
+}
+priv fn put_maybe(mut w: BitWriter, n: Option<u32>) {
+    w.put_flag(n.is_some())
+    if n is .Some(x) { w.put(x, 32u32) }
+}
+priv fn put_ticket(mut w: BitWriter, ticket: [u8]) {
+    w.put_flag(!ticket.is_empty())
+    w.put_bytes(ticket)
+}
+priv fn low(n: u64) -> u32 { std.num.min(n, 0xFFFFFFFFu64).to_u32() }
+
+priv fn write_host_note(m: Members, s: StateSender, b: CommandInbox, now: u32, game_tick: u32, mut w: BitWriter) {
+    begin_note(mut w, NOTE_OF_HOST)
+    w.put_u64(m.edition.schema)
+    w.put_u64(m.edition.content)
+    w.put_bytes(m.edition.files.digest)
+    w.put(m.edition.kinds.len().to_u32(), 8u32)
+    for k in m.edition.kinds { w.put(k, 32u32) }
+    w.put(now, 32u32)
+    w.put(game_tick, 32u32)
+    w.put(low(m.now), 32u32)
+    w.put(m.next, 32u32)
+    w.put(m.kept_out.len().to_u32(), 8u32)
+    for account in m.kept_out { w.put_u64(account) }
+    w.put(m.all.len().to_u32(), 8u32)
+    for x in m.all {
+        w.put(x.number, 32u32)
+        w.put(x.slot, 8u32)
+        w.put_text(x.name)
+        put_ticket(mut w, x.ticket)
+        put_ticket(mut w, x.before)
+        put_maybe(mut w, x.peer)
+        w.put(low(x.heard_at), 32u32)
+        put_maybe(mut w, if x.away_since is .Some(since) { .Some(low(since)) } else { .None })
+        w.put_flag(x.told_away)
+        w.put_flag(x.other_files)
+        w.put_u64(x.account)
+        for one in x.wishes {
+            match one { .Nothing => w.put(0u32, 2u32), .Seat(wish) => { w.put(1u32, 2u32); w.put(wish, 32u32) }, .NoSeat => w.put(2u32, 2u32) }
+        }
+        for seat in x.seats { put_maybe(mut w, seat) }
+        w.put(s.guests[x.slot.to_u64()].sequence, 32u32)
+        put_maybe(mut w, b.flows[x.slot.to_u64() + 1u64].came.newest)
+    }
+    // Those that had their answer were dropped in the same tick.
+    w.put(m.strangers.count({ x => x.state != .Answered }).to_u32(), 8u32)
+    for x in m.strangers {
+        if x.state == .Answered { continue }
+        w.put(x.peer, 32u32)
+        w.put(low(x.since), 32u32)
+        w.put_u64(x.account)
+        w.put_flag(x.state == .Waiting)
+    }
+    w.put(s.rows.len().to_u32(), 16u32)
+    for r in s.rows { w.put((if r.use == .Never { 0u32 } else { 1u32 }) | (if r.use is .There | .Noted { 2u32 } else { 0u32 }) | r.life << 2u32, 4u32) }
+    write_commands(b, now, mut w)
+}
+
+priv fn write_guest_note(ticket: [u8], peer: Option<u32>, patience_s: u32, mut w: BitWriter) {
+    begin_note(mut w, NOTE_OF_GUEST)
+    put_ticket(mut w, ticket)
+    put_maybe(mut w, peer)
+    w.put(patience_s, 16u32)
+}
+
+// -------- reading: once, and whole before any of it counts --------
+
+priv fn note_differs(expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "netcode.note_differs", path: "note", field: "note", message: "the session cannot go on from what the last build noted, and begins anew",
+        expected: expected.clone(), actual: actual.clone(), fix: "join again; it goes on over the next reload, as long as the format of the note stays the same",
+    }
+}
+/// A reader after the head.
+priv fn open_note(data: [u8], side: u32) -> BitReader fails { core.Diagnostic } {
+    let r = BitReader.new()
+    let (mark, version, whose) = (r.get(data, 32u32), r.get(data, 16u32), r.get(data, 8u32))
+    if !r.fine() || mark != NOTE_MARK { fail note_differs("a note of version ${NOTE_VERSION}", "something else") }
+    if version != NOTE_VERSION { fail note_differs("version ${NOTE_VERSION}", "version ${version}") }
+    if whose != side { fail note_differs("a ${if side == NOTE_OF_HOST { "host" } else { "guest" }}'s", "the other side's") }
+    r
+}
+priv fn get_maybe(mut r: BitReader, data: [u8]) -> Option<u32> { if r.get_flag(data) { .Some(r.get(data, 32u32)) } else { .None } }
+priv fn get_ticket(mut r: BitReader, data: [u8]) -> Vec<u8> { if r.get_flag(data) { read_ticket(mut r, data) } else { [] } }
+
+/// Of a note of another schema the commands are not read, as nobody could.
+priv fn read_host_note(plan: Plan, data: [u8]) -> HostNote fails { core.Diagnostic } {
+    let r = open_note(data, NOTE_OF_HOST)?
+    let edition = Edition { schema: r.get_u64(data), content: r.get_u64(data), kinds: [], names: [] }
+    r.get_bytes(data, mut edition.files.digest)
+    for _ in 0u32..r.get_upto(data, 8u32, MAX_KINDS) { edition.kinds.push(r.get(data, 32u32)) }
+    let n = HostNote { edition, now: r.get(data, 32u32), game_tick: r.get(data, 32u32), steps: r.get(data, 32u32), next: r.get(data, 32u32), members: [], rows: [] }
+    for _ in 0u32..r.get_upto(data, 8u32, MAX_KEPT_OUT.to_u32()) { n.kept_out.push(r.get_u64(data)) }
+    for _ in 0u32..r.get_upto(data, 8u32, MAX_MEMBERS) {
+        let x = Member { number: r.get(data, 32u32), slot: r.get_upto(data, 8u32, MAX_MEMBERS), name: r.get_text(data, MAX_NAME_BYTES), ticket: get_ticket(mut r, data), before: get_ticket(mut r, data), peer: get_maybe(mut r, data), heard_at: r.get(data, 32u32).to_u64() }
+        if get_maybe(mut r, data) is .Some(since) { x.away_since = .Some(since.to_u64()) }
+        x.told_away = r.get_flag(data)
+        x.other_files = r.get_flag(data)
+        x.account = r.get_u64(data)
+        for k in 0u64..4u64 {
+            let what = r.get_upto(data, 2u32, 2u32)
+            if what == 1u32 { x.wishes[k] = .Seat(r.get(data, 32u32)) } else if what == 2u32 { x.wishes[k] = .NoSeat }
+        }
+        for k in 0u64..4u64 { x.seats[k] = get_maybe(mut r, data) }
+        let steps = n.steps.to_u64()
+        if x.heard_at > steps || (x.away_since ?? 0u64) > steps { r.refuse() }
+        if x.number == 0u32 || x.number >= n.next || x.ticket.is_empty() || n.members.any({ o => o.member.slot == x.slot || o.member.number == x.number }) { r.refuse() }
+        let (state, input) = (r.get(data, 32u32), get_maybe(mut r, data))
+        n.members.push(NotedMember { member: x, state, input })
+    }
+    for _ in 0u32..r.get_upto(data, 8u32, std.num.max(MAX_MEMBERS, STRANGERS)) {
+        let x = NotedStranger { peer: r.get(data, 32u32), since: r.get(data, 32u32).to_u64(), account: r.get_u64(data), waits: r.get_flag(data) }
+        if x.since > n.steps.to_u64() || n.strangers.any({ o => o.peer == x.peer }) || n.members.any({ o => o.member.peer == .Some(x.peer) }) { r.refuse() }
+        n.strangers.push(x)
+    }
+    for _ in 0u32..r.get_upto(data, 16u32, MAX_KINDS * MAX_SLOTS) {
+        let bits = r.get(data, 4u32)
+        n.rows.push(NotedRow { used: bits & 1u32 == 1u32, there: bits & 2u32 == 2u32, life: bits >> 2u32 })
+    }
+    let same = n.edition.schema == plan.hash
+    if same { n.commands = read_commands(plan.command, n.now, mut r, data) }
+    if !r.fine() || (same && !r.done(data)) { fail note_differs("a whole note", "${data.len()} bytes that are none") }
+    n
+}
+
+priv fn read_guest_note(data: [u8]) -> GuestNote fails { core.Diagnostic } {
+    let r = open_note(data, NOTE_OF_GUEST)?
+    let n = GuestNote { ticket: get_ticket(mut r, data), peer: get_maybe(mut r, data), patience_s: r.get_upto(data, 16u32, DEV_SILENCE_S) }
+    if !r.done(data) { fail note_differs("a whole note", "${data.len()} bytes that are none") }
+    n
+}
+
+/// The bytes that are kept for this session. Empty for none.
+priv fn kept_note(key: u32) -> Vec<u8> needs { platform.Keeper } fails { core.Diagnostic } {
+    let into = Vec.filled<u8>(MAX_NOTE_BYTES, 0u8)
+    let length = platform.Keeper.noted(key, mut into).to_u64()
+    if length > MAX_NOTE_BYTES { fail note_differs("at most ${MAX_NOTE_BYTES} bytes", "${length}") }
+    into[0u64..length].to_vec()
+}
+
+/// `sausage dev` would keep the session, and cannot tell it from another.
+priv fn no_link(options: str) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "netcode.no_link", severity: "warning", path: options.clone(), field: "link", message: "the session does not say which it is, so it ends with the next reload, and a loop or a take does not have what it hears",
+        expected: "the link that it runs over", actual: "none", did_you_mean: "${options} { link: the platform.LinkId of the transport, .. }", fix: "name the link in ${options}; over a transport without links take a number of your own, such as platform.LinkId { raw: 1u32 }",
+    }
+}
