@@ -1,15 +1,16 @@
 # ADR 0121: VR Through OpenXR: One Pass for Both Eyes, Foveation, and Tracked Hands (`packages/xr`, `packages/openxr`)
 
 - **Date:** 2026-12-31
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-31, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0045](0045-render-look-post-processing-and-quality.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0084](0084-headless-replay.md), [ADR 0114](0114-web-stack.md), [ADR 0117](0117-custom-post-fx-and-data-render-targets.md)
 - **Requires:** [ADR 0120](0120-android-target.md) slices 1 and 2 for slice 5b, and slices 1 to 3 for slice 6 and those after it
 
-## Open questions
+## Open questions (all answered as recommended)
 
-1. **How does a game keep a look like an underwater volume on Quest?** Work after the scene is not foveated, and costs a trip through memory. Such work can run in tile memory, but only if it reads just its own pixel, and neither bgpu nor its shader compiler can do that today. *(Recommended: allow `post_fx` on Quest, at full or half resolution, and measure it on a headset in slice 5b. Build the way through tile memory (slice 9) only if the numbers ask for it.)*
-2. **Where do tracked poses live?** In `InputFrame`, so that takes, loops and replays have them, or in a service of their own? *(Recommended: in `InputFrame`. It makes each tick in memory 256 bytes larger, and raises both ABI numbers.)*
-3. **Is fixed foveation on by default?** Meta is [looking into a GPU crash on Quest 3](https://developers.meta.com/horizon/feedback/vr/investigations/1044460291548939/) with native Vulkan apps that use the runtime's density map, and names no way around it. *(Recommended: off until slice 7 has run for an hour on a headset with the OS of that day; then `Medium`.)*
+1. **How does a game keep a look like an underwater volume on Quest?** Work after the scene is not foveated, and costs a trip through memory. Such work can run in tile memory, but only if it reads just its own pixel, and neither bgpu nor its shader compiler can do that today. *(Recommended: allow `post_fx` on Quest, at full or half resolution, and measure it on a headset in slice 5b. Build the way through tile memory (slice 9) only if the numbers ask for it.)* **Answered on 2026-12-31:** allow `post_fx`, measure, then decide on slice 9.
+2. **Where do tracked poses live?** In `InputFrame`, so that takes, loops and replays have them, or in a service of their own? *(Recommended: in `InputFrame`. It makes each tick in memory 256 bytes larger, and raises both ABI numbers.)* **Answered on 2026-12-31:** in `InputFrame`.
+3. **Is fixed foveation on by default?** Meta is [looking into a GPU crash on Quest 3](https://developers.meta.com/horizon/feedback/vr/investigations/1044460291548939/) with native Vulkan apps that use the runtime's density map, and names no way around it. *(Recommended: off until slice 7 has run for an hour on a headset with the OS of that day; then `Medium`.)* **Answered on 2026-12-31:** off until slice 7 has run for an hour, then `Medium`.
 
 ## Context
 
@@ -183,3 +184,25 @@ Slices 1, 2 and ADR 0120's slice 1 depend on nothing and can start together.
 - **The bgpu patches** have to be carried through each update. They should be offered upstream, the order of viewport and pass first.
 - **Screen-space effects** (occlusion, sharpening, outlines) can differ between eyes, which is tiring. They take the middle of the picture for `ahead` too. Each is looked at in slice 3 and is off in VR until then.
 - Meta's performance numbers are its own, and for other engines.
+
+## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4
+
+### Slice 5a
+
+### Slice 5b
+
+### Slice 6
+
+### Slice 7
+
+### Slice 8
+
+### Slice 10

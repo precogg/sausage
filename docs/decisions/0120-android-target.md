@@ -1,13 +1,14 @@
 # ADR 0120: An Android Target (`packages/android_host`, APKs Without Gradle)
 
 - **Date:** 2026-12-31
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-31, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0074](0074-core-and-optional-modules.md), [ADR 0089](0089-content-packs-vfs-and-streaming.md), [ADR 0099](0099-one-reader-of-packs.md), [ADR 0114](0114-web-stack.md)
 
-## Open questions
+## Open questions (all answered as recommended)
 
-1. **Which GPU and physics stack on Android?** Only the pure-Blood one (`gpu_bgpu`, `box3d`, `audio_baudio`), or SDL3 and Jolt too? The first already links for arm64 without any C library of ours, and [ADR 0121](0121-openxr-stereo-and-6dof.md) needs it. The second would mean NDK builds of SDL3 and Jolt, and Java glue for SDL. *(Recommended: pure-Blood only. A game on Jolt needs a `box3d` target for Android, as it does for the web.)*
-2. **Which devices first?** Quest 3 and 3S, or phones too? Phones add touch, rotation, insets, photo export and many GPU drivers. *(Recommended: Quest first. Phones are slice 5, after touch input has a design of its own.)*
+1. **Which GPU and physics stack on Android?** Only the pure-Blood one (`gpu_bgpu`, `box3d`, `audio_baudio`), or SDL3 and Jolt too? The first already links for arm64 without any C library of ours, and [ADR 0121](0121-openxr-stereo-and-6dof.md) needs it. The second would mean NDK builds of SDL3 and Jolt, and Java glue for SDL. *(Recommended: pure-Blood only. A game on Jolt needs a `box3d` target for Android, as it does for the web.)* **Answered on 2026-12-31:** pure-Blood only.
+2. **Which devices first?** Quest 3 and 3S, or phones too? Phones add touch, rotation, insets, photo export and many GPU drivers. *(Recommended: Quest first. Phones are slice 5, after touch input has a design of its own.)* **Answered on 2026-12-31:** Quest first.
 
 ## Context
 
@@ -122,3 +123,13 @@ Without a key in the environment it signs with a debug key, which it makes with 
 - **Steam, ENet and voice** do not work on Android under this ADR. `sausage check` refuses them.
 - bgpu's own OpenGL search for Linux displays also runs on Android. `gpu_bgpu` asks for Vulkan only there.
 - An emulator does not replace a device: the one installed here is x86-64, and Blood names only arm64 for Android.
+
+## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4
