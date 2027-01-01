@@ -264,3 +264,29 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 - **`TouchScript` moved a finger at rest by the last bit** in some ticks. It now stays where it is.
 
 **What proves it:** `touch_pad_tests` in `input` plays the pad's rows of the table in section 2 with the real pad, `HostTouches` and a `SeatManager`, as they are, from saved states, and with a reload after every tick; then three fingers at once, and each way to win. `touch_pad_tests` in `input_ui` is the picture, `icons_tests` the sign, and `apply_tests` the options. Steps and drawing allocate nothing, by `@budget`. In `games/ragball`, `touch_tests` run, jump, dash and score by a script of touches, and a goal by a thumb ends as one by a stick does, to the last bit. Nobody has held the pad in their hands yet: sizes and places wait for slices 6 to 8.
+
+### Slice 4a
+
+2027-01-01. What a view does with fingers is in [fingers.blood](../../packages/ui/src/fingers.blood) of `ui`. `SAUSAGE_API_VERSION` and `BACKEND_ABI` stay, as no layout that a host or the runner reads has changed. **`Fingers` has more fields in a saved state,** and `TouchPad` has one, so the first reload with them goes by JSON.
+
+**Other than written above:**
+
+- **What a view finds for its next tick is a `platform.FingerNote` in `Fingers`:** the place on a slider's track, or what a `pointer_area` heard. There is room for 16, and a note is gone after the next tick, used or not.
+- **A slider sends one tick after a button would.** A view knows where the track is only once its layout is done, and the message is made where the slider is declared. So a tap on a track counts in the third tick.
+- **`take_fingers` and `show_fingers` are best called before `begin`.** `View.touch_insets` gives the insets for `begin`, in units of the view. `View.touch_units` says how large some points are where a widget is declared, in a stage too. `View.modal` comes after `begin`.
+- **A second finger on a slider or an area moves nothing.** On a button each finger sends, as eight taps in one tick are eight.
+- **Near a control, two more things count.** What lies over the place wins, unless layout has put it beside the control, and where a list does not let a click through, no finger gets through either. Right on a control that is off, the one beside it is not taken: nobody meant that.
+- **Seat 0's focus goes along with a finger** but does not show, so a key or a pad goes on from there.
+- **A mouse that moves while no finger is there came last,** so hovering is back. `note_other` is called by views, for what seat 0 presses, and by `TouchPad`, once when seat 0 goes to another device. Cancel does not count in a view, as it may be the system's Back.
+- **Whoever writes is in the text box, also in a new view.** Until now a view that did not know the focus ended the writing, unless the game had kept `ctx.focus`. This holds for the keyboard too.
+- **A tap does not wait for the keys of its tick,** as the click of a mouse does when somebody writes. It is a tick late already.
+- **On a touch screen `SeatStepResult.ui[0]` is always active,** or a phone without a keyboard could not answer the prompt for a lost pad. The frame of the game still has nobody in seat 0 then. `SeatPrompt.on_screen` says that the way on is the screen.
+- **`ui_probe` has `tap` and `touch_faults`** (`ui.small_target`, `ui.close_targets`). Of a slider it measures the row, as all of that takes hold of the track.
+
+**In the template:**
+
+- **The prompt for a lost pad has a button,** after 0.6 s as in `input_ui`, for a finger, a key and the mouse, and one to go on when the pad is back. While it blocks the game, `seat` puts what everybody presses for the prompt into the frame, without what the round reads.
+- **Buttons are 48 points high on a touch screen,** up to 150 units of 1080. The options then have 3 rows to a page and no explanations.
+- **It has no `TouchPad` and does not call `take_touches` yet.** No host gives fingers, and the round would lose the mouse that stands for one. Slice 6 does both, with the web template.
+
+**What proves it:** `touch_views_tests` in `input_ui` plays the table with two real views, the prompt, the real pad, a `SeatManager` and `HostTouches`, also a slider. It does so in nine ways: with 0, 1 and 3 draws between two ticks, with views that ran and with new ones, from saved states, and with a reload after every tick; all but the last leave the same state to the byte. `fingers_tests` in `ui` has what is inside one view: two buttons at once, dialogs, headings and empty stages, small buttons and a `Less` with a clip and at half scale, and seat 0 away. `play_tests` of the template tap through its menus and answer a lost pad in four ways. Ticks with fingers allocate nothing, by `@budget`. Nobody has touched a real screen yet.
