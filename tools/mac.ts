@@ -21,8 +21,8 @@ import { NATIVE } from "./lib/ci_plan";
 import { ROOT, capture, fail, run } from "./lib/run";
 
 // `bun tools/release.ts check` compares it with workspace.blood.
-const BLOOD = "0.0.28";
-const BLOOD_SHA256 = "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1";
+const BLOOD = "0.0.30";
+const BLOOD_SHA256 = "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed";
 const BUN = "1.5.0";
 const BUN_SHA256 = "f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67";
 const CMAKE = "4.5.2";

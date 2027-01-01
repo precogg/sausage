@@ -23,6 +23,37 @@ void sausage_android_queue_init(uint64_t queue);
 void sausage_android_end(uint64_t queue);
 size_t sausage_android_queue_bytes(void);
 
+/* ---- Input. As `InputKind`, `InputEvent` and `PadInfo` in src/pads.blood. A finger will be one more kind. */
+enum { INPUT_OTHER, INPUT_KEY, INPUT_JOYSTICK };
+/* X, Y, Z, RX, RY, RZ, HAT_X, HAT_Y, LTRIGGER, RTRIGGER, GAS, BRAKE of AMOTION_EVENT_AXIS_*. */
+enum { SAUSAGE_ANDROID_AXES = 12 };
+#define SAUSAGE_ANDROID_AXIS_LIST { 0, 1, 11, 12, 13, 14, 15, 16, 17, 18, 22, 23 }
+typedef struct {
+    uint32_t kind;
+    int32_t device;
+    uint32_t source;
+    int32_t action, code;
+    uint32_t repeat;
+    float axes[SAUSAGE_ANDROID_AXES];
+} SausageAndroidInput;
+typedef struct {
+    int32_t id; /* 0: none */
+    uint32_t vendor, product;
+    uint32_t axes; /* A bit for each axis that it has, by its place above. */
+    uint64_t fingerprint;
+} SausageAndroidPad;
+/* In a test's `axes`: a device that is no gamepad. */
+#define SAUSAGE_ANDROID_NO_PAD 0xffffffffu
+
+/* ---- Between the C files. The activity is NULL where there is none, and its second word in `java` a global reference. */
+struct ANativeActivity *sausage_android_activity(void);
+void sausage_android_java(uint64_t *out, size_t room);
+void *sausage_android_library(void);
+void sausage_android_set_input(void *queue);
+#ifdef __ANDROID__
+__attribute__((noreturn)) void sausage_android_stop(const char *why, const char *more);
+#endif
+
 /* Cuts text into lines for `tell`, which gets each with a zero at its end. Android's log cuts off what is longer than about 4000 bytes. */
 enum { SAUSAGE_ANDROID_LINE = 4000 };
 typedef struct {

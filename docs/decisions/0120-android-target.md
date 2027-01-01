@@ -141,6 +141,29 @@ Built and tested without a device. **The proof on a Quest 3 has not run**, so th
 
 ### Slice 2
 
+Built and tested without a device. **Nothing of the acceptance proof has run on a headset**, so this slice is not done. The commands are in [sandbox_android](../../examples/sandbox_android/README.md).
+
+- **`open_slices` makes the same library as packs in a folder,** so a game reads them through `assets.Live`. `Library.open_slices` is the same for `desktop_io.Loader`, which needs descriptors of its own. Which packs may be missing follows the rules for packs in memory of [ADR 0114](0114-web-stack.md). Mods, optional packs that come later and `stage` find nothing, as no folder is looked into.
+- **`PackSlice.of` takes the open file itself** and not its number, so that only `android_host` in Ring 2 touches raw descriptors.
+- **A place that is not in its file,** a file that is there twice, and a name that is there twice are `content.bad_slice`.
+- **A missing descriptor is taken for compression,** as Android does not say why there is none. Only too many open files is told apart, as `android.pack_unread`.
+- **`android_host` names the folders** (`folders()`), and the app gives them to `desktop_io`. `find_storage` and `error_dialog` know Android by `ANDROID_ROOT` and `ANDROID_DATA`, which the system sets for each app: the first fails with `storage.android`, and the second writes to the log. `HostFacts` is not there yet, and would not reach a start that fails before the host is open.
+- **The writes of `desktop_io` are not forced to the disk.** Blood 0.0.28's `write_atomic` renames without `fsync`, which [ADR 0028](0028-save-data-and-storage-paths.md) asks for. A killed process loses nothing. A battery that is pulled out may cost the last save, on a desktop too.
+- **Saves on a pause** need nothing new: the pump of slice 1 holds Android until the game comes back to it. A test now shows the order.
+- **On the desktop, from an APK with 150 MB of packs:** opening 2 packs took less than 2 MB, and reading all 32 assets left about 5 MB with the allocator, about one of the largest. Ten times open and closed left no file open. A program killed 20 times while it wrote saves had the last one whole each time.
+- **Size of the sandbox's APK** with `render` and `box3d`: 20.3 MB for debug and 9.6 MB for release, with sound.
+
 ### Slice 3
+
+Built and tested without a device. **The proof on a Quest 3 has not run**, so this slice is not done. The commands are in [sandbox_android](../../examples/sandbox_android/README.md#sound-gamepads-and-facts).
+
+- **AAudio has no callback of ours.** The thread that already fed PulseAudio and ALSA writes to the stream without waiting. So nothing of ours can block AAudio's thread, and a lost stream is never replaced from there. The thread sees the loss as a failed write, as the stream's state, or as a second without progress. The buffer is 20 ms.
+- **`libaaudio.so` decides** that this is Android. PulseAudio and ALSA are not tried after it, even if it fails.
+- **The game connects focus and sound** with `use_sound`, `may_sound` and `set_active`, as neither package knows the other.
+- **Nobody tells the host of a lost focus** while the game stays in front, as a listener needs a Java class. Focus is asked for on resume and when the window gets it back, every second while it is refused, and given back on a pause.
+- **Pads are found by asking twice a second,** as a listener for devices needs Java too. A pad that speaks before that is asked for at once. Rumble, keyboards and mice are not there.
+- **A headset is known** by the mode of its interface, its features or its maker. Which of them a Quest 3 answers to is not known yet.
+- **`SAUSAGE_API_VERSION` is 51 and `BACKEND_ABI` is 6.** `HostFacts` kept its 36 bytes, as `android` took the place of padding. Only the numbers tell an old library from a new one.
+- **The pad pushes the cube** of the sandbox, since both slices are one app.
 
 ### Slice 4

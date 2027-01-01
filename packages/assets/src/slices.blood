@@ -1,0 +1,92 @@
+/// Packs that are parts of files which somebody else has opened (ADR 0120): an app on Android gets its packs as places inside the APK, and
+/// has no folder to look into.
+namespace assets
+
+/// The pack `id`, which is `len` bytes of an open file from `start` on.
+///
+/// It owns that file, which is why `of` takes it. Whoever passes it to `open_slices` must not use it any more, whatever comes back.
+pub struct PackSlice {
+    pub id: str = ""
+    /// A `std.hot` box with the `std.os.Fd`, as a list cannot hold one. 0 is none.
+    priv file: u64 = 0u64
+    pub start: u64 = 0u64
+    pub len: u64 = 0u64
+    /// For messages. Nothing is opened by it.
+    pub path: str = ""
+}
+/// Without memory for it the file is closed, and `open_slices` refuses the slice.
+pub fn PackSlice.of(id: str, move file: std.os.Fd, start: u64, len: u64, path: str = "") -> PackSlice needs { std.sys.Fs } {
+    let held = match std.hot.try_box_new<std.os.Fd>(move file) { .Ok(h) => h, .Err(f) => { std.sys.Fs.close_quiet(move f); 0u64 } }
+    PackSlice { id: id.clone(), file: held, start, len, path: path.clone() }
+}
+priv fn PackSlice.place(s: PackSlice) -> str { if s.path.is_empty() { pack_path("packs", s.id) } else { s.path.clone() } }
+
+/// For who has slices and no use for them: one of several could not be had, for example. A file that is there twice is closed once.
+pub fn close_slices(slices: [PackSlice]) needs { std.sys.Fs } {
+    for i in 0..slices.len() { if slices[i].file != 0u64 && !same_file_before(slices, i) { close_boxed(slices[i].file) } }
+}
+priv fn same_file_before(slices: [PackSlice], i: u64) -> bool { slices[0..i].any({ x => x.file == slices[i].file }) }
+
+/// As `Session.open_slices`, for a loader that reads in the background. It needs files opened for it alone.
+pub fn Library.open_slices(own: OwnBuild, slices: Vec<PackSlice>) -> Library needs { std.sys.Fs } fails { core.Diagnostic } {
+    let l = Library {}
+    // What no pack has taken yet. Until then it is closed here.
+    let left = slices.clone()
+    try { l.take_slices(own, slices, mut left)? } catch { d => { close_slices(left); l.close(); fail d } }
+    l
+}
+
+priv fn bad_slice(s: PackSlice, field: str, message: str, expected: str, actual: str) -> core.Diagnostic {
+    core.Diagnostic { code: "content.bad_slice", path: s.place(), field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: "pass each pack once, with a file opened for it alone and its place in that file" }
+}
+
+priv fn Library.take_slices(mut l: Library, own: OwnBuild, slices: [PackSlice], mut left: Vec<PackSlice>) needs { std.sys.Fs } fails { core.Diagnostic } {
+    for i in 0..slices.len() {
+        let s = slices[i]
+        if s.file == 0u64 { fail bad_slice(s, "file", "the pack ${shown(s.id)} has no open file", "a file from `PackSlice.of`", "none") }
+        if same_file_before(slices, i) { fail bad_slice(s, "file", "two packs have one open file, which each would close", "a file opened for each", "the same twice") }
+        if slices[0..i].any({ x => x.id == s.id }) { fail bad_slice(s, "id", "two packs have one name", "a name for each", shown(s.id)) }
+    }
+    check_own(own, pack_path("packs", BOOT_PACK))?
+    let at = slices.to_vec().find_index({ s => s.id == BOOT_PACK }) ?? fail missing_pack(BOOT_PACK, pack_path("packs", BOOT_PACK))
+    l.open_slice(slices[at], mut left)?
+    let c = catalog_in(l.packs[0])?
+    check_build(c, own, l.packs[0].path)?
+    let others: Vec<PackProblem> = []
+    for s in slices {
+        if s.id == BOOT_PACK { continue }
+        let x = c.packs.find({ x => x.id == s.id }) ?? fail damaged_pack(s.id, s.place(), bad_catalog("id", "the catalog names no such pack", "a pack of this build", shown(s.id)))
+        l.open_slice(s, mut left)?
+        let last = l.packs.len() - 1
+        try { check_pack(x, l.packs[last].pack, s.place())? } catch { d => {
+            if d.code != OTHER_BUILD || !c.may_come_later(x.id) { fail d }
+            others.push(PackProblem { pack_id: x.id.clone(), what: left_out(c, x, d.path, "the pack ${d.actual}") })
+            let p = l.packs.pop() ?? fail d
+            p.close()
+        } }
+    }
+    let held = c.in_memory("packs", [p.pack.meta.id.clone() for p in l.packs], mut others)?
+    l.now = l.stacked(1u64, c, held)
+    l.begin_mods(ModSource {}, ModHost.of(c, held))
+    // This closes what an optional pack without its patch leaves, and works out what counts for the simulation.
+    l.take_mods()
+    for p in others { if !held.contains(p.pack_id) && c.may_come_later(p.pack_id) { l.later.note(p.pack_id, p.what) } }
+    l.shipped = .Some(Shipped { folder: "", catalog: c, handed: true })
+}
+
+/// Opens one, which is in `l` and no longer in `left` from then on, or still in `left` when it fails.
+priv fn Library.open_slice(mut l: Library, s: PackSlice, mut left: Vec<PackSlice>) needs { std.sys.Fs } fails { core.Diagnostic } {
+    let path = s.place()
+    let found = std.hot.with_box<std.os.Fd, Result<Pack, core.Diagnostic>>(s.file) { file => try {
+        let size = std.sys.Fs.size(file) ?? fail damaged_pack(s.id, path, unreadable(path))
+        // In this order nothing can overflow.
+        if s.start > size || s.len > size - s.start || s.len < HEADER_BYTES { fail bad_slice(s, "start", "the pack ${shown(s.id)} does not lie in its file", "at least ${HEADER_BYTES} bytes, all of them in the ${size} of the file", "${s.len} bytes from ${s.start} on") }
+        let pack = try { Pack.open_at(file, path, s.start, s.len, PackLimits {})? } catch { d => fail damaged_pack(s.id, path, d) }
+        if pack.meta.id != s.id { fail damaged_pack(s.id, path, core.Diagnostic { field: "id", message: "it is another pack", expected: s.id.clone(), actual: shown(pack.meta.id) }) }
+        .Ok(move pack)
+    } catch { d => .Err(d) } }
+    let pack = match move found { .Ok(p) => move p, .Err(d) => fail d }
+    left.retain { x => x.file != s.file }
+    l.last_mount += 1
+    l.packs.push(OpenPack { mount: l.last_mount, path, pack: move pack, file: s.file })
+}
