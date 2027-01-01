@@ -86,3 +86,13 @@ test("--compile-only makes the pipelines of all views and gives the GPU nothing 
   expect(r.lines).not.toContain("submit");
   expect(r.lines).not.toContain("begin");
 }, 60_000);
+
+// NVIDIA's compiler (580.178.04) writes another header in each run, or crashes, for a vertex shader that reads `view_index` and writes a
+// point size. Only points need that size, so bgpu leaves it out of pipelines with views that draw none.
+test("a vertex shader for views writes no point size", () => {
+  const r = run(["--compile-only", "--samples", "1"], "point-size");
+  expect(r.code).toBe(0);
+  const shaders = r.lines.filter(l => l.startsWith("vertex "));
+  // Three pipelines with views, one of which does not read `view_index`, and one without views.
+  expect(shaders).toEqual(["vertex view_index 1 point_size 0", "vertex view_index 0 point_size 0", "vertex view_index 1 point_size 0", "vertex view_index 0 point_size 1"]);
+}, 60_000);
