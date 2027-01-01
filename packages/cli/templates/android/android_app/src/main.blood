@@ -1,0 +1,133 @@
+namespace android_app
+
+priv struct Play {
+    state: game.GameState = game.GameState {}
+    show: game.GameShow = game.GameShow {}
+    keeper: Keeper = Keeper {}
+    input: platform.InputFrame = platform.InputFrame {}
+    polls: platform.PadPolls = platform.PadPolls.new()
+    /// Whether a tick ran since the last poll: a Back, or a press that a finger stands for, stays until a tick saw it.
+    ticked: bool = false
+    back_was: bool = false
+    clock: core.FixedStep = core.FixedStep.hz(game.HZ)
+    last: f64 = 0.0
+    muted: bool = false
+}
+
+/// `android_host` calls this on a thread of its own. When it returns, the activity ends. What goes to stderr is in Android's log.
+@export("sausage_android_main")
+pub fn start() {
+    provide { std.sys.Host, std.sys.Threads.Live, std.Unsafe, std.os.Libc } { provide { android_host.Android, android_host.Device, audio_baudio_native.Threads, bgpu.Gpu, std.Log.Null } {
+        try {
+            let host = android_host.Session.open()?
+            defer host.close()
+            // `game.seat` has the pads.
+            host.set_auto_seats(false)
+            let files = host.open_packs()?
+            defer files.close()
+            let disk = desktop_io.SaveDisk.open(host.folders()?)?
+            defer { if !disk.close() { std.sys.Stdio.eprintln("the last save may be lost: the disk took too long") } }
+            let .Some(window) = host.first_window() else { return }
+            let gpu = try { gpu_bgpu.Session.native(.Android { window: window.raw }, window.width, window.height, false)? } catch { e => fail core.Diagnostic { code: "gpu.no_device", message: e.text() } }
+            defer gpu.close()
+            let view = provide { gpu_bgpu.Live(gpu) } { render.Session.open(render.Look {})? }
+            defer { provide { gpu_bgpu.Live(gpu) } { view.close() } }
+            let mixer = audio_baudio.Mixer.open()?
+            defer mixer.close()
+            let output: Option<audio_baudio_native.Output> = try { .Some(audio_baudio_native.Output.open()?) } catch { d => { std.sys.Stdio.eprintln(d.format_human()); .None } }
+            defer { if move output is .Some(o) { o.close() } }
+            host.use_sound()
+            let p = Play {}
+            provide { desktop_io.SaveStore(disk), desktop_io.OptionFile(disk) } { p.keeper = Keeper.open(mut p.state) }
+
+            // The game's first assets load while the driver makes its pipelines. The layers of the GPU are made for each picture, as the pump
+            // may take the window away from it, and give it another.
+            let (boot, more, loaded) = (render.Boot.new(render.BootLook {}), true, false)
+            while more || !loaded {
+                if host.pump(mut gpu) is .Quit { return }
+                let w = host.lifecycle().window
+                provide { gpu_bgpu.Live(gpu), assets.Live(files.handle), android_host.Input(host.handle), audio_baudio.Live(mixer.handle) } { provide { render.Live(view.handle) } {
+                    more = boot.frame(view, w.width, w.height)
+                    if !loaded { game.on_reload(mut p.state, mut p.show); loaded = true }
+                } }
+                desktop_io.sleep_ns(2_000_000)
+            }
+            for d in p.show.problems { std.sys.Stdio.eprintln(d.format_human()) }
+            if files.last_error() is .Some(d) { fail d }
+            p.last = host.seconds()
+
+            while !p.state.quit {
+                let step = host.pump(mut gpu)
+                if step is .Quit { break }
+                provide { desktop_io.SaveStore(disk), desktop_io.OptionFile(disk) } {
+                    if step is .Suspended {
+                        // Nobody plays while a call comes in. Android may end the app while it sleeps, which begins with the next pump.
+                        if p.state.phase.current == .Play { p.state.turn_to(.Pause) }
+                        p.keep(disk)
+                    } else { p.keeper.follow(p.state, wall_ms(), 1.0f32 / game.HZ.to_f32()) }
+                }
+                if step is .Suspended {
+                    if output is .Some(o) { o.set_active(false) }
+                    continue
+                }
+                provide { android_host.Host(host.handle), assets.Live(files.handle), audio_baudio.Live(mixer.handle), platform.HapticsNull, platform.TelemetryNoop } {
+                    let ticks = p.advance(host)
+                    p.sound(host, mixer, output, ticks)
+                    provide { gpu_bgpu.Live(gpu) } { provide { render.Live(view.handle) } {
+                        game.draw(p.state, mut p.show, core.Rect.new(0.0f32, 0.0f32, p.input.view_w.to_f32(), p.input.view_h.to_f32()))
+                    } }
+                }
+                if view.last_error() is .Some(d) { fail d }
+                for x in files.take_pack_problems() { std.sys.Stdio.eprintln(x.format_human()) }
+            }
+            provide { desktop_io.SaveStore(disk), desktop_io.OptionFile(disk) } { p.keep(disk) }
+        } catch {
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("cannot access ${path}"),
+            d => std.sys.Stdio.eprintln(d.format_human()),
+        }
+    } }
+}
+
+/// What came in since the last time, and the ticks that are due. Returns how many.
+priv fn Play.advance(mut p: Play, host: android_host.Session) -> u32 needs { android_host.Android, platform.Audio, platform.Haptics, platform.Telemetry } {
+    p.input = p.input.followed_by(host.poll_after(p.input, p.ticked))
+    let raw = [platform.RawPadState {}; 8]
+    let _ = host.poll_raw_pads(mut raw)
+    p.polls.add(raw)
+    // It stands still while the game sleeps.
+    let now = host.seconds()
+    let ticks = p.clock.advance(std.num.clamp(now - p.last, 0.0, 0.1).to_f32())
+    p.last = now
+    p.ticked = ticks > 0
+    for _ in 0..ticks {
+        let seated = game.seat(mut p.state, p.polls.pads, p.input)
+        // Back goes a page back, and from the first one out of the game.
+        let back = seated.frame.seats[0].ui_buttons & platform.UI_BACK != 0u32
+        if back && !p.back_was && p.state.phase.current == .Title && !p.state.menu.options { p.state.quit = true }
+        p.back_was = back
+        game.tick(mut p.state, mut p.show, seated.frame)
+        // A press counts in one tick, and what is held in each.
+        p.input = p.input.after_tick()
+        p.polls.after_tick()
+    }
+    ticks
+}
+
+priv fn Play.sound(mut p: Play, host: android_host.Session, mixer: audio_baudio.Mixer, output: Option<audio_baudio_native.Output>, ticks: u32) needs { std.sys.Stdio } {
+    if output is .Some(o) {
+        o.set_active(host.may_sound())
+        try { let _ = o.pump(mixer)?; p.muted = false; return } catch { d => { if !p.muted { std.sys.Stdio.eprintln(d.format_human()) }; p.muted = true } }
+    }
+    mixer.skip(ticks * (48000u32 / game.HZ))
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000i64).to_u64() }
+
+/// All that changed is on the disk after this, or the log says that it is not.
+priv fn Play.keep(mut p: Play, disk: desktop_io.SaveDisk) needs { std.sys.Clock, std.sys.Stdio, platform.SaveStore, platform.OptionStore } {
+    p.keeper.follow(p.state, wall_ms(), 0.0f32)
+    let _ = p.keeper.saves.drain(200u32, { => desktop_io.sleep_ns(5_000_000) })
+    if disk.flush(1500u64) is .Pending { std.sys.Stdio.eprintln("the last save may be lost: the disk took too long") }
+    for d in p.keeper.problems { std.sys.Stdio.eprintln(d.format_human()) }
+    p.keeper.problems.clear()
+}
