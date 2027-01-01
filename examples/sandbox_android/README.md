@@ -1,8 +1,8 @@
 # sandbox_android
 
-A flat app for Android in which a lit cube falls, again and again ([ADR 0120](../../docs/decisions/0120-android-target.md), slices 1 to 3). Its size and colour come from a pack in the APK, and how often it fell is kept in a save. The left stick of a gamepad pushes it over the ground, and the south button beeps. The app hums quietly all the time, so that a gap can be heard. A texture of four points, made once and shown in the corner, is drawn into a small target after each new window and read back, and the log says whether it is still right.
+A flat app for Android in which a lit cube falls, again and again ([ADR 0120](../../docs/decisions/0120-android-target.md), slices 1 to 4). Its size and colour come from a pack in the APK, and how often it fell is kept in a save. The left stick of a gamepad pushes it over the ground, and the south button beeps. The app hums quietly all the time, so that a gap can be heard. A texture of four points, made once and shown in the corner, is drawn into a small target after each new window and read back, and the log says whether it is still right.
 
-`quest/` is the app for Android and `app/` the same on a desktop without a window. `cube/` and `picture/` are what both play and draw, and `mistake/` is one wrong call to Vulkan, to see that its complaint can be read.
+`quest/` is the app for Android and `app/` the same on a desktop without a window. `cube/` and `picture/` are what both play and draw, and `mistake/` is one wrong call to Vulkan, to see that its complaint can be read, and two crashes, to see that they get their names.
 
 ```sh
 export ANDROID_HOME=...      # with the NDK, build tools 35 or later and platform 34
@@ -11,7 +11,7 @@ export ANDROID_HOME=...      # with the NDK, build tools 35 or later and platfor
 ../../build/sausage build --target quest     # build/quest/sandbox_android.apk
 ```
 
-`bun tools/android_proof.ts` in the engine's folder builds and inspects the APK without a device. It opens the packs of the APK at their places in it, reads 150 MB of them, and ends a program that writes saves 20 times. It leaves three APKs in `build/android_proof/` there, which the run below uses.
+`bun tools/android_proof.ts` in the engine's folder builds and inspects the APK without a device. It opens the packs of the APK at their places in it, reads 150 MB of them, and ends a program that writes saves 20 times. It also signs releases with keys that it makes and deletes, and names a made-up crash. Its APKs and their symbols stay in `build/android_proof/` there, which the run below uses.
 
 ## The run on a headset
 
@@ -129,3 +129,38 @@ adb logcat -d -s sausage | grep -E 'facts:|sound'
   ```
 
 - **Headphones.** Plug them in and pull them out while it hums, three times. The hum goes on in the other place within about a second, and `streams` grows in the next line.
+
+## A release, and a crash
+
+Run `bun tools/android_proof.ts` first, all in one go: it makes new keys each time, and APKs of two runs do not replace each other. `update_1.apk` and `update_2.apk` have the same key and the version codes 1 and 2, and `other_key.apk` has another key and 3.
+
+```sh
+adb uninstall $ID
+adb install $PROOF/update_1.apk; adb logcat -c
+adb shell am start -n $APP; sleep 15
+adb shell input keyevent KEYCODE_HOME; sleep 2
+adb logcat -d -s sausage | grep saved: | tail -1     # saved: {"starts":1,"falls":3,"writes":1}
+adb install -r $PROOF/update_2.apk                   # Success
+adb shell dumpsys package $ID | grep versionCode     # versionCode=2
+adb shell am start -n $APP; sleep 5
+adb logcat -d -s sausage | grep kept: | tail -1      # kept: the same numbers, as an update leaves the saves
+adb install -r $PROOF/other_key.apk                  # INSTALL_FAILED_UPDATE_INCOMPATIBLE
+adb install -r $PROOF/update_1.apk                   # INSTALL_FAILED_VERSION_DOWNGRADE
+```
+
+**Crashes.** The app of `update_2.apk` is still there, and its library has no names. 1 is an index out of range, which Blood stops, and 2 a wrong address, which the processor does. Both come 60 frames after the start.
+
+```sh
+adb shell setprop debug.sausage.crash 1; adb shell am force-stop $ID; adb shell am start -n $APP; sleep 8
+../../build/sausage crash --symbols $PROOF/update_2.symbols
+adb shell setprop debug.sausage.crash 2; adb shell am force-stop $ID; adb shell am start -n $APP; sleep 8
+../../build/sausage crash --symbols $PROOF/update_2.symbols
+../../build/sausage crash --symbols $PROOF/debug.symbols        # error[android.other_symbols]
+adb shell setprop debug.sausage.crash 0
+adb uninstall $ID
+```
+
+- The first has `signal 6 (SIGABRT)`, and under it `the game stopped with a fault: trap: bounds_check in mistake:mistake.pick` with the file and the line that ends with `the wrong index`. Blood has left the stack by then, so the trace below names only the host.
+- The second has `signal 11 (SIGSEGV)` and begins with `#00 mistake.poke`, at the line of [mistake.blood](mistake/src/mistake.blood) that ends with `the wrong address`. `mistake.crash` and `quest.start` stand below it. If they do not, the device could not walk up the stack: keep what `adb logcat -d -b crash` says.
+
+`adb logcat -d -b crash > crash.txt` keeps a crash for later, and `sausage crash crash.txt` reads it. Record the run with `bun tools/compat.ts pass android-release --by NAME` in the engine's folder.

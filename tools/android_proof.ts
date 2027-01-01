@@ -1,10 +1,12 @@
 /**
- * What can be shown of the Android target without a device (ADR 0120): the host's C against stand-ins, the APKs, and the sandbox's packs, saves
- * and picture on this machine. Needs ANDROID_HOME with the NDK, a JDK, and clang.
- * The run on a device is in examples/sandbox_android/README.md. This never starts `adb`, and signs with keys of its own under build/.
+ * What can be shown of the Android target without a device (ADR 0120): the host's C against stand-ins, the APKs, a release with
+ * its key, symbols and crashes, and the sandbox's packs, saves and picture on this machine. Needs ANDROID_HOME with the NDK, a JDK, and clang.
+ * The run on a device is in examples/sandbox_android/README.md. This never starts `adb`, and signs with keys of its own, which it
+ * deletes at the end.
  */
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { keyFolder, proveRelease } from "./lib/android_release";
 import { fail, ROOT } from "./lib/run";
 
 const sdk = process.env.ANDROID_HOME ?? process.env.ANDROID_SDK_ROOT ?? fail("set ANDROID_HOME");
@@ -13,7 +15,7 @@ const bin = join(newest(join(sdk, "ndk")), "toolchains/llvm/prebuilt/linux-x86_6
 const tools = newest(join(sdk, "build-tools"));
 const out = join(ROOT, "build/android_proof");
 mkdirSync(out, { recursive: true });
-const env = { ...process.env, ANDROID_HOME: sdk, ANDROID_USER_HOME: join(out, "user") };
+const env = { ...process.env, ANDROID_HOME: sdk, ANDROID_USER_HOME: "" };
 
 function run(cmd: string[], { cwd = ROOT, more = {}, ok = true } = {}): string {
   const r = Bun.spawnSync(cmd, { cwd, env: { ...env, ...more }, stdout: "pipe", stderr: "pipe", timeout: 600_000 });
@@ -33,6 +35,8 @@ if (asked > 0) {
   const r = Bun.spawnSync([app, "--compare", resolve(process.argv[asked + 1] ?? fail("--compare FILE"))], { cwd: game, stdout: "inherit", stderr: "inherit" });
   process.exit(r.exitCode ?? 1);
 }
+
+const keys = (env.ANDROID_USER_HOME = keyFolder());
 
 // 1. The callbacks, with stand-ins for the system. The NDK's headers need a few words that only its own libc has.
 const host = join(ROOT, "packages/android_host");
@@ -85,9 +89,8 @@ console.log(`java: ${java.size} methods are in the SDK as they are called, and a
 // 2. The APKs of the example, looked at by the SDK's own tools and not by the command that made them.
 const cli = join(ROOT, process.platform === "win32" ? "build/sausage.exe" : "build/sausage");
 if (!process.argv.includes("--no-cli")) run(["blood", "build", "packages/cli", "-o", cli]);
-const store = join(out, "release.keystore");
-if (!existsSync(store))
-  run(["keytool", "-genkeypair", "-keystore", store, "-storepass", "proof-only", "-alias", "proof", "-keyalg", "RSA", "-validity", "10000", "-dname", "CN=Proof"]);
+const store = join(keys, "release.keystore");
+run(["keytool", "-genkeypair", "-keystore", store, "-storepass", "proof-only", "-alias", "proof", "-keyalg", "RSA", "-validity", "10000", "-dname", "CN=Proof"]);
 const key = { SAUSAGE_ANDROID_KEYSTORE: store, SAUSAGE_ANDROID_KEY_ALIAS: "proof", SAUSAGE_ANDROID_KEYSTORE_PASSWORD: "proof-only" };
 run([cli, "sync"], { cwd: game });
 for (const release of [false, true]) {
@@ -111,6 +114,8 @@ for (const release of [false, true]) {
   const needed = [...elf.matchAll(/\(NEEDED\).*\[(.+)\]/g)].map((m) => m[1]);
   console.log(`${release ? "release" : "debug"}: ${(Bun.file(apk).size / 1e6).toFixed(1)} MB, needs ${needed.join(", ")}`);
 }
+await proveRelease({ cli, game, out, bin: join(bin, "bin"), tools, keys, env });
+
 // 3. What the app does with its packs and saves, by the same code on this machine. A zip says where each file begins.
 function places(apk: string): string[] {
   const b = readFileSync(apk);
@@ -158,7 +163,7 @@ run(["unzip", "-o", "-q", join(out, "debug.apk"), "assets/base.patty", "-d", par
 cpSync(join(out, "debug.apk"), `${small}.next`);
 run(["jar", "-uMf", `${small}.next`, "-C", parts, "assets/base.patty"]);
 run([join(tools, "zipalign"), "-P", "16", "-f", "4", `${small}.next`, small]);
-run([join(tools, "apksigner"), "sign", "--ks", join(out, "user/debug.keystore"), "--ks-pass", "pass:android", "--v4-signing-enabled", "false", small]);
+run([join(tools, "apksigner"), "sign", "--ks", join(keys, "debug.keystore"), "--ks-pass", "pass:android", "--v4-signing-enabled", "false", small]);
 rmSync(`${small}.next`);
 need(run(["unzip", "-v", small]), /Defl.*assets\/base\.patty/, /Stored .*assets\/boot\.patty/, /Stored .*libgame\.so/);
 
