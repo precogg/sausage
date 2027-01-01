@@ -1,9 +1,10 @@
 // ADR 0122, slice 5: `sausage touch` plays a round, and `state.json` names the owner in each step. Run with bun test ./tools/touch_round.test.ts.
 // It plays examples/touch_round without a window, on lavapipe, so that the GPU of this machine has no part in it. What the overlay looks
 // like is left in build/touch_round/overlay.png.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, expect } from "bun:test";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { beforeAll, test } from "./lib/linux_test";
 
 const ROOT = join(import.meta.dir, "..");
 const SAUSAGE = join(ROOT, "build/sausage");

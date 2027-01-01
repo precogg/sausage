@@ -1,9 +1,10 @@
 // ADR 0121, slice 8: panels of both kinds at a desk. Run with bun test ./tools/panels.test.ts. It draws on lavapipe alone, never on the GPU of
 // this machine, as views lost the device on NVIDIA's driver. With Monado they are in openxr.test.ts.
 // Pictures of each step stay in build/panels/.
-import { afterEach, beforeAll, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { beforeAll, test } from "./lib/linux_test";
 
 const ROOT = join(import.meta.dir, "..");
 const SAUSAGE = join(ROOT, "build/sausage");

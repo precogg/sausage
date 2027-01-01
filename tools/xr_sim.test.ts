@@ -1,9 +1,10 @@
 // ADR 0121, slice 3: a game for a headset at a desk. Run with bun test ./tools/xr_sim.test.ts.
 // It plays examples/eyes_proof/play with SAUSAGE_XR=sim on lavapipe alone, never on the GPU of this machine, as views lost the device on
 // NVIDIA's driver. What the window shows is left in build/xr_sim/eyes.png.
-import { afterEach, beforeAll, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { beforeAll, test } from "./lib/linux_test";
 
 const ROOT = join(import.meta.dir, "..");
 const SAUSAGE = join(ROOT, "build/sausage");

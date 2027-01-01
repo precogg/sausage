@@ -1,10 +1,11 @@
 // ADR 0121, slice 5a. Run with bun test ./tools/quest.test.ts. What draws both eyes in one pass runs on lavapipe alone, never on the GPU of
 // this machine, as views lost the device on NVIDIA's driver. One eye by itself has no views, so that runs on the machine's GPU too:
 // lavapipe has no 2 samples.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, expect } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { beforeAll, test } from "./lib/linux_test";
 
 const ROOT = join(import.meta.dir, "..");
 const LAVAPIPE = process.env.LAVAPIPE_ICD ?? ["/usr/share/vulkan/icd.d/lvp_icd.json", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"].find(existsSync);

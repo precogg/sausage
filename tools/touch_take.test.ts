@@ -7,9 +7,10 @@
  *
  * The video and two of its frames stay in build/touch_take/.
  */
-import { beforeAll, expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { beforeAll, test } from "./lib/linux_test";
 import { program, ROOT } from "./lib/run";
 
 const GAME = join(ROOT, "examples/sandbox_touch");

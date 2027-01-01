@@ -6,10 +6,11 @@
  *
  * Pictures of each page go to build/touch_web/.
  */
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, expect } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Chrome, findChrome, type Page, startChrome } from "./lib/chrome";
+import { beforeAll, test } from "./lib/linux_test";
 import { program, ROOT } from "./lib/run";
 
 const GAME = join(ROOT, "examples/sandbox_touch");
