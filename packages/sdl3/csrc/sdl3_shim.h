@@ -55,6 +55,17 @@ typedef struct SgXrInput {
     SgXrHand hands[2];
 } SgXrInput;
 
+// platform.Touch and platform.TouchInput. SDL gives no fingers yet, so a frame from here has none: all 0, as `TouchInput {}` is.
+typedef struct SgTouch {
+    uint32_t id, flags;
+    float from_x, from_y, x, y;
+} SgTouch;
+typedef struct SgTouchInput {
+    uint32_t count;
+    float points, safe[4];
+    SgTouch all[8];
+} SgTouchInput;
+
 typedef struct SgInputFrame {
     SgSeatInput seats[SG_SEATS];
     uint32_t quit;
@@ -66,6 +77,7 @@ typedef struct SgInputFrame {
     uint32_t text_len;
     uint32_t dropped;
     SgXrInput xr;
+    SgTouchInput touch;
 } SgInputFrame;
 
 typedef struct SgRawPad {

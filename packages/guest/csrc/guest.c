@@ -36,6 +36,7 @@ void sausage_guest_keep_shared(void) { g->keep_shared(g->ctx); }
 
 void sausage_guest_poll(void *input_frame, size_t count) { g->poll(g->ctx, input_frame, count); }
 uint32_t sausage_guest_bind_keys(const void *bindings, size_t count) { return g->bind_keys(g->ctx, bindings, count); }
+void sausage_guest_take_touches(uint32_t on) { g->take_touches(g->ctx, on); }
 uint32_t sausage_guest_key_label(uint32_t scancode, uint8_t *out, size_t out_len) { return g->key_label(g->ctx, scancode, out, out_len); }
 
 uint32_t sausage_guest_add_static_box(float px, float py, float pz, float hx, float hy, float hz, float friction) {

@@ -34,6 +34,8 @@
  * In 3D there is a ball around the middle of the game's picture that moves a little, and a box behind it at even ticks. In the right pane
  * there is a post.
  * Built with KEEPER and XR its state also follows the poses of a headset: see State.
+ * Built with KEEPER and TOUCH it takes the fingers of a touch screen and its state follows them: see State. TAKE=0 makes it say that it takes
+ * none, and NO_TAKE that it says nothing. A tick 673 wide asks for none any more. With TRAP_ON_RELOAD it says so and then traps.
  * Built with TABLE it takes a table of that version only, as packages/guest did when the version was that.
  */
 #include <stdlib.h>
@@ -50,8 +52,10 @@
 typedef struct { uint32_t words[16]; } Seat;
 /* platform.XrInput: head and hands begin after three numbers, and a hand has 25. */
 typedef struct { uint32_t flags, buttons, touches; float head[7]; struct { uint32_t flags; float grip[7], aim[7], velocity[3], spin[3], trigger, squeeze, stick_x, stick_y; } hands[2]; } Xr;
-typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[44]; Xr xr; } Input;
-_Static_assert(offsetof(Input, view_w) == 260 && offsetof(Input, xr) == 440 && sizeof(Xr) == 240 && sizeof(Input) == 680, "platform.InputFrame");
+/* platform.TouchInput, and a platform.Touch in it. */
+typedef struct { uint32_t count; float points, safe[4]; struct { uint32_t id, flags; float from_x, from_y, x, y; } all[8]; } Touches;
+typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[44]; Xr xr; Touches touch; } Input;
+_Static_assert(offsetof(Input, view_w) == 260 && offsetof(Input, xr) == 440 && sizeof(Xr) == 240 && offsetof(Input, touch) == 680 && sizeof(Touches) == 216 && sizeof(Input) == 896, "platform.InputFrame");
 typedef struct { uint32_t device_id; uint64_t fingerprint; uint32_t family, connected; float move_x, move_y, look_x, look_y; uint32_t buttons, ui_buttons; } Pad;
 _Static_assert(sizeof(Pad) == 48, "platform.RawPadState");
 #ifdef SEATS
@@ -60,6 +64,9 @@ typedef struct { uint64_t x, ticks, body; uint64_t print[4]; uint32_t device[4],
 #elif defined(XR)
 /* and hands: all that the poses ever were; told: how often the play space was recentered; now: the y of the right hand, in mm */
 typedef struct { uint64_t x, ticks, body, heard, hands, told, now; } State;
+#elif defined(TOUCH)
+/* fingers: all that the touch screen ever was; began, ended, cancelled: how often; down: how many there are now; at: the x of the first, points: the scale, both in hundredths; top: the inset there */
+typedef struct { uint64_t x, ticks, body, heard, fingers, began, ended, cancelled, down, at, points, top; } State;
 #elif defined(KEEPER)
 typedef struct { uint64_t x, ticks, body, heard; } State; /* heard: what the last tick was given */
 #else
@@ -191,6 +198,12 @@ EXPORT uint32_t sausage_game_start(uint64_t inst) {
 #endif
     g_loads++;
     tell();
+#if defined(TOUCH) && !defined(NO_TAKE)
+#ifndef TAKE
+#define TAKE 1
+#endif
+    g_api->take_touches(g_api->ctx, TAKE);
+#endif
 #ifdef KEEPER
     NoteText n;
     if (g_api->keeper_noted(g_api->ctx, SESSION, (uint8_t *)&n, sizeof n) == sizeof n) g_world = n.world;
@@ -271,6 +284,18 @@ EXPORT uint32_t sausage_game_tick(uint64_t inst) {
     for (size_t i = 0; i < sizeof words / 4; ++i) g_state.hands = (g_state.hands * 31 + words[i]) % 1000003;
     g_state.told += in.xr.flags >> 3 & 1;
     g_state.now = (uint64_t)(in.xr.hands[1].grip[1] * 1000.0f + 0.5f);
+#endif
+#ifdef TOUCH
+    uint32_t touched[sizeof(Touches) / 4];
+    memcpy(touched, &in.touch, sizeof touched);
+    for (size_t i = 0; i < sizeof touched / 4; ++i) g_state.fingers = (g_state.fingers * 31 + touched[i]) % 1000003;
+    g_state.down = 0, g_state.at = in.touch.count ? (uint64_t)(in.touch.all[0].x * 100.0f + 0.5f) : 0;
+    for (uint32_t i = 0; i < in.touch.count && i < 8; ++i) {
+        uint32_t f = in.touch.all[i].flags;
+        g_state.began += f & 1, g_state.ended += f >> 1 & 1, g_state.cancelled += f >> 2 & 1, g_state.down += !(f & 2);
+    }
+    g_state.points = (uint64_t)(in.touch.points * 100.0f + 0.5f), g_state.top = (uint64_t)in.touch.safe[1];
+    if (in.view_w == 673) g_api->take_touches(g_api->ctx, 0);
 #endif
 #ifdef FRAME
     if (g_frames != 1 || g_frame_of != g_state.ticks) g_state.x += 500;
@@ -387,6 +412,8 @@ EXPORT uint64_t sausage_game_save(uint64_t inst, uint32_t what) {
         (unsigned)(g_state.print[0] & 0xff), (unsigned)(g_state.print[1] & 0xff), (unsigned)(g_state.print[2] & 0xff), (unsigned)(g_state.print[3] & 0xff), g_state.lost[0], g_state.lost[1], g_state.lost[2], g_state.lost[3], g_state.calls, g_state.keys);
 #elif defined(XR)
     else if (what == 1) g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"x\":%llu,\"ticks\":%llu,\"heard\":%llu,\"hands\":%llu,\"told\":%llu,\"now\":%llu}", (unsigned long long)g_state.x, (unsigned long long)g_state.ticks, (unsigned long long)g_state.heard, (unsigned long long)g_state.hands, (unsigned long long)g_state.told, (unsigned long long)g_state.now);
+#elif defined(TOUCH)
+    else if (what == 1) g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"x\":%llu,\"ticks\":%llu,\"heard\":%llu,\"fingers\":%llu,\"began\":%llu,\"ended\":%llu,\"cancelled\":%llu,\"down\":%llu,\"at\":%llu,\"points\":%llu,\"top\":%llu}", (unsigned long long)g_state.x, (unsigned long long)g_state.ticks, (unsigned long long)g_state.heard, (unsigned long long)g_state.fingers, (unsigned long long)g_state.began, (unsigned long long)g_state.ended, (unsigned long long)g_state.cancelled, (unsigned long long)g_state.down, (unsigned long long)g_state.at, (unsigned long long)g_state.points, (unsigned long long)g_state.top);
 #elif defined(KEEPER)
     else if (what == 1) g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"x\":%llu,\"ticks\":%llu,\"heard\":%llu}", (unsigned long long)g_state.x, (unsigned long long)g_state.ticks, (unsigned long long)g_state.heard);
 #else

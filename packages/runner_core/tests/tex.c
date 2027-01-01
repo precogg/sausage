@@ -26,8 +26,8 @@
 #endif
 
 typedef struct { uint32_t words[16]; } Seat;
-typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[104]; } Input;
-_Static_assert(offsetof(Input, view_w) == 260 && sizeof(Input) == 680, "platform.InputFrame");
+typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[158]; } Input;
+_Static_assert(offsetof(Input, view_w) == 260 && sizeof(Input) == 896, "platform.InputFrame");
 typedef struct { uint16_t scancode; uint32_t mouse, buttons, ui_buttons, sticks; } Key;
 _Static_assert(sizeof(Key) == 20, "platform.KeyBinding");
 typedef struct { uint32_t id, w; } Pic;

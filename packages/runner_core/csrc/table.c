@@ -40,6 +40,7 @@ uint32_t sausage_runner_render_stereo(uint64_t, SAUSAGE_EYES_PARAMS);
 void sausage_runner_keep_shared(uint64_t);
 void sausage_runner_poll(uint64_t, void *, size_t);
 uint32_t sausage_runner_bind_keys(uint64_t, const void *, size_t);
+void sausage_runner_take_touches(uint64_t, uint32_t);
 uint32_t sausage_runner_key_label(uint64_t, uint32_t, uint8_t *, size_t);
 uint32_t sausage_runner_add_static_box(uint64_t, float, float, float, float, float, float, float);
 uint32_t sausage_runner_add_dynamic_box(uint64_t, float, float, float, float, float, float, float, float, float);
@@ -194,6 +195,7 @@ static SausageApi g_api = {
     .keep_shared = sausage_runner_keep_shared,
     .poll = sausage_runner_poll,
     .bind_keys = sausage_runner_bind_keys,
+    .take_touches = sausage_runner_take_touches,
     .key_label = sausage_runner_key_label,
     .add_static_box = sausage_runner_add_static_box,
     .add_dynamic_box = sausage_runner_add_dynamic_box,

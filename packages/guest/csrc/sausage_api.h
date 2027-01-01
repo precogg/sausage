@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 52u
+#define SAUSAGE_API_VERSION 53u
 
 /* What one frame draws. */
 #define SAUSAGE_EYES_PARAMS \
@@ -113,6 +113,8 @@ typedef struct SausageApi {
     void (*poll)(uint64_t ctx, void *input_frame, size_t count);
     /* platform.KeyBinding; 0 when refused. key_label returns the whole length. */
     uint32_t (*bind_keys)(uint64_t ctx, const void *bindings, size_t count);
+    /* Whether platform.InputFrame has the fingers of a touch screen (ADR 0122). */
+    void (*take_touches)(uint64_t ctx, uint32_t on);
     uint32_t (*key_label)(uint64_t ctx, uint32_t scancode, uint8_t *out, size_t out_len);
 
     uint32_t (*add_static_box)(uint64_t ctx, float px, float py, float pz, float hx, float hy, float hz, float friction);
