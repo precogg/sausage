@@ -75,6 +75,18 @@ There is no window. The runtime makes the GPU's device, has the images, and says
 - `describe()` is all of it as text and JSON, with the milliseconds of each step. `lines` are the hands and the boundary, for the last argument of render_stereo.
 - On an NVIDIA GPU it is refused with gpu.unproven_views, as the driver was seen to lose the device. xr.no_runtime and xr.no_headset say what to start or connect.
 
+## For the chip of a headset: RenderPath.Quest
+
+  let _ = platform.Render.set_quality(platform.RenderQuality.quest())
+
+render_stereo then draws the shadow maps, one pass for the scene and one for the finished picture, as each further pass is dear on such a chip. Without it, both eyes are drawn as a flat picture is. Flat pictures never change.
+
+- anti_aliasing is .Msaa4, or .Msaa2. A GPU without it refuses the quality, and the one before stays.
+- Not there: occlusion, contact shadows, bloom, depth of field, sun shafts, sharpening, a render_scale above 100, or below it with .Fsr1. set_quality refuses them with render.quest_path and the name of the field.
+- What a frame asks for and cannot have is left out, and render.quest_path names it: creases, decals, and soft particles and ribbons. Soft is the default, so give them flags: 0u32.
+- Fog works. A solid surface shader of your own has to end with fogged_solid(color, s.world) for it, as shaders/surface.part.saus.wgsl in the engine tells.
+- A post_fx costs one pass more, and one more if it reads depth. at: .Half in its PostFxDraw works it out for a quarter of the pixels and puts it back along the edges of things. It is for what is smooth, such as fog or glow: detail finer than two pixels is lost.
+
 ## At a desk: SAUSAGE_XR=sim
 
   SAUSAGE_XR=sim sausage dev

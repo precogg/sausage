@@ -6,5 +6,5 @@
 @slot(0) var base_smp: sampler;
 
 @fragment fn main(s: Surface) -> @location(0) vec4f {
-    return vec4f(textureSample(base, base_smp, s.uv).rgb * s.color.rgb * 0.3 * s.extra_1.x, 1.0);
+    return vec4f(textureSample(base, base_smp, s.uv).rgb * s.color.rgb * 0.3 * s.extra_1.x + s.extra_1.yzw, 1.0);
 }

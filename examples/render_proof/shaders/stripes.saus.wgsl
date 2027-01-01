@@ -3,5 +3,5 @@
 
 @fragment fn main(s: Surface) -> @location(0) vec4f {
     let c = select(vec3f(0.9), s.param.rgb, fract(s.uv.y * f32(s.inst.x)) < 0.5);
-    return vec4f(light(s, c, material.p.x), 1.0);
+    return vec4f(fogged_solid(light(s, c, material.p.x), s.world), 1.0);
 }

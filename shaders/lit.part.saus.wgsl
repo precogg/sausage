@@ -28,7 +28,7 @@ fn lit_color(s: Surface, base: vec4f) -> vec4f {
     } else if (material.flags & MAT_TRANSPARENT) != 0u {
         color = fogged(color, s.world);
     } else {
-        return vec4f(color, 1.0);
+        return vec4f(fogged_solid(color, s.world), 1.0);
     }
     return vec4f(color, base.a);
 }

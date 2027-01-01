@@ -38,7 +38,9 @@ fn project_vertex(vertex: VertOut) -> VertOut {
     out.clip = frame.view_proj * vec4f(out.world, 1.0);
     if draw.pass_id == PASS_INK {
         out.clip = hull_clip(out.clip, out.normal);
-        out.extra_1.x = hull_light();
+        // For mesh_ink.frag.saus.wgsl. One value for a triangle will do for a line that thin.
+        let fog = hull_fog(out.world);
+        out.extra_1 = vec4f(hull_light() * (1.0 - fog.a), fog.rgb);
     }
     return out;
 }

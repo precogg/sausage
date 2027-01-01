@@ -349,7 +349,7 @@ test("a runtime that ends, one without a headset, one without linear light, and 
   expect(none.code).toBe(2); expect(none.text).toContain("xr.no_runtime");
 }, 60_000);
 
-for (const [what, args] of [["plain", {}], ["with 4 samples and half the size", { aa: 4, scale: 50 }], ["through the post pass", { post: 1, scale: 100 }]] as const) {
+for (const [what, args] of [["plain", {}], ["with 4 samples and half the size", { aa: 4, scale: 50 }], ["through the post pass", { post: 1, scale: 100 }], ["by the Quest path", { quest: 1 }], ["by the Quest path at half the size and through the post pass", { quest: 1, post: 1, scale: 50 }]] as const) {
   test(`a known grey is that grey in the runtime's image, ${what}`, async () => {
     for (const grey of [16, 128, 235]) {
       const r = await play({ frames: 16, read_at: 14, scale: 100, grey, ...args });
@@ -361,6 +361,16 @@ for (const [what, args] of [["plain", {}], ["with 4 samples and half the size", 
     }
   }, 60_000);
 }
+
+test("a headset gets the Quest path when the game asks for it, and the full one when not", async () => {
+  for (const [quest, pass, other] of [[1, "nearest depth", "depth"], [0, "depth", "nearest depth"]] as const) {
+    const r = await play({ frames: 8, quest, depth: 1, scale: 50 });
+    fine(r);
+    expect(r.end.headset.counts.shown).toBeGreaterThan(0);
+    expect(r.end.passes).toContain(pass);
+    expect(r.end.passes).not.toContain(other);
+  }
+}, 60_000);
 
 test("Vulkan's validation would have said something", async () => {
   const r = await play({ frames: 5 }, "", {}, { VK_LAYER_SETTINGS_PATH: `${dir}/control` });
