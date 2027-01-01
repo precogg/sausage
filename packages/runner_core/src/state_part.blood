@@ -1,0 +1,344 @@
+/// What the deck shows of the game's state (F10, ADR 0107): its tree, folded or searched by path, while the game stands still what
+/// differs from another tick, and the values that somebody watches, each a lane of the tape. It only reads. What it knows of a
+/// state is the JSON that `host.Session.inspect` writes; see docs/decisions/0085-state-inspector.md.
+namespace runner_core
+
+pub const F10: u32 = 1u32 << 9u32
+
+/// Differences that are looked for. More than that nobody reads.
+priv const MOST_DIFFS: u64 = 1000u64
+/// It looks ten times a second at most, and less often when a look takes long: `SHARE` times as long as it took.
+priv const LOOK_WAIT: u64 = 100_000_000u64
+priv const SHARE: u64 = 20u64
+
+/// Which build plays, and which past the DVR has of it: a tick of the same is the same.
+@derive(Copy, Eq)
+pub struct Past { pub build: u64 = 0u64, pub turns: u64 = 0u64 }
+
+/// The state after a tick. Without a text, `why` says why there is none. `of` is which past it is from (`past_of`).
+pub struct Shot { pub tick: u64 = 0u64, pub of: Past = Past {}, pub text: str = "", pub why: str = "" }
+
+/// For the state file: what the state in the deck shows, and what looking costs. The name is that of the panel it was before.
+@derive(std.Json)
+pub struct StatePanelView {
+    pub shown: bool = false
+    pub tick: u64 = 0u64
+    pub bytes: u64 = 0u64
+    /// All rows, in sight or not.
+    pub rows: u64 = 0u64
+    pub watched: Vec<str> = []
+    /// The tick it is compared with, and the fields that differ.
+    pub compared: Option<u64> = .None
+    pub changes: u64 = 0u64
+    /// How often it looked, how long the last look took and the longest one, and the shortest time to the next.
+    pub looks: u64 = 0u64
+    pub look_us: u64 = 0u64
+    pub longest_us: u64 = 0u64
+    pub wait_ms: u64 = 0u64
+}
+
+/// The checkpoints that were read for the lanes.
+@derive(Copy, Eq)
+priv struct ReadKeys { count: u64 = 0u64, last: u64 = 0u64, of: Past = Past {}, edition: u64 = 0u64 }
+
+pub struct StateLook {
+    /// Whether it was in the deck when it was looked at last.
+    priv shown: bool = false
+    priv now: Shot = Shot {}
+    /// The state after the tick before the one that is shown, while the game stands still.
+    priv before: Shot = Shot {}
+    /// The tick that was picked to compare with.
+    priv picked: Option<Shot> = .None
+    /// The tick whose state is wanted when the game goes through it.
+    priv wants: u64 = 0u64
+    priv still: bool = false
+    priv changes: Vec<observe.FieldDiff> = []
+    priv no_changes_why: str = ""
+    priv folds: observe.Folds = observe.Folds {}
+    priv find: str = ""
+    /// Only what is in there. Empty is all.
+    pub path: str = ""
+    /// The state has nothing at `path`.
+    priv missing: bool = false
+    priv typing: bool = false
+    /// Whether the keyboard is still down from typing, which the game is not to see.
+    priv muted: bool = false
+    /// Counts the times that a lane was added or taken away.
+    priv edition: u64 = 0u64
+    priv read_keys: ReadKeys = ReadKeys {}
+    /// When the next checkpoint may be read, while the game plays.
+    priv keys_due: u64 = 0u64
+    priv from: u64 = 0u64
+    priv changes_from: u64 = 0u64
+    priv rows: observe.StateRows = observe.StateRows {}
+    priv room: u64 = 0u64
+    priv changes_room: u64 = 0u64
+    /// Whether the rows are to be made again.
+    priv stale: bool = true
+    priv due: u64 = 0u64
+    priv looks: u64 = 0u64
+    priv look_ns: u64 = 0u64
+    /// The same for making the rows of it.
+    priv rows_ns: u64 = 0u64
+    priv longest_ns: u64 = 0u64
+}
+
+/// Nothing of the state is kept when nobody looks at it. What was folded and searched for is.
+priv fn StateLook.close(mut s: StateLook) {
+    s.shown = false
+    s.now = Shot {}
+    s.before = Shot {}
+    s.picked = .None
+    s.wants = 0u64
+    s.changes = []
+    s.rows = observe.StateRows {}
+    s.typing = false
+    s.stale = true
+    s.due = 0u64
+}
+
+pub fn StateLook.view(s: StateLook, watched: [deck.Watch]) -> StatePanelView {
+    let compared: Option<u64> = if !s.still { .None } else if s.picked is .Some(p) { .Some(p.tick) } else if s.before.text.is_empty() { .None } else { .Some(s.before.tick) }
+    StatePanelView {
+        shown: s.shown, tick: s.now.tick, bytes: s.now.text.len(), rows: s.rows.count, watched: [w.path.clone() for w in watched], compared, changes: s.changes.len(),
+        looks: s.looks, look_us: s.took() / 1000u64, longest_us: s.longest_ns / 1000u64, wait_ms: wait_after(s.took()) / 1_000_000u64,
+    }
+}
+
+priv fn StateLook.took(s: StateLook) -> u64 { s.look_ns + s.rows_ns }
+
+/// So that looking takes a twentieth of the time at most, however large the state is.
+pub fn wait_after(took: u64) -> u64 { std.num.max(LOOK_WAIT, took * SHARE) }
+
+/// Another text to search for. Empty shows the tree again.
+pub fn StateLook.set_find(mut s: StateLook, text: str) { s.find = text.clone(); s.path = ""; s.from = 0u64; s.stale = true }
+/// Shows only what is at `path`, or all again for an empty one.
+pub fn StateLook.set_path(mut s: StateLook, path: str) { s.path = path.clone(); s.find = ""; s.from = 0u64; s.stale = true }
+/// Opens the state at a path. When it is open already it stays so.
+pub fn Play.open_state_at(mut p: Play, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if !p.deck.bar.wants_state(p.deck_facts()) { p.deck.toggle_state(p.deck_facts()) }
+    p.state.typing = false
+    p.state.set_path(path)
+}
+
+// -------- keys and mouse --------
+
+/// The keyboard while something is typed into the search. The game does not see it, and neither do the keys of the timeline;
+/// a key that ended the typing is hidden until it is up. The first seat's pad rests meanwhile.
+pub fn StateLook.take_keys(mut s: StateLook, mut input: platform.InputFrame) {
+    if s.typing {
+        s.muted = true
+        let text = s.find.clone()
+        for k in input.key_events() {
+            if !k.pressed { continue }
+            match k.keycode {
+                platform.KEY_ESCAPE => { if text.is_empty() { s.typing = false }; text = "" },
+                platform.KEY_ENTER | platform.KEY_KP_ENTER => { s.typing = false },
+                platform.KEY_BACKSPACE => { text = text[0u64..text.floor_char_boundary(text.len() - std.num.min(text.len(), 1u64))].clone() },
+                // A path needs no more than these, and a key says what it is also while the game takes no text.
+                c if c >= 32u32 && c < 127u32 && k.mods & (platform.MOD_CTRL | platform.MOD_ALT | platform.MOD_GUI) == 0u16 => text.push(std.text.from_scalar(if c == 45u32 && k.mods & platform.MOD_SHIFT != 0u16 { 95u32 } else { c })),
+                _ => (),
+            }
+        }
+        if text != s.find { s.set_find(text) }
+    }
+    if !s.muted { return }
+    let seat = input.seats[0]
+    if !s.typing && seat.buttons == 0u32 && seat.ui_buttons == 0u32 && seat.move_x == 0.0f32 && seat.move_y == 0.0f32 { s.muted = false }
+    rest(mut input)
+}
+
+/// A click on something of it.
+pub fn Play.use_state(mut p: Play, does: deck.Action) needs { std.sys.Fs } {
+    let path: Option<str> = match does {
+        .Fold(i) | .WatchRow(i) => if i < p.state.rows.rows.len() { .Some(p.state.rows.rows[i].path.clone()) } else { .None },
+        .WatchChange(i) => { let at = p.state.changes_from + i; if at < p.state.changes.len() { .Some(p.state.changes[at].path.clone()) } else { .None } },
+        .Unwatch(i) => if i < p.deck.bar.tape.watched.len() { .Some(p.deck.bar.tape.watched[i].path.clone()) } else { .None },
+        _ => .None,
+    }
+    match does {
+        .Fold(_) => if path is .Some(at) { p.state.folds.turn(at); p.state.stale = true },
+        .WatchRow(_) | .WatchChange(_) | .Unwatch(_) => if path is .Some(at) { p.watch(at) },
+        .Find => { p.talk.typing = false; p.talk.stale = true; p.state.typing = true; p.state.stale = true },
+        .ClearStatePath => p.state.set_path(""),
+        .Compare => {
+            p.state.picked = if p.state.picked is .Some(_) { .None } else { .Some(p.state.now.clone()) }
+            p.state.find_changes()
+        },
+        _ => (),
+    }
+}
+/// Adds a lane for a path of the state, or takes it away.
+pub fn Play.watch(mut p: Play, path: str) needs { std.sys.Fs } {
+    p.deck.bar.tape.watch(path)
+    p.state.edition += 1u64
+    p.state.due = 0u64
+    p.state.stale = true
+    p.deck.keep()
+}
+
+/// The wheel over the state: the changes and the tree each go on by themselves.
+pub fn Play.scroll_state(mut p: Play, nav: ui.SeatNav) {
+    if nav.scroll_y == 0.0f32 || !std.f32.is_finite(nav.scroll_y) { return }
+    let changes = p.deck.bar.state_at(nav.mouse_x, nav.mouse_y, p.state.still) ?? return
+    let by = std.num.max(1u64, std.f32.round(std.num.min(20.0f32, std.f32.abs(nav.scroll_y)) * 3.0f32).to_u64())
+    if changes { p.state.changes_from = moved(p.state.changes_from, by, nav.scroll_y > 0.0f32, p.state.changes.len(), p.state.changes_room) }
+    else { p.state.from = moved(p.state.from, by, nav.scroll_y > 0.0f32, p.state.rows.count, p.state.room) }
+    p.state.stale = true
+}
+priv fn moved(at: u64, by: u64, up: bool, count: u64, room: u64) -> u64 { if up { at - std.num.min(at, by) } else { std.num.min(at + by, count - std.num.min(count, room)) } }
+
+// -------- looking --------
+
+priv fn past_of(p: Play) -> Past { Past { build: p.dvr.build, turns: p.dvr.turns } }
+
+/// While the game goes through ticks to stand still at another, the state of the one before it is taken along on the way.
+pub fn Play.glance(mut p: Play) needs { host.Raw } {
+    if !p.state.shown || p.state.wants == 0u64 || p.game.tick_count() != p.state.wants { return }
+    p.state.before = Shot { tick: p.state.wants, of: past_of(p), text: p.game.inspect() ?? "" }
+}
+
+/// Looks at the state there is, when the deck shows it or somebody watches a value of it, and it is time to.
+pub fn Play.look_at_state(mut p: Play) needs { Raw, host.Raw, host.Outside, Calls, std.Unsafe } {
+    let shows = p.deck.bar.wants_state(p.deck_facts())
+    p.forget_dots()
+    let watches = !p.deck.bar.tape.watched.is_empty() && p.deck.bar.size != .Off && !p.editing.on
+    if shows != p.state.shown { p.state.close(); p.state.shown = shows }
+    if !shows && !watches { if !p.state.now.text.is_empty() { p.state.close() }; return }
+    if watches { p.read_checkpoint() }
+    let (from, tick, still) = (std.perf.now_ns(), p.state_tick(), p.scrub.on)
+    let moved = still && (tick != p.state.now.tick || !p.state.still || p.state.now.of != past_of(p))
+    if !moved && from < p.state.due { return }
+    let text = try { p.game.inspect()? } catch { d => { p.state.now.why = d.message.clone(); "" } }
+    // A game that stands still says the same again.
+    let same = !moved && still && text == p.state.now.text
+    if !same { p.state.now = Shot { tick, of: past_of(p), text, why: if text.is_empty() { "The game told nothing of its state" } else { "" } } }
+    p.note_values()
+    if !still { p.state.picked = .None; p.state.wants = 0u64 }
+    p.state.still = still
+    if shows && still && p.state.picked is .None && tick > 0u64 {
+        p.state.wants = tick - 1u64
+        if p.state.before.tick != tick - 1u64 || p.state.before.of != past_of(p) {
+            p.state.before = try { Shot { tick: tick - 1u64, of: past_of(p), text: p.state_after(tick - 1u64)? } } catch { d => Shot { tick: tick - 1u64, of: past_of(p), why: d.message.clone() } }
+            same = false
+        }
+    }
+    if !same { if shows { p.state.find_changes() }; p.state.stale = true }
+    p.state.looked(std.perf.now_ns() - from)
+}
+
+// -------- watched values --------
+
+/// The value at a path, or nothing when it is not there.
+priv fn value_at(text: str, path: str) -> str { (observe.state_at(text, path) ?? observe.StateValue {}).value }
+
+/// What was read is of a past that has no more ticks before the oldest, and none that went another way since.
+pub fn Play.forget_dots(mut p: Play) {
+    let changed = p.dvr.changed_from
+    p.dvr.changed_from = ALL_TICKS
+    let newest = p.dvr.newest()
+    // Without a past the lanes still have as much as the tape can show.
+    let oldest = p.dvr.oldest() ?? (newest - std.num.min(newest, 2u64 * deck.MOST_ZOOM))
+    for w in mut p.deck.bar.tape.watched { w.forget(oldest, changed) }
+    p.talk.follow(oldest, changed)
+}
+
+/// The state that was looked at has a dot for each watched value.
+pub fn Play.note_values(mut p: Play) {
+    if p.state.now.text.is_empty() { return }
+    let tick = p.state.now.tick
+    for w in mut p.deck.bar.tape.watched { w.note(deck.Dot.read(tick, value_at(p.state.now.text, w.path))) }
+}
+
+/// Reads one checkpoint that a lane has nothing of, the newest first: one a frame, and while the game plays no more than a twentieth
+/// of the time. The state after its tick is there as text, so nothing runs for it.
+priv fn Play.read_checkpoint(mut p: Play) {
+    let n = p.dvr.keys.len()
+    if n == 0u64 { return }
+    let key = ReadKeys { count: n, last: p.dvr.keys[n - 1u64].at.tick, of: past_of(p), edition: p.state.edition }
+    if key == p.state.read_keys { return }
+    let from = std.perf.now_ns()
+    if !p.scrub.on && from < p.state.keys_due { return }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let tick = p.dvr.keys[i].at.tick
+        if p.deck.bar.tape.watched.all({ w => w.has(tick) }) { continue }
+        for w in mut p.deck.bar.tape.watched { if !w.has(tick) { w.note(deck.Dot.read(tick, value_at(p.dvr.keys[i].at.text, w.path))) } }
+        p.state.keys_due = std.perf.now_ns() + (std.perf.now_ns() - from) * SHARE
+        return
+    }
+    p.state.read_keys = key
+}
+
+// -------- for the deck --------
+
+/// Finds what differs from the tick to compare with. Only while the game stands still: else every field that moves would.
+pub fn StateLook.find_changes(mut s: StateLook) {
+    s.changes = []
+    s.no_changes_why = ""
+    s.stale = true
+    if !s.still { return }
+    let other = (s.picked ?? s.before).clone()
+    if other.text.is_empty() { s.no_changes_why = if other.why.is_empty() { "nothing is kept of the tick before" } else { other.why.clone() }; return }
+    try { s.changes = observe.diff_states(other.text, s.now.text, MOST_DIFFS)? } catch { d => { s.no_changes_why = d.message.clone() } }
+    s.changes_from = std.num.min(s.changes_from, s.changes.len() - std.num.min(s.changes.len(), std.num.max(1u64, s.changes_room)))
+}
+
+/// A look took so long. Making the rows comes on top of it.
+priv fn StateLook.looked(mut s: StateLook, took: u64) {
+    s.looks += 1u64
+    s.look_ns = took
+    s.rows_ns = 0u64
+    s.due = std.perf.now_ns() + wait_after(took)
+}
+
+/// The rows that are in sight, made anew when there is something new to show.
+pub fn StateLook.gather(mut s: StateLook, room: u64) {
+    let from = std.perf.now_ns()
+    s.stale = false
+    s.room = room
+    s.rows = observe.StateRows {}
+    s.missing = false
+    if s.now.text.is_empty() { return }
+    try {
+        s.rows = s.rows_from(s.from, room)?
+        // The state got shorter than where the panel was scrolled to.
+        let last = s.rows.count - std.num.min(s.rows.count, room)
+        if s.from > last { s.from = last; s.rows = s.rows_from(last, room)? }
+    } catch { d => if !s.path.is_empty() && d.code is "state.no_field" | "state.no_element" { s.missing = true } else { s.now.why = d.message.clone() } }
+    s.rows_ns = std.perf.now_ns() - from
+    s.longest_ns = std.num.max(s.longest_ns, s.took())
+    s.due = std.num.max(s.due, std.perf.now_ns() + wait_after(s.took()))
+}
+priv fn StateLook.rows_from(s: StateLook, from: u64, room: u64) -> observe.StateRows fails { core.Diagnostic } {
+    observe.state_rows(s.now.text, observe.StateQuery { path: s.path.clone(), folds: observe.Folds { depth: s.folds.depth, turned: s.folds.turned.clone() }, find: s.find.clone(), from, room })?
+}
+
+
+/// Whether something at the path or in it differs.
+pub fn StateLook.differs(s: StateLook, path: str) -> bool { s.changes.any({ d => d.path.starts_with(path) && part_over(d.path, path.len()) }) }
+priv fn part_over(path: str, n: u64) -> bool { path.len() == n || path.byte(n) == 46u8 || path.byte(n) == 91u8 }
+
+/// Tells the deck what is in sight of the state, when that is new. The deck is laid out by then.
+pub fn Play.fill_state(mut p: Play) {
+    // A field that is no longer there has no keyboard.
+    if !p.deck.bar.has_state { p.state.typing = false; return }
+    let (room, changes) = p.deck.bar.state_room(p.state.still)
+    if !p.state.stale && room == p.state.room && changes == p.state.changes_room { return }
+    p.state.changes_room = changes
+    p.state.gather(room)
+    let from = std.num.min(p.state.changes_from, p.state.changes.len() - std.num.min(p.state.changes.len(), changes))
+    p.state.changes_from = from
+    let s = p.state
+    let to = std.num.min(s.changes.len(), from + changes)
+    let other = if s.picked is .Some(o) { o.tick } else { s.before.tick }
+    let part = deck.StatePart {
+        tick: s.now.tick, still: s.still, from: s.from, count: s.rows.count, complete: s.rows.complete, why: s.now.why.clone(), path: s.path.clone(), empty_container: !s.path.is_empty() && !s.missing && !s.now.text.is_empty() && s.now.why.is_empty() && s.rows.count == 0u64, find: s.find.clone(), typing: s.typing,
+        rows: [deck.StateRowAt { row: r.clone(), watched: p.deck.bar.tape.is_watched(r.path), differs: s.differs(r.path) } for r in s.rows.rows],
+        changes: [s.changes[i].clone() for i in from..to], changes_watched: [p.deck.bar.tape.is_watched(s.changes[i].path) for i in from..to], changes_from: from, changes_count: s.changes.len(),
+        changes_complete: s.changes.len() < MOST_DIFFS, no_changes_why: s.no_changes_why.clone(), other, picked: s.picked is .Some(_),
+    }
+    p.deck.bar.tell_state(move part)
+}

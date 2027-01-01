@@ -1,0 +1,10 @@
+# Compile the pinned backend and our timestamp adapter together. Leave the vendor checkout untouched.
+function(sausage_clock)
+  if(SDL_GPU_VULKAN)
+    set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/vulkan/SDL_gpu_vulkan.c")
+    set_source_files_properties("${src}" PROPERTIES HEADER_FILE_ONLY TRUE)
+    target_sources(SDL3-static PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/vulkan_clock.c")
+    target_include_directories(SDL3-static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/vulkan")
+  endif()
+endfunction()
+cmake_language(DEFER CALL sausage_clock)

@@ -1,0 +1,305 @@
+namespace gpu_bgpu
+
+priv fn check_gpu(ok: bool) needs { platform.Gpu } fails { core.Diagnostic } {
+    if ok { return }
+    let bytes = [0u8; 4096]
+    let n = platform.Gpu.failure(mut bytes)
+    fail core.Diagnostic { code: "test.gpu", message: std.text.from_utf8_slice(bytes[0..n]) ?? "unknown" }
+}
+
+@tag("gpu")
+test "WGSL draw and readback remove Vulkan row padding" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let session = Session.headless(65u32, 32u32)?
+        defer session.close()
+        provide { Live(session) } {
+            let vs = platform.Gpu.create_shader(.{ format: .Wgsl }, std.bytes.of_str("@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let p = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3)); return vec4f(p[i],0,1); }"))
+            check_gpu(vs.valid())?
+            let fs = platform.Gpu.create_shader(.{ format: .Wgsl, stage: .Fragment }, std.bytes.of_str("@fragment fn main() -> @location(0) vec4f { return vec4f(0,1,0,1); }"))
+            check_gpu(fs.valid())?
+            let pipeline = platform.Gpu.create_pipeline(.{ vertex: vs, fragment: fs, color: .Screen }, [])
+            check_gpu(pipeline.valid())?
+            platform.Gpu.release(.Shader, vs.raw)
+            platform.Gpu.release(.Shader, fs.raw)
+            check_gpu(platform.Gpu.submit([platform.PassDesc { color: platform.SCREEN, draw_count: 1u32 }], [platform.DrawCall { pipeline, count: 3u32 }], [], [], []))?
+            let rgba = [0u8; 8320]
+            check_gpu(platform.Gpu.read_texture(platform.SCREEN, mut rgba) == 8320u64)?
+            for i in 0..2080u64 { assert rgba[i * 4..i * 4 + 4] == [0u8, 255u8, 0u8, 255u8] }
+            let copy = platform.Gpu.copy_texture(platform.SCREEN, true)
+            check_gpu(copy.valid())?
+            let copied = [0u8; 8320]
+            check_gpu(platform.Gpu.read_texture(copy, mut copied) == 8320u64)?
+            assert copied == rgba
+            platform.Gpu.release(.Texture, copy.raw)
+            platform.Gpu.release(.Pipeline, pipeline.raw)
+            assert platform.Gpu.pipeline_state(pipeline, false).progress == .Refused
+        }
+        assert session.stats().draws == 1
+    } }
+}
+
+@tag("gpu")
+test "offscreen resize preserves the old target on invalid size and leaves synchronous diagnostics alone" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let s = Session.headless(16u32, 16u32)?
+        defer s.close()
+        assert s.resize(23u32, 12u32) && !s.resize(0u32, 10u32)
+        provide { Live(s) } {
+            let size = platform.Gpu.begin_screen()
+            assert size.ready == 1u32 && size.width == 23u32 && size.height == 12u32
+            assert !platform.Gpu.create_shader(.{ format: .Spirv }, []).valid()
+            assert s.take_async_errors().is_empty()
+            let bytes = [0u8; 200]
+            let n = platform.Gpu.failure(mut bytes)
+            assert std.text.from_utf8_lossy(bytes[0..n]).starts_with("shader.no_format") && platform.Gpu.failure(mut bytes) == 0
+        }
+    } }
+}
+
+@tag("gpu")
+test "an offscreen session takes another size, and keeps the one it has where there is no such size" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let session = Session.headless(8u32, 4u32)?
+        defer session.close()
+        provide { Live(session) } {
+            let red = [platform.PassDesc { color: platform.SCREEN, clear_color: [1.0f32, 0.0f32, 0.0f32, 1.0f32] }]
+            let sizes = [(8u32, 4u32), (65u32, 32u32), (3u32, 2u32), (3u32, 2u32)]
+            for (w, h) in sizes {
+                assert session.resize(w, h)
+                let size = platform.Gpu.begin_screen()
+                assert size.width == w && size.height == h && size.ready == 1u32
+                check_gpu(platform.Gpu.submit(red, [], [], [], []))?
+                let n = w.to_u64() * h.to_u64() * 4
+                let rgba = Vec.filled<u8>(n, 7u8)
+                check_gpu(platform.Gpu.read_texture(platform.SCREEN, mut rgba.slice_mut(0, n)) == n)?
+                for i in 0..n / 4 { assert rgba[i * 4..i * 4 + 4] == [255u8, 0u8, 0u8, 255u8] }
+            }
+            assert !session.resize(0u32, 5u32) && !session.resize(1000000u32, 5u32)
+            let why = [0u8; 200]
+            assert platform.Gpu.failure(mut why) > 0u64
+            assert platform.Gpu.begin_screen().width == 3u32
+        }
+    } }
+}
+
+@tag("gpu")
+test "a mipped render target refreshes its smaller mip levels after each render pass" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let session = Session.headless(4u32, 4u32)?
+        defer session.close()
+        provide { Live(session) } {
+            let target = platform.Gpu.create_texture(platform.TextureDesc {
+                width: 64u32, height: 64u32, format: .Rgba8Srgb, mipmaps: 1u32, usage: platform.TEX_TARGET | platform.TEX_SAMPLED,
+            }, [])
+            check_gpu(target.valid())?
+            let vs = platform.Gpu.create_shader(.{ format: .Wgsl }, std.bytes.of_str("@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let p = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3)); return vec4f(p[i],0,1); }"))
+            let fs_stripe = platform.Gpu.create_shader(.{ format: .Wgsl, stage: .Fragment }, std.bytes.of_str("@fragment fn main(@builtin(position) p: vec4f) -> @location(0) vec4f { let odd = (u32(p.x) & 1u) == 0u; return select(vec4f(0,0,0,1), vec4f(1,0,0,1), odd); }"))
+            let fs_sample = platform.Gpu.create_shader(.{ format: .Wgsl, stage: .Fragment, samplers: 1u32 }, std.bytes.of_str("@group(2) @binding(0) var tex: texture_2d<f32>; @group(2) @binding(1) var smp: sampler; @fragment fn main(@builtin(position) p: vec4f) -> @location(0) vec4f { return textureSampleLevel(tex, smp, p.xy / 4.0, 4.0); }"))
+            check_gpu(vs.valid() && fs_stripe.valid() && fs_sample.valid())?
+            let p_stripe = platform.Gpu.create_pipeline(.{ vertex: vs, fragment: fs_stripe, color: .Rgba8Srgb }, [])
+            let p_sample = platform.Gpu.create_pipeline(.{ vertex: vs, fragment: fs_sample, color: .Screen }, [])
+            let sampler = platform.Gpu.create_sampler(.{ linear: 1u32 })
+            check_gpu(p_stripe.valid() && p_sample.valid() && sampler.valid())?
+            check_gpu(platform.Gpu.submit([
+                platform.PassDesc { color: target, first_draw: 0u32, draw_count: 1u32, keep_color: 1u32 },
+                platform.PassDesc { color: platform.SCREEN, first_draw: 1u32, draw_count: 1u32, keep_color: 1u32 },
+            ], [
+                platform.DrawCall { pipeline: p_stripe, count: 3u32 },
+                platform.DrawCall { pipeline: p_sample, count: 3u32, first_bind: 0u32, bind_count: 1u32 },
+            ], [platform.TextureBind { texture: target, sampler }], [], []))?
+            let rgba = [0u8; 64]
+            check_gpu(platform.Gpu.read_texture(platform.SCREEN, mut rgba) == 64u64)?
+            // Linear 0.5 red -> sRGB ~188 (written to Rgba8Unorm screen -> ~127 linear).
+            assert rgba[0] >= 120u8 && rgba[0] <= 136u8 && rgba[1] <= 4u8 && rgba[2] <= 4u8
+            platform.Gpu.release(.Texture, target.raw)
+            platform.Gpu.release(.Sampler, sampler.raw)
+            platform.Gpu.release(.Pipeline, p_stripe.raw)
+            platform.Gpu.release(.Pipeline, p_sample.raw)
+            platform.Gpu.release(.Shader, vs.raw)
+            platform.Gpu.release(.Shader, fs_stripe.raw)
+            platform.Gpu.release(.Shader, fs_sample.raw)
+        }
+    } }
+}
+
+priv const WHOLE: str = "@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let p = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3)); return vec4f(p[i],0,1); }"
+priv const DATA: u32 = platform.TEX_TARGET | platform.TEX_SAMPLED
+
+@tag("gpu")
+test "two signed half floats come back as they were drawn, down to the last level of an odd size, and what is no texture is refused" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let session = Session.headless(4u32, 4u32)?
+        defer session.close()
+        provide { Live(session) } {
+            let base = platform.TextureDesc { width: 7u32, height: 5u32, format: .Rg16Float, mipmaps: 1u32, usage: DATA }
+            let field = platform.Gpu.create_texture(base, [])
+            check_gpu(field.valid())?
+            let vs = platform.Gpu.create_shader(.{ format: .Wgsl }, std.bytes.of_str(WHOLE))
+            // Red where -2.5 and 3 are there, and nothing in the channels that the format has not.
+            let fs = platform.Gpu.create_shader(.{ format: .Wgsl, stage: .Fragment, samplers: 1u32 }, std.bytes.of_str("@group(2) @binding(0) var tex: texture_2d<f32>; @fragment fn main(@builtin(position) p: vec4f) -> @location(0) vec4f { let c = textureLoad(tex, vec2i(0), i32(p.x) % 3); return vec4f(f32(all(abs(c - vec4f(-2.5, 3.0, 0.0, 1.0)) < vec4f(0.01))), 0.0, 0.0, 1.0); }"))
+            let show = platform.Gpu.create_pipeline(.{ vertex: vs, fragment: fs, color: .Screen }, [])
+            let sampler = platform.Gpu.create_sampler(.{})
+            check_gpu(vs.valid() && fs.valid() && show.valid() && sampler.valid())?
+            check_gpu(platform.Gpu.submit([
+                platform.PassDesc { color: field, clear_color: [-2.5f32, 3.0f32, 9.0f32, 9.0f32] }, platform.PassDesc { color: platform.SCREEN, draw_count: 1u32 },
+            ], [platform.DrawCall { pipeline: show, count: 3u32, bind_count: 1u32 }], [platform.TextureBind { texture: field, sampler }], [], []))?
+            let rgba = [0u8; 64]
+            check_gpu(platform.Gpu.read_texture(platform.SCREEN, mut rgba) == 64u64)?
+            for i in 0..16u64 { assert rgba[i * 4] == 255u8 }
+            for desc in [
+                platform.TextureDesc { width: 0u32, ..base }, platform.TextureDesc { width: std.u32.MAX, height: std.u32.MAX, ..base }, platform.TextureDesc { format: .Depth32, ..base },
+                platform.TextureDesc { samples: 4u32, usage: platform.TEX_TARGET, ..base }, platform.TextureDesc { format: .Rg11b10Float, ..base }, platform.TextureDesc { format: .Screen, ..base },
+            ] {
+                assert !platform.Gpu.create_texture(desc, []).valid()
+                let why = [0u8; 200]
+                assert platform.Gpu.failure(mut why) > 0u64
+            }
+        }
+    } }
+}
+
+/// The smaller levels of a target, in an encoder that is open.
+@budget(max_heap_allocs: 0)
+priv fn mips_again(mut s: State, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, t: bgpu.Texture) -> bool needs { bgpu.Gpu, std.Log } { State.refresh_mips(mut s, d, mut encoder, t) }
+
+/// The same through the service, with its draw and its submission.
+@budget(max_heap_allocs: 0)
+priv fn drawn_again(passes: [platform.PassDesc]) -> bool needs { platform.Gpu } { platform.Gpu.submit(passes, [], [], [], []) }
+
+@tag("gpu")
+test "a target gets its smaller levels anew without making anything or taking memory, and gives all of it back" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let session = Session.headless(4u32, 4u32)?
+        defer session.close()
+        provide { Live(session) } {
+            let base = platform.TextureDesc { width: 33u32, height: 17u32, format: .Rg16Float, mipmaps: 1u32, usage: DATA }
+            // Two of one format share a pipeline. Each of them has 5 smaller levels, with two views and a group.
+            let (a, b, c) = (platform.Gpu.create_texture(base, []), platform.Gpu.create_texture(base, []), platform.Gpu.create_texture(platform.TextureDesc { format: .Rgba16Float, ..base }, []))
+            check_gpu(a.valid() && b.valid() && c.valid())?
+            assert session.stats().mip_resources == 0u64
+            check_gpu(platform.Gpu.submit([platform.PassDesc { color: a }], [], [], [], []))?
+            assert session.stats().mip_resources == 2u64 + 2u64 + 15u64
+            let passes = [platform.PassDesc { color: a }, platform.PassDesc { color: b }, platform.PassDesc { color: c }]
+            for _ in 0..40 { check_gpu(platform.Gpu.submit(passes, [], [], [], []))? }
+            let warm = session.stats()
+            assert warm.mip_resources == 2u64 + 2u64 * 2u64 + 15u64 * 3u64 && warm.mip_chains == 121u64
+            assert drawn_again(passes)
+            let s = std.hot.box_take<State>(session.state)
+            let t = (Table.get(s.images, c.raw) ?? return assert false).texture
+            for _ in 0..8 {
+                let encoder = session.device.create_command_encoder()
+                assert State.refresh_mips(mut s, session.device, mut encoder, t)
+                let _ = session.device.submit([encoder.finish()])
+            }
+            let encoder = session.device.create_command_encoder()
+            assert mips_again(mut s, session.device, mut encoder, t)
+            let _ = session.device.submit([encoder.finish()])
+            assert State.checked(mut s, session.device)
+            std.hot.box_put(session.state, move s)
+            assert session.stats().mip_resources == warm.mip_resources
+
+            // What takes the place of another brings its levels, and what is released lets go of them.
+            assert platform.Gpu.replace_texture(a, b)
+            let left = std.hot.with_box<State, (u64, u64)>(session.state) { s => (s.mips.chains.len(), s.mips.pipes.len()) }
+            assert left == (2u64, 2u64)
+            check_gpu(platform.Gpu.submit([platform.PassDesc { color: a }], [], [], [], []))?
+            assert session.stats().mip_resources == warm.mip_resources
+            platform.Gpu.release(.Texture, a.raw)
+            platform.Gpu.release(.Texture, c.raw)
+            assert std.hot.with_box<State, u64>(session.state) { s => s.mips.chains.len() } == 0u64
+            // A picture that is loaded once keeps none.
+            check_gpu(platform.Gpu.create_texture(platform.TextureDesc { width: 2u32, height: 2u32, mipmaps: 1u32 }, [1u8; 16]).valid())?
+            assert std.hot.with_box<State, u64>(session.state) { s => s.mips.chains.len() } == 0u64
+        }
+    } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snapshot_state(t: platform.ReadTicket) -> bool needs { platform.Gpu } {
+    let short = [77u8; 1]
+    let p = platform.Gpu.poll_read(t, mut short)
+    assert short[0] == 77u8
+    if p is .NeedBytes(n) { assert n == t.bytes; return true }
+    assert p is .Pending
+    false
+}
+
+@tag("gpu")
+test "async snapshot retains original odd rows after overwrite and release" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let s = Session.headless(8u32, 4u32)?
+        defer s.close()
+        provide { Live(s) } {
+            for width in [1u32, 63u32, 64u32, 65u32] {
+                let n = width.to_u64() * 12
+                let pixels = [0u8; 780]
+                for i in 0..n { pixels[i] = ((i * 37 + i / 256) % 256).to_u8() }
+                let tex = platform.Gpu.create_texture(.{ width, height: 3u32, format: .Rgba8Srgb, usage: platform.TEX_TARGET | platform.TEX_SAMPLED }, pixels[0..n])
+                let .Started(t) = platform.Gpu.begin_read_texture(tex) else { assert false; return }
+                if width == 65u32 {
+                    let .Started(second) = platform.Gpu.begin_read_texture(tex) else { assert false; return }
+                    platform.Gpu.cancel_read(second)
+                    platform.Gpu.cancel_read(second)
+                    assert platform.Gpu.read_stats().cancellations == 1
+                }
+                assert t.bytes == n && t.format == .Rgba8Srgb
+                assert platform.Gpu.submit([platform.PassDesc { color: tex }], [], [], [], [])
+                platform.Gpu.release(.Texture, tex.raw)
+                for _ in 0..1000000 { if snapshot_state(t) { break } }
+                let out = [0u8; 780]
+                assert platform.Gpu.poll_read(t, mut out) is .Ready(size) && size == n
+                assert out[0..n] == pixels[0..n]
+                assert platform.Gpu.poll_read(t, mut out) is .Failed(e) && e.code == "gpu.stale_read"
+            }
+            assert platform.Gpu.read_stats().completed == 4
+        }
+    } }
+}
+
+/// How many shares of a pixel the slanted edge of a white triangle gives, and whether all of them are multiples of 1/`samples`.
+priv fn edge_shares(samples: u32) -> Option<u32> needs { platform.Gpu } fails { core.Diagnostic } {
+    let vs = platform.Gpu.create_shader(.{ format: .Wgsl }, std.bytes.of_str("@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let p = array<vec2f, 3>(vec2f(-1,-1), vec2f(1,-1), vec2f(-0.37,1)); return vec4f(p[i],0,1); }"))
+    let fs = platform.Gpu.create_shader(.{ format: .Wgsl, stage: .Fragment }, std.bytes.of_str("@fragment fn main() -> @location(0) vec4f { return vec4f(1); }"))
+    let pipeline = platform.Gpu.create_pipeline(.{ vertex: vs, fragment: fs, color: .Rgba8, samples }, [])
+    let base = platform.TextureDesc { width: 64u32, height: 64u32, usage: platform.TEX_TARGET }
+    let many = platform.Gpu.create_texture(platform.TextureDesc { samples, ..base }, [])
+    let flat = platform.Gpu.create_texture(base, [])
+    check_gpu(pipeline.valid() && many.valid() && flat.valid())?
+    check_gpu(platform.Gpu.submit([platform.PassDesc { color: many, resolve: flat, clear_color: [0.0f32; 4], keep_color: 0u32, draw_count: 1u32 }], [platform.DrawCall { pipeline, count: 3u32 }], [], [], []))?
+    let rgba = [0u8; 16384]
+    check_gpu(platform.Gpu.read_texture(flat, mut rgba) == 16384u64)?
+    let seen = [false; 9]
+    for i in 0..4096u64 {
+        let v = rgba[i * 4].to_u32()
+        let k = (v * samples + 127u32) / 255u32
+        if (v.to_i32() - (k * 255u32 / samples).to_i32()).abs() > 1i32 { return .None }
+        seen[k.to_u64()] = true
+    }
+    .Some([s for s in seen if s].len().to_u32())
+}
+
+@tag("gpu")
+test "a target has the samples that it was asked for, and a count that the GPU lacks is refused" {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        let session = Session.headless(4u32, 4u32)?
+        defer session.close()
+        provide { Live(session) } {
+            let caps = platform.Gpu.caps()
+            // No views unless they are asked for.
+            assert caps.max_views == 1u32 && caps.layered_sample_mask == 0u32 && caps.sample_mask & 5u32 == 5u32 && caps.samples == 4u32
+            for samples in [2u32, 4u32] {
+                if caps.sample_mask & samples != 0u32 { assert edge_shares(samples)? == .Some(samples + 1u32) }
+            }
+            let base = platform.TextureDesc { width: 4u32, height: 4u32, usage: platform.TEX_TARGET }
+            let why = [0u8; 200]
+            for (desc, code) in [
+                (platform.TextureDesc { samples: 0u32, ..base }, "texture.bad_format"), (platform.TextureDesc { samples: 3u32, ..base }, "texture.bad_format"), (platform.TextureDesc { samples: 32u32, ..base }, "texture.bad_format"),
+                (platform.TextureDesc { layers: 0u32, ..base }, "texture.bad_layers"), (platform.TextureDesc { layers: 2u32, ..base }, "gpu.no_views"),
+            ] {
+                assert !platform.Gpu.create_texture(desc, []).valid()
+                let n = platform.Gpu.failure(mut why)
+                assert std.text.from_utf8_lossy(why[0..n]).starts_with("${code}\n")
+            }
+        }
+    } }
+}

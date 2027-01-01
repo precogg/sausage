@@ -1,0 +1,256 @@
+namespace gpu
+
+/// A cooked shader with these counts and no real code; the probe does not look.
+priv fn fake(stage: u32, samplers: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for x in [SHADER_MAGIC, stage, samplers, 0u32, 0u32] { out.push_u32_le(x) }
+    out
+}
+
+priv fn pipeline(mut d: Device, samplers: u32, desc: platform.PipelineDesc) -> platform.PipelineId needs { platform.Gpu } fails { core.Diagnostic } {
+    let v = d.shader(fake(0u32, 0u32).view_of())?
+    let f = d.shader(fake(1u32, samplers).view_of())?
+    d.pipeline(platform.PipelineDesc { vertex: v, fragment: f, ..desc }, [])?
+}
+
+priv const IMAGE: platform.TextureDesc = platform.TextureDesc { width: 64u32, height: 64u32 }
+
+/// Draws `from` onto `to`.
+priv fn blit(mut g: Graph, p: platform.PipelineId, from: platform.TextureId, to: platform.TextureId) {
+    g.pass(Pass { name: "blit", color: to })
+    let at = g.bind([platform.TextureBind { texture: from }])
+    g.draw(platform.DrawCall { pipeline: p, first_bind: at, bind_count: 1u32, count: 3u32 })
+}
+
+priv fn refusal(mut g: Graph, mut d: Device) -> str needs { platform.Gpu } { try { g.submit(mut d)?; "" } catch { e => e.code } }
+
+test "a transient is kept only while a later pass needs it" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let copy = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Rgba8 })?
+        let show = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Screen })?
+        let g = Graph.new()
+        g.begin()
+        let many = g.transient(platform.TextureDesc { samples: 4u32, ..IMAGE })
+        let depth = g.transient(platform.TextureDesc { samples: 4u32, format: .Depth32, ..IMAGE })
+        let flat = g.transient(IMAGE)
+        let second = g.transient(IMAGE)
+        g.pass(Pass { name: "left", color: many, depth })
+        g.pass(Pass { name: "right", color: many, depth, color_load: .Load, resolve: flat })
+        blit(mut g, copy, flat, second)
+        blit(mut g, show, second, platform.SCREEN)
+        g.submit(mut d)?
+        std.hot.with_box<ProbeState, ()>(probe) { s =>
+            assert s.passes[0].keep_color == 1u32 && s.passes[0].keep_depth == 0u32
+            assert s.passes[1].keep_color == 0u32 && s.passes[1].keep_depth == 0u32
+            assert s.passes[2].keep_color == 1u32 && s.passes[3].keep_color == 1u32
+            assert s.passes[1].resolve == s.binds[0].texture && s.passes[2].color == s.binds[1].texture
+            assert s.passes[2].color != s.passes[1].resolve && s.passes[3].color == platform.SCREEN
+        }
+        let view = g.view()
+        assert view.passes[1].name == "right" && view.passes[2].samples.len() == 1 && view.pooled == 4
+    }
+}
+
+test "mistakes between passes are named before anything is drawn" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let copy = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Rgba8 })?
+        let real = d.texture(IMAGE, [])?
+        let g = Graph.new()
+
+        g.begin()
+        let a = g.transient(IMAGE)
+        let b = g.transient(IMAGE)
+        blit(mut g, copy, a, b)
+        let e = try { g.submit(mut d)?; core.Diagnostic {} } catch { e => e }
+        assert e.code == "gpu.read_before_write" && e.path == "pass 0 (blit)" && e.fix.len() > 0
+
+        g.begin()
+        let c = g.transient(IMAGE)
+        g.pass(Pass { color: c, color_load: .Load })
+        assert refusal(mut g, mut d) == "gpu.read_before_write"
+
+        g.begin()
+        let same = g.transient(IMAGE)
+        blit(mut g, copy, same, same)
+        assert refusal(mut g, mut d) == "gpu.feedback"
+
+        g.begin()
+        blit(mut g, copy, real, platform.SCREEN)
+        assert refusal(mut g, mut d) == "gpu.format_mismatch"
+
+        g.begin()
+        let many = g.transient(platform.TextureDesc { samples: 4u32, ..IMAGE })
+        g.pass(Pass { color: many })
+        blit(mut g, copy, many, g.transient(IMAGE))
+        assert refusal(mut g, mut d) == "gpu.unreadable"
+
+        g.begin()
+        g.pass(Pass { color: g.transient(IMAGE) })
+        g.draw(platform.DrawCall { pipeline: copy, count: 3u32 })
+        assert refusal(mut g, mut d) == "gpu.binding_count"
+
+        g.begin()
+        g.pass(Pass { color: platform.TextureId { raw: 12345u32 } })
+        assert refusal(mut g, mut d) == "gpu.unknown"
+
+        g.begin()
+        g.pass(Pass {})
+        assert refusal(mut g, mut d) == "gpu.no_target"
+
+        d.release_texture(real)
+        g.begin()
+        blit(mut g, copy, real, g.transient(IMAGE))
+        assert refusal(mut g, mut d) == "gpu.unknown"
+        assert std.hot.with_box<ProbeState, u32>(probe) { s => s.submits } == 0u32
+    }
+}
+
+test "the pool reuses textures and lets go of sizes nobody asks for" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let g = Graph.new()
+        for i in 0..28 {
+            g.begin()
+            let size = if i < 10 { 64u32 } else { 32u32 }
+            g.pass(Pass { color: g.transient(platform.TextureDesc { width: size, ..IMAGE }) })
+            g.pass(Pass { color: g.transient(platform.TextureDesc { width: size, ..IMAGE }) })
+            g.submit(mut d)?
+            let alive = std.hot.with_box<ProbeState, u32>(probe) { s => s.alive[1] }
+            assert alive == if i >= 10 && i < 25 { 2u32 } else { 1u32 }
+        }
+        g.close(mut d)
+        assert std.hot.with_box<ProbeState, u32>(probe) { s => s.alive[1] } == 0u32
+    }
+}
+
+test "a cooked shader is checked, and failures carry the driver's words" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let code = try { let _ = d.shader([1u8, 2u8])?; "" } catch { e => e.code }
+        assert code == "shader.bad_format"
+        let desc = shader_desc(fake(1u32, 3u32).view_of())?
+        assert desc.stage == .Fragment && desc.samplers == 3u32
+        let wide = try { let _ = d.shader_as(platform.ShaderDesc { samplers: 2u32, ..desc }, fake(1u32, 3u32).view_of())?; "" } catch { e => e.code }
+        assert wide == "shader.interface"
+        std.hot.with_box_mut<ProbeState, ()>(probe) { mut s => s.broken = true }
+        let e = try { let _ = d.texture(IMAGE, [])?; core.Diagnostic {} } catch { e => e }
+        assert e.code == "gpu.out_of_memory" && e.message == "the probe was told to fail"
+    }
+}
+
+test "a resolved image can back a later output only after its last bind" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let copy = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Rgba8 })?
+        let show = pipeline(mut d, 1u32, platform.PipelineDesc { color: .Screen })?
+        let g = Graph.new()
+        let last = g.transient(IMAGE)
+        let a = g.transient(IMAGE)
+        let b = g.transient(IMAGE)
+        g.pass(Pass { color: g.transient(platform.TextureDesc { samples: 4u32, ..IMAGE }), resolve: a })
+        blit(mut g, copy, a, b)
+        blit(mut g, copy, b, last)
+        blit(mut g, show, last, platform.SCREEN)
+        g.submit(mut d)?
+        let v = g.view()
+        assert v.pooled == 3 && v.passes[0].resolve == v.passes[2].color && v.passes[1].color != v.passes[2].color
+        for _ in 0..6 {
+            g.begin()
+            g.pass(Pass { color: g.transient(platform.TextureDesc { width: 24u32, ..IMAGE }) })
+            g.submit(mut d)?
+        }
+        assert g.view().pooled == 4
+    }
+}
+
+test "a vertex texture remains live across unrelated passes" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let vertex = d.shader(fake(0u32, 1u32).view_of())?
+        let fragment = d.shader(fake(1u32, 0u32).view_of())?
+        let p = d.pipeline(platform.PipelineDesc { vertex, fragment, color: .Screen }, [])?
+        let sampler = d.sampler(platform.SamplerDesc {})?
+        let g = Graph.new()
+        let a = g.transient(IMAGE)
+        let b = g.transient(IMAGE)
+        g.pass(Pass { color: a })
+        g.pass(Pass { color: b })
+        for texture in [b, a] {
+            g.pass(Pass { color: platform.SCREEN })
+            let at = g.bind([platform.TextureBind { texture, sampler }])
+            g.draw(platform.DrawCall { pipeline: p, vertex_first_bind: at, vertex_bind_count: 1u32, count: 3u32 })
+        }
+        g.submit(mut d)?
+        assert g.view().pooled == 2
+    }
+}
+
+test "a pass draws to all layers of its targets or is refused with what to change" {
+    let probe = std.hot.box_new<ProbeState>(ProbeState {})
+    defer std.hot.box_drop<ProbeState>(probe)
+    provide { Probe(probe) } {
+        let d = Device.open()
+        let eyes = platform.TextureDesc { layers: 2u32, samples: 2u32, ..IMAGE }
+        let one = platform.TextureDesc { samples: 1u32, ..eyes }
+        let both = pipeline(mut d, 0u32, platform.PipelineDesc { color: .Rgba8, depth: .Depth32, samples: 2u32, view_mask: 3u32 })?
+        let flat = pipeline(mut d, 0u32, platform.PipelineDesc { color: .Rgba8, depth: .Depth32, samples: 2u32 })?
+        let out = d.texture(one, [])?
+        let g = Graph.new()
+        for (what, code) in [("", ""), ("no mask", "gpu.view_mask"), ("one eye", "gpu.view_mask"), ("flat depth", "gpu.layer_mismatch"), ("flat resolve", "gpu.layer_mismatch"), ("flat pipeline", "gpu.view_mask")] {
+            g.begin()
+            let color = g.transient(eyes)
+            let depth = g.transient(platform.TextureDesc { format: .Depth32, layers: if what == "flat depth" { 1u32 } else { 2u32 }, ..eyes })
+            let resolve = if what == "flat resolve" { g.transient(IMAGE) } else { out }
+            g.pass(Pass { name: "eyes", color, depth, resolve, view_mask: if what == "no mask" { 0u32 } else if what == "one eye" { 1u32 } else { platform.view_mask_of(2u32) } })
+            g.draw(platform.DrawCall { pipeline: if what == "flat pipeline" { flat } else { both }, count: 3u32 })
+            let e = try { g.submit(mut d)?; core.Diagnostic { code: "" } } catch { e => e }
+            assert e.code == code
+            if !code.is_empty() { assert e.path == "pass 0 (eyes)" && !e.expected.is_empty() && !e.actual.is_empty() && !e.fix.is_empty() }
+            else {
+                assert g.view().passes[0].view_mask == 3u32 && std.hot.with_box<ProbeState, u32>(probe) { s => s.passes[0].view_mask } == 3u32
+                assert g.pool_text().contains("2 samples, 2 layers")
+            }
+        }
+        // A target of one layer has no views.
+        g.begin()
+        g.pass(Pass { color: d.texture(IMAGE, [])?, view_mask: 1u32 })
+        assert refusal(mut g, mut d) == "gpu.view_mask"
+    }
+}
+
+test "layers and views are refused where the GPU has none, and so are masks with a gap" {
+    assert [platform.view_mask_of(0u32), platform.view_mask_of(1u32), platform.view_mask_of(2u32), platform.view_mask_of(4u32), platform.view_mask_of(32u32)] == [0u32, 0u32, 3u32, 15u32, std.u32.MAX]
+    for most in [1u32, 2u32] {
+        let probe = std.hot.box_new<ProbeState>(ProbeState { max_views: most })
+        defer std.hot.box_drop<ProbeState>(probe)
+        provide { Probe(probe) } {
+            let d = Device.open()
+            let made = try { let _ = d.texture(platform.TextureDesc { layers: most + 1u32, ..IMAGE }, [])?; core.Diagnostic {} } catch { e => e }
+            assert made.code == "gpu.no_views" && made.path == "texture" && made.actual == "${most + 1u32}" && made.expected == "at most ${most}" && !made.fix.is_empty()
+            let views = try { let _ = pipeline(mut d, 0u32, platform.PipelineDesc { color: .Rgba8, view_mask: platform.view_mask_of(most + 1u32) })?; "" } catch { e => "${e.code} ${e.path}" }
+            assert views == "gpu.no_views pipeline"
+            for mask in [1u32, 2u32, 5u32] {
+                assert (try { let _ = pipeline(mut d, 0u32, platform.PipelineDesc { color: .Rgba8, view_mask: mask })?; "" } catch { e => e.code }) == "gpu.view_mask"
+            }
+            assert (try { let _ = d.texture(platform.TextureDesc { layers: 0u32, ..IMAGE }, [])?; "" } catch { e => e.code }) == "texture.bad_layers"
+            if most == 2u32 {
+                assert (try { let _ = d.texture(platform.TextureDesc { layers: 2u32, samples: 8u32, ..IMAGE }, [])?; "" } catch { e => e.code }) == "gpu.no_layered_samples"
+                assert (try { let _ = d.texture(platform.TextureDesc { layers: 2u32, mipmaps: 1u32, ..IMAGE }, [])?; "" } catch { e => e.code }) == "texture.bad_format"
+            }
+        }
+    }
+}

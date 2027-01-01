@@ -1,0 +1,156 @@
+namespace world
+
+@derive(Copy, Eq)
+priv struct Dummy { pub x: i32 = 0i32 }
+
+test "pool rejects stale handles after removal and slot reuse" {
+    let p = Pool.with_capacity<Dummy>(8)
+    let a = p.insert(Dummy { x: 10 })
+    let b = p.insert(Dummy { x: 20 })
+    let c = p.insert(Dummy { x: 30 })
+    assert p.len() == 3
+    assert p.get(b) == .Some(Dummy { x: 20 })
+
+    let removed = p.remove(b)
+    assert removed == .Some(Dummy { x: 20 })
+    assert !p.contains(b)
+    assert p.get(b) == .None
+    assert p.get(a) == .Some(Dummy { x: 10 })
+    assert p.get(c) == .Some(Dummy { x: 30 })
+
+    // Reuses b's slot with a bumped generation
+    let d = p.insert(Dummy { x: 40 })
+    assert d.index == b.index
+    assert d.gen != b.gen
+    assert !p.contains(b)
+    assert p.get(d) == .Some(Dummy { x: 40 })
+}
+
+test "sparse map honors handle generations" {
+    let p = Pool.with_capacity<Dummy>(4)
+    let tags = SparseMap.with_capacity<Dummy, i32>(4)
+    let h1 = p.insert(Dummy { x: 1 })
+    tags.insert(h1, 99)
+    assert tags.get(h1) == .Some(99)
+
+    let _ = p.remove(h1)
+    let h2 = p.insert(Dummy { x: 2 })
+    // Recycled slot index has a newer generation so old tag does not leak to h2
+    assert tags.get(h2) == .None
+    tags.insert(h2, 123)
+    assert tags.get(h2) == .Some(123)
+    assert tags.get(h1) == .None
+}
+
+test "transform graph propagates parent-child hierarchy with zero steady-state allocs" {
+    let g = TransformGraph.with_capacity(8)
+    let root = g.spawn(core.Transform.from_pos(core.V3.new(10.0f32, 0.0f32, 0.0f32)))
+    let mid = g.spawn_child(root, core.Transform {
+        pos: core.V3.new(0.0f32, 2.0f32, 0.0f32),
+        rot: core.Quat.from_axis_angle(core.V3.new(0.0f32, 1.0f32, 0.0f32), 1.5707963f32),
+        scale: core.V3.one(),
+    })
+    let leaf = g.spawn_child(mid, core.Transform.from_pos(core.V3.new(3.0f32, 0.0f32, 0.0f32)))
+
+    // Prime topology order
+    g.propagate()
+    // Steady-state update + propagate must allocate 0 bytes
+    assert propagate_zero_alloc(mut g, root, leaf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn propagate_zero_alloc(mut g: TransformGraph, root: Handle<TransformEntry>, leaf: Handle<TransformEntry>) -> bool {
+    let _ = g.set_local(root, core.Transform.from_pos(core.V3.new(20.0f32, 0.0f32, 0.0f32)))
+    g.propagate()
+    if g.world_of(leaf) is .Some(w) {
+        std.f32.abs(w.pos.x - 20.0f32) < 1e-4f32
+            && std.f32.abs(w.pos.y - 2.0f32) < 1e-4f32
+            && std.f32.abs(w.pos.z - (-3.0f32)) < 1e-4f32
+    } else {
+        false
+    }
+}
+
+@derive(std.Json, core.HotState)
+priv struct Unit { pub hp: i32 = 10i32 }
+
+/// `Unit` after an edit added a field.
+@derive(std.Json, core.HotState)
+priv struct UnitNext { pub hp: i32 = 10i32, pub armor: i32 = 2i32 }
+
+@derive(std.Json, core.HotState)
+priv struct Level { pub units: Pool<Unit> = Pool {}, pub graph: TransformGraph = TransformGraph {} }
+
+@derive(std.Json, core.HotState)
+priv struct LevelNext { pub units: Pool<UnitNext> = Pool {}, pub graph: TransformGraph = TransformGraph {} }
+
+test "handles still resolve after a pool and a graph cross a reload" {
+    let l = Level {}
+    let gone = l.units.insert(Unit { hp: 1i32 })
+    let kept = l.units.insert(Unit { hp: 7i32 })
+    let _ = l.units.remove(gone)
+    let root = l.graph.spawn(core.Transform.from_pos(core.V3.new(1.0f32, 0.0f32, 0.0f32)))
+    let child = l.graph.spawn_child(root, core.Transform.from_pos(core.V3.new(0.0f32, 2.0f32, 0.0f32)))
+
+    let same: Level = core.unpack_state(core.pack_state(l))?
+    assert same.units.dense_index(kept) is .Some(_) && !same.units.contains(gone)
+
+    let (state, report) = core.migrate_state<LevelNext>(std.json.encode(l), core.layout_of<Level>())
+    let .Some(next) = state else { assert false; return }
+    assert report.diagnostics.len() == 0
+    // `UnitNext` stands in for the edited `Unit`, so the same handle needs its new type spelled out.
+    let moved: Handle<UnitNext> = Handle { index: kept.index, gen: kept.gen }
+    let .Some(d) = next.units.dense_index(moved) else { assert false; return }
+    assert next.units.values[d].hp == 7i32 && next.units.values[d].armor == 2i32
+    assert !next.units.contains(Handle { index: gone.index, gen: gone.gen })
+    next.graph.propagate()
+    let .Some(w) = next.graph.world_of(child) else { assert false; return }
+    assert w.pos.x == 1.0f32 && w.pos.y == 2.0f32
+}
+
+/// A person of a crowd, who knows others of it: a `Handle<Friend>` in a `Friend` holds no `Friend`.
+@derive(std.Json, core.HotState)
+priv struct Friend { pub best: Handle<Friend> = Handle {}, pub others: Vec<Handle<Friend>> = [], pub name: str = "" }
+@derive(std.Json, core.HotState)
+priv struct Crowd { pub all: Pool<Friend> = Pool {}, pub leader: Option<Handle<Friend>> = .None }
+
+test "the bytes of a pool, of handles and of a graph are those that bind.Pack wrote" {
+    let c = Crowd {}
+    assert as_saved(c) == "00000000000000 1248030080099668987"
+    let (ann, ben) = (c.all.insert(Friend { name: "ann" }), c.all.insert(Friend { name: "ben" }))
+    let gone = c.all.insert(Friend {})
+    let _ = c.all.remove(gone)
+    if c.all.dense_index(ann) is .Some(i) { c.all.values[i].best = ben; c.all.values[i].others.push(gone) }
+    c.leader = .Some(ben)
+    assert as_saved(c) == "030101020301010003000102020001010202010101020103616e6e0000000362656e010101 8356487433035089150"
+    let back: Crowd = core.unpack_state(core.pack_state(c))?
+    let .Some(i) = back.all.dense_index(ann) else { assert false; return }
+    assert back.all.values[i].name == "ann" && back.all.contains(back.all.values[i].best) && !back.all.contains(back.all.values[i].others[0])
+    assert !core.layout_of<Crowd>().contains("!")
+
+    let l = Level {}
+    let _ = l.units.insert(Unit { hp: 7i32 })
+    let root = l.graph.spawn(core.Transform.from_pos(core.V3.new(1.0f32, 0.0f32, 0.0f32)))
+    let _ = l.graph.spawn_child(root, core.Transform.from_pos(core.V3.new(0.0f32, 2.0f32, 0.0f32)))
+    assert as_saved(l) == "010101010100010000010e020101020101020001020001000200000000803f00000000000000000000000000000000000000000000803f0000803f0000803f0000803f0000803f00000000000000000000000000000000000000000000803f0000803f0000803f0000803f0000010000000000000040000000000000000000000000000000000000803f0000803f0000803f0000803f0000803f00000040000000000000000000000000000000000000803f0000803f0000803f0000803f010001 5722541884144545028"
+}
+
+/// How `x` is saved, in hex, and a hash of what is read when the bytes are cut short at each place or have one changed.
+/// `bind.Pack` wrote and read what the tests expect (ADR 0101). Only a change of the fields may change it.
+priv fn as_saved<T: core.HotState>(x: T) -> str {
+    let (whole, readings) = (core.pack_state(x), 0u64)
+    if read_again<T>(whole) != .Some(whole.clone()) { return "not read as it was" }
+    for k in 0..whole.len() {
+        readings = reading(readings, read_again<T>(whole.view_of()[0..k]))
+        for by in [1u8, 0x80u8, 0xFFu8] {
+            let other = whole.clone()
+            other[k] ^= by
+            readings = reading(readings, read_again<T>(other))
+        }
+    }
+    let hex = std.bytes.Bytes.new()
+    for b in whole { hex.push_hex(b.to_u64(), 2u64, .Lower) }
+    "${std.text.from_utf8_lossy(hex.view_of())} ${readings}"
+}
+priv fn read_again<T: core.HotState>(bytes: [u8]) -> Option<Vec<u8>> { try { .Some(core.pack_state(core.unpack_state<T>(bytes)?)) } catch { std.Malformed { .. } => .None } }
+priv fn reading(before: u64, read: Option<Vec<u8>>) -> u64 { match read { .Some(b) => std.hash.xxh64(b, before.wrapping_add(1u64)), .None => std.hash.xxh64([0u8], before) } }

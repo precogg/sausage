@@ -1,0 +1,358 @@
+/// Emitters and what they give off.
+namespace vfx
+
+/// Where an emitter is and what is special about this one.
+@derive(Copy, Eq, std.Json)
+pub struct Spawn {
+    pub pos: core.V3 = core.V3 {}
+    pub rot: core.Quat = core.Quat {}
+    /// Makes all of it larger: sizes, the shape, and speeds.
+    pub scale: f32 = 1.0f32
+    /// Added to every particle: that of whoever kicked up the dust. In the world's directions.
+    pub velocity: core.V3 = core.V3 {}
+    pub tint: core.Color = core.Color {}
+    /// For a definition with the clock `Owner`.
+    pub clock: time.Clock = .WORLD
+    /// The same seed gives the same particles. 0 takes the next one in the world's row, which `World.clear` begins again:
+    /// give one of your own, such as the tick, where a replay may begin in the middle.
+    pub seed: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct Emitter {
+    priv kind: u64 = 0u64
+    priv at: Spawn = Spawn {}
+    priv clock: time.Clock = .WORLD
+    priv priority: Priority = .Ambient
+    priv local: bool = false
+    priv rng: core.Rng = core.Rng {}
+    priv serial: u64 = 0u64
+    priv order: u64 = 0u64
+    priv age: time.SimTime = time.SimTime {}
+    /// The part of the next particle that `rate` has earned.
+    priv owed: f64 = 0.0
+    priv stopped: bool = false
+    /// Local particles that still go by its place.
+    priv live: u64 = 0u64
+}
+
+/// Never moved, only grown older: where it is follows from its age, so slow motion takes it along the same path.
+@derive(Copy)
+priv struct Particle {
+    pub kind: u64 = 0u64
+    /// Valid for a local one, whose `from` and `velocity` are then in the emitter's space.
+    pub emitter: world.Handle<Emitter> = world.Handle { index: 0u32, gen: 0u32 }
+    pub clock: time.Clock = .WORLD
+    pub order: u64 = 0u64
+    pub age: time.SimTime = time.SimTime {}
+    pub life: time.SimTime = time.SimTime {}
+    pub from: core.V3 = core.V3 {}
+    pub velocity: core.V3 = core.V3 {}
+    pub scale: f32 = 1.0f32
+    pub turn: f32 = 0.0f32
+    pub spin: f32 = 0.0f32
+    pub axis: core.V3 = core.V3 {}
+    pub frame: u32 = 0u32
+    pub tint: core.Color = core.Color {}
+}
+
+/// Particles of one priority, oldest first. Those before `head` are gone.
+priv struct Lane { pub items: Vec<Particle> = [], pub head: u64 = 0u64 }
+
+priv struct EmitterKind { pub def: EmitterDef, pub look: Look, pub cone: f32 = 1.0f32 }
+
+priv struct Particles {
+    pub kinds: Vec<EmitterKind> = []
+    pub emitters: world.Pool<Emitter> = world.Pool.new<Emitter>()
+    /// By `Priority.rank`.
+    pub lanes: Vec<Lane> = []
+    pub limit: u64 = 0u64
+    pub emitter_limit: u64 = 0u64
+    pub order: u64 = 0u64
+}
+
+priv fn new_particles(b: Budget) -> Particles {
+    let room = b.particles.to_u64()
+    Particles {
+        emitters: world.Pool.with_capacity<Emitter>(b.emitters.to_u64()), limit: room, emitter_limit: b.emitters.to_u64(),
+        lanes: [Lane { items: Vec.with_capacity<Particle>(room) } for _ in 0..3],
+    }
+}
+
+priv fn lane_len(l: Lane) -> u64 { l.items.len() - l.head }
+priv fn particle_count(p: Particles) -> u64 {
+    let n = 0u64
+    for l in p.lanes { n += lane_len(l) }
+    n
+}
+
+priv fn emitter_kind(move def: EmitterDef, look: Look) -> EmitterKind fails { core.Diagnostic } {
+    def.check()?
+    if def.render == .Mesh && !look.mesh.valid() {
+        fail vfx_error("vfx.no_mesh", "mesh", "these particles are meshes, and there is none", "a mesh from Render.load_mesh", if def.mesh.is_empty() { "none" } else { def.mesh }, "", "give it in the Look")
+    }
+    let cone = match def.shape { .Cone { angle_deg, .. } => std.f32.cos(angle_deg * platform.HALF_TURN / 180.0f32), _ => 1.0f32 }
+    EmitterKind { def: move def, look, cone }
+}
+
+// -------- making room --------
+
+/// The oldest of what matters less than `newcomer`, and least of all.
+priv fn lane_to_rob(p: Particles, newcomer: Priority) -> Option<u64> {
+    for i in 0..newcomer.rank() { if p.lanes[i].head < p.lanes[i].items.len() { return .Some(i) } }
+    .None
+}
+
+/// False when it did not fit.
+priv fn admit(mut p: Particles, priority: Priority, q: Particle, mut stats: Stats) -> bool {
+    if particle_count(p) >= p.limit {
+        let .Some(i) = lane_to_rob(p, priority) else { stats.drops.count(priority); return false }
+        p.lanes[i].head += 1
+        stats.steals.count(PRIORITIES[i])
+    }
+    let lane = priority.rank()
+    if p.lanes[lane].items.len() >= p.limit { squeeze(mut p.lanes[lane]) }
+    p.lanes[lane].items.push(q)
+    true
+}
+
+/// Closes the gap before `head`.
+priv fn squeeze(mut l: Lane) {
+    let kept = l.items.len() - l.head
+    for i in 0..kept { l.items[i] = l.items[i + l.head] }
+    l.items.truncate(kept)
+    l.head = 0
+}
+
+/// Its local particles go on from where they are.
+priv fn remove_emitter(mut p: Particles, h: world.Handle<Emitter>) -> bool {
+    let .Some(e) = p.emitters.remove(h) else { return false }
+    if !e.local || e.live == 0 { return true }
+    for l in mut p.lanes {
+        for i in l.head..l.items.len() {
+            let q = l.items[i]
+            if q.emitter != h { continue }
+            q.from = to_world(e.at, q.from)
+            q.velocity = e.at.rot.rotate(q.velocity.scale(e.at.scale))
+            q.scale *= e.at.scale
+            q.emitter = world.Handle.invalid<Emitter>()
+            l.items[i] = q
+        }
+    }
+    true
+}
+
+priv fn to_world(at: Spawn, p: core.V3) -> core.V3 { at.pos.add(at.rot.rotate(p.scale(at.scale))) }
+
+/// Whether nothing depends on it any more.
+priv fn is_spent(e: Emitter) -> bool { e.stopped && e.live == 0 }
+
+priv fn room_for_emitter(mut p: Particles, newcomer: Priority, mut stats: Stats) -> bool {
+    if p.emitters.len() < p.emitter_limit { return true }
+    let victim: Option<u64> = .None
+    for i in 0..p.emitters.len() {
+        let e = p.emitters.values[i]
+        if is_spent(e) { return remove_emitter(mut p, p.emitters.handle_at_dense(i)) }
+        if e.priority.rank() >= newcomer.rank() { continue }
+        let better = match victim {
+            .None => true,
+            .Some(k) => { let v = p.emitters.values[k]; e.priority.rank() < v.priority.rank() || e.priority == v.priority && e.order < v.order },
+        }
+        if better { victim = .Some(i) }
+    }
+    let .Some(i) = victim else { stats.drops.count(newcomer); return false }
+    stats.steals.count(p.emitters.values[i].priority)
+    remove_emitter(mut p, p.emitters.handle_at_dense(i))
+}
+
+// -------- giving off --------
+
+/// `n` times `scale`, and still something when there was something.
+priv fn thin_out(n: u32, scale: f32) -> u32 {
+    if n == 0u32 || !(scale > 0.0f32) { return 0u32 }
+    std.num.max(std.f32.round(n.to_f32() * scale).to_u32(), 1u32)
+}
+
+/// Invalid when there was no room, or it is too far away to matter.
+priv fn spawn_emitter(mut p: Particles, kind: u64, at: Spawn, rng: core.Rng, view: Viewing, mut stats: Stats) -> world.Handle<Emitter> {
+    let none = world.Handle.invalid<Emitter>()
+    let priority = p.kinds[kind].def.priority
+    let share = share_of(view, priority, at.pos)
+    let once = p.kinds[kind].def.rate == 0.0f32
+    // One that goes on may come nearer.
+    if once && !(share > 0.0f32) { stats.culled += 1u64; return none }
+    if !room_for_emitter(mut p, priority, mut stats) { return none }
+    p.order += 1u64
+    let e = Emitter {
+        kind, at, clock: p.kinds[kind].def.clock.pick(at.clock), priority, local: p.kinds[kind].def.space == .Local, rng, order: p.order, stopped: once,
+    }
+    let h = p.emitters.insert(e)
+    let count = thin_out(p.kinds[kind].def.burst.roll(mut e.rng), share)
+    for _ in 0..count { give_off(mut p, h, mut e, time.SimTime {}, mut stats) }
+    let _ = p.emitters.set(h, e)
+    h
+}
+
+/// One particle that is `age` old already.
+priv fn give_off(mut p: Particles, h: world.Handle<Emitter>, mut e: Emitter, age: time.SimTime, mut stats: Stats) {
+    e.serial += 1u64
+    // Dice of its own, so that a lower density leaves the others as they were.
+    let rng = e.rng.fork(e.serial)
+    let k = e.kind
+    let q = Particle { kind: k, clock: e.clock, age, life: p.kinds[k].def.lifetime.roll(mut rng), tint: e.at.tint }
+    if q.age.subticks >= q.life.subticks { return }
+    let speed = p.kinds[k].def.speed.roll(mut rng)
+    let (from, way) = begin(p.kinds[k].def.shape, p.kinds[k].cone, mut rng)
+    let to_rad = platform.HALF_TURN / 180.0f32
+    q.turn = p.kinds[k].def.rotation_deg.roll(mut rng) * to_rad
+    q.spin = p.kinds[k].def.spin_deg.roll(mut rng) * to_rad
+    q.axis = rng.on_unit_sphere()
+    let book = p.kinds[k].def.flipbook
+    q.frame = rng.range_i32(0i32, (book.cols * book.rows).to_i32()).to_u32()
+    if e.local {
+        q.emitter = h
+        q.from = from
+        // Taken apart again by the emitter's turn and scale when it is drawn.
+        let along = e.at.rot.conjugated().rotate(e.at.velocity)
+        q.velocity = way.scale(speed).add(if e.at.scale > 0.0f32 { along.scale(1.0f32 / e.at.scale) } else { core.V3 {} })
+    } else {
+        q.from = to_world(e.at, from)
+        q.velocity = e.at.rot.rotate(way.scale(speed * e.at.scale)).add(e.at.velocity)
+        q.scale = e.at.scale
+    }
+    p.order += 1u64
+    q.order = p.order
+    if admit(mut p, e.priority, q, mut stats) && e.local { e.live += 1u64 }
+}
+
+/// Where in the shape, and the direction from there.
+priv fn begin(shape: SpawnShape, cone: f32, mut rng: core.Rng) -> (core.V3, core.V3) {
+    let up = core.V3 { y: 1.0f32 }
+    match shape {
+        .Point => (core.V3 {}, rng.on_unit_sphere()),
+        .Sphere { radius } => { let d = rng.on_unit_sphere(); (d.scale(radius), d) },
+        .Cone { radius, .. } => {
+            let spot = rng.in_unit_circle().scale(radius)
+            // Even over the cap of a ball: its height is as likely to be any.
+            let around = rng.in_unit_circle()
+            let s = around.len_sq()
+            let y = 1.0f32 - s * (1.0f32 - cone)
+            let flat = around.normalized().scale(std.f32.sqrt(std.num.max(1.0f32 - y * y, 0.0f32)))
+            (core.V3.new(spot.x, 0.0f32, spot.y), core.V3.new(flat.x, y, flat.y))
+        },
+        .Box { size } => {
+            let x = rng.f32_01() - 0.5f32
+            let y = rng.f32_01() - 0.5f32
+            (core.V3.new(x * size.x, y * size.y, (rng.f32_01() - 0.5f32) * size.z), up)
+        },
+    }
+}
+
+priv fn step_particles(mut p: Particles, clocks: time.ClockTree, view: Viewing, mut stats: Stats) {
+    for e in mut p.emitters.values { e.live = 0u64 }
+    // Neighbours are mostly on one clock.
+    let step = clocks.step_of(.WORLD)
+    let asked: time.Clock = .WORLD
+    for lane in mut p.lanes {
+        let kept = 0u64
+        for i in lane.head..lane.items.len() {
+            let q = lane.items[i]
+            if q.clock != asked { asked = q.clock; step = clocks.step_of(asked) }
+            q.age = q.age.add(step.dt)
+            if q.age.subticks >= q.life.subticks { continue }
+            if p.emitters.dense_index(q.emitter) is .Some(d) { p.emitters.values[d].live += 1u64 }
+            lane.items[kept] = q
+            kept += 1
+        }
+        lane.items.truncate(kept)
+        lane.head = 0
+    }
+    let i = 0u64
+    while i < p.emitters.len() {
+        let h = p.emitters.handle_at_dense(i)
+        let e = p.emitters.values[i]
+        if !e.stopped { flow(mut p, h, mut e, clocks.step_of(e.clock).dt, view, mut stats); let _ = p.emitters.set(h, e) }
+        // Another takes its place in the row.
+        if is_spent(e) { let _ = remove_emitter(mut p, h) } else { i += 1 }
+    }
+}
+
+/// What `rate` gives in `dt`, each particle from its own moment in it.
+priv fn flow(mut p: Particles, h: world.Handle<Emitter>, mut e: Emitter, dt: time.SimTime, view: Viewing, mut stats: Stats) {
+    let length = p.kinds[e.kind].def.duration
+    let active = if length.is_positive() { dt.min(length.sub(e.age)) } else { dt }
+    // From the end of what is active to the end of the tick.
+    let late = dt.sub(active)
+    e.age = e.age.add(active)
+    if length.is_positive() && e.age.subticks >= length.subticks { e.stopped = true }
+    let rate = (p.kinds[e.kind].def.rate * share_of(view, e.priority, e.at.pos)).to_f64()
+    if !(rate > 0.0) { return }
+    e.owed += rate * active.to_secs_f64()
+    // After a very long tick only the last ones could still be there.
+    let most = p.limit.to_f64()
+    if e.owed > most + 1.0 { e.owed = most + e.owed - std.f64.floor(e.owed) }
+    while e.owed >= 1.0 {
+        e.owed -= 1.0
+        let ago = std.f64.floor(e.owed / rate * time.SUBTICKS_PER_SEC.to_f64())
+        give_off(mut p, h, mut e, late.add(time.SimTime.new(ago.to_i64()).min(active)), mut stats)
+    }
+}
+
+// -------- drawing --------
+
+/// How far a push of 1 has got after `t` seconds, what is left of it, and how far a steady pull of 1 has got.
+priv fn motion(t: f32, drag: f32) -> (f32, f32, f32) {
+    // The differences are of nearly equal numbers when there is little drag: `f32` would leave nothing of them, and below a
+    // ten thousandth not even `f64` is better than the first terms.
+    let (s, k) = (t.to_f64(), drag.to_f64())
+    let x = k * s
+    if x < 0.0001 { return ((s * (1.0 - x * 0.5)).to_f32(), (1.0 - x).to_f32(), (s * s * (0.5 - x / 6.0)).to_f32()) }
+    let left = std.f64.exp(-x)
+    let gone = (1.0 - left) / k
+    (gone.to_f32(), left.to_f32(), ((s - gone) / k).to_f32())
+}
+
+priv fn draw_particles(p: Particles, reduce_flashes: bool, mut out: Vec<platform.DrawParticle>, mut meshes: Vec<platform.DrawMesh>) {
+    for lane in p.lanes {
+        for i in lane.head..lane.items.len() {
+            let q = lane.items[i]
+            let def: view EmitterDef = p.kinds[q.kind].def
+            let look = p.kinds[q.kind].look
+            let secs = q.age.to_secs()
+            let t = q.age.fraction_of(q.life)
+            let (reach, left, fall) = motion(secs, def.drag)
+            let pos = q.from.add(q.velocity.scale(reach))
+            let velocity = q.velocity.scale(left)
+            let size = def.size.at(t) * q.scale
+            let turned = core.Quat {}
+            if p.emitters.get(q.emitter) is .Some(e) {
+                pos = to_world(e.at, pos)
+                velocity = e.at.rot.rotate(velocity.scale(e.at.scale))
+                size *= e.at.scale
+                turned = e.at.rot
+            }
+            pos = pos.add(def.gravity.scale(fall))
+            velocity = velocity.add(def.gravity.scale(reach))
+            let c = calm(color_at(def.color, t).mul(q.tint), def.blend, reduce_flashes)
+            let angle = q.turn + q.spin * secs
+            let frames = def.flipbook.cols * def.flipbook.rows
+            let frame = match def.flipbook.mode { .Random => q.frame % frames, .OverLife => std.num.min((t * frames.to_f32()).to_u32(), frames - 1u32) }
+            if def.render == .Mesh {
+                let r = turned.mul(core.Quat.from_axis_angle(q.axis, angle))
+                meshes.push(platform.DrawMesh {
+                    mesh: look.mesh.raw, material: look.material.raw, pos_x: pos.x, pos_y: pos.y, pos_z: pos.z, rot_x: r.x, rot_y: r.y, rot_z: r.z, rot_w: r.w,
+                    scale: size, inst_0: frame, param_0: c.r, param_1: c.g, param_2: c.b, param_3: c.a,
+                })
+                continue
+            }
+            let (cols, rows) = (def.flipbook.cols.to_f32(), def.flipbook.rows.to_f32())
+            let (u, v) = ((frame % def.flipbook.cols).to_f32(), (frame / def.flipbook.cols).to_f32())
+            out.push(platform.DrawParticle {
+                pos_x: pos.x, pos_y: pos.y, pos_z: pos.z, size, vel_x: velocity.x, vel_y: velocity.y, vel_z: velocity.z, rot_rad: angle,
+                r: c.r, g: c.g, b: c.b, a: c.a, u0: u / cols, v0: v / rows, u1: (u + 1.0f32) / cols, v1: (v + 1.0f32) / rows,
+                tex: look.texture.raw, blend: def.blend,
+                flags: (if def.render == .StretchedBillboard { platform.PARTICLE_STRETCHED } else { 0u32 }) | (if def.soft { platform.PARTICLE_SOFT_DEPTH } else { 0u32 }),
+            })
+        }
+    }
+}

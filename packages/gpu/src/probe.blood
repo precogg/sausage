@@ -1,0 +1,278 @@
+namespace gpu
+
+/// What a live texture is made of, or what a pipeline draws to: `raw` is its id, and 0 when it was released.
+@derive(Copy)
+pub struct Made { desc: platform.TextureDesc = platform.TextureDesc {}, initialized: bool = false, raw: u32 = 0u32, color: platform.PixelFormat = .None, depth: platform.PixelFormat = .None, samples: u32 = 1u32, layers: u32 = 1u32, view_mask: u32 = 0u32 }
+
+/// Why no driver makes such a texture; empty when one does. `gpu.Probe` says it, so that a test without a GPU finds the same mistakes.
+pub fn texture_fault(d: platform.TextureDesc) -> str {
+    if d.width == 0u32 || d.height == 0u32 || d.width > 16384u32 || d.height > 16384u32 { return "texture.bad_size\n${d.width}x${d.height} is not a texture size" }
+    if d.format is .None | .Screen { return "texture.bad_format\na texture cannot be ${std.json.encode(d.format)}" }
+    if d.mipmaps != 0u32 && (d.format is .Depth32 | .DepthStencil || d.samples != 1u32) { return "texture.bad_format\nthere are no mipmaps of ${std.json.encode(d.format)} with ${d.samples} samples" }
+    if d.layers == 0u32 { return "texture.bad_layers\na texture has one layer or more" }
+    if d.layers > 1u32 && d.mipmaps != 0u32 { return "texture.bad_format\nthere are no mipmaps of ${d.layers} layers" }
+    ""
+}
+
+
+/// What the probe was last asked to do.
+pub struct ProbeState {
+    pub reads: platform.Reads = platform.Reads {}
+    pub read_pending: u64 = 0
+    pub read_failed: bool = false
+    pub read_pixels: Vec<u8> = []
+    waits: [u64; 4] = [0u64; 4]
+    snapshots: Vec<Vec<u8>> = []
+    pub alive: [u32; 5] = [0u32; 5]
+    pub samplers: Vec<platform.SamplerDesc> = []
+    pub screen: platform.ScreenSize = platform.ScreenSize { width: 640u32, height: 360u32, ready: 1u32 }
+    pub submits: u32 = 0u32
+    pub passes: Vec<platform.PassDesc> = []
+    pub draws: Vec<platform.DrawCall> = []
+    pub binds: Vec<platform.TextureBind> = []
+    pub writes: Vec<platform.BufferWrite> = []
+    pub data: Vec<u32> = []
+    /// Set it to make every later creation fail.
+    pub broken: bool = false
+    pub made: u32 = 0u32
+    /// Creations after this many fail.
+    pub most: u32 = 0xffff_ffffu32
+    /// WebGPU cannot finish a slow pipeline even when asked to wait.
+    pub web: bool = false
+    /// As nearly every driver has it. 0 is one that cannot draw to `Rg11b10Float`.
+    pub packed_sample_mask: u32 = 7u32
+    /// `GpuCaps.max_views`. 1 is a driver without views, such as SDL's.
+    pub max_views: u32 = 2u32
+    /// While it is set, a pipeline that is started stays `Pending` until someone waits for it.
+    pub slow: bool = false
+    pub pending: Vec<u32> = []
+    /// The driver refuses each pipeline that ends while this is set.
+    pub refuses: bool = false
+    pub refused: Vec<u32> = []
+    /// Of textures and pipelines, by the lower half of their ids.
+    pub formats: Vec<Made> = []
+    /// Why the last `submit` was refused, until `failure` tells it.
+    pub fault: str = ""
+}
+
+priv fn ProbeState.note(mut s: ProbeState, m: Made) {
+    if m.raw == 0u32 { return }
+    let i = slot(m.raw)
+    while s.formats.len() <= i { s.formats.push(Made {}) }
+    s.formats[i] = m
+}
+
+/// None for what is not there: `Graph.check` tells of those.
+priv fn ProbeState.made_as(s: ProbeState, raw: u32) -> Option<Made> {
+    let i = slot(raw)
+    if raw != 0u32 && i < s.formats.len() && s.formats[i].raw == raw { .Some(s.formats[i]) } else { .None }
+}
+
+/// The format and the samples of what a pass draws to. None for a texture that is not known.
+priv fn ProbeState.target(s: ProbeState, id: platform.TextureId) -> Option<(platform.PixelFormat, u32)> {
+    if id == platform.SCREEN { return .Some((platform.PixelFormat.Screen, 1u32)) }
+    if !id.valid() { return .Some((platform.PixelFormat.None, 0u32)) }
+    if s.made_as(id.raw) is .Some(m) { .Some((m.color, m.samples)) } else { .None }
+}
+
+/// Why the targets of a pass do not fit its view mask; empty when they do.
+priv fn ProbeState.view_fault(s: ProbeState, p: platform.PassDesc, pass: u64) -> str {
+    for id in [p.color, p.resolve, p.depth] {
+        if !id.valid() { continue }
+        let layers = if s.made_as(id.raw) is .Some(m) { m.layers } else { 1u32 }
+        if platform.view_mask_of(layers) != p.view_mask { return "gpu.view_mask\npass ${pass} has a view mask of ${p.view_mask} and a target of ${layers} layers" }
+    }
+    ""
+}
+
+/// What a driver refuses, or answers with a wrong picture: a pipeline made for other targets than those of its pass. Empty when all
+/// fit. `Graph.check` finds these too, by what the renderer believes; this goes by what was really made.
+priv fn ProbeState.mismatch(s: ProbeState, passes: [platform.PassDesc], draws: [platform.DrawCall]) -> str {
+    for i in 0..passes.len() {
+        let p = passes[i]
+        let (.Some((color, color_samples)), .Some((depth, depth_samples))) = (s.target(p.color), s.target(p.depth)) else { continue }
+        let samples = if color_samples > 0u32 { color_samples } else { depth_samples }
+        if color_samples > 0u32 && depth_samples > 0u32 && color_samples != depth_samples {
+            return "gpu.format_mismatch\npass ${i} has a color of ${color_samples} samples and a depth of ${depth_samples}"
+        }
+        if p.resolve.valid() && s.target(p.resolve) is .Some((resolve, resolve_samples)) && (resolve != color || resolve_samples != 1u32 || samples == 1u32) {
+            return "gpu.format_mismatch\npass ${i} resolves ${std.json.encode(color)} of ${samples} samples to ${std.json.encode(resolve)} of ${resolve_samples}"
+        }
+        let views = s.view_fault(p, i)
+        if !views.is_empty() { return views }
+        for k in p.first_draw.to_u64()..p.first_draw.to_u64() + p.draw_count.to_u64() {
+            if k >= draws.len() { break }
+            let .Some(m) = s.made_as(draws[k].pipeline.raw) else { continue }
+            if m.view_mask != p.view_mask { return "gpu.view_mask\ndraw ${k - p.first_draw.to_u64()} of pass ${i} has a pipeline for a view mask of ${m.view_mask}, and the pass has ${p.view_mask}" }
+            if m.color != color || m.depth != depth || m.samples != samples {
+                return "gpu.format_mismatch\ndraw ${k - p.first_draw.to_u64()} of pass ${i} has a pipeline for ${std.json.encode(m.color)} with depth ${std.json.encode(m.depth)}, ${m.samples} samples, and the pass has ${std.json.encode(color)} with depth ${std.json.encode(depth)}, ${samples} samples"
+            }
+        }
+    }
+    ""
+}
+
+priv fn probe_state(box_id: u64, raw: u32, wait: bool) -> platform.PipelineState {
+    std.hot.with_box_mut<ProbeState, platform.PipelineState>(box_id) { mut s =>
+        if s.web && s.screen.failed != 0u32 { return platform.PipelineState { progress: .Refused } }
+        if s.pending.contains(raw) {
+            if s.slow && (!wait || s.web) { return platform.PipelineState { progress: .Pending } }
+            s.pending.retain { x => x != raw }
+            if s.refuses { s.refused.push(raw) }
+        }
+        platform.PipelineState { progress: if s.refused.contains(raw) { .Refused } else { .Made } }
+    }
+}
+
+/// Hands out an id for a texture or a pipeline, and notes what it is made of.
+priv fn probe_note(box_id: u64, kind: platform.ResourceKind, m: Made) -> u32 {
+    let raw = probe_make(box_id, kind)
+    std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s => s.note(Made { raw, ..m }) }
+    raw
+}
+
+priv fn kind_index(kind: platform.ResourceKind) -> u64 { match kind { .Buffer => 0, .Texture => 1, .Sampler => 2, .Shader => 3, .Pipeline => 4 } }
+
+priv fn probe_make(box_id: u64, kind: platform.ResourceKind) -> u32 {
+    std.hot.with_box_mut<ProbeState, u32>(box_id) { mut s =>
+        if s.broken || s.made >= s.most { 0u32 } else {
+            s.made += 1u32
+            s.alive[kind_index(kind)] += 1u32
+            0x1_0000u32 | s.made
+        }
+    }
+}
+
+/// `platform.Gpu` without a GPU: it hands out ids, draws nothing, and keeps the last frame in a `std.hot` box of
+/// `ProbeState` for tests to look at. It refuses a frame whose pipelines were made for other targets than they draw to.
+pub layer Probe(box_id: u64): platform.Gpu {
+    fn caps() -> platform.GpuCaps {
+        let (web, packed_sample_mask, max_views) = std.hot.with_box<ProbeState, (bool, u32, u32)>(box_id) { s => (s.web, s.packed_sample_mask, s.max_views) }
+        platform.GpuCaps {
+            driver: if web { .WebGpu } else { .None }, samples: 4u32, sample_mask: 7u32, packed_sample_mask,
+            max_views, layered_sample_mask: if max_views > 1u32 { 7u32 } else { 0u32 },
+        }
+    }
+    fn create_buffer(desc: platform.BufferDesc, data: [u8]) -> platform.BufferId { platform.BufferId { raw: probe_make(box_id, .Buffer) } }
+    fn create_texture(desc: platform.TextureDesc, data: [u8]) -> platform.TextureId {
+        // Most are good, and the name of a mistake takes memory.
+        let fault = texture_fault(desc)
+        if !fault.is_empty() {
+            std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s => s.fault = fault.clone() }
+            return platform.TextureId {}
+        }
+        platform.TextureId { raw: probe_note(box_id, .Texture, Made { desc, initialized: !data.is_empty(), color: desc.format, samples: desc.samples, layers: desc.layers }) }
+    }
+    fn create_texture_from_png(png: [u8], srgb: bool, mipmaps: bool) -> platform.TextureId { platform.TextureId { raw: probe_note(box_id, .Texture, Made { color: if srgb { .Rgba8Srgb } else { .Rgba8 } }) } }
+    fn prepare_png(png: [u8]) {}
+    fn copy_texture(from: platform.TextureId, mipmaps: bool) -> platform.TextureId {
+        let of = std.hot.with_box<ProbeState, Made>(box_id) { s => s.made_as(from.raw) ?? Made {} }
+        platform.TextureId { raw: probe_note(box_id, .Texture, of) }
+    }
+    fn create_sampler(desc: platform.SamplerDesc) -> platform.SamplerId {
+        if !(desc.max_lod >= 0.0f32 && std.f32.is_finite(desc.max_lod)) {
+            std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s => s.fault = "gpu.bad_sampler\nmax_lod must be finite and non-negative" }
+            return platform.SamplerId {}
+        }
+        let raw = probe_make(box_id, .Sampler)
+        if raw != 0u32 { std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s => s.samplers.push(desc) } }
+        platform.SamplerId { raw }
+    }
+    fn create_shader(desc: platform.ShaderDesc, code: [u8]) -> platform.ShaderId { platform.ShaderId { raw: probe_make(box_id, .Shader) } }
+    fn create_pipeline(desc: platform.PipelineDesc, attrs: [platform.VertexAttr]) -> platform.PipelineId {
+        let raw = probe_note(box_id, .Pipeline, Made { color: desc.color, depth: desc.depth, samples: desc.samples, view_mask: desc.view_mask })
+        std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s => if raw != 0u32 { s.pending.push(raw) } }
+        platform.PipelineId { raw }
+    }
+    fn pipeline_state(id: platform.PipelineId, wait: bool) -> platform.PipelineState { probe_state(box_id, id.raw, wait) }
+    fn release(kind: platform.ResourceKind, raw: u32) {
+        std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s =>
+            if raw != 0u32 { s.alive[kind_index(kind)] -= 1u32 }
+            if kind == .Pipeline { s.pending.retain { x => x != raw } }
+            if (kind == .Texture || kind == .Pipeline) && s.made_as(raw) is .Some(_) { s.formats[slot(raw)] = Made {} }
+        }
+    }
+    fn replace_texture(id: platform.TextureId, with: platform.TextureId) -> bool {
+        std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s =>
+            s.alive[1] -= 1u32
+            if s.made_as(with.raw) is .Some(m) {
+                s.formats[slot(with.raw)] = Made {}
+                s.note(Made { raw: id.raw, ..m })
+            }
+        }
+        true
+    }
+    fn begin_screen() -> platform.ScreenSize { std.hot.with_box<ProbeState, platform.ScreenSize>(box_id) { s => s.screen } }
+    fn submit(passes: [platform.PassDesc], draws: [platform.DrawCall], binds: [platform.TextureBind], writes: [platform.BufferWrite], data: [u32]) -> bool {
+        std.hot.with_box_mut<ProbeState, bool>(box_id) { mut s =>
+            s.submits += 1u32
+            s.passes.clear()
+            for x in passes { s.passes.push(x) }
+            s.draws.clear()
+            for x in draws { s.draws.push(x) }
+            s.binds.clear()
+            for x in binds { s.binds.push(x) }
+            s.writes.clear()
+            for x in writes { s.writes.push(x) }
+            s.data.clear()
+            for x in data { s.data.push(x) }
+            s.fault = s.mismatch(passes, draws)
+            s.reads.frame()
+            for i in 0..4 { if s.reads.stats.state[i] == 3 { s.reads.finish(i, false) } }
+            if s.fault.is_empty() {
+                for pass in passes {
+                    for id in [pass.color, pass.resolve] {
+                        if s.made_as(id.raw) is .Some(_) { s.formats[slot(id.raw)].initialized = true }
+                    }
+                }
+            }
+            s.fault.is_empty()
+        }
+    }
+    fn begin_read_texture(texture: platform.TextureId) -> platform.ReadStart {
+        std.hot.with_box_mut<ProbeState, platform.ReadStart>(box_id) { mut s =>
+            let m = s.made_as(texture.raw) ?? Made {}
+            if s.screen.failed != 0u32 { return .Failed(platform.read_error(7u32)) }
+            let result = s.reads.admit(box_id, m.desc, m.initialized)
+            if result is .Started(t) {
+                while s.snapshots.len() < 4 { s.snapshots.push([]) }
+                s.snapshots[t.slot] = s.read_pixels.clone()
+                s.waits[t.slot] = s.read_pending
+            }
+            result
+        }
+    }
+    fn poll_read(ticket: platform.ReadTicket, mut out: [u8]) -> platform.ReadPoll {
+        let s = std.hot.box_take<ProbeState>(box_id)
+        defer std.hot.box_put(box_id, move s)
+        for j in 0..4 { if s.reads.stats.state[j] == 3 { s.reads.finish(j, false) } }
+        if !s.reads.live(ticket) { return .Failed(platform.read_error(3u32)) }
+        let i = ticket.slot
+        if s.read_failed || s.screen.failed != 0u32 {
+            s.reads.finish(i, true)
+            return .Failed(platform.read_error(if s.read_failed { 10u32 } else { 7u32 }))
+        }
+        if s.waits[i] > 0 { s.waits[i] -= 1; return .Pending }
+        s.reads.stats.state[i] = 2
+        if out.len() < ticket.bytes { return .NeedBytes(ticket.bytes) }
+        for j in 0..ticket.bytes { out[j] = s.snapshots[i].get(j) ?? 0u8 }
+        s.snapshots[i] = []
+        s.reads.finish(i, false)
+        .Ready(ticket.bytes)
+    }
+    fn cancel_read(ticket: platform.ReadTicket) {
+        std.hot.with_box_mut<ProbeState, ()>(box_id) { mut s =>
+            if s.reads.live(ticket) { s.snapshots[ticket.slot] = []; s.reads.cancel(ticket) }
+        }
+    }
+    fn read_stats() -> platform.ReadStats { std.hot.with_box<ProbeState, platform.ReadStats>(box_id) { s => s.reads.stats } }
+    fn read_texture(texture: platform.TextureId, mut out: [u8]) -> u64 { 0 }
+    fn failure(mut out: [u8]) -> u64 {
+        let lost = std.hot.with_box<ProbeState, bool>(box_id) { s => s.web && s.screen.failed != 0u32 }
+        let fault = std.hot.with_box_mut<ProbeState, str>(box_id) { mut s => std.mem.replace(mut s.fault, "") }
+        let text = std.bytes.of_str(if !fault.is_empty() { fault } else if lost { "gpu.device_lost\nthe probe lost its device" } else { "gpu.out_of_memory\nthe probe was told to fail" })
+        let n = std.num.min(text.len(), out.len())
+        for i in 0..n { out[i] = text.byte(i) }
+        n
+    }
+}

@@ -1,0 +1,187 @@
+namespace gpu_bgpu
+
+fn State.submit(mut s: State, d: bgpu.Device, passes: [platform.PassDesc], draws: [platform.DrawCall], binds: [platform.TextureBind], writes: [platform.BufferWrite], data: [u32]) -> bool needs { bgpu.Gpu, std.Log } {
+    s.stats.submits += 1
+    s.reads.frame()
+    pump_reads(mut s, d)
+    for w in writes {
+        let buffer = Table.get(s.buffers, w.buffer.raw) ?? return false
+        s.upload.clear()
+        if !append_words(mut s.upload, data, w.words) { return false }
+        d.write_buffer(buffer, 0, s.upload.view_of())
+    }
+    s.upload.clear()
+    let encoder = d.create_command_encoder()
+    let ok = true
+    for p in passes {
+        let first = p.first_draw.to_u64()
+        let end = first + p.draw_count.to_u64()
+        if end > draws.len() || !record(mut s, d, mut encoder, p, draws[first..end], binds, data) { ok = false; break }
+    }
+    if !ok {
+        encoder.discard()
+        if s.error.is_empty() { s.error = "gpu.bad_frame\ninvalid resource or frame range" }
+        return false
+    }
+    if !s.upload.is_empty() { d.write_buffer(s.uniforms, 0, s.upload.view_of()) }
+    let sent = d.submit([encoder.finish()])
+    if !State.checked(mut s, d) || sent is .None { return false }
+    for p in passes {
+        for id in [p.color, p.resolve] {
+            if Table.get(s.images, id.raw) is .Some(image) && !image.initialized {
+                s.images.values[(id.raw & 65535u32).to_u64() - 1] = .Some(Image { initialized: true, ..image })
+            }
+        }
+    }
+    true
+}
+
+priv fn append_words(mut bytes: std.bytes.Bytes, data: [u32], words: platform.Words) -> bool {
+    let at = words.at.to_u64()
+    let end = at + words.count.to_u64()
+    if end > data.len() { return false }
+    for w in data[at..end] { bytes.push_u32_le(w) }
+    true
+}
+
+priv fn record(mut s: State, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, p: platform.PassDesc, draws: [platform.DrawCall], binds: [platform.TextureBind], data: [u32]) -> bool needs { bgpu.Gpu, std.Log } {
+    let colors: [Option<bgpu.RenderPassColorAttachment>; 1] = [.None]
+    let depth_target: Option<bgpu.RenderPassDepthStencilAttachment> = .None
+    let (width, height) = (0u32, 0u32)
+    let refresh_color: Option<bgpu.Texture> = .None
+    let refresh_resolve: Option<bgpu.Texture> = .None
+    if p.color.raw != 0u32 {
+        let image = State.image(s, p.color) ?? return false
+        width = image.texture.width()
+        height = image.texture.height()
+        if p.keep_color != 0u32 && image.sampled_mips { refresh_color = .Some(image.texture) }
+        let c = p.clear_color
+        let resolve: Option<bgpu.TextureView> = .None
+        if p.resolve.raw != 0u32 {
+            let r_img = State.image(s, p.resolve) ?? return false
+            resolve = .Some(target_view_of(r_img))
+            if r_img.sampled_mips { refresh_resolve = .Some(r_img.texture) }
+        }
+        colors[0] = .Some(.{ view: target_view_of(image), resolve_target: resolve, ops: .{
+            load: if p.color_load == .Load { .Load } else { .Clear(.{ r: c[0].to_f64(), g: c[1].to_f64(), b: c[2].to_f64(), a: c[3].to_f64() }) },
+            store: if p.keep_color != 0u32 { .Store } else { .Discard },
+        } })
+    }
+    if p.depth.raw != 0u32 {
+        let image = State.image(s, p.depth) ?? return false
+        width = image.texture.width()
+        height = image.texture.height()
+        let store: bgpu_types.StoreOp = if p.keep_depth != 0u32 { .Store } else { .Discard }
+        depth_target = .Some(.{ view: target_view_of(image), depth_ops: .Some(.{ load: if p.depth_load == .Load { .Load } else { .Clear(p.clear_depth) }, store }),
+            stencil_ops: if image.texture.format() == .Depth24PlusStencil8 { .Some(.{ load: if p.depth_load == .Load { .Load } else { .Clear(0u32) }, store }) } else { .None } })
+    }
+    let n = if p.color.raw == 0u32 { 0u64 } else { 1u64 }
+    let pass = encoder.begin_render_pass(color_attachments: colors[0..n], depth_stencil_attachment: depth_target, multiview_mask: some_views(p.view_mask))
+    let v = [0.0f32, 0.0f32, width.to_f32(), height.to_f32()]
+    let base = if p.view[2] > 0.0f32 && p.view[3] > 0.0f32 { p.view } else { v }
+    let ok = true
+    for draw in draws {
+        let next = if draw.view[2] > 0.0f32 && draw.view[3] > 0.0f32 { draw.view } else { base }
+        if next != v {
+            pass.set_viewport(next[0], next[1], next[2], next[3], 0.0f32, 1.0f32)
+            v = next
+        }
+        if !issue(mut s, d, mut pass, draw, binds, data, width, height) { ok = false; break }
+        s.stats.draws += 1
+    }
+    pass.end(mut encoder)
+    if ok {
+        if refresh_color is .Some(t) { ok = State.refresh_mips(mut s, d, mut encoder, t) }
+        if refresh_resolve is .Some(t) { ok = State.refresh_mips(mut s, d, mut encoder, t) && ok }
+    }
+    ok && State.checked(mut s, d)
+}
+
+priv fn issue(mut s: State, d: bgpu.Device, mut pass: bgpu.RenderPass, draw: platform.DrawCall, binds: [platform.TextureBind], data: [u32], width: u32, height: u32) -> bool needs { bgpu.Gpu, std.Log } {
+    let pipe = Table.get(s.pipes, draw.pipeline.raw) ?? return false
+    pass.set_pipeline(pipe.pipeline)
+    let c = draw.clip
+    if c[2] == 0u32 { pass.set_scissor_rect(0u32, 0u32, width, height) } else { pass.set_scissor_rect(c[0], c[1], c[2], c[3]) }
+    pass.set_stencil_reference(draw.stencil_ref)
+    for i in 0..3u64 {
+        if draw.vertices[i].valid() { pass.set_vertex_buffer(i.to_u32(), Table.get(s.buffers, draw.vertices[i].raw) ?? return false) }
+    }
+    if !bind_stage(mut s, d, mut pass, pipe.pipeline, pipe.vertex, 0u32, draw.vertex_data, draw.storage, binds, draw.vertex_first_bind, draw.vertex_bind_count, data) { return false }
+    if !bind_stage(mut s, d, mut pass, pipe.pipeline, pipe.fragment, 2u32, draw.fragment_data, [], binds, draw.first_bind, draw.bind_count, data) { return false }
+    let first = draw.first.to_u64()
+    let start = draw.first_instance.to_u64()
+    if draw.indices.valid() {
+        pass.set_index_buffer(Table.get(s.buffers, draw.indices.raw) ?? return false, .Uint32)
+        pass.draw_indexed(first..first + draw.count.to_u64(), 0i32, start..start + draw.instances.to_u64())
+    } else { pass.draw(first..first + draw.count.to_u64(), start..start + draw.instances.to_u64()) }
+    true
+}
+
+priv fn bind_stage(mut s: State, d: bgpu.Device, mut pass: bgpu.RenderPass, pipeline: bgpu.RenderPipeline, stage: Stage, base: u32, uniforms: [platform.Words], storage: [platform.BufferId], binds: [platform.TextureBind], first: u32, count: u32, data: [u32]) -> bool needs { bgpu.Gpu, std.Log } {
+    let desc = stage.desc
+    if desc.storage_buffers.to_u64() > storage.len() || desc.uniform_buffers.to_u64() > uniforms.len() || desc.samplers > count { return false }
+    if stage.used != 0 {
+        let ids = [0u32; 34]
+        let sampled = desc.samplers.to_u64() * 2
+        for i in 0..desc.samplers.to_u64() {
+            let at = first.to_u64() + i
+            if at >= binds.len() || binds[at].texture == platform.SCREEN { return false }
+            ids[2 * i] = binds[at].texture.raw
+            ids[2 * i + 1] = binds[at].sampler.raw
+        }
+        for i in 0..desc.storage_buffers.to_u64() { ids[sampled + i] = storage[i].raw }
+        let key = GroupKey { pipeline, base, ids }
+        let group = bindings(mut s, d, key, sampled, stage.used) ?? return false
+        pass.set_bind_group(base, group)
+    }
+    let offsets = [0u32; 4]
+    let n = 0u64
+    for i in 0..desc.uniform_buffers.to_u64() {
+        if stage.sizes[i] == 0 { continue }
+        while s.upload.len() % 256 != 0 { s.upload.push_byte(0u8) }
+        let offset = s.upload.len()
+        if !append_words(mut s.upload, data, uniforms[i]) || offset + stage.sizes[i] > s.uniforms.size() { return false }
+        while s.upload.len() < offset + stage.sizes[i] { s.upload.push_byte(0u8) }
+        offsets[n] = offset.to_u32()
+        n += 1
+    }
+    if stage.group is .Some(group) { pass.set_bind_group(base + 1u32, group, offsets[0..n]) }
+    true
+}
+
+/// Generation-tagged resource IDs remain valid until replacement or release.
+@derive(Copy, Eq)
+priv struct GroupKey { pipeline: bgpu.RenderPipeline, base: u32, ids: [u32; 34] }
+@derive(Copy)
+priv struct CachedGroup { key: GroupKey, group: bgpu.BindGroup }
+
+fn forget_groups(mut s: State, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    for g in s.groups { d.drop(g.group) }
+    s.groups.clear()
+}
+
+priv fn bindings(mut s: State, d: bgpu.Device, key: GroupKey, sampled: u64, used: u64) -> Option<bgpu.BindGroup> needs { bgpu.Gpu, std.Log } {
+    for g in s.groups { if g.key == key { return .Some(g.group) } }
+    let entries: Vec<bgpu.BindGroupEntry> = []
+    for i in 0..34u64 {
+        if used & (1u64 << i) == 0 { continue }
+        let id = key.ids[i]
+        if i >= sampled {
+            let buffer = Table.get(s.buffers, id) ?? return .None
+            entries.push(.{ binding: i.to_u32(), resource: buffer.as_entire_binding() })
+        } else if i % 2 == 0 {
+            let image = Table.get(s.images, id) ?? return .None
+            entries.push(.{ binding: i.to_u32(), resource: .TextureView(image.view) })
+        } else {
+            let sampler = Table.get(s.samplers, id) ?? return .None
+            entries.push(.{ binding: i.to_u32(), resource: .Sampler(sampler) })
+        }
+    }
+    let layout = d.get_bind_group_layout(key.pipeline, key.base)
+    defer d.drop(layout)
+    let group = d.create_bind_group(layout: layout, entries: entries)
+    if !State.checked(mut s, d) { d.drop(group); return .None }
+    if s.groups.len() >= 1024 { forget_groups(mut s, d) }
+    s.groups.push(CachedGroup { key, group })
+    .Some(group)
+}

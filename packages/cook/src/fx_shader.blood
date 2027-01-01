@@ -1,0 +1,141 @@
+/// What a shader over `post_fx` or `data_fx` takes from the game, read from the compiled module (ADR 0117). Everything that the
+/// renderer could only find out by drawing nonsense is refused here: the providers pad a uniform that is too short, and a
+/// texture in a slot that nobody fills is one that another draw left there.
+namespace cook
+
+/// The slot of the block that the game fills, after the engine's own.
+priv const FX_PARAMS_SLOT: u32 = 1u32
+
+/// Whether `name` is the engine's part that declares what is at `span`.
+priv fn Script.declared_in(u: Script, span: bnaga.Span, name: str) -> bool {
+    let (file, _) = u.origin(span.start.to_u64())
+    (std.path.file_name(u.paths[file]) ?? "") == "${name}${assets.SHADER_PART}"
+}
+
+/// A refusal at a place in the source, with what belongs there and what is there.
+priv fn Script.refuse_fx(u: Script, code: str, span: bnaga.Span, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    let d = u.refusal(code, bnaga.wgsl.Error { message: message.clone(), labels: [bnaga.wgsl.Label { span, text: "" }] }, fix)
+    core.Diagnostic { expected: expected.clone(), actual: actual.clone(), ..d }
+}
+
+/// The bytes of a block that is nothing but `vec4f`, in any structs and arrays. None for any other.
+priv fn vec4_bytes(m: bnaga.Module, ty: bnaga.TypeId) -> Option<u64> {
+    match m.types.inner(ty) {
+        .Vector { size: .Quad, scalar } if scalar == bnaga.F32 => .Some(16u64),
+        .Matrix { columns, rows: .Quad, scalar } if scalar == bnaga.F32 => .Some(16u64 * columns.count().to_u64()),
+        .Array { base, size: .Constant(n), .. } => if vec4_bytes(m, base) is .Some(each) { .Some(each * n.to_u64()) } else { .None },
+        .Struct { members, .. } => {
+            let sum = 0u64
+            for i in members.start..members.start + members.len {
+                let .Some(each) = vec4_bytes(m, m.types.members[i.to_u64()].ty) else { return .None }
+                sum += each
+            }
+            .Some(sum)
+        },
+        _ => .None,
+    }
+}
+
+/// What goes into the function that starts the shader, or comes out of it: a value by itself, or the members of a struct.
+priv fn bound(m: bnaga.Module, ty: bnaga.TypeId, binding: Option<bnaga.Binding>) -> Vec<(bnaga.Binding, bnaga.TypeInner)> {
+    if binding is .Some(b) { return [(b, m.types.inner(ty))].to_vec() }
+    let out: Vec<(bnaga.Binding, bnaga.TypeInner)> = []
+    if m.types.inner(ty) is .Struct { members, .. } {
+        for i in members.start..members.start + members.len {
+            let x = m.types.members[i.to_u64()]
+            if x.binding is .Some(b) { out.push((b, m.types.inner(x.ty))) }
+        }
+    }
+    out
+}
+
+/// Refuses what the draw could not fill, and counts the rest. What is declared counts, used or not: a line that is commented out
+/// while somebody tries something does not change what the game has to pass.
+priv fn fx_of(u: Script, m: bnaga.Module, info: bnaga.ModuleInfo, use: gpu.FxUse) -> gpu.FxInterface fails { core.Diagnostic } {
+    let post = use == .Post
+    let (part, own) = if post { ("post_fx", "frame") } else { ("data_fx", "data_fx") }
+    check_fx_entry(u, m, info)?
+    let first = use.first_texture()
+    let (textures, samplers): (Vec<u32>, Vec<u32>) = ([], [])
+    let param_bytes = 0u32
+    let has_params = false
+    for i in 0..m.globals.len() {
+        let v = m.globals[i].clone()
+        let .Some(from) = v.binding else { continue }
+        let slot = u.slots[from.binding.to_u64()]
+        match resource_of(m, v) {
+            .Some(.Uniform) => {
+                if slot == 0u32 && u.declared_in(v.span, own) { continue }
+                if slot != FX_PARAMS_SLOT || has_params {
+                    fail u.refuse_fx("shader.slot_taken", v.span, "this block is in uniform slot ${slot}", "one block of the shader's own, in uniform slot ${FX_PARAMS_SLOT}", if has_params { "another one" } else { "uniform slot ${slot}" },
+                        "put all parameters in one block: `@slot(${FX_PARAMS_SLOT}) var<uniform> params: Params;`")
+                }
+                let bytes = vec4_bytes(m, v.ty) ?? fail u.refuse_fx("shader.bad_params", v.span, "the block of parameters has something other than vec4f in it", "a struct or an array of vec4f", "another type",
+                    "make every member a vec4f, and read parts of it, as in `params.edge.x`: the game passes the block as vec4f after vec4f")
+                if bytes == 0u64 || bytes > platform.FX_PARAMS.to_u64() * 16u64 {
+                    fail u.refuse_fx("shader.bad_params", v.span, "the block of parameters is ${bytes} bytes long", "1 to ${platform.FX_PARAMS} vec4f, which are ${platform.FX_PARAMS * 16u32} bytes", "${bytes} bytes", "pass fewer numbers, or a texture with them")
+                }
+                has_params = true
+                param_bytes = bytes.to_u32()
+            },
+            .Some(.Texture) => {
+                if post && slot < first && u.declared_in(v.span, part) { continue }
+                if slot < first || slot >= first + platform.FX_TEXTURES || textures.contains(slot) {
+                    fail u.refuse_fx("shader.slot_taken", v.span, if slot < first { "texture slot ${slot} is the scene's" } else if textures.contains(slot) { "texture slot ${slot} already has another" } else { "there is no texture slot ${slot} here" },
+                        "slots ${first} to ${first + platform.FX_TEXTURES - 1u32}, each once", "slot ${slot}", "give it the next free number, from ${first} on")
+                }
+                if !(m.types.inner(v.ty) is .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } }) {
+                    fail u.refuse_fx("shader.unsupported", v.span, "a texture of the game's is flat and has numbers with a fraction", "texture_2d<f32>", "another type", "declare it as texture_2d<f32>")
+                }
+                textures.push(slot)
+            },
+            .Some(.Sampler) => {
+                if post && slot == 0u32 && u.declared_in(v.span, part) { continue }
+                if post && slot == 1u32 {
+                    fail u.refuse_fx("shader.sampled_depth", v.span, "the scene's depth has no sampler", "textureLoad at level 0, as depth_at does", "a sampler in slot 1", "take the sampler out, and read the depth with depth_at(uv)")
+                }
+                if slot < first || samplers.contains(slot) { fail u.refuse_fx("shader.slot_taken", v.span, "sampler slot ${slot} already has another", "the slot of the texture that it reads", "slot ${slot}", "give it the number of its texture") }
+                if m.types.inner(v.ty) is .Sampler { comparison: true } { fail u.refuse_fx("shader.unsupported", v.span, "nothing here can be compared while it is sampled", "sampler", "sampler_comparison", "declare it as sampler") }
+                samplers.push(slot)
+            },
+            _ => fail u.refuse_fx("shader.unsupported", v.span, "a shader over ${part} cannot have this kind of resource", "textures, their samplers and one block of parameters", "another kind", "pass the numbers in the block or in a texture"),
+        }
+    }
+    for slot in samplers { if !textures.contains(slot) { fail u.refuse_fx("shader.slot_taken", bnaga.Span {}, "sampler slot ${slot} has no texture", "a sampler in the slot of the texture that it reads", "a sampler alone in slot ${slot}", "give it the number of its texture") } }
+    // The game passes them as one list, without holes.
+    textures.sort()
+    for i in 0..textures.len() {
+        if textures[i] != first + i.to_u32() { fail u.refuse_fx("shader.slot_taken", bnaga.Span {}, "texture slot ${first + i.to_u32()} is left out", "slots that follow each other, from ${first} on", "slot ${textures[i]} after it", "number the textures without a hole") }
+    }
+    for k in info.entry_points[0].sampling_set {
+        let image = m.globals[k.image.ix.to_u64()]
+        if m.types.inner(image.ty) is .Image { class: .Depth, .. } {
+            fail u.refuse_fx("shader.sampled_depth", m.globals[k.sampler.ix.to_u64()].span, "the scene's depth is read with a sampler", "textureLoad at level 0, as depth_at does", "a sampled read", "read it with depth_at(uv), or with textureLoad(scene_depth, pixel, 0)")
+        }
+    }
+    gpu.FxInterface { use, textures: textures.len().to_u32(), param_bytes }
+}
+
+/// One color out, and in what fullscreen.vert gives: Direct3D 12 finds the position only behind `uv` (ADR 0069).
+priv fn check_fx_entry(u: Script, m: bnaga.Module, info: bnaga.ModuleInfo) fails { core.Diagnostic } {
+    let e = m.entry_points[0]
+    let span = e.function.span
+    let shape = "`@fragment fn main(screen: ScreenIn) -> @location(0) vec4f`"
+    if e.stage != .Fragment { fail u.refuse_fx("shader.entry_point", span, "this fills a rectangle with colors, and the engine has the vertex shader for it", shape, "another stage", "write a fragment shader") }
+    if info.entry_points[0].may_kill { fail u.refuse_fx("shader.unsupported", span, "a shader here gives every pixel a color, and `discard` leaves one out", "a color for every pixel", "discard", "return what was there, such as scene_at(uv)") }
+    let out = if e.function.result is .Some(r) { bound(m, r.ty, r.binding) } else { [] }
+    let ok = out.len() == 1u64 && out[0].0 is .Location { location: 0u32, blend_src: .None, .. } && out[0].1 is .Vector { size: .Quad, scalar } && scalar == bnaga.F32
+    if !ok { fail u.refuse_fx("shader.interface", span, "the shader gives one color", "@location(0) vec4f and nothing else", "${out.len()} results", "start it as ${shape}") }
+    let (uv, at, other) = (false, false, false)
+    for a in e.function.arguments {
+        for (b, ty) in bound(m, a.ty, a.binding) {
+            match b {
+                .Location { location: 0u32, .. } => { uv = ty is .Vector { size: .Bi, scalar } && scalar == bnaga.F32; if !uv { other = true } },
+                .Location { .. } => { other = true },
+                .BuiltIn(.Position { .. }) => { at = true },
+                .BuiltIn(_) => (),
+            }
+        }
+    }
+    if other || at && !uv { fail u.refuse_fx("shader.interface", span, "the engine's vertex shader gives ScreenIn", "ScreenIn, with all that it has", if other { "another input" } else { "the position alone" }, "start it as ${shape}") }
+}

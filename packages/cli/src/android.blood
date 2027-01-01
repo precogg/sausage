@@ -1,0 +1,459 @@
+/// Apps for Android without Gradle (ADR 0120): Blood makes the library, and the SDK's own tools the APK around it. Nothing of ours in
+/// Java runs on the device.
+namespace cli
+
+/// `[targets.NAME.android]`.
+@derive(Eq, std.Json)
+pub struct AndroidSetup {
+    /// The app's name for the system and the stores, as com.example.game.
+    pub id: str
+    pub version_code: u32
+    pub min_sdk: u32 = 32u32
+    pub target_sdk: u32 = 34u32
+    /// A PNG in the project. A release has one.
+    pub icon: str = ""
+}
+
+/// `lib/arm64-v8a/libgame.so`, which the manifest calls `game`.
+priv const LIBRARY: str = "lib/arm64-v8a/libgame.so"
+priv const ENTRY: str = "ANativeActivity_onCreate"
+/// What Blood links against.
+priv const LEAST_SDK: u64 = 28
+/// Since when `zipalign` has -P.
+priv const LEAST_TOOLS: u64 = 35
+/// 16 KB, which devices with Android 15 may have.
+priv const PAGE: u64 = 16384
+
+/// `value` is [targets.NAME.android], and `key` its name there.
+priv fn read_android(value: toml.Value, path: str, key: str) -> AndroidSetup fails { core.Diagnostic } {
+    let .Table { entries } = value else { fail bad_setup(path, key, "a table", "[${key}] with id = \"com.example.game\" and version_code = 1") }
+    let (id, icon) = ("", "")
+    let (code, min_sdk, target_sdk) = (0u64, 32u64, 34u64)
+    for e in entries {
+        let field = "${key}.${e.key}"
+        match e.key {
+            "id" => id = android_text(e.value, path, field, "com.example.game")?,
+            "icon" => icon = slashes(android_text(e.value, path, field, "assets/icon.png")?),
+            "version_code" => code = android_number(e.value, path, field, 1, 2100000000)?,
+            "min_sdk" => min_sdk = android_number(e.value, path, field, LEAST_SDK, 99)?,
+            "target_sdk" => target_sdk = android_number(e.value, path, field, LEAST_SDK, 99)?,
+            _ => fail core.Diagnostic { field, ..core.unknown_field(path, e.key, ["id", "version_code", "min_sdk", "target_sdk", "icon"]) },
+        }
+    }
+    if id.is_empty() { fail bad_setup(path, "${key}.id", "the app's name for the system, which never changes again", "id = \"com.example.game\"") }
+    if !is_app_id(id) {
+        let near = id.replace("-", "_").replace(" ", "_")
+        fail core.Diagnostic { actual: id, did_you_mean: if is_app_id(near) { near } else { "" }, ..bad_setup(path, "${key}.id", "two or more words with dots between, each of letters, digits and _ and with a letter first", "id = \"com.example.game\"") }
+    }
+    if code == 0 { fail bad_setup(path, "${key}.version_code", "a whole number that grows with each upload", "version_code = 1") }
+    if target_sdk < min_sdk { fail core.Diagnostic { actual: "min_sdk ${min_sdk}, target_sdk ${target_sdk}", ..bad_setup(path, "${key}.target_sdk", "min_sdk or more", "target_sdk = ${min_sdk}") } }
+    AndroidSetup { id, version_code: code.to_u32(), min_sdk: min_sdk.to_u32(), target_sdk: target_sdk.to_u32(), icon }
+}
+
+priv fn android_text(v: toml.Value, path: str, field: str, example: str) -> str fails { core.Diagnostic } {
+    if v is .Str { v: s } && !s.trim().is_empty() { return s.trim().clone() }
+    fail bad_setup(path, field, "text in quotes", "${std.text.join(field.split(".")[3..].to_vec(), ".")} = \"${example}\"")
+}
+/// 34 or "34".
+priv fn android_number(v: toml.Value, path: str, field: str, least: u64, most: u64) -> u64 fails { core.Diagnostic } {
+    let n: Option<u64> = match v { .Int { v: i } => if i >= 0 { .Some(i.to_u64()) } else { .None }, .Str { v: s } => try std.text.parse_u64(s.trim()), _ => .None }
+    if n is .Some(x) && x >= least && x <= most { return x }
+    fail bad_setup(path, field, "a whole number from ${least} to ${most}", "${std.text.join(field.split(".")[3..].to_vec(), ".")} = ${if least == 1 { "1" } else { "34" }}")
+}
+priv fn is_app_id(id: str) -> bool {
+    let parts = id.split(".")
+    parts.len() >= 2 && id.len() <= 200 && parts.all({ p =>
+        let b = std.bytes.of_str(p)
+        !b.is_empty() && (b[0] >= 65u8 && b[0] <= 90u8 || b[0] >= 97u8 && b[0] <= 122u8) && b.all({ x => is_word(x) })
+    })
+}
+
+// ---- The tools
+
+/// Where the parts of the SDK are. Empty is what was not found.
+@derive(std.Json)
+pub struct AndroidTools {
+    pub sdk: str = ""
+    pub ndk: str = ""
+    /// The folder of the newest build tools, and their version.
+    pub build_tools: str = ""
+    pub build_tools_version: str = ""
+    /// Of the platform that is asked for, or the next newer one.
+    pub android_jar: str = ""
+    pub adb: str = ""
+    pub java: str = ""
+    pub keytool: str = ""
+}
+
+/// 36.1.0 as [36, 1, 0]; none for a preview such as 37.0.0-rc1, or another name.
+priv fn numbers(name: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in name.split(".") { out.push(std.text.parse_u64(part) ?? return .None) }
+    .Some(out)
+}
+priv fn newer(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let (x, y) = (a.get(i) ?? 0, b.get(i) ?? 0)
+        if x != y { return x > y }
+    }
+    false
+}
+/// The folder in `dir` with the highest version for its name.
+priv fn newest_in(dir: str) -> str needs { std.sys.Fs } {
+    let (best, name) = ([0u64].to_vec(), "")
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let v = numbers(e.name) ?? continue
+        if name.is_empty() || newer(v, best) { best = v; name = e.name.clone() }
+    }
+    name
+}
+
+/// ANDROID_HOME or ANDROID_SDK_ROOT name the SDK, and ANDROID_NDK_HOME the NDK, which usually is in the SDK.
+pub fn find_android(target_sdk: u32) -> AndroidTools needs { std.sys.Fs, std.sys.Env } {
+    let t = AndroidTools {}
+    let ndk = slashes(std.sys.Env.var_non_empty("ANDROID_NDK_HOME") ?? "")
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        let at = slashes(std.sys.Env.var_non_empty(name) ?? "")
+        if t.sdk.is_empty() && !at.is_empty() && file_exists(at) { t.sdk = at }
+    }
+    if t.sdk.is_empty() && !ndk.is_empty() && (std.path.file_name_in(.Posix, std.path.parent_in(.Posix, ndk) ?? "") ?? "") == "ndk" {
+        t.sdk = std.path.parent_in(.Posix, std.path.parent_in(.Posix, ndk) ?? "") ?? ""
+    }
+    if !ndk.is_empty() && file_exists("${ndk}/toolchains/llvm") { t.ndk = ndk }
+    if !t.sdk.is_empty() {
+        let inside = newest_in("${t.sdk}/ndk")
+        if t.ndk.is_empty() && !inside.is_empty() { t.ndk = "${t.sdk}/ndk/${inside}" }
+        t.build_tools_version = newest_in("${t.sdk}/build-tools")
+        if !t.build_tools_version.is_empty() { t.build_tools = "${t.sdk}/build-tools/${t.build_tools_version}" }
+        let best = 1000u64
+        for e in std.sys.Fs.list("${t.sdk}/platforms") ?? [] {
+            let at = std.text.parse_u64(e.name.strip_prefix("android-") ?? continue) ?? continue
+            if at >= target_sdk.to_u64() && at < best && file_exists("${t.sdk}/platforms/${e.name}/android.jar") { best = at; t.android_jar = "${t.sdk}/platforms/${e.name}/android.jar" }
+        }
+        let adb = "${t.sdk}/platform-tools/${program_name("adb")}"
+        if file_exists(adb) { t.adb = adb }
+    }
+    let home = slashes(std.sys.Env.var_non_empty("JAVA_HOME") ?? "")
+    for name in ["java", "keytool"] {
+        let there = "${home}/bin/${program_name(name)}"
+        // Whether the one on the PATH is there is known once it was started.
+        let found = if !home.is_empty() && file_exists(there) { there } else { name.clone() }
+        if name == "java" { t.java = found } else { t.keytool = found }
+    }
+    t
+}
+
+priv fn no_tool(what: str, why: str, get: str) -> core.Diagnostic {
+    core.Diagnostic { code: "android.no_tool", field: what.clone(), message: "a build for Android needs ${what}", expected: what.clone(), actual: why.clone(), fix: get.clone() }
+}
+/// What is missing for a build. `sausage doctor` shows all of them.
+pub fn AndroidTools.missing(t: AndroidTools, target_sdk: u32) -> Vec<core.Diagnostic> {
+    let out: Vec<core.Diagnostic> = []
+    let manager = if t.sdk.is_empty() { "sdkmanager" } else { "${t.sdk}/cmdline-tools/latest/bin/sdkmanager" }
+    if t.sdk.is_empty() {
+        out.push(no_tool("the Android SDK", "neither ANDROID_HOME nor ANDROID_SDK_ROOT names a folder", "install Android's command line tools and set ANDROID_HOME to the SDK's folder"))
+        return out
+    }
+    if t.ndk.is_empty() { out.push(no_tool("the NDK", "none in ${t.sdk}/ndk", "run ${manager} \"ndk;29.0.14206865\", or set ANDROID_NDK_HOME")) }
+    let major = if numbers(t.build_tools_version) is .Some(v) { v[0] } else { 0u64 }
+    if major < LEAST_TOOLS { out.push(no_tool("build tools ${LEAST_TOOLS} or later", if t.build_tools.is_empty() { "none" } else { t.build_tools_version }, "run ${manager} \"build-tools;36.1.0\"")) }
+    if t.android_jar.is_empty() { out.push(no_tool("the platform android-${target_sdk}", "none as new in ${t.sdk}/platforms", "run ${manager} \"platforms;android-${target_sdk}\"")) }
+    out
+}
+
+// ---- The APK
+
+/// For an attribute of XML that `aapt2` reads, which takes @ and ? at the start for a resource.
+priv fn xml_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        match c {
+            38u32 => out.push("&amp;"), 60u32 => out.push("&lt;"), 62u32 => out.push("&gt;"), 34u32 => out.push("&quot;"), 92u32 => out.push("\\\\"),
+            39u32 => out.push("\\&apos;"),
+            _ => if c < 32u32 { out.push(" ") } else { std.text.push_scalar(mut out, c) },
+        }
+    }
+    if s.starts_with("@") || s.starts_with("?") { "\\${out}" } else { out }
+}
+
+/// What the system knows about the app. The host handles each of these changes by itself, so that none of them starts the game again.
+pub fn android_manifest(a: AndroidSetup, label: str, version: str, debug: bool) -> str {
+    let icon = if a.icon.is_empty() { "" } else { " android:icon=\"@mipmap/icon\"" }
+    """
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="${a.id}" android:versionCode="${a.version_code}" android:versionName="${xml_text(if version.is_empty() { "0" } else { version })}">
+  <uses-sdk android:minSdkVersion="${a.min_sdk}" android:targetSdkVersion="${a.target_sdk}"/>
+  <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="true"/>
+  <application android:label="${xml_text(label)}"${icon} android:hasCode="false" android:extractNativeLibs="false" android:debuggable="${debug}" android:appCategory="game" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+    <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask" android:configChanges="colorMode|density|fontScale|fontWeightAdjustment|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|orientation|screenLayout|screenSize|smallestScreenSize|touchscreen|uiMode">
+      <meta-data android:name="android.app.lib_name" android:value="game"/>
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+"""
+}
+
+/// Runs one of the SDK's tools. `env` comes on top of this program's.
+priv fn android_tool(program: str, args: Vec<str>, what: str, env: [str] = []) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if !env.is_empty() {
+        let all = plain_env()
+        for e in env { all.push(e.clone()) }
+        cmd.env = .Some(all)
+    }
+    let r = try { std.sys.Process.run_status(cmd)? } catch { e => fail core.Diagnostic {
+        code: "android.no_tool", path: program.clone(), message: "cannot start ${what}: ${e.kind}", fix: if program is "java" | "keytool" { "install a JDK, and put it on the PATH or set JAVA_HOME" } else { "look at `sausage doctor`" },
+    } }
+    std.sys.Output { stdout: r.stdout, stderr: r.stderr, status: r.status }
+}
+priv fn android_step(program: str, args: Vec<str>, what: str, env: [str] = []) needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    let r = android_tool(program, args, what, env)?
+    if r.status != (.Code { code: 0u8 }) { fail core.Diagnostic { code: "android.tool_failed", path: program.clone(), message: "${what} failed: ${"${r.stderr}\n${r.stdout}".trim()}", fix: "correct what it says" } }
+}
+
+/// How the file is signed. Without a key in the environment it is the machine's debug key.
+priv struct AndroidKey { store: str = "", alias: str = "", store_pass: str = "", key_pass: str = "", debug: bool = false }
+
+pub const KEY_VARS: [str; 4] = ["SAUSAGE_ANDROID_KEYSTORE", "SAUSAGE_ANDROID_KEY_ALIAS", "SAUSAGE_ANDROID_KEYSTORE_PASSWORD", "SAUSAGE_ANDROID_KEY_PASSWORD"]
+
+/// `apksigner` reads the passwords from the environment itself, so that no list of processes shows them.
+priv fn android_key(t: AndroidTools) -> AndroidKey needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { core.Diagnostic } {
+    let store = std.sys.Env.var_non_empty(KEY_VARS[0]) ?? ""
+    if !store.is_empty() {
+        for name in KEY_VARS[1..3] {
+            if std.sys.Env.var_non_empty(name) is .None { fail core.Diagnostic { code: "android.bad_key", field: name.clone(), message: "${KEY_VARS[0]} names a key store, and ${name} is not set", expected: "the key's alias and the store's password", fix: "set ${name}, or unset ${KEY_VARS[0]} for a debug key" } }
+        }
+        if !file_exists(store) { fail core.Diagnostic { code: "android.bad_key", field: KEY_VARS[0], path: store, message: "there is no key store", fix: "correct the path, or unset ${KEY_VARS[0]} for a debug key" } }
+        let own = std.sys.Env.var_non_empty(KEY_VARS[3]) is .Some(_)
+        return AndroidKey { store, alias: std.sys.Env.var_non_empty(KEY_VARS[1]) ?? "", store_pass: "env:${KEY_VARS[2]}", key_pass: "env:${KEY_VARS[if own { 3u64 } else { 2u64 }]}" }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    let folder = slashes(std.sys.Env.var_non_empty("ANDROID_USER_HOME") ?? "${home}/.android")
+    let key = AndroidKey { store: "${folder}/debug.keystore", alias: "androiddebugkey", store_pass: "pass:android", key_pass: "pass:android", debug: true }
+    // The one that Android Studio makes too. An app on a device takes updates only with the key of before, so it is never made again.
+    if !file_exists(key.store) {
+        try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail not_written(e) }
+        android_step(t.keytool, ["-genkeypair", "-keystore", key.store.clone(), "-storepass", "android", "-keypass", "android", "-alias", key.alias.clone(), "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US"].to_vec(), "keytool")?
+    }
+    key
+}
+
+/// Libraries that Android lets an app use. Any other has to be in the APK.
+priv const SYSTEM_LIBRARIES: [str; 20] = [
+    "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so", "libvulkan.so", "libaaudio.so", "libOpenSLES.so", "libEGL.so", "libGLESv1_CM.so",
+    "libGLESv2.so", "libGLESv3.so", "libmediandk.so", "libjnigraphics.so", "libnativewindow.so", "libcamera2ndk.so", "libsync.so", "libbinder_ndk.so", "libamidi.so",
+]
+
+/// Whether Android can load this library, and for the game's own whether it finds its start in it.
+pub fn check_android_library(name: str, bytes: [u8], beside: Vec<str>, is_game: bool) fails { core.Diagnostic } {
+    let bad = core.Diagnostic { code: "android.bad_library", path: name.clone(), message: "Android cannot load this library" }
+    let .Some(elf) = binfmt.parse_elf64(bytes) else { fail core.Diagnostic { expected: "an ELF library for 64 bits", fix: "look at what Blood has made", ..bad } }
+    // EM_AARCH64
+    if elf.ehdr.e_machine != 183u16 { fail core.Diagnostic { expected: "code for arm64", actual: "machine ${elf.ehdr.e_machine}", fix: "build it for android-arm64", ..bad } }
+    for p in elf.phdrs {
+        // PT_LOAD
+        if p.p_type == 1u32 && (p.p_align < PAGE || p.p_vaddr % PAGE != p.p_offset % PAGE) {
+            fail core.Diagnostic { expected: "segments aligned to ${PAGE} bytes", actual: "${p.p_align}", fix: "link it with -Wl,-z,max-page-size=16384, as NDK 28 and later do", ..bad }
+        }
+    }
+    let .Some(info) = binfmt.dynamic_info(bytes, elf) else { fail core.Diagnostic { expected: "a table of what it needs", fix: "look at what Blood has made", ..bad } }
+    for lib in info.needed {
+        if SYSTEM_LIBRARIES.any({ s => s == lib }) || beside.contains(lib) { continue }
+        fail core.Diagnostic { expected: "only libraries of Android's or of the APK", actual: lib.clone(), fix: "link ${lib} statically, or take out the package that needs it", ..bad }
+    }
+    if is_game && binfmt.exports_dynamic_symbols(bytes, elf, [ENTRY]) != .Some(true) {
+        fail core.Diagnostic { code: "android.no_entry", message: "the library has no ${ENTRY}, which Android calls to start the game", expected: "a dependency on android_host", fix: "add android_host to the package of the target, and export sausage_android_main there", ..bad }
+    }
+}
+
+/// All that goes into the APK beside what `aapt2` writes.
+priv struct ApkParts { library: str, packs: Vec<(str, str)>, licenses: Vec<License> }
+
+priv const APK_LIMITS: zip.Options = zip.Options { max_archive_bytes: 4_000_000_000, max_entry_bytes: 2_000_000_000, max_inflated_bytes: 4_000_000_000, max_inflate_bytes: 2_000_000_000 }
+
+priv fn bad_zip(path: str, e: zip.Error) -> core.Diagnostic { core.Diagnostic { code: "android.bad_apk", path: path.clone(), message: "the APK cannot be read or written: ${e}", fix: "if it is too large, move packs out of it" } }
+
+/// Makes the signed APK in the folder `work`, looks at it, and returns its path and a line about it.
+priv fn make_apk(p: Project, t: BuildTarget, tools: AndroidTools, work: str, parts: ApkParts, release: bool) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { core.Diagnostic } {
+    let .Some(a) = t.android else { fail core.Diagnostic { code: "project.bad_value", field: "targets.${t.name}.android" } }
+    let (linked, whole, aligned, signed) = ("${work}/linked.apk", "${work}/whole.apk", "${work}/aligned.apk", "${work}/signed.apk")
+    let (aapt2, zipalign) = ("${tools.build_tools}/${program_name("aapt2")}", "${tools.build_tools}/${program_name("zipalign")}")
+    let args = ["link", "-o", linked.clone(), "-I", tools.android_jar.clone(), "--manifest", "${work}/AndroidManifest.xml"].to_vec()
+    try {
+        for old in [linked.clone(), whole.clone(), aligned.clone(), signed.clone()] { if file_exists(old) { std.sys.Fs.remove(old)? } }
+        std.sys.Fs.write("${work}/AndroidManifest.xml", std.bytes.of_str(android_manifest(a, p.name, p.version, !release).trim_start()))?
+        if !a.icon.is_empty() {
+            std.sys.Fs.make_dir_all("${work}/res/mipmap-xxxhdpi")?
+            let from = join_path(p.dir, a.icon)
+            if !file_exists(from) { fail no_icon(p, t, from, "no such file") }
+            let png = std.sys.Fs.read(from)?
+            if !png.view_of().starts_with([137u8, 80u8, 78u8, 71u8]) { fail no_icon(p, t, from, "another format") }
+            std.sys.Fs.write("${work}/res/mipmap-xxxhdpi/icon.png", png)?
+        }
+    } catch { std.sys.IoError { path, kind } => fail not_written(std.sys.IoError { path, kind }), d => fail d }
+    if !a.icon.is_empty() {
+        android_step(aapt2, ["compile", "-o", "${work}/icon.zip", "${work}/res/mipmap-xxxhdpi/icon.png"].to_vec(), "aapt2 compile")?
+        args.push("${work}/icon.zip")
+    }
+    android_step(aapt2, args, "aapt2 link")?
+    try {
+        let apk = try { zip.Archive.from_bytes_with(std.sys.Fs.read(linked)?, APK_LIMITS)? } catch { std.sys.IoError { path, kind } => fail not_written(std.sys.IoError { path, kind }), e => fail bad_zip(linked, e) }
+        // Stored, so that the system can map them where they are, and a pack has a place in the file to read from.
+        let put = [(LIBRARY, std.sys.Fs.read(parts.library)?)].to_vec()
+        for (name, from) in parts.packs { put.push(("assets/${name}", std.sys.Fs.read(from)?)) }
+        for l in parts.licenses { put.push(("assets/licenses/${l.name}", l.text.clone())) }
+        for (name, bytes) in put { try { apk.put(name, bytes, if name.starts_with("assets/licenses/") { .Deflated } else { .Stored })? } catch { e => fail bad_zip(name, e) } }
+        std.sys.Fs.write(whole, apk.to_bytes())?
+    } catch { std.sys.IoError { path, kind } => fail not_written(std.sys.IoError { path, kind }), d => fail d }
+    android_step(zipalign, ["-P", "16", "-f", "4", whole.clone(), aligned.clone()].to_vec(), "zipalign")?
+    let key = android_key(tools)?
+    android_step(tools.java, signer(tools, ["sign", "--ks", key.store.clone(), "--ks-key-alias", key.alias.clone(), "--ks-pass", key.store_pass, "--key-pass", key.key_pass, "--v4-signing-enabled", "false", "--out", signed.clone(), aligned.clone()]), "apksigner sign")?
+    check_apk(tools, signed, parts)?
+    for old in [linked, whole, aligned] { std.sys.Fs.remove(old) ?? () }
+    (signed, if key.debug { "signed with the debug key ${key.store}, which a store refuses; for a release set ${std.text.join(KEY_VARS[0..3].to_vec(), ", ")}\n" } else { "signed with the key ${key.alias} of ${key.store}\n" })
+}
+priv fn no_icon(p: Project, t: BuildTarget, from: str, why: str) -> core.Diagnostic {
+    core.Diagnostic { actual: "${from}: ${why}", ..bad_setup(join_path(p.dir, "sausage.toml"), "targets.${t.name}.android.icon", "a PNG of 192x192 in the project", "icon = \"assets/icon.png\"") }
+}
+/// The `apksigner` in the SDK is a script that differs between systems. What it starts does not.
+priv fn signer(t: AndroidTools, args: [str]) -> Vec<str> {
+    let out = ["-jar", "${t.build_tools}/lib/apksigner.jar"].to_vec()
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+/// The four checks of the file that is handed out: its alignment, its signature, its libraries, and that what has to be in it is there.
+priv fn check_apk(t: AndroidTools, path: str, parts: ApkParts) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { core.Diagnostic } {
+    android_step("${t.build_tools}/${program_name("zipalign")}", ["-c", "-P", "16", "4", path.clone()].to_vec(), "the check of the alignment")?
+    android_step(t.java, signer(t, ["verify", path.clone()]), "the check of the signature")?
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail not_written(e) }
+    let apk = try { zip.Archive.from_bytes_with(bytes, APK_LIMITS)? } catch { e => fail bad_zip(path, e) }
+    check_apk_parts(path, apk, parts)?
+}
+priv fn check_apk_parts(path: str, apk: zip.Archive, parts: ApkParts) fails { core.Diagnostic } {
+    let libraries = [e.path[14..].clone() for e in apk.entries() if e.path.starts_with("lib/arm64-v8a/")]
+    for e in apk.entries() {
+        if !e.path.starts_with("lib/") && !e.path.ends_with(assets.PACK_ENDING) { continue }
+        if e.method != .Stored { fail core.Diagnostic { code: "android.compressed", path: "${path}!/${e.path}", message: "this is compressed in the APK, and the system cannot map it", expected: "stored", fix: "build it again with `sausage build`" } }
+        if e.path.starts_with("lib/") { check_android_library(e.path, e.raw_compressed, libraries, e.path == LIBRARY)? }
+    }
+    let wanted = [LIBRARY].to_vec()
+    for (name, _) in parts.packs { wanted.push("assets/${name}") }
+    for l in parts.licenses { wanted.push("assets/licenses/${l.name}") }
+    for name in wanted {
+        if apk.find(name) is .None { fail core.Diagnostic { code: "android.not_in_apk", path: path.clone(), message: "the APK lacks a file", expected: name.clone(), fix: "build it again with `sausage build`" } }
+    }
+}
+
+/// What a release needs beyond a build to try out.
+priv fn check_android_release(p: Project, t: BuildTarget) fails { core.Diagnostic } {
+    let path = join_path(p.dir, "sausage.toml")
+    if p.version.is_empty() { fail core.Diagnostic { code: "project.no_version", path, field: "project.version", message: "a release for Android says which version it is", expected: "three numbers, as 1.0.0", actual: "nothing", fix: "write version = \"1.0.0\" under [project]" } }
+    if t.android is .Some(a) && a.icon.is_empty() { fail core.Diagnostic { actual: "nothing", ..bad_setup(path, "targets.${t.name}.android.icon", "a PNG of 192x192 in the project, which a release has", "icon = \"assets/icon.png\"") } }
+}
+
+// ---- The device
+
+@derive(Eq, std.Json)
+pub struct AndroidDevice { pub serial: str, pub state: str, pub about: str = "" }
+
+/// What `adb devices -l` lists: a name, a word for its state, and facts. Without permission for USB the state is a sentence.
+pub fn read_devices(text: str) -> Vec<AndroidDevice> {
+    let out: Vec<AndroidDevice> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if l.is_empty() || l.starts_with("*") || l.starts_with("List of devices") { continue }
+        let serial = std.text.split_whitespace(l)[0].clone()
+        let rest = l[serial.len()..].trim().clone()
+        let state = if rest.starts_with("no permissions") { "no permissions" } else { (std.text.split_whitespace(rest).get_cloned(0)) ?? "" }
+        out.push(AndroidDevice { serial, about: rest[state.len()..].trim().clone(), state })
+    }
+    out
+}
+
+/// The one to use, or why there is none. `wanted` is ANDROID_SERIAL, which `adb` goes by itself.
+pub fn choose_device(all: Vec<AndroidDevice>, wanted: str) -> AndroidDevice fails { core.Diagnostic } {
+    let told = std.text.join(["${d.serial} (${d.state})" for d in all], ", ")
+    let here = [AndroidDevice { serial: d.serial.clone(), state: d.state.clone(), about: d.about.clone() } for d in all if wanted.is_empty() || d.serial == wanted]
+    if here.is_empty() {
+        fail core.Diagnostic { code: "android.no_device", message: "no Android device is connected", expected: if wanted.is_empty() { "one in `adb devices`" } else { "${wanted}, which ANDROID_SERIAL names" }, actual: if told.is_empty() { "none" } else { told },
+            fix: "connect it with a cable that carries data, and turn on its developer mode; for a Quest in the phone app, under Headset Settings" }
+    }
+    let ready = [AndroidDevice { serial: d.serial.clone(), state: d.state.clone(), about: d.about.clone() } for d in here if d.state == "device"]
+    if ready.len() == 1 { return ready.remove(0) ?? fail core.Diagnostic { code: "android.no_device" } }
+    if ready.len() > 1 { fail core.Diagnostic { code: "android.many_devices", field: "ANDROID_SERIAL", message: "more than one device is connected", expected: "the name of one", actual: told, fix: "set ANDROID_SERIAL=${ready[0].serial}" } }
+    let d = here[0]
+    fail match d.state {
+        "unauthorized" => core.Diagnostic { code: "android.not_allowed", message: "the device has not allowed this computer", actual: told, fix: "put the headset on, or look at the phone, and choose \"Always allow from this computer\"" },
+        "no permissions" => core.Diagnostic { code: "android.no_usb_permission", message: "this user may not use the USB device", actual: told, fix: "install the udev rules (on Debian and Ubuntu the package android-sdk-platform-tools-common), join the group plugdev, and connect it again" },
+        _ => core.Diagnostic { code: "android.not_ready", message: "the device is not ready", actual: told, fix: "connect it again, and wait until `adb devices` says \"device\"" },
+    }
+}
+
+priv fn adb(t: AndroidTools, args: [str], what: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+    if t.adb.is_empty() { fail no_tool("adb", "no platform-tools in the SDK", "run sdkmanager \"platform-tools\"") }
+    android_tool(t.adb, args.to_vec(), what)?
+}
+
+/// Installs the APK, starts it, and shows what it says until Ctrl+C. What the log had before stays.
+priv fn run_android(t: BuildTarget, apk: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { core.Diagnostic } {
+    let .Some(a) = t.android else { return 2u8 }
+    let tools = find_android(a.target_sdk)
+    let device = choose_device(read_devices(adb(tools, ["devices", "-l"], "adb")?.stdout), std.sys.Env.var_non_empty("ANDROID_SERIAL") ?? "")?
+    let s = device.serial
+    std.sys.Stdio.eprintln("installing ${a.id} on ${s}")
+    let r = adb(tools, ["-s", s.clone(), "install", "-r", apk.clone()], "adb install")?
+    let said = "${r.stdout}\n${r.stderr}".trim().clone()
+    if r.status != (.Code { code: 0u8 }) || said.contains("Failure [") {
+        fail core.Diagnostic { code: "android.not_installed", path: apk.clone(), message: "the device did not take the app: ${said}",
+            fix: if said.contains("UPDATE_INCOMPATIBLE") { "the app there has another key. `adb -s ${s} uninstall ${a.id}` removes it with its saves" } else if said.contains("VERSION_DOWNGRADE") { "raise version_code" } else if said.contains("OLDER_SDK") { "lower min_sdk, or use a newer device" } else { "look at what the device says" } }
+    }
+    let started = adb(tools, ["-s", s.clone(), "shell", "am", "start", "-W", "-n", "${a.id}/android.app.NativeActivity"], "the start")?
+    if started.status != (.Code { code: 0u8 }) || started.stdout.contains("Error") || started.stderr.contains("Error") { fail core.Diagnostic { code: "android.not_started", message: "${started.stdout}\n${started.stderr}".trim().clone(), fix: "wake the device, and look at `adb logcat`" } }
+    let pid = ""
+    for _ in 0..20 {
+        pid = adb(tools, ["-s", s.clone(), "shell", "pidof", "-s", a.id.clone()], "pidof")?.stdout.trim().clone()
+        if !pid.is_empty() { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+    if pid.is_empty() {
+        let why = adb(tools, ["-s", s.clone(), "logcat", "-d", "-b", "crash", "-t", "60"], "adb logcat")?
+        fail core.Diagnostic { code: "android.not_running", message: "the app has ended right after its start", actual: why.stdout.trim().clone(), fix: "look at the whole log with `adb -s ${s} logcat`" }
+    }
+    std.sys.Stdio.eprintln("${a.id} runs as ${pid}; Ctrl+C ends the log, not the app")
+    let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(x)) for x in [tools.adb.clone(), "-s", s.clone(), "logcat", "--pid", pid.clone(), "-v", "time"]]
+    let ended = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(argv), inherit())? } catch { e => fail core.Diagnostic { code: "run.no_start", path: tools.adb, message: "no log: ${e.kind}" } }
+    exit_of(ended)
+}
+
+/// For `sausage doctor` in a project with a target for Android.
+priv fn doctor_android(target_sdk: u32) -> Vec<ToolCheck> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let t = find_android(target_sdk)
+    let out: Vec<ToolCheck> = []
+    let lacks = t.missing(target_sdk)
+    for d in lacks { out.push(ToolCheck { name: "android: ${d.field}", required: true, ok: false, version: d.actual.clone(), fix: d.fix.clone() }) }
+    if lacks.is_empty() {
+        out.push(ToolCheck { name: "android: NDK", required: true, ok: true, version: t.ndk.clone() })
+        out.push(ToolCheck { name: "android: build tools", required: true, ok: true, version: t.build_tools_version.clone() })
+        out.push(ToolCheck { name: "android: platform", required: true, ok: true, version: t.android_jar.clone() })
+    }
+    let jdk = "install a JDK, and put it on the PATH or set JAVA_HOME"
+    let java = probe_tool(t.java, "-version", true)
+    out.push(ToolCheck { name: "android: java", fix: if java.ok { "" } else { jdk.clone() }, ..java })
+    // It knows no version, and answers this with its help.
+    let keytool = probe_tool(t.keytool, "-help", true)
+    out.push(ToolCheck { name: "android: keytool", version: if keytool.ok { t.keytool.clone() } else { "missing" }, fix: if keytool.ok { "" } else { jdk.clone() }, ..keytool })
+    if t.adb.is_empty() { out.push(ToolCheck { name: "android: adb", required: false, ok: false, version: "missing", fix: "run sdkmanager \"platform-tools\"; only `sausage run` needs it" }); return out }
+    out.push(ToolCheck { name: "android: adb", required: false, ok: true, version: t.adb.clone() })
+    let device = try {
+        let d = choose_device(read_devices(adb(t, ["devices", "-l"], "adb")?.stdout), std.sys.Env.var_non_empty("ANDROID_SERIAL") ?? "")?
+        ToolCheck { name: "android: device", required: false, ok: true, version: "${d.serial} ${d.about}" }
+    } catch { d => ToolCheck { name: "android: device", required: false, ok: false, version: "${d.message}${if d.actual.is_empty() { "" } else { ": ${d.actual}" }}", fix: d.fix.clone() } }
+    out.push(device)
+    out
+}

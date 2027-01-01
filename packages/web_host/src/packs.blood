@@ -1,0 +1,97 @@
+/// Optional packs that the page fetches while the game runs (ADR 0114, section 6).
+namespace web_host
+
+priv struct PackRequest { ticket: u32, root: u64, indices: Vec<u64>, progress: Vec<u32> }
+
+/// How a request ended.
+pub struct PackArrival {
+    pub id: str
+    /// None: the pack is mounted. Otherwise nothing changed.
+    pub problem: Option<core.Diagnostic> = .None
+}
+
+/// Asks the page for an optional pack, and for what has to come with it. It returns at once: `poll_packs` says when the pack is there.
+/// False when it is mounted, or on its way already.
+pub fn Session.fetch_pack(mut session: Session, id: str) -> bool needs { Browser } fails { core.Diagnostic } {
+    let s = std.hot.box_take<Downloads>(session.delivery)
+    defer std.hot.box_put(session.delivery, move s)
+    if s.packs.any({ p => p.id == id && (p.state == .Resident || p.state.on_its_way()) }) { return false }
+    if ask_pack(mut s, id, content.SOON, false) is .Some(d) { fail core.Diagnostic { code: "web.unknown_pack", path: id.clone(), ..d } }
+    start_request(mut s, session.memory)
+    true
+}
+
+priv fn next_request(s: Downloads) -> Option<PackRequest> {
+    let best = s.packs.len()
+    for i in 0..s.packs.len() {
+        if s.packs[i].state == .Queued && (best == s.packs.len() || s.packs[i].priority > s.packs[best].priority) { best = i }
+    }
+    if best == s.packs.len() { return .None }
+    let indices = [best].to_vec()
+    for i in 0..s.packs.len() {
+        if s.packs[i].state != .Resident && s.packs[best].with.contains(s.packs[i].id) { indices.push(i) }
+    }
+    .Some(PackRequest { ticket: 0u32, root: best, progress: Vec.filled(2 * indices.len(), 0u32), indices })
+}
+
+priv fn start_request(mut s: Downloads, memory: assets.MemorySession) needs { Browser } {
+    if s.abort is .Some(ticket) { Browser.pack_cancel(ticket); s.abort = .None }
+    if s.active is .Some(_) { return }
+    let .Some(r) = next_request(s) else { return }
+    let ids = [s.packs[i].id.clone() for i in r.indices]
+    let fresh = memory.pack_problems().any({ x => ids.contains(x.pack_id) })
+    r.ticket = Browser.pack_fetch(std.bytes.of_str(std.text.join(ids, "\n")), if fresh { 1u32 } else { 0u32 })
+    s.active = .Some(move r)
+    update_progress(mut s)
+}
+
+priv fn update_progress(mut s: Downloads) {
+    let .Some(r) = s.active else { return }
+    for k in 0..r.indices.len() {
+        let i = r.indices[k]
+        let total = r.progress[2*k+1].to_u64()
+        s.packs[i].problem = .None
+        s.packs[i].state = .Downloading { done: r.progress[2*k].to_u64(), total: if total == 0 { s.packs[i].bytes } else { total } }
+    }
+}
+
+priv fn finish_request(mut s: Downloads, problem: Option<core.Diagnostic>, mounted: bool) {
+    let .Some(r) = std.mem.replace(mut s.active, .None) else { return }
+    for i in r.indices {
+        if mounted || i == r.root { s.wanted[i] = false }
+        if mounted { s.packs[i].state = .Resident }
+        else if i == r.root && problem is .Some(d) { s.packs[i].state = .Corrupt; s.packs[i].problem = .Some(d.clone()) }
+        else if s.wanted[i] { s.packs[i].state = .Queued }
+        else { s.packs[i].state = .Available { bytes: s.packs[i].bytes } }
+    }
+}
+
+/// Pump requests between frames. A closure is checked and mounted as a whole.
+pub fn Session.poll_packs(mut session: Session) -> Option<PackArrival> needs { Browser } {
+    let s = std.hot.box_take<Downloads>(session.delivery)
+    defer std.hot.box_put(session.delivery, move s)
+    start_request(mut s, session.memory)
+    let .Some(r) = std.mem.replace(mut s.active, .None) else { return .None }
+    let said = [0u8; 512]
+    let state = Browser.pack_poll(r.ticket, mut r.progress, mut said)
+    if state == 0u32 { s.active = .Some(move r); update_progress(mut s); return .None }
+    let id = s.packs[r.root].id.clone()
+    let problem: Option<core.Diagnostic> = .None
+    if state > 1u32 {
+        problem = .Some(core.Diagnostic {
+            code: "web.pack_fetch", path: id.clone(), message: "the pack did not come", expected: "the file that the page's manifest names under `optional`", actual: std.text.from_utf8_lossy(said[0..state.to_u64() - 2]), fix: "look at the connection and at the manifest, then ask for the pack again",
+        })
+    } else {
+        let packs: Vec<assets.PackBytes> = []
+        for k in 0..r.indices.len() {
+            let bytes = Vec.filled(r.progress[2*k].to_u64(), 0u8)
+            Browser.pack_take(r.ticket, k.to_u32(), mut bytes)
+            session.stats.loaded += bytes.len()
+            packs.push(assets.PackBytes { id: s.packs[r.indices[k]].id.clone(), bytes: move bytes })
+        }
+        problem = try { let _ = session.memory.mount_optional(move packs)?; .None } catch { d => .Some(d) }
+    }
+    s.active = .Some(move r)
+    finish_request(mut s, problem, problem.is_none())
+    .Some(PackArrival { id, problem })
+}

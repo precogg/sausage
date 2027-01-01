@@ -1,0 +1,241 @@
+namespace gpu_bgpu
+
+pub layer Live(session: Session): platform.Gpu needs { bgpu.Gpu, std.Log, std.Unsafe } {
+    fn caps() -> platform.GpuCaps {
+        let driver: platform.GpuDriver = match session.device.adapter_info().backend {
+            .Vulkan => .Vulkan, .Metal => .Metal, .Dx12 => .Direct3d12, .BrowserWebGpu => .WebGpu, _ => .None,
+        }
+        let v = std.hot.with_box<State, Abilities>(session.state) { s => s.views }
+        // Rg11b10Ufloat is sampleable, but this device does not request its optional render attachment feature.
+        platform.GpuCaps {
+            driver, shader_format: .Wgsl, samples: if v.sample_mask & 4u32 != 0u32 { 4u32 } else if v.sample_mask & 2u32 != 0u32 { 2u32 } else { 1u32 }, sample_mask: v.sample_mask,
+            max_views: v.count, layered_sample_mask: v.layered_mask,
+        }
+    }
+
+    fn create_buffer(desc: platform.BufferDesc, data: [u8]) -> platform.BufferId {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        let usage = bgpu_types.BufferUsages.COPY_DST
+        if desc.usage & platform.BUF_VERTEX != 0u32 { usage |= bgpu_types.BufferUsages.VERTEX }
+        if desc.usage & platform.BUF_INDEX != 0u32 { usage |= bgpu_types.BufferUsages.INDEX }
+        if desc.usage & platform.BUF_STORAGE != 0u32 { usage |= bgpu_types.BufferUsages.STORAGE }
+        let buffer = session.device.create_buffer(size: desc.bytes.to_u64(), usage: usage)
+        if !data.is_empty() { session.device.write_buffer(buffer, 0, data) }
+        if !State.checked(mut s, session.device) { session.device.drop(buffer); return platform.BufferId {} }
+        platform.BufferId { raw: Table.add(mut s.buffers, buffer) }
+    }
+
+    fn create_texture(desc: platform.TextureDesc, data: [u8]) -> platform.TextureId {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        State.texture(mut s, session.device, desc, data)
+    }
+
+    fn prepare_png(png: [u8]) {}
+
+    fn create_texture_from_png(png: [u8], srgb: bool, mipmaps: bool) -> platform.TextureId {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        let canvas = try { image.decode(png, image.Caps.default())? } catch { e => {
+            s.error = match e {
+                .PixelLimit { w, h } => "texture.bad_size\nimage is too large (${w}x${h})",
+                _ => "texture.bad_png\nfailed to decode image",
+            }
+            return platform.TextureId {}
+        } }
+        State.texture(mut s, session.device, platform.TextureDesc { width: canvas.w, height: canvas.h,
+            format: if srgb { .Rgba8Srgb } else { .Rgba8 }, mipmaps: if mipmaps { 1u32 } else { 0u32 } }, canvas.pixels)
+    }
+
+    fn copy_texture(from: platform.TextureId, mipmaps: bool) -> platform.TextureId {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        let src = State.image(s, from) ?? return platform.TextureId {}
+        if mipmaps && src.desc.layers > 1u32 { s.error = "texture.bad_format\nthere are no mipmaps of ${src.desc.layers} layers"; return platform.TextureId {} }
+        let levels = if mipmaps { src.texture.size().max_mips(.D2) } else { 1u32 }
+        let t = session.device.create_texture(size: src.texture.size(), format: src.texture.format(), mip_level_count: levels,
+            usage: bgpu_types.TextureUsages.COPY_SRC | bgpu_types.TextureUsages.COPY_DST | bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+        let encoder = session.device.create_command_encoder()
+        encoder.copy_texture_to_texture(src.texture.as_image_copy(), t.as_image_copy(), t.size())
+        if levels > 1u32 { let _ = State.mips_once(mut s, session.device, mut encoder, t) }
+        let _ = session.device.submit([encoder.finish()])
+        let view = whole_view(session.device, t)
+        let attach: Option<bgpu.TextureView> = if levels > 1u32 { .Some(session.device.create_view(t, base_mip_level: 0u32, mip_level_count: .Some(1u32))) } else { .None }
+        if !State.checked(mut s, session.device) {
+            if attach is .Some(v) { session.device.drop(v) }
+            session.device.drop(view)
+            session.device.drop(t)
+            return platform.TextureId {}
+        }
+        platform.TextureId { raw: Table.add(mut s.images, Image { texture: t, view, attach, sampled_mips: levels > 1u32, desc: src.desc, initialized: src.initialized }) }
+    }
+
+    fn create_sampler(desc: platform.SamplerDesc) -> platform.SamplerId {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if !(desc.max_lod >= 0.0f32 && std.f32.is_finite(desc.max_lod)) {
+            s.error = "gpu.bad_sampler\nmax_lod must be finite and non-negative"
+            return platform.SamplerId {}
+        }
+        let filter: bgpu_types.FilterMode = if desc.linear != 0u32 { .Linear } else { .Nearest }
+        let wrap: bgpu_types.AddressMode = if desc.repeat != 0u32 { .Repeat } else { .ClampToEdge }
+        let sampler = session.device.create_sampler(address_mode_u: wrap, address_mode_v: wrap, mag_filter: filter, min_filter: filter,
+            lod_max_clamp: if desc.linear != 0u32 { desc.max_lod } else { 0.0f32 },
+            mipmap_filter: if desc.linear != 0u32 { .Linear } else { .Nearest }, anisotropy_clamp: std.num.max(1u32, desc.anisotropy).to_u16(),
+            compare: if desc.compare != 0u32 { .Some(.LessEqual) } else { .None })
+        if !State.checked(mut s, session.device) { session.device.drop(sampler); return platform.SamplerId {} }
+        platform.SamplerId { raw: Table.add(mut s.samplers, sampler) }
+    }
+
+    fn create_shader(desc: platform.ShaderDesc, code: [u8]) -> platform.ShaderId {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if desc.format != .Wgsl { s.error = "shader.no_format\nexpected WGSL"; return platform.ShaderId {} }
+        let text = std.text.from_utf8_slice(code) ?? ""
+        let parsed = try { bnaga.parse_str(text)? } catch { e => { s.error = "shader.bad_code\n${e.message}"; return platform.ShaderId {} } }
+        let stage = try { reflect(parsed, desc)? } catch { e => { s.error = "shader.bad_code\n${e.message}"; return platform.ShaderId {} } }
+        let module = session.device.create_shader_module_from_naga("", move parsed)
+        if !State.checked(mut s, session.device) { session.device.drop(module); return platform.ShaderId {} }
+        platform.ShaderId { raw: Table.add(mut s.shaders, Shader { module, desc: stage }) }
+    }
+
+    fn create_pipeline(desc: platform.PipelineDesc, attrs: [platform.VertexAttr]) -> platform.PipelineId {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if std.os.target() is .Wasm { bgpu_hal.web.Js.validation_begin() }
+        let id = State.pipeline(mut s, session.device, desc, attrs)
+        if std.os.target() is .Wasm { bgpu_hal.web.Js.validation_end(id.raw) }
+        id
+    }
+
+    fn pipeline_state(id: platform.PipelineId, wait: bool) -> platform.PipelineState {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if Table.get(s.pipes, id.raw) is .None { return platform.PipelineState { progress: .Refused } }
+        if std.os.target() is .Wasm {
+            if State.lost(mut s) { return platform.PipelineState { progress: .Refused } }
+            let bytes = [0u8; 480]
+            let status = bgpu_hal.web.Js.validation_state(id.raw, mut bytes)
+            if status == 0u32 { return platform.PipelineState { progress: .Pending } }
+            if status != 1u32 {
+                let n = bytes.find_index({ b => b == 0u8 }) ?? bytes.len()
+                s.error = "gpu.validation\n${std.text.from_utf8_lossy(bytes[0..n])}"
+                return platform.PipelineState { progress: .Refused }
+            }
+        }
+        platform.PipelineState { progress: .Made }
+    }
+
+    fn release(kind: platform.ResourceKind, raw: u32) {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if !(kind is .Shader) { forget_groups(mut s, session.device) }
+        match kind {
+            .Texture => if Table.remove(mut s.images, raw) is .Some(t) { State.drop_image(mut s, t, session.device) },
+            .Buffer => if Table.remove(mut s.buffers, raw) is .Some(b) { session.device.drop(b) },
+            .Sampler => if Table.remove(mut s.samplers, raw) is .Some(a) { session.device.drop(a) },
+            .Shader => if Table.remove(mut s.shaders, raw) is .Some(m) { session.device.drop(m.module) },
+            .Pipeline => if Table.remove(mut s.pipes, raw) is .Some(p) {
+                if std.os.target() is .Wasm { bgpu_hal.web.Js.validation_cancel(raw) }
+                session.device.drop(p.pipeline)
+                for stage in [p.vertex, p.fragment] { if stage.group is .Some(group) { session.device.drop(group) } }
+            },
+        }
+    }
+
+    fn replace_texture(id: platform.TextureId, with: platform.TextureId) -> bool {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if id == with { return false }
+        let old = Table.get(s.images, id.raw) ?? return false
+        let next = Table.remove(mut s.images, with.raw) ?? return false
+        forget_groups(mut s, session.device)
+        s.images.values[(id.raw & 65535u32).to_u64() - 1] = .Some(next)
+        State.drop_image(mut s, old, session.device)
+        true
+    }
+
+    fn begin_screen() -> platform.ScreenSize {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if State.lost(mut s) { return platform.ScreenSize { width: s.width, height: s.height, failed: 1u32, ready: 0u32 } }
+        platform.ScreenSize { width: s.width, height: s.height, ready: if s.windowed && session.surface is .None { 0u32 } else { 1u32 } }
+    }
+
+    fn submit(passes: [platform.PassDesc], draws: [platform.DrawCall], binds: [platform.TextureBind], writes: [platform.BufferWrite], data: [u32]) -> bool {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if State.lost(mut s) { return false }
+        let shows = passes.any({ p => p.color == platform.SCREEN || p.resolve == platform.SCREEN })
+        if shows && s.windowed && session.surface is .None { s.error = "gpu.no_screen\nthe window is gone for now, which begin_screen tells before a frame"; return false }
+        if session.surface is .Some(surface) && shows {
+            let frame = try { surface.get_current_texture(session.device)? } catch { e => { s.error = "gpu.surface\n${e}"; return false } }
+            s.screen = .Some(Image { texture: frame.texture(), view: session.device.create_view(frame.texture(), .{ format: .Some(s.format) }) })
+            let ok = State.submit(mut s, session.device, passes, draws, binds, writes, data)
+            s.screen = .None
+            if ok { frame.present(surface, session.device) } else { frame.discard(surface, session.device) }
+            return ok && State.checked(mut s, session.device)
+        }
+        State.submit(mut s, session.device, passes, draws, binds, writes, data)
+    }
+
+    fn begin_read_texture(texture: platform.TextureId) -> platform.ReadStart {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        pump_reads(mut s, session.device)
+        if State.lost(mut s) { return .Failed(platform.read_error(7u32)) }
+        let image = Table.get(s.images, texture.raw) ?? return .Failed(platform.read_error(4u32))
+        let epoch = if std.os.target() is .Wasm { bgpu_hal.web.Js.capture_epoch().to_u64() } else { session.state }
+        let start = s.reads.admit(epoch, image.desc, image.initialized)
+        if start is .Started(t) && !start_copy(mut s, session.device, image.texture, t) {
+            s.reads.finish(t.slot, true)
+            return .Failed(platform.read_error(10u32))
+        }
+        start
+    }
+    fn poll_read(ticket: platform.ReadTicket, mut out: [u8]) -> platform.ReadPoll {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        pump_reads(mut s, session.device)
+        if !s.reads.live(ticket) { return .Failed(platform.read_error(3u32)) }
+        let i = ticket.slot
+        let status = if s.reads.stats.state[i] == 2 && !(std.os.target() is .Wasm) { 1u32 } else { read_progress(s, session.device, ticket) }
+        if status == 0u32 { return .Pending }
+        if status == 1u32 {
+            s.reads.stats.state[i] = 2
+            if out.len() < ticket.bytes { return .NeedBytes(ticket.bytes) }
+            if collect(s, session.device, ticket, mut out) {
+                finish_read(mut s, session.device, ticket, false)
+                s.stats.readbacks += 1
+                return .Ready(ticket.bytes)
+            }
+        }
+        finish_read(mut s, session.device, ticket, true)
+        .Failed(platform.read_error(status))
+    }
+    fn cancel_read(ticket: platform.ReadTicket) {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if !s.reads.live(ticket) { return }
+        s.reads.cancel(ticket)
+        if std.os.target() is .Wasm { bgpu_hal.web.Js.capture_cancel(ticket.slot.to_u32(), ticket.generation) }
+    }
+    fn read_stats() -> platform.ReadStats { std.hot.with_box<State, platform.ReadStats>(session.state) { s => s.reads.stats } }
+
+    fn read_texture(texture: platform.TextureId, mut out: [u8]) -> u64 {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        if std.os.target() is .Wasm { s.error = "gpu.cannot_wait\nWebGPU readback cannot complete synchronously"; return 0 }
+        State.read(mut s, session.device, texture, mut out)
+    }
+
+    fn failure(mut out: [u8]) -> u64 {
+        let s = std.hot.box_take<State>(session.state)
+        defer std.hot.box_put(session.state, move s)
+        let message = std.mem.take(mut s.error)
+        let n = std.num.min(out.len(), message.len())
+        for i in 0..n { out[i] = message.byte(i) }
+        n
+    }
+}

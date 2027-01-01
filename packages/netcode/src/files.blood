@@ -1,0 +1,306 @@
+/// Whether two machines play with the same files, as far as these count for the rules (ADR 0089, section 4.2): those of the game and
+/// of mods. A game says once which ones it has, and looks in each tick whether they still are the same:
+///
+///     netcode.HostOptions { content: BUILD, files: platform.sim_files(), .. }       // and the same in `GuestOptions`
+///     host.watch_files()                                                            // after each `hear`, on both sides
+///
+/// A hello has their digest, and a mark for each pack and mod. A host that has other files answers with the names of what the guest
+/// lacks and with the places of what it does not know itself, so the guest can tell its player what to do: `Guest.files_differ`.
+/// What the game calls `cosmetic_only` is in neither. The host looks at the code first, so whoever does not know it learns no name.
+///
+/// **The files stay as they are for as long as a session lasts.** When they change, as with a mod whose file is damaged while the
+/// game runs, or with packs that the game publishes, the session is over for that machine, and `problem` says so on it: else the two
+/// sides would go on with other files, and nobody would know. Under `sausage dev`, where files change all the time, the session goes
+/// on, and the log says that they changed.
+///
+/// This keeps honest players from a game that cannot work. It proves nothing: somebody who changed the program can say anything.
+namespace netcode
+
+/// Of one machine that are compared by name. Of those above, only the digest is.
+pub const MOST_PACKS: u32 = 128u32
+/// That a host names in one answer.
+pub const MOST_PACKS_TOLD: u32 = 16u32
+/// Longer ones are cut where they are shown (`shown_id`). They count as a whole.
+priv const MAX_PACK_ID: u32 = 64u32
+priv const MAX_PACK_VERSION: u32 = 32u32
+/// In one text of a diagnostic, so that it stays below what a take has room for.
+priv const MOST_IN_TEXT: u64 = 4u64
+
+/// Takes what the game says of its files.
+priv fn set_files(mut e: Edition, files: platform.SimFiles) {
+    e.files = files.clone()
+    e.marks = [mark_of(files.packs[i]) for i in 0u64..std.num.min(files.packs.len(), MOST_PACKS.to_u64())]
+}
+/// Its id, its version and its files in one number.
+priv fn mark_of(p: platform.SimPack) -> u32 { hash_of([p.id.clone(), p.version.clone()], [low(p.mark & 0xFFFFFFFFu64), low(p.mark >> 32u64)]) }
+
+/// What a host says of its packs to a guest that has other files. Not a word of it is trusted: the numbers have limits, and of the
+/// texts only the letters are left that an id or a version has.
+@derive(Eq, std.Json)
+priv struct HostPacks {
+    /// Those that the guest has not, as many as there is room for. When only the order differs, the host's mods in its order.
+    told: Vec<platform.SimPack> = []
+    lacking: u32 = 0u32
+    /// Of the guest's, by their place in its hello, those that the host has not.
+    unknown: Vec<u32> = []
+    other_order: bool = false
+    /// One of the two has more than `MOST_PACKS`.
+    in_part: bool = false
+}
+
+/// `.None` when both play with the same files.
+priv fn compare_files(host: Edition, h: Hello) -> Option<Refusal> {
+    if h.digest == host.files.digest { return .None }
+    let x = HostPacks { in_part: h.more_packs || host.files.packs.len() > host.marks.len() }
+    for i in 0u64..host.marks.len() {
+        if h.marks.contains(host.marks[i]) { continue }
+        x.lacking += 1u32
+        if x.told.len() < MOST_PACKS_TOLD.to_u64() { x.told.push(host.files.packs[i].clone()) }
+    }
+    for i in 0u64..h.marks.len() { if !host.marks.contains(h.marks[i]) { x.unknown.push(i.to_u32()) } }
+    if x.lacking == 0u32 && x.unknown.is_empty() && h.marks != host.marks {
+        x.other_order = true
+        for p in host.files.packs { if p.is_mod && x.told.len() < MOST_PACKS_TOLD.to_u64() { x.told.push(p.clone()) } }
+    }
+    .Some(Refusal { code: .Files, host: std.bytes.load_u64_le(host.files.digest, 0u64), guest: std.bytes.load_u64_le(h.digest, 0u64), packs: x })
+}
+
+/// As much of it as there is room for.
+priv fn put_packs(mut w: BitWriter, x: HostPacks) {
+    w.put_flag(x.other_order)
+    w.put_flag(x.in_part)
+    w.put(x.lacking, 8u32)
+    w.put(x.unknown.len().to_u32(), 8u32)
+    for i in x.unknown { w.put(i, 8u32) }
+    let names = [(shown_id(p.id), plain(p.version, MAX_PACK_VERSION), p.is_mod) for p in x.told]
+    // A bit, and before each text a byte for its length.
+    let (room, count) = (w.room() - std.num.min(w.room(), 8u64), 0u32)
+    for (id, version, _) in names {
+        let bits = 1u64 + (id.len() + version.len() + 2u64) * 8u64
+        if bits > room { break }
+        room -= bits
+        count += 1u32
+    }
+    w.put(count, 8u32)
+    for i in 0u64..count.to_u64() {
+        let (id, version, is_mod) = names[i]
+        w.put_flag(is_mod)
+        w.put_text(id)
+        w.put_text(version)
+    }
+}
+priv fn get_packs(mut r: BitReader, data: [u8]) -> HostPacks {
+    let x = HostPacks { other_order: r.get_flag(data), in_part: r.get_flag(data), lacking: r.get_upto(data, 8u32, MOST_PACKS) }
+    for _ in 0u32..r.get_upto(data, 8u32, MOST_PACKS) { x.unknown.push(r.get_upto(data, 8u32, MOST_PACKS - 1u32)) }
+    for _ in 0u32..r.get_upto(data, 8u32, MOST_PACKS_TOLD) {
+        let is_mod = r.get_flag(data)
+        x.told.push(platform.SimPack { id: plain(r.get_text(data, MAX_PACK_ID), MAX_PACK_ID), version: plain(r.get_text(data, MAX_PACK_VERSION), MAX_PACK_VERSION), is_mod })
+    }
+    x
+}
+
+/// A text with the letters of an id or a version, and `?` for any other: no line breaks, no letters that look like others, nothing
+/// that turns the text around it.
+priv fn plain(text: str, most: u32) -> str {
+    let out = ""
+    for c in text.chars() {
+        if out.len() >= most.to_u64() { break }
+        let fine = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' || c == '+'
+        std.text.push_scalar(mut out, if fine { c } else { '?' })
+    }
+    out
+}
+
+/// A long one ends in digits that are of all of it, so that two of them which begin alike are not taken for the same.
+priv fn shown_id(id: str) -> str {
+    if id.len() <= MAX_PACK_ID.to_u64() { return plain(id, MAX_PACK_ID) }
+    "${plain(id, MAX_PACK_ID - 10u32)}..${hex(hash_of([id.clone()], []).to_u64(), 8u64)}"
+}
+
+// -------- for the player --------
+
+/// A pack of the game or a mod, as it is told to people.
+@derive(Eq, std.Json)
+pub struct NamedPack {
+    pub id: str = ""
+    pub version: str = ""
+    /// False for the game's own.
+    pub is_mod: bool = false
+}
+pub fn NamedPack.show(p: NamedPack) -> str { if p.version.is_empty() { p.id.clone() } else { "${p.id} ${p.version}" } }
+
+/// Both have it, and not the same. With equal versions somebody changed the files and not the version.
+@derive(Eq, std.Json)
+pub struct OtherPack { pub id: str = "", pub here: str = "", pub host: str = "", pub is_mod: bool = false }
+
+/// How the files of this machine differ from the host's, for a screen that says what to do. The names of the host's come from the
+/// host: they are plain letters, and prove nothing.
+@derive(Eq, std.Json)
+pub struct FilesDiffer {
+    /// The host has them, and this machine has not. `more` of them are not named.
+    pub missing: Vec<NamedPack> = []
+    pub more: u32 = 0u32
+    /// The other way round.
+    pub extra: Vec<NamedPack> = []
+    pub other: Vec<OtherPack> = []
+    /// Both have the same mods, and the host has them in this order, the lowest first. Empty when that is not it.
+    pub order: Vec<str> = []
+    /// One of the two has more than `MOST_PACKS`, so that not all of it could be compared.
+    pub in_part: bool = false
+}
+
+priv fn files_differ(x: HostPacks, mine: Edition) -> FilesDiffer {
+    let out = FilesDiffer { in_part: x.in_part }
+    if x.other_order { out.order = [p.id.clone() for p in x.told]; return out }
+    let own: Vec<NamedPack> = []
+    for i in x.unknown {
+        if i.to_u64() >= mine.marks.len() { continue }
+        let p = mine.files.packs[i.to_u64()]
+        own.push(NamedPack { id: shown_id(p.id), version: plain(p.version, MAX_PACK_VERSION), is_mod: p.is_mod })
+    }
+    for p in x.told {
+        if own.find_index({ o => o.id == p.id }) is .Some(i) {
+            out.other.push(OtherPack { id: p.id.clone(), here: own[i].version.clone(), host: p.version.clone(), is_mod: own[i].is_mod })
+            own.retain({ o => o.id != p.id })
+        } else { out.missing.push(NamedPack { id: p.id.clone(), version: p.version.clone(), is_mod: p.is_mod }) }
+    }
+    out.more = x.lacking - std.num.min(x.lacking, x.told.len().to_u32())
+    out.extra = move own
+    out
+}
+
+/// The first of them, and how many more there are.
+priv fn names_of(names: [str], more: u32 = 0u32) -> str {
+    let shown = names[0u64..std.num.min(names.len(), MOST_IN_TEXT)]
+    let rest = names.len() - shown.len() + more.to_u64()
+    if shown.is_empty() { return if rest == 0u64 { "" } else { "${rest} that the host did not name" } }
+    "${std.text.join(shown.to_vec(), ", ")}${if rest == 0u64 { "" } else { " and ${rest} more" }}"
+}
+priv fn is_or_are(n: u64, rest: str) -> str { if n == 1u64 { "1 is ${rest}" } else { "${n} are ${rest}" } }
+
+/// Several lines, for a log or a person.
+pub fn FilesDiffer.show(x: FilesDiffer) -> str {
+    let lines: Vec<str> = []
+    for p in x.missing { lines.push("missing here: ${p.show()}") }
+    if x.more > 0u32 { lines.push("missing here: ${x.more} that the host did not name") }
+    for p in x.other { lines.push(if p.here == p.host { "with other files: ${p.id} ${p.here}" } else { "another version: ${p.id} is ${p.here} here, and ${p.host} at the host" }) }
+    for p in x.extra { lines.push("only here: ${p.show()}") }
+    if !x.order.is_empty() { lines.push("the host's order, from the lowest up: ${std.text.join(x.order, ", ")}") }
+    if x.in_part { lines.push("there are too many to compare them all") }
+    std.text.join(lines, "\n")
+}
+
+/// Fills in what the player has to know.
+priv fn tell_files(x: FilesDiffer, f: Refusal, mut d: core.Diagnostic) {
+    let same_build = "start the same build of the game on both machines"
+    if f.host == 0u64 || f.guest == 0u64 {
+        // A game under `sausage dev` without mods, or one that does not say.
+        d.message = if f.host == 0u64 { "the host does not say which files it plays with, and this machine does" } else { "this machine does not say which files it plays with, and the host does" }
+        d.expected = if f.host == 0u64 { "no files that are named, as the host has" } else { "files ${hex(f.host, 16u64)}, as the host has" }
+        d.actual = if f.guest == 0u64 { "none that are named" } else { "files ${hex(f.guest, 16u64)}" }
+        d.fix = "${same_build}, both from `sausage build` or both from `sausage dev`"
+        return
+    }
+    // Another build has other files under the same name. A pack that one side lacks as a whole is an optional one, which not all have.
+    let game = x.other.any({ p => !p.is_mod })
+    let packs = x.missing.any({ p => !p.is_mod }) || x.extra.any({ p => !p.is_mod })
+    let mods = x.missing.any({ p => p.is_mod }) || x.extra.any({ p => p.is_mod }) || !x.other.is_empty() || x.more > 0u32
+    let (parts, todo) = (Vec<str>.new(), Vec<str>.new())
+    let missing = x.missing.len() + x.more.to_u64()
+    let lacks = [p.show() for p in x.missing]
+    if missing > 0u64 { parts.push(is_or_are(missing, "missing here")); todo.push("get ${names_of(lacks, x.more)}") }
+    if !x.other.is_empty() {
+        let changed = x.other.count({ p => p.here == p.host })
+        if x.other.len() > changed { parts.push(is_or_are(x.other.len() - changed, "in another version")) }
+        if changed > 0u64 { parts.push(is_or_are(changed, "of the same version with other files")) }
+        let swaps = [if p.here == p.host { "the host's copy of ${p.id} ${p.host}" } else { "${p.id} ${p.host} instead of ${p.here}" } for p in x.other]
+        todo.push("take ${names_of(swaps)}")
+    }
+    let ours = [p.show() for p in x.extra]
+    if !x.extra.is_empty() {
+        parts.push(is_or_are(x.extra.len(), "only here"))
+        let (own_mods, own_packs) = ([p.show() for p in x.extra if p.is_mod], [p.show() for p in x.extra if !p.is_mod])
+        if !own_mods.is_empty() { todo.push("take out ${names_of(own_mods)}") }
+        if !own_packs.is_empty() { todo.push("play with a host that has ${names_of(own_packs)} too") }
+    }
+    let what = std.text.join(parts, ", ")
+    let theirs = lacks.clone()
+    for p in x.other { theirs.push("${p.id} ${p.host}"); ours.push(if p.here == p.host { "${p.id} ${p.here} with other files" } else { "${p.id} ${p.here}" }) }
+    d.expected = if theirs.is_empty() && x.more == 0u32 { "files ${hex(f.host, 16u64)}, as the host has" } else { "${names_of(theirs, x.more)}, as the host has" }
+    d.actual = if ours.is_empty() { "files ${hex(f.guest, 16u64)}, without them" } else { names_of(ours) }
+    if game {
+        d.message = "the game's own files are not the host's${if what.is_empty() { "" } else { ": ${what}" }}"
+        d.fix = same_build
+    } else if !x.order.is_empty() {
+        d.message = "the mods here are the host's, but lie in another order"
+        d.expected = "from the lowest up: ${names_of(x.order)}"
+        d.actual = "another order"
+        d.fix = "put the mods into the order that the host has, and start the game again"
+    } else if parts.is_empty() {
+        d.message = "the game does not have the same files as the host's"
+        d.fix = same_build
+    } else {
+        d.message = "the ${if !packs { "mods" } else if mods { "packs and mods" } else { "optional packs" }} here are not the host's: ${what}"
+        d.fix = "${std.text.join(todo, "; ")}${if mods { "; then start the game again" } else if x.missing.is_empty() { "" } else { "; then join again" }}"
+    }
+    if x.in_part { d.message.push("; there are too many to compare them all") }
+}
+
+/// For `watch_files` of both sides.
+@derive(Copy)
+priv struct FilesWatch {
+    /// Under `sausage dev`.
+    lenient: bool = false
+    changed: u32 = 0u32
+    told_unnamed: bool = false
+}
+/// `.None` while the files are those of `mine`, or may change. Then `mine` has the new ones.
+priv fn look_at_files(mut w: FilesWatch, mut mine: Edition) -> Option<core.Diagnostic> needs { platform.Assets, platform.Telemetry } {
+    let now = platform.Assets.sim_digest()
+    if now == mine.files.digest { return .None }
+    if !mine.files.known() {
+        if !w.told_unnamed { log_net(.Warn, LOG_FILES, "nobody compares the files, as the options do not name them: files: platform.sim_files()") }
+        w.told_unnamed = true
+        return .None
+    }
+    let new = platform.sim_files()
+    if !w.lenient { return .Some(files_changed(mine, new)) }
+    w.changed = one_more(w.changed)
+    log_net(.Info, LOG_FILES, "files ${short_digest(new.digest)} are not those of before, ${short_digest(mine.files.digest)}; the other machines may still have them")
+    set_files(mut mine, new)
+    .None
+}
+
+/// What `watch_files` finds: the files are not those that the session began with.
+priv fn files_changed(before: Edition, now: platform.SimFiles) -> core.Diagnostic {
+    let had = [shown_id(p.id) for p in before.files.packs if !now.packs.contains(p)]
+    let has = [shown_id(p.id) for p in now.packs if !before.files.packs.contains(p)]
+    core.Diagnostic {
+        code: "netcode.files_changed", path: "files", field: "files", message: "the files that this game plays with changed while it was online${if had.is_empty() { "" } else { ": ${names_of(had)} is not what it was" }}",
+        expected: "the files that the session began with, ${short_digest(before.files.digest)}", actual: "${short_digest(now.digest)}${if has.is_empty() { "" } else { ", with ${names_of(has)}" }}",
+        fix: if had.is_empty() && !now.packs.any({ p => p.is_mod && !before.files.packs.contains(p) }) { "join again. A game can keep an optional pack that comes waiting until the session is over: files.hold_sim(true)" } else { "leave mods and packs alone while others are in the game; put back what was changed, start the game again, and join again" },
+    }
+}
+/// What a view shows of a digest. Empty for no files.
+priv fn short_digest(d: [u8; 32]) -> str {
+    let n = 0u64
+    for i in 0u64..8u64 { n = n << 8u64 | d[i].to_u64() }
+    if d == [0u8; 32] { "" } else { hex(n, 16u64) }
+}
+
+/// The files of a machine, in its view.
+@derive(Eq, std.Json)
+pub struct FilesView {
+    /// The first 16 digits. Empty when the game says nothing of its files.
+    pub digest: str = ""
+    pub packs: Vec<NamedPack> = []
+    /// Under `sausage dev`: how often they changed since the session began.
+    pub changed: u32 = 0u32
+}
+priv fn view_files(e: Edition, changed: u32) -> FilesView {
+    FilesView { digest: short_digest(e.files.digest), packs: [NamedPack { id: p.id.clone(), version: p.version.clone(), is_mod: p.is_mod } for p in e.files.packs], changed }
+}
+pub fn FilesView.show(v: FilesView) -> str {
+    if v.digest.is_empty() { return "" }
+    "files ${v.digest}: ${std.text.join([p.show() for p in v.packs], ", ")}${if v.changed == 0u32 { "" } else { ", changed ${v.changed} times" }}"
+}

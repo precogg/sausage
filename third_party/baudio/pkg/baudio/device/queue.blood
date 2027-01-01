@@ -1,0 +1,122 @@
+/// Single-owner FIFO between an interleaved mixer and a push or pull audio endpoint.
+namespace baudio.device
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidCapacity, FormatMismatch, OutOfRange }
+
+/// All public counts are frames. Setup allocates storage once. Access is serialized by the host.
+pub struct Queue {
+    priv format: baudio.Format
+    priv samples: Vec<f32>
+    priv capacity: u64
+    priv head: u64 = 0
+    priv used: u64 = 0
+    priv missing: u64 = 0
+}
+
+/// Up to 16,777,216 samples (64 MiB). Validate before multiplying untrusted frame counts.
+pub fn Queue.new(format: baudio.Format, capacity: u64) -> Queue fails { Error, baudio.Error } {
+    format.validate()?
+    if capacity == 0 || capacity > 16777216 / format.channels { fail Error.InvalidCapacity }
+    Queue { format, capacity, samples: Vec.filled(capacity * format.channels, 0.0f32) }
+}
+
+pub fn Queue.format(queue: Queue) -> baudio.Format { queue.format }
+
+pub fn Queue.capacity(queue: Queue) -> u64 { queue.capacity }
+
+pub fn Queue.len(queue: Queue) -> u64 { queue.used }
+
+pub fn Queue.free(queue: Queue) -> u64 { queue.capacity - queue.used }
+
+/// Total frames replaced by silence on underflow, saturating at u64.MAX.
+pub fn Queue.underrun_frames(queue: Queue) -> u64 { queue.missing }
+
+/// Drop all pending frames after a seek or device reset. Keep the underrun counter.
+pub fn Queue.clear(mut queue: Queue) {
+    queue.head = 0
+    queue.used = 0
+}
+
+/// Borrow the contiguous prefix. A wrapped queue may have a second span after this one.
+pub fn Queue.peek(queue: Queue, limit: u64) -> [f32] {
+    let count = std.num.min(limit, std.num.min(queue.used, queue.capacity - queue.head))
+    let channels = queue.format.channels
+    queue.samples.view_of()[queue.head * channels..(queue.head + count) * channels]
+}
+
+/// Commit only frames actually accepted by a device.
+pub fn Queue.consume(mut queue: Queue, frames: u64) fails { Error } {
+    if frames > queue.used { fail .OutOfRange }
+    advance(mut queue, frames)
+}
+
+priv fn advance(mut queue: Queue, frames: u64) {
+    queue.head = (queue.head + frames) % queue.capacity
+    queue.used -= frames
+}
+
+priv fn writable(queue: Queue, limit: u64) -> (u64, u64) {
+    let tail = (queue.head + queue.used) % queue.capacity
+    (tail, std.num.min(limit, std.num.min(queue.free(), queue.capacity - tail)))
+}
+
+/// Queue whole frames from caller storage, stopping at capacity. Return the number accepted.
+pub fn Queue.write(mut queue: Queue, input: [f32]) -> u64 fails { baudio.Error } {
+    let channels = queue.format.channels
+    let frames = queue.format.frames(input.len())?
+    let done = 0u64
+    while done < frames && queue.used < queue.capacity {
+        let span = writable(queue, frames - done)
+        let at = span.0 * channels
+        let count = span.1 * channels
+        let dst = queue.samples.slice_mut(at, at + count)
+        let _ = std.slice.copy_from(mut dst, input[done * channels..done * channels + count])
+        queue.used += span.1
+        done += span.1
+    }
+    done
+}
+
+/// Render directly into free space. Backpressure never advances the mixer past accepted frames.
+pub fn Queue.render(mut queue: Queue, mut mixer: baudio.Mixer, limit: u64) -> u64
+    fails { Error, baudio.Error } {
+    if mixer.format() != queue.format { fail .FormatMismatch }
+    let channels = queue.format.channels
+    let done = 0u64
+    while done < limit && queue.used < queue.capacity {
+        let span = writable(queue, limit - done)
+        let at = span.0 * channels
+        let dst = queue.samples.slice_mut(at, at + span.1 * channels)
+        mixer.render(mut dst)?
+        queue.used += span.1
+        done += span.1
+    }
+    done
+}
+
+/// Pull exactly one callback block. Return the frames read and pad underflow with silence.
+pub fn Queue.read(mut queue: Queue, mut output: [f32]) -> u64 fails { baudio.Error } {
+    let frames = queue.format.frames(output.len())?
+    let channels = queue.format.channels
+    let done = 0u64
+    while done < frames && queue.used > 0 {
+        let src = queue.peek(frames - done)
+        let count = src.len() / channels
+        for i in 0..src.len() { output[done * channels + i] = src[i] }
+        advance(mut queue, count)
+        done += count
+    }
+    for i in done * channels..output.len() { output[i] = 0.0 }
+    let extra = std.num.min(frames - done, std.u64.MAX - queue.missing)
+    queue.missing += extra
+    done
+}
+
+/// Copy one interleaved channel into a planar host buffer, as used by Web Audio.
+pub fn copy_channel(mut output: [f32], input: [f32], format: baudio.Format, channel: u64)
+    fails { Error, baudio.Error } {
+    let frames = format.frames(input.len())?
+    if channel >= format.channels || frames != output.len() { fail .OutOfRange }
+    for i in 0..frames { output[i] = input[i * format.channels + channel] }
+}

@@ -1,0 +1,131 @@
+/// Wrap the provider with Loader(session.handle). Only the head request can
+/// decode, so an oversized result also holds back every later request.
+namespace audio_mp3
+
+pub const POLL_BLOCKS: u64 = 4
+
+priv struct Request {
+    token: platform.LoadToken
+    generation: u64
+    key: str
+}
+
+priv struct Work {
+    req: Request
+    result: platform.LoadReady
+    opening: Vec<baudio.mp3.Opening> = []
+    reader: Vec<baudio.mp3.Reader> = []
+    total: u64 = 0
+    complete: bool = false
+}
+
+priv struct Queue {
+    limit: u64
+    pending: Vec<Request> = []
+    head: Vec<Work> = []
+}
+
+pub linear struct Session { pub handle: u64 }
+
+pub fn Session.open(max_bytes: u64 = CLIP_BYTES) -> Session {
+    Session { handle: std.hot.box_new<Queue>(Queue { limit: std.num.min(max_bytes, 268435456u64) }) }
+}
+
+pub fn Session.close(move s: Session) {
+    let Session { handle } = s
+    std.hot.box_drop<Queue>(handle)
+}
+
+priv fn Work.advance(mut w: Work, limit: u64, mut blocks: u64, mut bytes: u64) fails { baudio.mp3.Error } {
+    if w.complete { return }
+    if !w.result.ok || w.req.key.is_empty() { w.complete = true; return }
+    if w.reader.is_empty() {
+        if w.opening.is_empty() {
+            if w.result.bytes.len() > FILE_BYTES { fail .TooLarge }
+            w.opening.push(baudio.mp3.Opening.begin(std.mem.replace(mut w.result.bytes, []))?)
+        }
+        while blocks > 0 {
+            blocks -= 1
+            let .Some(reader) = w.opening[0].step(64)? else { continue }
+            let info = reader.info()
+            if info.frames > limit / 4 / info.format.channels { fail .TooLarge }
+            w.total = info.frames * info.format.channels
+            w.result.channels = info.format.channels.to_u32()
+            w.result.sample_rate = info.format.sample_rate
+            w.result.samples = Vec.with_capacity(w.total)
+            w.reader.push(move reader)
+            w.opening.clear()
+            break
+        }
+    }
+    let c = w.result.channels.to_u64()
+    while blocks > 0 && bytes >= c * 4 {
+        let count = std.num.min(BLOCK, bytes / 4 / c) * c
+        let block = [0.0f32; 2304]
+        blocks -= 1
+        let n = w.reader[0].read_into(mut block[..count])? * c
+        if n == 0 { fail .Truncated }
+        normalize(mut block[..n])?
+        for x in block[..n] { w.result.samples.push(x) }
+        bytes -= n * 4
+        if w.result.samples.len() == w.total { w.complete = true; return }
+    }
+}
+
+priv fn Queue.poll(mut q: Queue, items: u32, budget: u64, allow: bool) -> Vec<platform.LoadReady> needs { platform.AssetLoader } {
+    let out: Vec<platform.LoadReady> = []
+    let blocks = POLL_BLOCKS
+    let left = budget
+    let pcm = budget
+    while blocks > 0 && left > 0 && out.len() < items.to_u64() {
+        let first = out.is_empty() && allow
+        if q.head.is_empty() {
+            let incoming = platform.AssetLoader.poll(1u32, left, first)
+            let result = incoming.pop() ?? break
+            let .Some(i) = q.pending.find_index({ r => r.token == result.token }) else { break }
+            let req = q.pending.swap_remove(i) ?? break
+            result.generation = req.generation
+            q.head.push(Work { req: move req, result: move result })
+        }
+        let available = if first { std.u64.MAX } else { pcm }
+        let before = available
+        try { q.head[0].advance(q.limit, mut blocks, mut available)? } catch { e => {
+            let r = q.head[0].req
+            q.head[0].result = platform.LoadReady { token: r.token, generation: r.generation, error: std.json.encode(problem(r.key, "${e}")) }
+            q.head[0].complete = true
+        } }
+        pcm = pcm.saturating_sub(before - available)
+        if !q.head[0].complete { break }
+        let cost = q.head[0].result.cost()
+        if cost > left && !first { break }
+        left = left.saturating_sub(cost)
+        let done = q.head.pop() ?? break
+        out.push(move done.result)
+    }
+    move out
+}
+
+pub layer Loader(handle: u64): platform.AssetLoader needs { platform.AssetLoader } {
+    fn enqueue(req: platform.LoadReq) -> platform.LoadToken {
+        let mp3 = req.name.ends_with(".mp3") && !req.name.ends_with(".data.mp3") && (req.kind is .Raw | .PcmFromAudio)
+        let generation = platform.AssetLoader.generation()
+        let token = platform.AssetLoader.enqueue(if mp3 { platform.LoadReq { kind: .Raw, ..req.clone() } } else { req.clone() })
+        if token.valid() {
+            std.hot.with_box_mut<Queue, ()>(handle) { mut q =>
+                q.pending.push(Request { token, generation, key: if mp3 { req.name.clone() } else { "" } })
+            }
+        }
+        token
+    }
+    fn cancel(token: platform.LoadToken) {
+        platform.AssetLoader.cancel(token)
+        std.hot.with_box_mut<Queue, ()>(handle) { mut q =>
+            q.pending.retain({ r => r.token != token })
+            q.head.retain({ w => w.req.token != token })
+        }
+    }
+    fn generation() -> u64 { platform.AssetLoader.generation() }
+    fn poll(max_items: u32, max_bytes: u64, allow_oversized_first: bool) -> Vec<platform.LoadReady> {
+        std.hot.with_box_mut<Queue, Vec<platform.LoadReady>>(handle) { mut q => q.poll(max_items, max_bytes, allow_oversized_first) }
+    }
+}
