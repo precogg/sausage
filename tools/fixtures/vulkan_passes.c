@@ -1,4 +1,4 @@
-// A Vulkan layer for tools/stereo.test.ts. It writes down what render passes, pipelines and images are made of and the order of the commands
+// A Vulkan layer for tools/stereo.test.ts. It writes down what render passes, pipelines, vertex shaders and images are made of and the order of the commands
 // of each pass, one line each, to the file that PASSES_OUT names, and changes nothing. With PASSES_VENDOR, a hexadecimal number, the
 // device says that it is of that maker, so that the refusal of a maker's driver is tested without that driver.
 #include <stdio.h>
@@ -21,6 +21,22 @@ static VkDevice the_device;
 static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo *c, const VkAllocationCallbacks *a, VkImage *i) {
     SAY("image samples %d layers %u\n", c->samples, c->arrayLayers);
     return PASS_ON(vkCreateImage, d)(d, c, a, i);
+}
+
+// Which of two builtins a vertex shader has, as its SPIR-V decorates them.
+static VKAPI_ATTR VkResult VKAPI_CALL create_shader(VkDevice d, const VkShaderModuleCreateInfo *c, const VkAllocationCallbacks *a, VkShaderModule *m) {
+    enum { OP_ENTRY_POINT = 15, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72, BUILT_IN = 11, POINT_SIZE = 1, VIEW_INDEX = 4440 };
+    int vertex = 0, view = 0, size = 0;
+    const size_t count = c->codeSize / 4;
+    for (size_t i = 5; i < count && c->pCode[i] >> 16; i += c->pCode[i] >> 16) {
+        const uint32_t *w = c->pCode + i, op = w[0] & 0xFFFF, at = op == OP_MEMBER_DECORATE ? 3 : 2;
+        if (op == OP_ENTRY_POINT && w[1] == 0) vertex = 1;
+        if ((op != OP_DECORATE && op != OP_MEMBER_DECORATE) || w[0] >> 16 < at + 2 || w[at] != BUILT_IN) continue;
+        view |= w[at + 1] == VIEW_INDEX;
+        size |= w[at + 1] == POINT_SIZE;
+    }
+    if (vertex) SAY("vertex view_index %d point_size %d\n", view, size);
+    return PASS_ON(vkCreateShaderModule, d)(d, c, a, m);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_render_pass(VkDevice d, const VkRenderPassCreateInfo *c, const VkAllocationCallbacks *a, VkRenderPass *p) {
@@ -81,6 +97,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice d, const ch
     OURS("vkCreateGraphicsPipelines", create_pipelines);
     OURS("vkCmdBeginRenderPass", begin);
     OURS("vkCmdEndRenderPass", end);
+    OURS("vkCreateShaderModule", create_shader);
     OURS("vkCmdSetViewport", viewport);
     OURS("vkCmdSetScissor", scissor);
     OURS("vkCmdDraw", draw);
