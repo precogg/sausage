@@ -197,6 +197,7 @@ void sausage_android_create(uint64_t activity) {
 
 uint64_t sausage_android_queue(void) { return g.queue; }
 
+/* The callbacks wait for the game to end before it goes. */
 ANativeActivity *sausage_android_activity(void) { return g.activity; }
 
 /* Bytes of memory in use, the thermal status and 1 when it is known, and lines in the log. */
