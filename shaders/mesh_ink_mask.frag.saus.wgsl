@@ -8,5 +8,5 @@
 @fragment fn main(s: Surface) -> @location(0) vec4f {
     let base = textureSample(tex_0, smp_0, s.uv) * s.color;
     if base.a * base_factor(material).a < material.alpha_cutoff { discard; }
-    return vec4f(base.rgb * 0.3 * s.extra_1.x, 1.0);
+    return vec4f(base.rgb * 0.3 * s.extra_1.x + s.extra_1.yzw, 1.0);
 }

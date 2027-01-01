@@ -1,4 +1,5 @@
-// The fog of platform.Fog. Solid things get it from fog.frag.saus.wgsl. What is seen through calls one of the last two.
+// The fog of platform.Fog. Solid things get it from fog.frag.saus.wgsl, or on the Quest path from fogged_solid. What is seen through
+// calls fogged or fogged_light.
 #include "frame"
 
 const FOG_DISTANCE: f32 = 1.0; // platform.FogMode
@@ -46,6 +47,13 @@ fn sky_fogged(color: vec3f, dir: vec3f) -> vec3f {
 fn fogged(color: vec3f, world: vec3f) -> vec3f {
     let f = fog_to(world);
     return mix(color, f.rgb, f.a);
+}
+
+// For what is solid. On the Quest path (platform.RenderPath) no pass lays fog over the scene, as it would have to read depth in the
+// middle of it, so each thing does it for itself. Everywhere else this is the color as it was.
+fn fogged_solid(color: vec3f, world: vec3f) -> vec3f {
+    if frame.fog_sun.w == 0.0 { return color; }
+    return fogged(color, world);
 }
 
 // For MAT_ADDITIVE: light that is added gets less in fog, and never takes its color.

@@ -10,7 +10,7 @@
     var color = light(s, albedo, material.p.x) + albedo * s.param.w;
     color += sky_reflection(reflect(-v, n), material.p.z) * material.p.y * mix(0.15, 1.0, edge);
     if (material.flags & MAT_TRANSPARENT) == 0u {
-        return vec4f(color, 1.0);
+        return vec4f(fogged_solid(color, s.world), 1.0);
     }
     return vec4f(fogged(color, s.world), mix(material.p.w, 1.0, edge));
 }
