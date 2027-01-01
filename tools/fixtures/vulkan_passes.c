@@ -44,6 +44,9 @@ static VKAPI_ATTR void VKAPI_CALL viewport(VkCommandBuffer b, uint32_t f, uint32
 static VKAPI_ATTR void VKAPI_CALL scissor(VkCommandBuffer b, uint32_t f, uint32_t n, const VkRect2D *r) { SAY("scissor\n"); PASS_ON(vkCmdSetScissor, the_device)(b, f, n, r); }
 static VKAPI_ATTR void VKAPI_CALL draw(VkCommandBuffer b, uint32_t v, uint32_t n, uint32_t fv, uint32_t fi) { SAY("draw\n"); PASS_ON(vkCmdDraw, the_device)(b, v, n, fv, fi); }
 
+static VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) { SAY("submit\n"); return PASS_ON(vkQueueSubmit, the_device)(q, n, s, f); }
+static VKAPI_ATTR VkResult VKAPI_CALL submit2(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) { SAY("submit\n"); return PASS_ON(vkQueueSubmit2, the_device)(q, n, s, f); }
+
 static void rename_vendor(VkPhysicalDeviceProperties *p) { if (getenv("PASSES_VENDOR")) p->vendorID = (uint32_t)strtoul(getenv("PASSES_VENDOR"), NULL, 16); }
 static VKAPI_ATTR void VKAPI_CALL properties(VkPhysicalDevice g, VkPhysicalDeviceProperties *p) { ((PFN_vkGetPhysicalDeviceProperties)next_instance(the_instance, "vkGetPhysicalDeviceProperties"))(g, p); rename_vendor(p); }
 static VKAPI_ATTR void VKAPI_CALL properties2(VkPhysicalDevice g, VkPhysicalDeviceProperties2 *p) { ((PFN_vkGetPhysicalDeviceProperties2)next_instance(the_instance, "vkGetPhysicalDeviceProperties2"))(g, p); rename_vendor(&p->properties); }
@@ -81,6 +84,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice d, const ch
     OURS("vkCmdSetViewport", viewport);
     OURS("vkCmdSetScissor", scissor);
     OURS("vkCmdDraw", draw);
+    OURS("vkQueueSubmit", submit);
+    OURS("vkQueueSubmit2", submit2);
     return next_device(d, name);
 }
 

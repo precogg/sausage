@@ -66,6 +66,7 @@ for (const samples of [1, 2, 4]) {
     const order = r.lines.filter(l => /^(begin|end|viewport|scissor|draw)$/.test(l)).join(" ");
     expect(order).toMatch(/^(begin viewport scissor( (viewport|scissor|draw))* end ?)+$/);
     expect(order).toContain("draw");
+    expect(r.lines).toContain("submit");
   }, 60_000);
 }
 
@@ -76,4 +77,12 @@ test("views are refused on NVIDIA's driver before there is a device, unless aske
   expect(no.lines).not.toContain("device");
   const yes = run(["--unproven", "--samples", "1"], "nvidia-unproven", { PASSES_VENDOR: "10de" });
   expect(yes.text).toBe("ok: both eyes with 1 samples\n");
+}, 60_000);
+
+test("--compile-only makes the pipelines of all views and gives the GPU nothing to do", () => {
+  const r = run(["--compile-only", "--samples", "1"], "compiled");
+  expect(r.text).toBe("ok: compiled for 1 samples, and drew nothing\n");
+  expect(r.lines.filter(l => l.startsWith("pipeline")).length).toBe(4);
+  expect(r.lines).not.toContain("submit");
+  expect(r.lines).not.toContain("begin");
 }, 60_000);
