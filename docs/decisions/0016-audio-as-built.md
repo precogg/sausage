@@ -3,6 +3,7 @@
 - **Date:** 2026-12-23
 - **Status:** Accepted
 - **Refines:** [ADR 0006](0006-native-backends-as-built.md), [ADR 0008](0008-build-run-dev.md), [ADR 0010](0010-record-and-loop.md)
+- **Amended by:** [ADR 0119](0119-opt-in-mp3-audio.md)
 
 ## Context
 `platform.Audio` was a sketch without a backend. A game needs sounds, the same in the shipped program and under `sausage dev`. Tests and agents have no ears, so what is heard must also be there as numbers.
@@ -65,7 +66,7 @@ Set `SDL_AUDIO_DRIVER=dummy` for tests. Without it, the test that needs a device
 ## Limits
 - **A sound file is checked twice:** its frame in `packages/cook`, which may not use C, and the rest by the mixer when it loads.
 - **Nobody has listened to it yet.** All checks are by number, with SDL's dummy device. The delay of a real one was not measured; SDL usually asks for 21 ms at a time.
-- **WAV and OGG Vorbis only.** An MP3 is refused, with the command that converts it.
+- ~~**WAV and OGG Vorbis only.** An MP3 is refused, with the command that converts it.~~ *(Amended by [ADR 0119](0119-opt-in-mp3-audio.md): games may opt in to MP3 via `[audio] mp3 = true` and the optional `packages/audio_mp3` module.)*
 - **Sounds are held whole in memory** until the mixer closes. Music is not streamed, and its first load stops the game for a moment.
 - **Do not load OGG files from strangers.** Checksums find damage, not malice, and `stb_vorbis` was not made for hostile files.
 - **No effects on buses,** such as reverb, delay, filters or ducking. `set_bus_gain` can duck by hand.

@@ -1,10 +1,11 @@
 # ADR 0117: Custom post effects and data render targets
 
 - **Date:** 2026-12-31
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-31, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0035](0035-wgsl-shaders.md), [ADR 0045](0045-render-look-post-processing-and-quality.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0114](0114-web-stack.md)
 
-## Open questions
+## Open questions (all answered as recommended)
 
 1. Should each pane have one custom effect or an ordered list? **Recommend one.** It bounds scratch space and gives every effect the same unmodified scene inputs.
 
@@ -77,3 +78,11 @@ Report failures through `core.Diagnostic` with code, path, expected, actual, did
 - **Large case and pre-mortem.** Two 4096² RGBA half-float targets cost 256 MiB before mips. Another HDR image can exhaust a device. Report bytes before allocation, reject unsupported requests and let the caller reduce resolution. GPU simulation remains presentation-only. Reseeding interrupts it on reload. A separate graph protects the scene pool but each data submission still costs queue time.
 
 ## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4

@@ -1,11 +1,12 @@
 # ADR 0119: Optional MP3 clips and streaming
 
 - **Date:** 2026-12-31
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-31, by the user, with the recommendation of every open question
 - **Amends:** [ADR 0016](0016-audio-as-built.md)
 - **Builds on:** [ADR 0050](0050-audio-bus-graph-dsp-and-streaming.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0114](0114-web-stack.md)
 
-## Open questions
+## Open questions (all answered as recommended)
 
 1. Should games be able to play MP3 directly or continue converting to Ogg Vorbis? **Recommend an optional runtime decoder** for games that need the original files. Keep Vorbis as the built-in streaming option. If the module is declined, keep the conversion advice.
 
@@ -102,3 +103,11 @@ Return only complete clips, oldest first. Count the full decoded `LoadReady.cost
 - **Long tracks.** Streaming bounds decoded PCM, but the entire compressed file stays resident. A long frame can starve caller-driven refill. Track queued frames, underruns and decoder errors in text/JSON and the audio probe. Prefill ahead of hitches. Restarting for loops can add a gap. Use Vorbis when built-in streaming fits better.
 
 ## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4

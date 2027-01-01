@@ -126,9 +126,9 @@ Sharing gives a fifth of the values here, and the frame 2 to 5 ms less than with
 - **`i.param` in a game's vertex shader is without the frame's values.** Use `mesh_vertex` or `param_of`.
 - **A negative stretch turns a mesh inside out**, as a negative scale does. Use a mirrored mesh, or a material with `MAT_DOUBLE_SIDED`.
 
-## Amendment of 2026-12-31: a turn for each mesh (proposed)
+## Amendment of 2026-12-31: a turn for each mesh
 
-Not accepted by the user yet. Where it differs from the text above, this is what the code does.
+Accepted 2026-12-31, by the user. Where it differs from the text above, this is what the code does.
 
 - **`KeptLive` has `rot_x..w`**, a quaternion after the move, which is 1 in `rot_w` by default. The mesh turns about its own origin and the axes of the world, after the turn it was kept with: `live_rot * rot`. The renderer makes its length 1. One that is no number, or has no length, leaves the draw out as in §3. `SAUSAGE_API_VERSION` is 46.
 - **The values are in the second storage buffer of the vertex shader**, 48 bytes a mesh in three rows of four floats: the move and a 0, the turn, and what is added to the numbers. The moves of shape keys (ADR 0065) use the same place. A kept mesh has no shape keys, so no draw needs both, and the last word of `Draw` says whether the values are there. No buffer of zeros is needed any more.

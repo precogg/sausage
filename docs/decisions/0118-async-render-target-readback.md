@@ -1,10 +1,11 @@
 # ADR 0118: Asynchronous render target readback
 
 - **Date:** 2026-12-31
-- **Status:** Proposed
+- **Status:** Accepted
+- **Accepted:** 2026-12-31, by the user, with the recommendation of every open question
 - **Builds on:** [ADR 0007](0007-gpu-and-render-as-built.md), [ADR 0074](0074-core-and-optional-modules.md), [ADR 0114](0114-web-stack.md)
 
-## Open questions
+## Open questions (all answered as recommended)
 
 1. Should the first release capture the swapchain or arbitrary float formats? **Recommend single-sample RGBA8 textures and targets only.** A scene target already supports a portable screenshot path.
 2. Should pending requests survive gameplay code replacement? **Recommend cancellation on successful swap.** It costs an occasional retry and prevents orphaned staging allocations.
@@ -78,3 +79,11 @@ Update all layers, including the [probe](../../packages/gpu/src/probe.blood), [g
 - **Large case and pre-mortem.** A 3840×2160 capture uses 31.6 MiB. Only two fit in 64 MiB despite four slots. Native `read_mapped` can also allocate a temporary vector at collection. The staging limit excludes CPU output and encoding memory. Count retiring allocations and reject excess work. Mapping asynchronously still leaves a large CPU copy and PNG encoding cost. Schedule encoding outside the hot draw path. Measure before promising a capture rate.
 
 ## As built
+
+### Slice 1
+
+### Slice 2
+
+### Slice 3
+
+### Slice 4
