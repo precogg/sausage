@@ -339,6 +339,7 @@ void sausage_runner_module_run(uint64_t table, uint32_t how) { if (ext_of(table)
 
 uint32_t sausage_runner_module_views(uint64_t table) { return ext_of(table)->views ? ext_of(table)->views() : 0; }
 void sausage_runner_module_input(uint64_t table, void *input_frame, size_t count, uint32_t heard) { if (ext_of(table)->input) ext_of(table)->input(input_frame, count, heard); }
+size_t sausage_runner_module_panels(uint64_t table, void *out, size_t out_len) { return ext_of(table)->panels ? ext_of(table)->panels(out, out_len) : 0; }
 size_t sausage_runner_module_lines(uint64_t table, void *out, size_t out_len) { return ext_of(table)->lines ? ext_of(table)->lines(out, out_len) : 0; }
 
 /* A module for tests that has a link open, and in its view the last 4096 times it was told how the game runs, as digits. */

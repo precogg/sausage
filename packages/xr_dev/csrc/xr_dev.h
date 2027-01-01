@@ -5,7 +5,7 @@
 #include "../../guest/csrc/sausage_api.h"
 
 /* Raise it on any change of SausageXrCalls, or of a struct or a meaning in it. */
-#define SAUSAGE_XR_ABI 1u
+#define SAUSAGE_XR_ABI 2u
 
 /* All that crosses is a struct of Blood: platform.Pose and platform.StereoCamera, and State and Panel of src/table.blood. */
 typedef struct SausageXrCalls {
@@ -16,6 +16,7 @@ typedef struct SausageXrCalls {
     uint32_t (*views)(void);
     void (*input)(void *input_frame, size_t count, uint32_t heard);
     size_t (*lines)(void *out, size_t out_len);
+    size_t (*panels)(void *out, size_t out_len);
     /* As the functions of their names in packages/xr/src/services.blood. */
     void (*pulse)(uint32_t hand, float strength, float hz, float seconds);
     void (*eyes)(const void *rig, size_t rig_count, void *out, size_t out_count);

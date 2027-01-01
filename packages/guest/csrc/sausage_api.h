@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SAUSAGE_API_VERSION 54u
+#define SAUSAGE_API_VERSION 55u
 
 /* What one frame draws. */
 #define SAUSAGE_EYES_PARAMS \
@@ -72,13 +72,15 @@ typedef struct SausageExt {
      */
     void (*run)(uint32_t how);
     /*
-     * These three are NULL for a module that is no headset (ADR 0121). `views`: for how many eyes at once the GPU has to draw, asked
+     * These four are NULL for a module that is no headset (ADR 0121). `views`: for how many eyes at once the GPU has to draw, asked
      * before it is opened. `input`: writes the poses of a platform.InputFrame that the window has just filled, once a frame; `heard` is 0
      * while the keys are not for the game. `lines`: the platform.DebugLine that lie over a picture for both eyes; it returns how many.
+     * `panels`: the platform.EyePanel that lie over it as a compositor would show them, asked with each picture that the game draws.
      */
     uint32_t (*views)(void);
     void (*input)(void *input_frame, size_t count, uint32_t heard);
     size_t (*lines)(void *out, size_t out_len);
+    size_t (*panels)(void *out, size_t out_len);
 } SausageExt;
 /* The first three are platform.TickSource. SAUSAGE_RUN_UNDONE: the build that was on trial does not go on, the one before does. */
 enum { SAUSAGE_RUN_LIVE, SAUSAGE_RUN_KEPT, SAUSAGE_RUN_TAKEOVER, SAUSAGE_RUN_UNDONE };
