@@ -47,8 +47,10 @@
 #endif
 
 typedef struct { uint32_t words[16]; } Seat;
-typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[256]; } Input;
-_Static_assert(offsetof(Input, view_w) == 260, "platform.InputFrame");
+/* platform.XrInput: head and hands begin after three numbers, and a hand has 25. */
+typedef struct { uint32_t flags, buttons, touches; float head[7]; struct { uint32_t flags; float grip[7], aim[7], velocity[3], spin[3], trigger, squeeze, stick_x, stick_y; } hands[2]; } Xr;
+typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[44]; Xr xr; } Input;
+_Static_assert(offsetof(Input, view_w) == 260 && offsetof(Input, xr) == 440 && sizeof(Xr) == 240 && sizeof(Input) == 680, "platform.InputFrame");
 typedef struct { uint32_t device_id; uint64_t fingerprint; uint32_t family, connected; float move_x, move_y, look_x, look_y; uint32_t buttons, ui_buttons; } Pad;
 _Static_assert(sizeof(Pad) == 48, "platform.RawPadState");
 #ifdef SEATS
