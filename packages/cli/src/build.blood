@@ -13,6 +13,8 @@ pub struct BuildArgs {
     /// Such a program may also have in it what is delivered on its own otherwise.
     pub bundle_optional: bool = false
     pub out: str = ""
+    /// The APK that the new one has to install over.
+    pub over: str = ""
 }
 
 /// What Windows needs at the end of a program's name to start it.
@@ -29,6 +31,7 @@ pub fn parse_build_args(p: Project, verb: str, given: [str]) -> BuildArgs fails 
     a.out = join_path(p.dir, "build/${if a.web { t.name.clone() } else if a.android { "${t.name}/${p.name}.apk" } else { program_name(p.name) }}")
     let known = ["--release", "--single-file", "--bundle-optional"].to_vec()
     if verb == "build" { known.push("-o") }
+    if verb == "build" && a.android { known.push("--over") }
     if verb == "run" && a.web { known.push("--port"); known.push("--no-open") }
     let i = 0u64
     while i < args.len() {
@@ -50,6 +53,10 @@ pub fn parse_build_args(p: Project, verb: str, given: [str]) -> BuildArgs fails 
             i += 1
             if i == args.len() || args[i].is_empty() { fail core.Diagnostic { code: "cli.missing_arg", field: "sausage ${verb}", message: "-o needs a path", fix: "write -o build/my_game" } }
             a.out = args[i].clone()
+        } else if args[i] == "--over" {
+            i += 1
+            if i == args.len() || args[i].is_empty() { fail core.Diagnostic { code: "cli.missing_arg", field: "sausage ${verb}", message: "--over needs the APK that players have", fix: "write --over releases/game_1.apk" } }
+            a.over = slashes(args[i])
         } else if args[i] == "--release" { a.release = true } else if args[i] == "--single-file" { a.single_file = true } else if args[i] == "--bundle-optional" { a.bundle_optional = true }
         i += 1
     }
@@ -193,16 +200,18 @@ priv fn build_ship(project: Project, a: BuildArgs, s: cook.Setup) -> CommandRepo
     let keep = target_formats(p, shipped.view_of(), std.os.target(), a.web)?
     let more: Vec<str> = []
     let android = AndroidTools {}
+    let before: Option<ApkFacts> = .None
     if a.web {
         let probe = wasm_linker()
         check_linker(probe.name, probe.version, probe.ok)?
         more.push("BLOOD_WASM_LD=${probe.name}")
     }
     if t.android is .Some(setup) {
-        if a.release { check_android_release(p, t)? }
+        if a.release { check_android_release(p, t)?; check_release_key()? }
         android = find_android(setup.target_sdk)
         for d in android.missing(setup.target_sdk) { fail d.clone() }
         more.push("ANDROID_NDK_HOME=${android.ndk}")
+        if !a.over.is_empty() { before = .Some(read_before(android, setup, a.over, join_path(p.dir, "sausage.toml"))?) }
     }
     if (has_shaders(s.source) || shipped.any({ x => x.name == "render" })) && engine_formats(folder_of(s.shaders)) is .Some(has) {
         if a.web || shipped.any({ x => x.name == "gpu_bgpu" }) {
@@ -231,11 +240,13 @@ priv fn build_ship(project: Project, a: BuildArgs, s: cook.Setup) -> CommandRepo
     // As in tools/web_proof.ts. Unoptimized Blood 0.0.28 still emits conflicting memcpy signatures on wasm32.
     if a.web && !a.release { args.push("--opt"); args.push("z") }
     else { args.push(if a.release { "--release" } else { "--dev" }) }
+    // Also gives the library its build id, and what a device needs to walk up the stack.
+    if a.android { args.push("--symbols") }
     args.push("-o")
     args.push(bare.clone())
     let r = compile_as(p, own, keep, shipped.view_of(), move args, more)?
     if !r.ok { return r }
-    if a.android { return ship_apk(p, t, a, android, place, made, bare, move licenses, move r)? }
+    if a.android { return ship_apk(p, t, a, android, place, made, bare, move licenses, before, move r)? }
     let program = if a.web { "${a.out}/game.wasm" } else { a.out.clone() }
     if a.web { web_files(folder_of(s.shaders), a.out, made, t)? }
     let packed = 0u64
@@ -262,20 +273,31 @@ priv fn android_place(dir: str, target: str, release: bool) -> ShipPlace {
 }
 
 /// The APK around the library that Blood has made, put at `a.out` once it has passed its checks.
-priv fn ship_apk(p: Project, t: BuildTarget, a: BuildArgs, tools: AndroidTools, place: ShipPlace, made: cook.ShipPacks, library: str, move licenses: Licenses, move r: CommandReport) -> CommandReport needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
+priv fn ship_apk(p: Project, t: BuildTarget, a: BuildArgs, tools: AndroidTools, place: ShipPlace, made: cook.ShipPacks, library: str, move licenses: Licenses, before: Option<ApkFacts>, move r: CommandReport) -> CommandReport needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { core.Diagnostic } {
     let names = licenses.names()
     let packs = [("${w.id}${assets.PACK_ENDING}", w.path.clone()) for w in made.written]
-    let (signed, key) = make_apk(p, t, tools, place.folder, ApkParts { library: library.clone(), packs, licenses: licenses.files }, a.release)?
+    let bare = "${place.folder}/stripped.so"
+    strip_library(tools, library, bare)?
+    let (signed, key) = make_apk(p, t, tools, place.folder, ApkParts { library: bare, packs, licenses: licenses.files }, a.release, before)?
     let next = "${a.out}${assets.NEXT_ENDING}"
+    let symbols = "${symbols_folder(a.out)}/${SYMBOLS_FILE}"
+    let whole = 0u64
+    let id = ""
     let size = try {
-        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), a.out) ?? ".")?
+        std.sys.Fs.make_dir_all(symbols_folder(a.out))?
+        whole = std.sys.Fs.copy_file(library, "${symbols}${assets.NEXT_ENDING}")?
+        // As they are in the APK that is handed out, and beside it.
+        let apk = try { zip.Archive.from_bytes_with(std.sys.Fs.read(signed)?, APK_LIMITS)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail bad_zip(signed, e) }
+        let with_names = std.sys.Fs.read("${symbols}${assets.NEXT_ENDING}")?
+        for e in apk.entries() { if e.path == LIBRARY { id = check_symbols(e.raw_compressed, with_names, symbols)? } }
+        std.sys.Fs.rename("${symbols}${assets.NEXT_ENDING}", symbols)?
         let _ = std.sys.Fs.copy_file(signed, next)?
         std.sys.Fs.rename(next, a.out)?
         std.sys.Fs.stat(a.out)?.len
-    } catch { e => fail not_written(e) }
+    } catch { std.sys.IoError { path, kind } => fail not_written(std.sys.IoError { path, kind }), d => fail d }
     let bytes = 0u64
     for w in made.written { bytes += w.bytes }
-    let told = "${a.out}: ${size_text(size)}, with ${plural(made.written.len(), "pack")} of ${size_text(bytes)} and assets/licenses/: ${std.text.join(names, ", ")}\n${key}"
+    let told = "${a.out}: ${size_text(size)}, with ${plural(made.written.len(), "pack")} of ${size_text(bytes)} and assets/licenses/: ${std.text.join(names, ", ")}\n${symbols}: ${size_text(whole)} of symbols for `sausage crash`, build id ${id}${if a.release { ". Keep this folder with the APK, as the next build replaces it" } else { "" }}\n${key}${if before is .Some(b) { "it installs over ${b.path}, which has version_code ${b.version_code} and the same key\n" } else { "" }}"
     CommandReport { stdout: "${r.stdout.replace(library, a.out)}${told}", stderr: r.stderr.replace(library, a.out), ..r }
 }
 

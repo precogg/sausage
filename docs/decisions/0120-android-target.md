@@ -167,3 +167,16 @@ Built and tested without a device. **The proof on a Quest 3 has not run**, so th
 - **The pad pushes the cube** of the sandbox, since both slices are one app.
 
 ### Slice 4
+
+Built and tested without a device. **No device has run any of it**: no release was installed over another, and no crash of a device was read. So this slice is not done. The commands are in [sandbox_android](../../examples/sandbox_android/README.md#a-release-and-a-crash).
+
+- **A release refuses a debug key,** and does not start to build without a key of its own (`android.no_key`, `android.debug_key`). This departs from the decision above, by which a build without a key is signed with a debug key and says that a store will refuse it. That still holds without `--release`. A player's app that was once installed with a debug key takes no update with another, so the warning came too late.
+- **A debug key is known by the name in its certificate,** `CN=Android Debug`, which Android Studio and we give it. One with another name is not noticed.
+- **`sausage build --release --over OLD.apk`** fails when the new APK could not replace the old one: another id, another key, or a `version_code` that is not higher. Without it nothing is compared, as the CLI does not know what players have. Android decides the same by itself, and here only the SDK's tools have said so.
+- **Passwords** are read from the environment by `apksigner` itself, so no list of processes has them, and the CLI takes them out of what a failed tool says. The proof looks at the arguments of all processes while it signs.
+- **Android builds use Blood's `--symbols`,** debug ones too. It gives the library a build id and the tables to walk up the stack, both of which a release did not have before: a device could not have named the library, nor have found the callers. `llvm-strip` then takes the names and lines out of the APK's copy, and the tables stay.
+- **The symbols are `NAME.symbols/libgame.so`** beside `NAME.apk`, about 50 to 65 MB for the sandbox. The build checks that both have the same build id. Each build replaces them, so whoever hands out a release has to keep the folder.
+- **`sausage crash`** reads the log of the device, a file or a tombstone, takes the newest crash of the app, and asks the NDK's `llvm-symbolizer`, which also knows what was inlined. Blood's own `binfmt` reads the same lines but not that. Symbols of another build are `android.other_symbols`.
+- **A fault that Blood stops has no stack any more** when the host calls `abort`, as Blood has unwound to the exported function. The report then has Blood's message, with the innermost function and its line, and the trace shows only the host. Callers would need a hook in Blood at the place of the fault. Wrong addresses in native code or through `std.Unsafe` have their whole stack.
+- **The C code of the host** has names but no lines, as Blood compiles it without them.
+- **Size of the sandbox's APK:** 16.4 MB for debug and 10.2 MB for release. The debug one is smaller than in slice 3, as it lost its names, and the release larger, by the tables.

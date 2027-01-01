@@ -31,6 +31,7 @@ Verbs (each takes --json; dev takes --jsonl):
   sausage build [--release] [-o PATH]      Build the program that ships, build/<name>, and its assets beside it, build/<name>.packs/
   sausage build --target NAME [-o PATH]    Build the package in [targets.NAME] for this machine
   sausage build --single-file              The same, with the assets in the program
+  sausage crash [LOG] [--symbols FOLDER]   Name the places of a crash in Android's log; without LOG it asks the device
   sausage cook                             Cook what changed in assets/ and list it; run, dev, test and build do it themselves
   sausage cook --fix | --show NAME         Write new names (assets/redirects.toml) into scenes; tell what is in one
   sausage edit query|pick [SCENE] ...      What is in a scene by words, tag, kind or near a place, and what is under a pixel
