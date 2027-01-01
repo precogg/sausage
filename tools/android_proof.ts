@@ -1,11 +1,13 @@
 /**
  * What can be shown of the Android target without a device (ADR 0120): the host's C against stand-ins, the APKs, a release with
- * its key, symbols and crashes, and the sandbox's packs, saves and picture on this machine. Needs ANDROID_HOME with the NDK, a JDK, and clang.
- * The run on a device is in examples/sandbox_android/README.md. This never starts `adb`, and signs with keys of its own, which it
+ * its key, symbols and crashes, the sandbox's packs, saves and picture on this machine, and the APKs of a new game and of
+ * examples/sandbox_touch (ADR 0122). Needs ANDROID_HOME with the NDK, a JDK, and clang. `--host` stops after the C, and `--apps` makes only
+ * the APKs of the last two. The runs on a device are in examples/sandbox_android/README.md and examples/sandbox_touch/README.md. This never starts `adb`, and signs with keys of its own, which it
  * deletes at the end.
  */
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { proveApps } from "./lib/android_apps";
 import { keyFolder, proveRelease } from "./lib/android_release";
 import { fail, ROOT } from "./lib/run";
 
@@ -37,6 +39,13 @@ if (asked > 0) {
 }
 
 const keys = (env.ANDROID_USER_HOME = keyFolder());
+const cli = join(ROOT, process.platform === "win32" ? "build/sausage.exe" : "build/sausage");
+const buildCli = () => { if (!process.argv.includes("--no-cli")) run(["blood", "build", "packages/cli", "-o", cli]); };
+if (process.argv.includes("--apps")) {
+  buildCli();
+  await proveApps({ cli, out, bin: join(bin, "bin"), tools, env });
+  process.exit(0);
+}
 
 // 1. The callbacks, with stand-ins for the system. The NDK's headers need a few words that only its own libc has.
 const host = join(ROOT, "packages/android_host");
@@ -70,7 +79,7 @@ console.log("activity: 30 windows went and came in 3 activities, also under the 
 
 // The system's classes have no source here, but the SDK has their signatures: a wrong letter in one would only show on a device.
 const platforms = join(sdk, "platforms");
-for (const level of ["android-32", "android-34", "android-36"]) {
+for (const level of ["android-32", "android-33", "android-34", "android-35", "android-36"]) {
   const jar = join(platforms, level, "android.jar");
   if (!existsSync(jar)) { console.log(`no ${level} here to look up what is asked of Java`); continue; }
   const asked = [...java].map((x) => x.split(" ").map((w) => w.replace("android/app/NativeActivity", "android/content/Context")));
@@ -78,17 +87,18 @@ for (const level of ["android-32", "android-34", "android-36"]) {
   const sections = run(["javap", "-s", "-cp", jar, ...classes]).split("Compiled from ");
   for (const [owner, name, type] of asked) {
     const dotted = owner.replaceAll("/", ".");
-    const section = sections.find((x) => x.includes(`class ${dotted.replaceAll("$", ".")} `) || x.includes(`class ${dotted} `)) ?? fail(`${level} has no ${dotted}`);
-    const ok = name === "<init>" ? section.includes(`descriptor: ${type}`) : new RegExp(`[ .]${name}\\([^\n]*\n +descriptor: ${type.replace(/[()[$/]/g, "\\$&")}(\n|$)`).test(section);
+    const section = sections.find((x) => ["class", "interface"].some((w) => x.includes(`${w} ${dotted.replaceAll("$", ".")} `) || x.includes(`${w} ${dotted} `))) ?? fail(`${level} has no ${dotted}`);
+    // A field has no parentheses, neither in its type nor behind its name.
+    const ok = name === "<init>" ? section.includes(`descriptor: ${type}`) : new RegExp(`[ .]${name}${type.startsWith("(") ? "\\([^\n]*" : ";"}\n +descriptor: ${type.replace(/[()[$/]/g, "\\$&")}(\n|$)`).test(section);
     if (!ok) fail(`${level}: ${dotted} has no ${name}${type}`);
   }
 }
 if (java.size < 15) fail(`only ${java.size} methods were asked for`);
 console.log(`java: ${java.size} methods are in the SDK as they are called, and a throw in any call is got over`);
+if (process.argv.includes("--host")) process.exit(0);
 
 // 2. The APKs of the example, looked at by the SDK's own tools and not by the command that made them.
-const cli = join(ROOT, process.platform === "win32" ? "build/sausage.exe" : "build/sausage");
-if (!process.argv.includes("--no-cli")) run(["blood", "build", "packages/cli", "-o", cli]);
+buildCli();
 const store = join(keys, "release.keystore");
 run(["keytool", "-genkeypair", "-keystore", store, "-storepass", "proof-only", "-alias", "proof", "-keyalg", "RSA", "-validity", "10000", "-dname", "CN=Proof"]);
 const key = { SAUSAGE_ANDROID_KEYSTORE: store, SAUSAGE_ANDROID_KEY_ALIAS: "proof", SAUSAGE_ANDROID_KEYSTORE_PASSWORD: "proof-only" };
@@ -101,7 +111,7 @@ for (const release of [false, true]) {
   const badging = run([join(tools, "aapt2"), "dump", "badging", apk]);
   need(badging, "package: name='com.example.sandbox_android' versionCode='1' versionName='0.1.0'", /minSdkVersion:'32'/, "targetSdkVersion:'34'", "native-code: 'arm64-v8a'", "launchable-activity: name='android.app.NativeActivity'", /application-icon-640:/);
   if (badging.includes("application-debuggable") === release) fail(badging);
-  need(run([join(tools, "aapt2"), "dump", "xmltree", "--file", "AndroidManifest.xml", apk]), /hasCode\(\w+\)=false/, /extractNativeLibs\(\w+\)=false/, '"android.app.lib_name"');
+  need(run([join(tools, "aapt2"), "dump", "xmltree", "--file", "AndroidManifest.xml", apk]), /hasCode\(\w+\)=false/, /extractNativeLibs\(\w+\)=false/, /enableOnBackInvokedCallback\(\w+\)=false/, '"android.app.lib_name"');
   need(run([join(tools, "zipalign"), "-c", "-v", "-P", "16", "4", apk]), "Verification successful");
   need(run([join(tools, "apksigner"), "verify", "--print-certs", apk]), release ? "CN=Proof" : "CN=Android Debug");
   const names = run(["unzip", "-v", apk]);
@@ -115,6 +125,7 @@ for (const release of [false, true]) {
   console.log(`${release ? "release" : "debug"}: ${(Bun.file(apk).size / 1e6).toFixed(1)} MB, needs ${needed.join(", ")}`);
 }
 await proveRelease({ cli, game, out, bin: join(bin, "bin"), tools, keys, env });
+await proveApps({ cli, out, bin: join(bin, "bin"), tools, env });
 
 // 3. What the app does with its packs and saves, by the same code on this machine. A zip says where each file begins.
 function places(apk: string): string[] {

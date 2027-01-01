@@ -118,7 +118,7 @@ adb logcat -d -s sausage | grep -E 'facts:|sound'
   sleep 600; adb logcat -d -s sausage | grep ' falls: ' | sed -n '1p;$p'
   ```
 
-- **A gamepad.** Connect one over Bluetooth or USB. The log says `1 gamepads:`, the left stick pushes the cube, and the south button beeps. Switch it off and on again: `0 gamepads:` and `1 gamepads:`. Connect a second one too, if there is one. Back of the system itself still has to leave the app.
+- **A gamepad.** Connect one over Bluetooth or USB. The log says `1 gamepads:`, the left stick pushes the cube, and the south button beeps. Switch it off and on again: `0 gamepads:` and `1 gamepads:`. Connect a second one too, if there is one. Back of the system itself still has to leave the app, now because the game does so: the log says `back: the game leaves`, once.
 - **Pause.** The hum has to stop while Settings is in front, and to come back after it:
 
   ```sh
