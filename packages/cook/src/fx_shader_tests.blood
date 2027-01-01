@@ -1,0 +1,107 @@
+namespace cook
+
+/// `text` behind the engine's own part, as `cook_shader_file` reads it.
+priv fn fx_sources(part: str, text: str) -> Vec<Source> needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } {
+    with_parts(Source { path: "examples/mine.saus.wgsl", bytes: std.bytes.of_str("#include \"${part}\"\n${text}") }, "shaders")?
+}
+
+priv fn fx_code(part: str, text: str, formats: Formats) -> ShaderCode needs { std.sys.Fs } fails { core.Diagnostic, std.sys.IoError } { translate(fx_sources(part, text)?.view_of(), false, formats)? }
+
+/// The refusal of a shader, or an empty one.
+priv fn fx_refusal(part: str, text: str) -> core.Diagnostic needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = fx_code(part, text, Formats {})?; core.Diagnostic {} } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, d => d }
+}
+
+priv const EDGE: str = "@slot(2) var grain: texture_2d<f32>;\n@slot(2) var grain_sampler: sampler;\n@slot(3) var noise: texture_2d<f32>;\nstruct Params { edge: vec4f, more: array<vec4f, 2> }\n@slot(1) var<uniform> params: Params;\n@fragment fn main(screen: ScreenIn) -> @location(0) vec4f {\n    let uv = pane_uv(screen.at.xy);\n    return scene_at(uv) * metres_at(uv) + textureSample(grain, grain_sampler, uv) * params.more[1] + params.edge;\n}\n"
+priv const DRIFT: str = "@slot(0) var before: texture_2d<f32>;\nstruct Params { push: vec4f }\n@slot(1) var<uniform> params: Params;\n@fragment fn main(screen: ScreenIn) -> @location(0) vec4f { return textureLoad(before, vec2i(screen.at.xy), 0) + params.push * data_uv(screen.at.xy).x; }\n"
+priv const PLAIN_DATA: str = "@fragment fn main(screen: ScreenIn) -> @location(0) vec4f { return vec4f(data_uv(screen.at.xy), 0.0, 1.0); }\n"
+
+test "a post effect and a data effect say what they take, in every language, and keep it when languages are taken out" {
+    provide { std.sys.Host } {
+        for (part, text, want) in [
+            // Textures count although the second is not read, so that trying something does not change what the game passes.
+            ("post_fx", EDGE, gpu.FxInterface { use: .Post, textures: 2u32, param_bytes: 48u32 }),
+            ("data_fx", DRIFT, gpu.FxInterface { use: .Data, textures: 1u32, param_bytes: 16u32 }),
+            ("data_fx", PLAIN_DATA, gpu.FxInterface { use: .Data }),
+        ] {
+            let all = fx_code(part, text, Formats { msl: true, wgsl: true, dxil: true })?
+            assert all.fx == want && !all.msl.is_empty() && !all.hlsl.is_empty() && !all.wgsl.is_empty()
+            // DXC is not everywhere, so its place has bytes that stand for what it makes.
+            let whole = all.encode([1u8, 2u8, 3u8, 4u8])
+            assert std.bytes.load_u32_le(whole.view_of(), 0) == gpu.SHADER_MAGIC_FX && gpu.shader_codes(whole.view_of()).len() == 4u64
+            assert gpu.shader_fx(whole.view_of()) == want && !gpu.shader_discards(whole.view_of())
+            for keep in [Formats {}, Formats { spirv: false, wgsl: true }, Formats { spirv: false, msl: true }, Formats { spirv: false, dxil: true }] {
+                let less = keep_codes(whole.view_of(), keep) ?? []
+                assert gpu.shader_codes(less.view_of()).len() == 1u64 && gpu.shader_fx(less.view_of()) == want
+                assert gpu.shader_desc(less.view_of())? == gpu.shader_desc(whole.view_of())?
+            }
+            // Also with SPIR-V alone: SGS1 would forget it.
+            assert gpu.shader_fx(all.encode([]).view_of()) == want && gpu.shader_fx(cook_shader(fx_sources(part, text)?.view_of())?.view_of()) == want
+        }
+        // What is over neither part says so, in all the older files.
+        assert gpu.shader_fx(cook_shader([Source { path: "lone.saus.wgsl", bytes: std.bytes.of_str(LONE) }], false, Formats { msl: true })?.view_of()) == gpu.FxInterface {}
+    }
+}
+
+test "a header that no cooker writes is no cooked shader" {
+    provide { std.sys.Host } {
+        let good = fx_code("post_fx", EDGE, Formats { msl: true })?.encode([])
+        let b = good.view_of()
+        assert gpu.shader_codes(b).len() == 2u64
+        // The use, the textures, the bytes, the stage, storage buffers, and a header that is cut off.
+        for bad in [poke(b, 28u64, 0u32), poke(b, 28u64, 3u32), poke(b, 32u64, 5u32), poke(b, 32u64, 0u32), poke(b, 36u64, 47u32), poke(b, 36u64, 272u32), poke(b, 36u64, 0u32), poke(b, 4u64, 0u32), poke(b, 12u64, 1u32), b[0..36].to_vec()] {
+            assert gpu.shader_codes(bad.view_of()).is_empty() && gpu.shader_fx(bad.view_of()) == gpu.FxInterface {}
+            assert (try { let _ = gpu.shader_desc(bad.view_of())?; "" } catch { d => d.code }) == "shader.bad_format"
+        }
+    }
+}
+
+test "what the draw could not fill is refused with a way out" {
+    provide { std.sys.Host } {
+        let start = "@fragment fn main(screen: ScreenIn) -> @location(0) vec4f"
+        for (part, text, code) in [
+            // Depth has no sampler: of its own, or borrowed from the color, also through a function.
+            ("post_fx", "${start} { return vec4f(textureSample(scene_depth, scene_sampler, screen.uv)); }", "shader.sampled_depth"),
+            ("post_fx", "fn take(d: texture_depth_2d, s: sampler) -> f32 { return textureSampleLevel(d, s, vec2f(0.5), 0); }\n${start} { return vec4f(take(scene_depth, scene_sampler)); }", "shader.sampled_depth"),
+            ("post_fx", "@slot(1) var mine: sampler;\n${start} { return textureSample(scene_color, mine, screen.uv); }", "shader.sampled_depth"),
+            ("post_fx", "@slot(1) var mine: texture_2d<f32>;\n${start} { return textureLoad(mine, vec2i(0), 0); }", "shader.slot_taken"),
+            ("post_fx", "@slot(3) var mine: texture_2d<f32>;\n${start} { return textureLoad(mine, vec2i(0), 0); }", "shader.slot_taken"),
+            ("post_fx", "@slot(6) var mine: texture_2d<f32>;\n${start} { return textureLoad(mine, vec2i(0), 0); }", "shader.slot_taken"),
+            ("data_fx", "@slot(4) var mine: texture_2d<f32>;\n${start} { return textureLoad(mine, vec2i(0), 0); }", "shader.slot_taken"),
+            ("data_fx", "@slot(0) var mine: sampler;\n${start} { return vec4f(1.0); }", "shader.slot_taken"),
+            ("data_fx", "@slot(0) var mine: texture_cube<f32>;\n${start} { return vec4f(1.0); }", "shader.unsupported"),
+            ("data_fx", "@slot(0) var mine: texture_2d<u32>;\n${start} { return vec4f(1.0); }", "shader.unsupported"),
+            ("data_fx", "@slot(1) var<uniform> mine: array<vec4f, 17>;\n${start} { return mine[0]; }", "shader.bad_params"),
+            ("data_fx", "struct P { a: vec4f, b: f32 }\n@slot(1) var<uniform> mine: P;\n${start} { return mine.a; }", "shader.bad_params"),
+            ("data_fx", "@slot(1) var<uniform> mine: vec3f;\n${start} { return vec4f(mine, 1.0); }", "shader.bad_params"),
+            ("data_fx", "@slot(0) var<uniform> mine: vec4f;\n${start} { return mine; }", "shader.slot_taken"),
+            ("data_fx", "@slot(2) var<uniform> mine: vec4f;\n${start} { return mine; }", "shader.slot_taken"),
+            ("data_fx", "${start} { if screen.uv.x > 0.5 { discard; } return vec4f(1.0); }", "shader.unsupported"),
+            ("data_fx", "@fragment fn main(screen: ScreenIn) -> @location(0) vec2f { return screen.uv; }", "shader.interface"),
+            ("data_fx", "@fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f { return at; }", "shader.interface"),
+            ("data_fx", "@fragment fn main(@location(1) at: vec4f) -> @location(0) vec4f { return at; }", "shader.interface"),
+            ("data_fx", "@vertex fn main() -> @builtin(position) vec4f { return vec4f(1.0); }", "shader.entry_point"),
+            ("post_fx", "#include \"data_fx\"\n${start} { return vec4f(1.0); }", "shader.two_kinds"),
+            ("post_fx", "#include \"ui_fx\"\n${start} { return vec4f(1.0); }", "shader.two_kinds"),
+        ] {
+            let d = fx_refusal(part, text)?
+            assert (d.code.clone(), text.clone()) == (code.clone(), text.clone())
+            assert !d.fix.is_empty() && !d.expected.is_empty() && !d.actual.is_empty() && d.path == "examples/mine.saus.wgsl"
+        }
+        // All that there is room for.
+        let most = "@slot(0) var a: texture_2d<f32>;\n@slot(1) var b: texture_2d<f32>;\n@slot(2) var c: texture_2d<f32>;\n@slot(3) var d: texture_2d<f32>;\n@slot(1) var<uniform> p: array<vec4f, 16>;\n${start} { return p[15] + textureLoad(d, vec2i(0), 0); }"
+        assert fx_code("data_fx", most, Formats {})?.fx == gpu.FxInterface { use: .Data, textures: 4u32, param_bytes: 256u32 }
+    }
+}
+
+test "a file in assets/ is a post effect or a data effect by the part it includes" {
+    provide { std.sys.Host } {
+        for (part, text) in [("post_fx", EDGE), ("data_fx", DRIFT)] {
+            let code = surface_code(fx_sources(part, text)?.view_of(), Formats { wgsl: true })?
+            let cooked = code.encode([])
+            // Each is taken by its own call alone.
+            assert (try { let _ = render.check_post_fx(cooked.view_of())?; true } catch { _ => false }) == (part == "post_fx")
+            assert (try { let _ = render.check_data_fx(cooked.view_of())?; true } catch { _ => false }) == (part == "data_fx")
+        }
+    }
+}
