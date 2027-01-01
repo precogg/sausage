@@ -1,18 +1,20 @@
 /**
  * Fingers in a browser (ADR 0122, slice 6): examples/sandbox_touch as `sausage build --web` makes it, in a headless Chrome of its own that is
- * sent made-up touches, pens, a mouse and a gamepad. It needs Chrome for Testing (or CHROME), wasm-ld and build/sausage.
+ * sent made-up touches, pens, a mouse and a gamepad. It needs Chrome for Testing (or CHROME) and wasm-ld.
  *
  *     bun test ./tools/touch_web.test.ts            SAUSAGE_TOUCH_BUILT=1 takes the page that is there
  *
  * Pictures of each page go to build/touch_web/.
  */
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, expect } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Chrome, findChrome, type Page, startChrome } from "./lib/chrome";
+import { beforeAll, test } from "./lib/linux_test";
 import { program, ROOT } from "./lib/run";
 
 const GAME = join(ROOT, "examples/sandbox_touch");
+const SAUSAGE = join(ROOT, "build", program("sausage"));
 const WEB = join(GAME, "build/web");
 const PICTURES = join(ROOT, "build/touch_web");
 const path = findChrome();
@@ -32,13 +34,15 @@ const DENSITY = 2;
 let chrome: Chrome;
 /** It is slow, but what it draws can be looked at. */
 let painter: Chrome;
+/** Without a GPU, `chrome` draws on the processor too. Then its pages tick and draw nothing, as most of their time would go there. */
+let soft = false;
 let server: ReturnType<typeof Bun.serve>;
 beforeAll(async () => {
   if (!path) throw Error("no Chrome here: `bunx playwright install chromium`, or name its program in CHROME");
   mkdirSync(PICTURES, { recursive: true });
   if (!process.env.SAUSAGE_TOUCH_BUILT || !existsSync(join(WEB, "game.wasm"))) {
-    for (const args of [["sync"], ["build", "--web"]]) {
-      const made = Bun.spawnSync([join(ROOT, "build", program("sausage")), ...args], { cwd: GAME, stdout: "pipe", stderr: "pipe" });
+    for (const [cwd, ...args] of [[ROOT, "blood", "build", "packages/cli", "-o", SAUSAGE], [GAME, SAUSAGE, "sync"], [GAME, SAUSAGE, "build", "--web"]]) {
+      const made = Bun.spawnSync(args, { cwd, stdout: "pipe", stderr: "pipe" });
       if (made.exitCode !== 0) throw Error(made.stdout.toString() + made.stderr.toString());
     }
   }
@@ -66,6 +70,7 @@ async function ready(pixels: boolean): Promise<Chrome> {
     if (i > 50) throw Error("Chrome has no WebGPU here");
     await Bun.sleep(200);
   }
+  if (!pixels) soft = await page.run("navigator.gpu.requestAdapter().then((x) => x.info.architecture === 'swiftshader')");
   await page.close();
   return chrome;
 }
@@ -96,7 +101,7 @@ class Player {
     const p = new Player(await (slow ? painter : chrome).open(), phone);
     await p.page.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 8 });
     await p.turn(phone);
-    await p.page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.slow = ${slow};` + HOOK(start) });
+    await p.page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.slow = ${slow || soft};` + HOOK(start) });
     await p.page.send("Page.navigate", { url: server.url.href });
     await p.until("the game plays", async () => (await p.page.run("window.seen ? seen().tick : 0")) > 5);
     return p;
