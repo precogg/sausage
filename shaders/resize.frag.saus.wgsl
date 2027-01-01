@@ -2,7 +2,7 @@
 #include "post"
 
 @slot(0) var<uniform> stage: Stage;
-@slot(0) var image: texture_2d<f32>;
+@each_view @slot(0) var image: texture_2d<f32>;
 @slot(0) var smp: sampler;
 
 fn covered(middle: vec2f) -> vec4f {

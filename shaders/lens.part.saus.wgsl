@@ -4,7 +4,7 @@
 struct Lens {
     from_: vec4f, // x, y, width and height of the pane in the texture that is read, in its texels
     to: vec4f,    // the same in the target
-    a: vec4f,     // what else a pass needs
+    @each_view a: vec4f, // what else a pass needs
     b: vec4f,
     c: vec4f,
 }

@@ -1,7 +1,7 @@
 // Paints what the scene's depth says is inside the box. The picture lies on the box's xz plane, its top toward -z.
 #include "vfx"
 
-@slot(0) var depth: texture_depth_2d;
+@each_view @slot(0) var depth: texture_depth_2d;
 @slot(1) var tex: texture_2d<f32>;
 @slot(1) var tex_smp: sampler;
 

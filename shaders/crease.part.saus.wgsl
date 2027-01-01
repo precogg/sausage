@@ -141,7 +141,7 @@ fn fold_mark(px: vec2i, axis: vec2i, m: i32, lo: vec2i, hi: vec2i) -> Mark {
     let cover = saturate(min(width * 0.5, away + 0.5) - max(-width * 0.5, away - 0.5));
     // A face is where x, y and depth over metres add up to one, so these are its normal.
     let pixel = 2.0 * length(frame.up.xyz) / frame.viewport.y;
-    let ray = (vec2f(px) + 0.5 - frame.viewport.zw - 0.5 * frame.viewport.xy) * pixel;
+    let ray = (vec2f(px) + 0.5 - frame.viewport.zw - 0.5 * frame.viewport.xy * (1.0 + straight_ahead())) * pixel;
     let ga = select(vec2f(cross_a, slope_a), vec2f(slope_a, cross_a), axis.x == 1) / pixel;
     let gb = select(vec2f(cross_b, slope_b), vec2f(slope_b, cross_b), axis.x == 1) / pixel;
     let na = normalize(vec3f(ga, a.x + slope_a * f32(m) - dot(ga, ray)));

@@ -1,7 +1,7 @@
 // The scene at half the size, and in alpha the radius of its blur in texels of that size, negative before the focus.
 #include "dof"
 
-@slot(0) var scene: texture_2d<f32>;
+@each_view @slot(0) var scene: texture_2d<f32>;
 
 #include "screen_in"
 

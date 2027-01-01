@@ -1,7 +1,7 @@
 // Gives every tile the largest blur of all that may reach into it, first along rows and then along columns.
 #include "lens"
 
-@slot(0) var tiles: texture_2d<f32>;
+@each_view @slot(0) var tiles: texture_2d<f32>;
 
 // lens.a: xy: the way; z: how many tiles to each side
 

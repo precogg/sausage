@@ -21,10 +21,10 @@
 #include "frame"
 #include "screen_in"
 
-@slot(0) var scene_color: texture_2d<f32>;
+@each_view @slot(0) var scene_color: texture_2d<f32>;
 @slot(0) var scene_sampler: sampler;
 // One sample per pixel, also where the color is made of several: along an edge the two do not quite agree. It has no sampler.
-@slot(1) var scene_depth: texture_depth_2d;
+@each_view @slot(1) var scene_depth: texture_depth_2d;
 
 // The size of the pane, in pixels of the scene.
 fn pane_size() -> vec2f { return frame.viewport.xy; }

@@ -1,0 +1,258 @@
+/// Both eyes of a headset with one draw for each thing (ADR 0121).
+///
+/// What the eyes share is chosen once, for a view in the middle that holds all that either of them sees: what is in view, the sun's maps,
+/// the lamps, which level of detail is drawn, and the order of what is seen through. A pass over the scene then draws to a picture of
+/// two layers. Its shaders are those of a flat picture, compiled a second time (packages/cook/src/views.blood), and `gpu.Graph` takes
+/// those by itself. Each field that is another for each eye goes up twice, one after the other.
+namespace render
+
+/// Where a picture is taken from and how the rays of its pixels run. Those of a headset do not run evenly around the way it looks.
+@derive(Copy)
+priv struct Aim {
+    view_proj: [f32; 16] = [0.0f32; 16]
+    eye: core.V3 = core.V3 {}
+    /// Of length 1.
+    ahead: core.V3 = core.V3 {}
+    /// At one metre ahead, from the middle of the picture to its right edge and to its top edge.
+    right: core.V3 = core.V3 {}
+    up: core.V3 = core.V3 {}
+    /// How far the middle of the picture is from where the camera looks straight ahead, in those two: 0 for a camera.
+    right_off: f32 = 0.0f32
+    up_off: f32 = 0.0f32
+    near: f32 = 0.0f32
+    far: f32 = 0.0f32
+}
+
+/// Of a pane's camera.
+priv fn aim_of(v: platform.Viewport) -> Aim {
+    let c = v.camera
+    let axes = c.axes() ?? platform.ViewAxes {}
+    let half = std.f32.tan(c.fov_deg * 0.5f32 * PI / 180.0f32)
+    Aim { view_proj: camera_view_proj(c, v.rect.w / v.rect.h), eye: c.eye(), ahead: axes.forward, right: axes.right.scale(half * v.rect.w / v.rect.h), up: axes.up.scale(half), near: c.near, far: c.far }
+}
+
+/// The tangents of an eye's angles: left, right, down and up.
+priv fn slopes(e: platform.EyeView) -> (f32, f32, f32, f32) { (std.f32.tan(e.left), std.f32.tan(e.right), std.f32.tan(e.down), std.f32.tan(e.up)) }
+
+priv fn eye_axes(e: platform.EyeView) -> platform.ViewAxes {
+    let q = e.pose.rot.normalized()
+    platform.ViewAxes { right: q.rotate(core.V3 { x: 1.0f32 }), up: q.rotate(core.V3 { y: 1.0f32 }), forward: q.rotate(core.V3 { z: -1.0f32 }) }
+}
+
+/// Of an eye, whose picture need not have the way it looks in its middle.
+priv fn aim_of_eye(e: platform.EyeView, near: f32, far: f32) -> Aim {
+    let (l, r, d, u) = slopes(e)
+    let (wide, high) = ((r - l) * 0.5f32, (u - d) * 0.5f32)
+    let (right_off, up_off) = ((r + l) / (r - l), (u + d) / (u - d))
+    let axes = eye_axes(e)
+    let (right, up, back, eye) = (axes.right, axes.up, axes.forward.scale(-1.0f32), e.pose.pos)
+    let view = [
+        right.x, up.x, back.x, 0.0f32,
+        right.y, up.y, back.y, 0.0f32,
+        right.z, up.z, back.z, 0.0f32,
+        -right.dot(eye), -up.dot(eye), -back.dot(eye), 1.0f32,
+    ]
+    let proj = [0.0f32; 16]
+    proj[0] = 1.0f32 / wide
+    proj[5] = 1.0f32 / high
+    proj[8] = right_off
+    proj[9] = up_off
+    // Depth as in `camera_view_proj`.
+    proj[10] = near / (far - near)
+    proj[11] = -1.0f32
+    proj[14] = near * far / (far - near)
+    Aim { view_proj: mat_mul(proj, view), eye, ahead: axes.forward, right: right.scale(wide), up: up.scale(high), right_off, up_off, near, far }
+}
+
+/// What lies ahead of an eye by `m` metres lies ahead of the middle view by `m * least + back_least` at the least, and by `m * most + back` at the most.
+@derive(Copy)
+priv struct Depths { least: f32 = 1.0f32, most: f32 = 1.0f32, back_least: f32 = 0.0f32, back: f32 = 0.0f32 }
+
+/// The eyes of the frame that is drawn.
+@derive(Copy)
+priv struct Eyes {
+    aims: [Aim; 2] = [Aim {}; 2]
+    /// From here both are seen, with room around them. Its rectangle has the shape of that view, and no place in the picture.
+    middle: platform.Viewport = platform.Viewport {}
+    depths: Depths = Depths {}
+    /// Width by height of an eye's picture.
+    shape: f32 = 1.0f32
+    /// For tests: 0 or 1 draws that eye by itself, as a flat picture, with what was chosen for both.
+    alone: Option<u64> = .None
+}
+
+priv fn bad_eyes(field: str, message: str, expected: str, actual: str, fix: str) -> core.Diagnostic {
+    core.Diagnostic { code: "render.bad_eyes", path: "render_stereo.eyes", field: field.clone(), message: message.clone(), expected: expected.clone(), actual: actual.clone(), fix: fix.clone() }
+}
+
+priv const USUAL_EYES: str = "give render_stereo what xr.Show.eyes gave, as it is"
+/// Nearly straight to the side.
+priv const MOST_ANGLE: f32 = 1.55f32
+
+priv fn check_eyes(c: platform.StereoCamera) fails { core.Diagnostic } {
+    if !(c.near > 0.0f32 && c.far > c.near && c.far < 1.0e6f32) { fail bad_eyes("near, far", "both eyes need room between near and far", "0 < near < far < 1000000 m", "${c.near} and ${c.far}", "set near and far in metres, such as 0.05 and 1000") }
+    for i in 0..2 {
+        let e = c.eyes[i]
+        let length = e.pose.rot.dot(e.pose.rot)
+        if !e.pose.pos.is_finite() || !(std.f32.abs(length - 1.0f32) < 0.02f32) { fail bad_eyes("eyes[${i}].pose", "an eye is nowhere", "a place, and a rotation of length 1", "${e.pose.pos.x}, ${e.pose.pos.y}, ${e.pose.pos.z}, with a rotation of length ${std.f32.sqrt(length)}", USUAL_EYES) }
+        for x in [e.left, e.right, e.up, e.down] { if !(std.f32.abs(x) <= MOST_ANGLE) { fail bad_eyes("eyes[${i}]", "an eye sees too far to a side", "angles in radians, from -${MOST_ANGLE} to ${MOST_ANGLE}", "${x}", "give angles in radians, and not in degrees or as tangents") } }
+        if !(e.right > e.left + 0.001f32 && e.up > e.down + 0.001f32) { fail bad_eyes("eyes[${i}]", "an eye sees nothing", "left < right and down < up", "left ${e.left}, right ${e.right}, down ${e.down}, up ${e.up}", "left and down are below 0 where the eye sees past the middle that way") }
+    }
+}
+
+/// The view that holds both eyes: it looks between them, from so far behind them that each eye's whole view is inside.
+priv fn eyes_of(c: platform.StereoCamera) -> Eyes fails { core.Diagnostic } {
+    check_eyes(c)?
+    let (a, b) = (c.eyes[0].pose, c.eyes[1].pose)
+    // The same turn has two signs.
+    let s = if a.rot.dot(b.rot) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let q = core.Quat.new(a.rot.x + b.rot.x * s, a.rot.y + b.rot.y * s, a.rot.z + b.rot.z * s, a.rot.w + b.rot.w * s).normalized()
+    let middle = a.pos.lerp(b.pos, 0.5f32)
+    let axes = eye_axes(platform.EyeView { pose: platform.Pose { pos: middle, rot: q } })
+    let (wide, high, least, most) = (0.0f32, 0.0f32, 1.0e9f32, 0.0f32)
+    for e in c.eyes {
+        let own = eye_axes(e)
+        let (l, r, d, u) = slopes(e)
+        for (x, y) in [(l, d), (l, u), (r, d), (r, u)] {
+            let corner = own.forward.add(own.right.scale(x)).add(own.up.scale(y))
+            let ahead = corner.dot(axes.forward)
+            if ahead < 0.01f32 { fail bad_eyes("eyes", "the eyes look too far apart for one view to hold both", "two eyes that look nearly the same way", "a corner of one is beside or behind the other", USUAL_EYES) }
+            least = std.num.min(least, ahead)
+            most = std.num.max(most, ahead)
+            wide = std.num.max(wide, std.f32.abs(corner.dot(axes.right)) / ahead)
+            high = std.num.max(high, std.f32.abs(corner.dot(axes.up)) / ahead)
+        }
+    }
+    // Room for what rounding takes.
+    wide *= 1.002f32
+    high *= 1.002f32
+    let behind = 0.0f32
+    for e in c.eyes {
+        let off = e.pose.pos.sub(middle)
+        let ahead = off.dot(axes.forward)
+        behind = std.num.max(behind, std.num.max(std.f32.abs(off.dot(axes.right)) / wide, std.f32.abs(off.dot(axes.up)) / high) * 1.01f32 - ahead)
+    }
+    let (near_by, far_by) = (1.0e9f32, 0.0f32)
+    for e in c.eyes {
+        let back = e.pose.pos.sub(middle).dot(axes.forward) + behind
+        near_by = std.num.min(near_by, back)
+        far_by = std.num.max(far_by, back)
+    }
+    let eye = middle.sub(axes.forward.scale(behind))
+    // What a camera without `Shadows.distance` has its one map around. No game says what it is for a headset: ten metres ahead.
+    let target = eye.add(axes.forward.scale(10.0f32))
+    let level = platform.view_axes(axes.forward, 0.0f32)
+    let roll = std.f32.atan2(-axes.right.dot(level.up), axes.right.dot(level.right)) * 180.0f32 / PI
+    let camera = platform.Camera {
+        eye_x: eye.x, eye_y: eye.y, eye_z: eye.z, target_x: target.x, target_y: target.y, target_z: target.z,
+        fov_deg: 2.0f32 * std.f32.atan(high) * 180.0f32 / PI, roll_deg: roll, near: std.num.max(c.near * least + near_by, c.near * 0.01f32), far: c.far * most + far_by,
+    }
+    let (l, r, d, u) = slopes(c.eyes[0])
+    Eyes {
+        aims: [aim_of_eye(c.eyes[0], c.near, c.far), aim_of_eye(c.eyes[1], c.near, c.far)], middle: platform.Viewport { rect: core.Rect.new(0.0f32, 0.0f32, 1000.0f32 * wide / high, 1000.0f32), camera },
+        depths: Depths { least, most, back_least: near_by, back: far_by }, shape: (r - l) / (u - d),
+    }
+}
+
+/// How large each eye's picture is in a window that shows both, side by side and as wide as they are high for the angles.
+priv fn eye_size(w: u32, h: u32, shape: f32) -> (u32, u32) {
+    let wide = std.num.min((w / 2u32).to_f32(), h.to_f32() * shape)
+    (std.num.max(1u32, std.f32.round(wide).to_u32()), std.num.max(1u32, std.num.min(h, std.f32.round(wide / shape).to_u32())))
+}
+
+priv fn no_views(d: gpu.Device) -> core.Diagnostic {
+    core.Diagnostic {
+        code: "gpu.no_views", path: "render_stereo", message: "this GPU, or the way to it, cannot draw both eyes in one pass", expected: "a device opened with views for 2 eyes", actual: "${gpu.driver_name(d.caps.driver)} with ${d.caps.max_views}",
+        fix: "play it with the bgpu backend, as SDL draws no views; on a driver that cannot do it either, draw with render_frame",
+    }
+}
+
+/// Makes what the eyes take beside the scene: the picture with both, and what shows it in a window.
+pub fn Renderer.fit_eyes(mut r: Renderer, w: u32, h: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    if r.device.caps.max_views < 2u32 { fail no_views(r.device) }
+    if !r.white_eyes.valid() { r.white_eyes = r.device.texture(platform.TextureDesc { format: .Rgba8Srgb, layers: 2u32 }, [255u8; 8])? }
+    if r.device.texture_desc(r.eye_image) is .Some(d) && d.width == w && d.height == h { return }
+    r.device.release_texture(r.eye_image)
+    r.eye_image = platform.TextureId {}
+    r.eye_image = r.device.texture(platform.TextureDesc { width: w, height: h, layers: 2u32, usage: platform.TEX_TARGET | platform.TEX_SAMPLED }, [])?
+}
+
+/// A bit for each layer of what the scene ends up in.
+pub fn Renderer.image_views(r: Renderer, image: platform.TextureId) -> u32 { if image.valid() && image == r.eye_image { platform.view_mask_of(2u32) } else { 0u32 } }
+
+/// Opens the pass that the overlay goes on in, and shows both eyes there.
+pub fn Renderer.show_eyes(mut r: Renderer, w: u32, h: u32) needs { platform.Gpu } fails { core.Diagnostic } {
+    if !r.eyes_pipe.valid() { r.eyes_pipe = build(mut r.device, "both eyes, to the screen", FULLSCREEN_VERT, EYES_FRAG, platform.PipelineDesc { color: .Screen }, [])? }
+    r.graph.pass(gpu.Pass { name: "output", color: platform.SCREEN })
+    let .Some(d) = r.device.texture_desc(r.eye_image) else { return }
+    let (half, top) = (w / 2u32, (h - std.num.min(h, d.height)) / 2u32)
+    for eye in 0u32..2u32 {
+        // They meet in the middle of the window.
+        let left = if eye == 0u32 { half - std.num.min(half, d.width) } else { half }
+        let at = r.graph.data.len()
+        for x in [left.to_f32(), top.to_f32(), d.width.to_f32(), d.height.to_f32(), eye.to_f32(), 0.0f32, 0.0f32, 0.0f32] { r.graph.push(x) }
+        r.graph.draw(platform.DrawCall {
+            pipeline: r.eyes_pipe, clip: [left, top, std.num.min(d.width, w - left), std.num.min(d.height, h)], fragment_data: [r.graph.since(at), platform.Words {}],
+            first_bind: r.graph.bind([platform.TextureBind { texture: r.eye_image, sampler: r.linear }]), bind_count: 1u32, count: 3u32,
+        })
+    }
+}
+
+/// An interface lies flat on the glass and has no place in the world. It is left out, and the eyes are drawn.
+pub fn Renderer.refuse_flat_ui(mut r: Renderer) {
+    let (cmds, glyphs) = (r.ui_list.cmds.len(), r.ui_list.glyphs.len() + r.extras.glyphs.len())
+    if cmds + glyphs == 0 { return }
+    r.ui_list.clear()
+    r.extras.glyphs.clear()
+    r.error = .Some(core.Diagnostic {
+        code: "render.flat_ui", path: "render_stereo", field: if cmds > 0 { "set_ui_draws" } else { "set_frame_extras.glyph_quads" }, message: "a flat interface has no place between two eyes, and was left out",
+        expected: "none before render_stereo", actual: "${cmds} commands and ${glyphs} glyphs", did_you_mean: "a panel of xr.Show.set_panels", fix: "draw the interface to a target with render_to, and show that on a mesh in the world or as a panel",
+    })
+}
+
+/// Empties what belongs to one picture, and keeps the world.
+pub fn Renderer.keep_shared(mut r: Renderer) {
+    r.looks.world = .None
+    r.looks.post.clear()
+    r.fx.staged.clear()
+    r.ui_list.clear()
+    r.extras.glyphs.clear()
+}
+
+/// The last picture of both eyes, one layer for each, with its width and height. Of `Rgba8`, for a test or a screenshot to read.
+pub fn Session.eyes_image(s: Session) -> Option<(platform.TextureId, u32, u32)> {
+    std.hot.with_box<Renderer, Option<(platform.TextureId, u32, u32)>>(s.handle) { r => if r.device.texture_desc(r.eye_image) is .Some(d) { .Some((r.eye_image, d.width, d.height)) } else { .None } }
+}
+
+/// For tests: one eye of `eyes` as a flat picture into a target, with everything that is chosen for both chosen as `render_stereo` does.
+pub fn render_eye_alone(
+    handle: u64, target: platform.TextureId, eyes: platform.StereoCamera, eye: u64,
+    boxes: [platform.DrawBox], meshes: [platform.DrawMesh], joints: [platform.JointMatrix], debug_lines: [platform.DebugLine],
+) -> bool needs { platform.Gpu } { draw_eyes(handle, target, eyes, .Some(eye), boxes, meshes, joints, debug_lines) }
+
+priv fn draw_eyes(
+    handle: u64, target: platform.TextureId, eyes: platform.StereoCamera, alone: Option<u64>,
+    boxes: [platform.DrawBox], meshes: [platform.DrawMesh], joints: [platform.JointMatrix], debug_lines: [platform.DebugLine],
+) -> bool needs { platform.Gpu } {
+    let r = std.hot.box_take<Renderer>(handle)
+    r.device.set_drawing(true)
+    let ok = try {
+        let e = eyes_of(eyes)?
+        if alone is .None && r.device.caps.max_views < 2u32 { fail no_views(r.device) }
+        e.alone = alone
+        r.refuse_flat_ui()
+        r.eyes = .Some(e)
+        r.render(target, [e.middle], boxes, meshes, joints, debug_lines, [])?
+        true
+    } catch { e => { r.error = .Some(e); false } }
+    r.device.set_drawing(false)
+    r.drop_fights()
+    r.eyes = .None
+    r.blank = r.white
+    // As after every frame, whether it was drawn or not.
+    r.clear_extras()
+    r.ui_list.clear()
+    r.overlay.clear()
+    std.hot.box_put<Renderer>(handle, r)
+    ok
+}

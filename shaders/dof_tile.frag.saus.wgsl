@@ -1,7 +1,7 @@
 // The largest blur before the focus in every tile, as a part of the largest there may be.
 #include "lens"
 
-@slot(0) var half_scene: texture_2d<f32>;
+@each_view @slot(0) var half_scene: texture_2d<f32>;
 
 // lens.a: x: the largest radius
 

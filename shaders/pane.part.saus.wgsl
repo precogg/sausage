@@ -1,7 +1,7 @@
 // What depth alone says about a pixel of the scene, for passes that fill the pane.
 #include "frame"
 
-@slot(0) var depth_map: texture_depth_2d;
+@each_view @slot(0) var depth_map: texture_depth_2d;
 
 fn depth_at(px: vec2i) -> f32 { return textureLoad(depth_map, px, 0); }
 

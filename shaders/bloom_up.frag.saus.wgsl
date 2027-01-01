@@ -1,7 +1,7 @@
 // A smaller copy, smoothed, to add to the next larger one.
 #include "lens"
 
-@slot(0) var smaller: texture_2d<f32>;
+@each_view @slot(0) var smaller: texture_2d<f32>;
 @slot(0) var smaller_smp: sampler;
 
 // lens.a: xy: from one tap to the next, in texels of the smaller one; z: how much it counts

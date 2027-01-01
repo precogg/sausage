@@ -3,7 +3,7 @@
 // where there is neither.
 #include "dof_disc"
 
-@slot(0) var half_scene: texture_2d<f32>;
+@each_view @slot(0) var half_scene: texture_2d<f32>;
 
 #include "screen_in"
 

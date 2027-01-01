@@ -1,7 +1,7 @@
 // Draws the light out along the way to the sun. The first time in long steps, the second in short ones that fill them.
 #include "lens"
 
-@slot(0) var light: texture_2d<f32>;
+@each_view @slot(0) var light: texture_2d<f32>;
 @slot(0) var light_smp: sampler;
 
 // lens.a: xy: the sun's place in the pane; z: the pane's width by its height; w: how long the rays are, in heights of the pane

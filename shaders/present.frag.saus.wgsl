@@ -3,7 +3,7 @@
 
 @slot(0) var<uniform> background: vec4f;
 
-@slot(0) var scene: texture_2d<f32>;
+@each_view @slot(0) var scene: texture_2d<f32>;
 @slot(0) var scene_smp: sampler;
 
 @fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f {

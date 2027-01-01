@@ -26,7 +26,7 @@ fn reach_of_view() -> vec2f {
 }
 
 fn at_depth(px: vec2f, depth: f32) -> vec3f {
-    let flat = (pane_uv(px) * 2.0 - 1.0) * reach_of_view() * vec2f(1.0, -1.0);
+    let flat = (pane_uv(px) * 2.0 - 1.0 - straight_ahead()) * reach_of_view() * vec2f(1.0, -1.0);
     return vec3f(flat, 1.0) / over_metres(depth);
 }
 
@@ -148,8 +148,9 @@ fn sun_arrives(s: Spot, px: vec2i, tile: vec2i) -> f32 {
     }
     let to = start + to_sun * long;
     let half_pane = vec2f(0.5, -0.5) / reach_of_view();
-    let a = vec3f((start.xy / start.z * half_pane + 0.5) * frame.viewport.xy + frame.viewport.zw, 1.0 / start.z);
-    let b = vec3f((to.xy / to.z * half_pane + 0.5) * frame.viewport.xy + frame.viewport.zw, 1.0 / to.z);
+    let middle = 0.5 + 0.5 * straight_ahead();
+    let a = vec3f((start.xy / start.z * half_pane + middle) * frame.viewport.xy + frame.viewport.zw, 1.0 / start.z);
+    let b = vec3f((to.xy / to.z * half_pane + middle) * frame.viewport.xy + frame.viewport.zw, 1.0 / to.z);
     let on_screen = length(b.xy - a.xy);
     let fade = saturate((how.contact / pixel - 3.0) / 6.0);
     if fade <= 0.0 || on_screen < 1.0 {

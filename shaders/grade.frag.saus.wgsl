@@ -17,6 +17,7 @@ struct Grade {
     gamma: vec4f,     // 1 over it; w: not 0 when lift, gamma or gain do anything
     gain: vec4f,
     glow: vec4f,      // x: bloom; y: platform.BloomBlend; z: shafts
+    @each_view middle: vec4f, // xy: where the camera looks straight ahead in the pane, -1 to 1. What goes around the middle goes around it
     vignette: vec4f,  // w: how much
     shape: vec4f,     // xy: the vignette's inner and outer edge; z: aberration, as a part of the pane's width
     flash: vec4f,     // w: how much
@@ -25,11 +26,11 @@ struct Grade {
 
 @slot(0) var<uniform> stage: Stage;
 @slot(1) var<uniform> grade: Grade;
-@slot(0) var scene: texture_2d<f32>;
+@each_view @slot(0) var scene: texture_2d<f32>;
 @slot(0) var scene_smp: sampler;
-@slot(1) var bloom_map: texture_2d<f32>;
+@each_view @slot(1) var bloom_map: texture_2d<f32>;
 @slot(1) var bloom_smp: sampler;
-@slot(2) var shaft_map: texture_2d<f32>;
+@each_view @slot(2) var shaft_map: texture_2d<f32>;
 @slot(2) var shaft_smp: sampler;
 @slot(3) var lut: texture_2d<f32>;
 @slot(3) var lut_smp: sampler;
@@ -47,7 +48,7 @@ fn glow_uv(px: vec2f, size: vec2f) -> vec2f {
 // Red goes out from the middle and blue goes in, more toward the edges. Six steps between them, so that it is a smear of
 // colors and not three pictures.
 fn parted(px: vec2f) -> vec3f {
-    let from_middle = (px - grade.pane.xy) / grade.pane.zw * 2.0 - 1.0;
+    let from_middle = (px - grade.pane.xy) / grade.pane.zw * 2.0 - 1.0 - grade.middle.xy;
     let off = from_middle * grade.pane.zw / grade.pane.z;
     let most = off * length(off) * grade.shape.z * grade.pane.z * 0.5;
     var sum = vec3f(0.0);
@@ -123,7 +124,7 @@ fn lit(c: vec3f) -> vec3f {
         c = mix(c, from_table(c, grade.lift.w), grade.bcs.w);
     }
     if grade.vignette.w > 0.0 {
-        let r = length((px - grade.pane.xy) / grade.pane.zw * 2.0 - 1.0) * 0.70710678;
+        let r = length((px - grade.pane.xy) / grade.pane.zw * 2.0 - 1.0 - grade.middle.xy) * 0.70710678;
         c = mix(c, grade.vignette.rgb, grade.vignette.w * smoothstep(grade.shape.x, grade.shape.y, r));
     }
     c = mix(c, grade.flash.rgb, grade.flash.w);

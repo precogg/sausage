@@ -1,7 +1,7 @@
 // The next smaller copy, with thirteen taps, so that what moves by a pixel does not jump (Jimenez 2014).
 #include "lens"
 
-@slot(0) var larger: texture_2d<f32>;
+@each_view @slot(0) var larger: texture_2d<f32>;
 @slot(0) var larger_smp: sampler;
 
 // lens.a: xy: from one tap to the next, in texels of the larger one

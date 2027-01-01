@@ -2,7 +2,7 @@
 // one white pixel that comes and goes does not flicker (Jimenez 2014, Karis 2013).
 #include "lens"
 
-@slot(0) var scene: texture_2d<f32>;
+@each_view @slot(0) var scene: texture_2d<f32>;
 @slot(0) var scene_smp: sampler;
 
 // lens.a: x: from here on it glows; y: half the width of the border; z: how much of it all is kept; w: exposure

@@ -1,9 +1,9 @@
 // The light that comes past things: the sky near the sun, black where anything is in front of it.
 #include "lens"
 
-@slot(0) var scene: texture_2d<f32>;
+@each_view @slot(0) var scene: texture_2d<f32>;
 @slot(0) var scene_smp: sampler;
-@slot(1) var depth_map: texture_depth_2d;
+@each_view @slot(1) var depth_map: texture_depth_2d;
 
 // lens.a: xy: the sun's place in the pane, 0 to 1 and beyond; z: the pane's width by its height; w: exposure
 

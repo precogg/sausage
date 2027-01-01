@@ -1,5 +1,6 @@
 // Pushed once per pass to uniform slot 0 of both stages. push_view in packages/render/src/view.blood writes it, field for field.
-// It is what a surface shader may read of the frame (ADR 0045). Only view_proj changes for shadow passes.
+// It is what a surface shader may read of the frame (ADR 0045). Only view_proj changes for shadow passes. What has @each_view is another
+// for each eye of a headset: a pass that draws both has two of each, and reads that of its eye (ADR 0121).
 #include "common"
 
 struct Lamp {
@@ -11,16 +12,17 @@ struct Lamp {
 }
 
 struct Frame {
-    view_proj: mat4x4f,
-    eye: vec4f,       // xyz: camera position; w: near plane (m)
+    @each_view view_proj: mat4x4f,
+    @each_view eye: vec4f,       // xyz: camera position; w: near plane (m)
     viewport: vec4f,  // xy: size of the pane in px; zw: where it begins
     sun_dir: vec4f,   // xyz: toward the sun
     sun_color: vec4f, // rgb: linear, times energy; w: how many cascades have a soft edge, from the first on
     ambient: vec4f,   // rgb: linear, times energy; w: how much of the ambient light is the sky's instead
     sky: vec4f,       // rgb: linear background, faintly reflected by every surface
-    ahead: vec4f,     // xyz: where the camera looks; w: far plane (m)
-    right: vec4f,     // xyz: at one metre ahead, from the middle of the pane to its right edge
-    up: vec4f,        // the same, to its top edge
+    @each_view ahead: vec4f,     // xyz: where the camera looks, of length 1; w: far plane (m)
+    @each_view right: vec4f,     // xyz: at one metre ahead, from the middle of the pane to its right edge; w: how far the middle is from
+                                 // where the camera looks, in these: 0 but for an eye of a headset
+    @each_view up: vec4f,        // the same, to its top edge
     time: vec4f,      // x: Environment.seconds
     game: array<vec4f, 16>, // Environment.game_0..15
     // The sun's shadow map: a square of 1, 2x1 or 2x2 tiles, one for each cascade.
@@ -54,8 +56,11 @@ fn metres_of(depth: f32) -> f32 {
 // From the eye through a place in the pane, 0 to 1 from its top left. It reaches one metre ahead; its length is 1 or more.
 fn ray_through(uv: vec2f) -> vec3f {
     let at = uv * 2.0 - 1.0;
-    return frame.ahead.xyz + frame.right.xyz * at.x - frame.up.xyz * at.y;
+    return frame.ahead.xyz + frame.right.xyz * (at.x + frame.right.w) - frame.up.xyz * (at.y - frame.up.w);
 }
+
+// Where in the pane the camera looks straight ahead, from -1 to 1: its middle, but for an eye of a headset. y goes down, as pixels do.
+fn straight_ahead() -> vec2f { return vec2f(-frame.right.w, frame.up.w); }
 
 // Where in the pane a pixel of the target is, 0 to 1 from its top left.
 fn pane_uv(px: vec2f) -> vec2f {

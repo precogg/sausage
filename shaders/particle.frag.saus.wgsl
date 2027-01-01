@@ -3,7 +3,7 @@
 #include "vfx_blend"
 #include "particle_io"
 
-@slot(0) var depth: texture_depth_2d;
+@each_view @slot(0) var depth: texture_depth_2d;
 @slot(1) var tex: texture_2d<f32>;
 @slot(1) var tex_smp: sampler;
 

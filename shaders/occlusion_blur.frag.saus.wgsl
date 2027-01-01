@@ -4,7 +4,7 @@
 #include "occlusion_pack"
 #include "occlusion_step"
 
-@slot(0) var found: texture_2d<f32>;
+@each_view @slot(0) var found: texture_2d<f32>;
 
 #include "screen_in"
 

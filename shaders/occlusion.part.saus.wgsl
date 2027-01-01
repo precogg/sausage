@@ -4,7 +4,7 @@
 
 // Red: how much ambient light arrives. Green: how much of the sun the contact shadows leave. Blue and alpha: how far away
 // that was measured. One white texel where there is none, and for what is seen through.
-@slot(5) var occlusion_map: texture_2d<f32>;
+@each_view @slot(5) var occlusion_map: texture_2d<f32>;
 @slot(5) var occlusion_smp: sampler;
 
 // x: how much of the ambient light arrives at a place of the surface, y: how much of the sun, both 0 to 1. It belongs outside

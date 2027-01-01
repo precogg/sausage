@@ -1,9 +1,9 @@
 // Closes the gaps between the taps of the disc, which small lights would show, and squeezes the light for the last pass.
 #include "dof_disc"
 
-@slot(0) var blurred: texture_2d<f32>;
-@slot(1) var half_scene: texture_2d<f32>;
-@slot(2) var tiles: texture_2d<f32>;
+@each_view @slot(0) var blurred: texture_2d<f32>;
+@each_view @slot(1) var half_scene: texture_2d<f32>;
+@each_view @slot(2) var tiles: texture_2d<f32>;
 @slot(2) var tiles_smp: sampler;
 
 // lens.a: x: the largest radius; y: 1 for what is before the focus; lens.b: the pane in `tiles`

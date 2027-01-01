@@ -3,11 +3,11 @@
 #include "vfx_blend"
 
 struct Lens {
-    view_proj: mat4x4f,
-    eye: vec4f,
-    right: vec4f, // xyz: at one metre ahead, from the middle of the pane to its right edge
-    up: vec4f,    // the same, to its top edge
-    ahead: vec4f, // length 1
+    @each_view view_proj: mat4x4f,
+    @each_view eye: vec4f,
+    @each_view right: vec4f, // as in frame.part.saus.wgsl
+    @each_view up: vec4f,
+    @each_view ahead: vec4f, // length 1
     pane: vec4f,  // x, y, width and height, px
     range: vec4f, // near, far
 }
@@ -21,5 +21,5 @@ fn metres_ahead(depth: f32) -> f32 {
 
 fn world_at(px: vec2f, metres: f32) -> vec3f {
     let at = (px - lens.pane.xy) / lens.pane.zw * 2.0 - 1.0;
-    return lens.eye.xyz + (lens.ahead.xyz + lens.right.xyz * at.x - lens.up.xyz * at.y) * metres;
+    return lens.eye.xyz + (lens.ahead.xyz + lens.right.xyz * (at.x + lens.right.w) - lens.up.xyz * (at.y - lens.up.w)) * metres;
 }

@@ -2,8 +2,8 @@
 // Premultiplied.
 #include "dof_disc"
 
-@slot(0) var half_scene: texture_2d<f32>;
-@slot(1) var tiles: texture_2d<f32>;
+@each_view @slot(0) var half_scene: texture_2d<f32>;
+@each_view @slot(1) var tiles: texture_2d<f32>;
 @slot(1) var tiles_smp: sampler;
 
 // lens.a: x: the largest radius; lens.b: the pane in `tiles`

@@ -8,7 +8,7 @@
  *     ... --formats spirv,msl,dxil                                 with code for Direct3D 12 too (ADR 0069)
  *     bun tools/build_shaders.ts --cook my/skin.saus.wgsl OUT --formats hlsl    the HLSL that DXC would be given, to look at
  *
- * Without --formats the shaders have SPIR-V, MSL and WGSL, which is what is committed (ADR 0110). DXIL takes
+ * Without --formats the shaders have SPIR-V, MSL, WGSL and the WGSL for both eyes in one pass, which is what is committed (ADR 0110, 0121). DXIL takes
  * DXC: `bun tools/get_dxc.ts`.
  *
  * A game does not need this: `sausage` cooks what is in its assets/ folder. The compiling itself is `sausage cook
@@ -32,7 +32,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
 });
 if (positionals.length !== (values.cook ? 1 : 0)) fail("usage: build_shaders.ts [--cook SHADER OUT | --examples] [--formats spirv,msl,dxil]", 2);
-const formats = ["--formats", values.formats ?? "spirv,msl,wgsl"];
+const formats = ["--formats", values.formats ?? "spirv,msl,wgsl,views"];
 // HLSL is text to look at, not a cooked shader, so it is only for one shader of --cook.
 if (!values.cook && values.formats?.split(",").some((f) => f.trim().toLowerCase() === "hlsl"))
   fail("--formats hlsl writes HLSL to look at, not a cooked shader: use it with --cook SHADER OUT, or write dxil", 2);

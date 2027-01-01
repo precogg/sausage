@@ -9,9 +9,9 @@ struct View {
 }
 
 @slot(1) var<uniform> show: View;
-@slot(1) var scene: texture_2d<f32>;
+@each_view @slot(1) var scene: texture_2d<f32>;
 @slot(1) var scene_smp: sampler;
-@slot(2) var light_map: texture_2d<f32>; // the occlusion, the bloom, or how many surfaces lie in one plane
+@each_view @slot(2) var light_map: texture_2d<f32>; // the occlusion, the bloom, or how many surfaces lie in one plane
 @slot(2) var light_smp: sampler;
 
 fn cascade_color(i: i32) -> vec3f {

@@ -10,6 +10,13 @@ const SHADOW_TILE: f32 = 2048.0; // texels to the side of a cascade, SHADOW_SIZE
 // Where the shadow was last asked for. stylised_light needs the place too, for lamps and occlusion.
 var<private> lit_world: vec4f; // w: 1 once there is one
 
+// The cascade that shows what is so far ahead. Each ends farther off than the one before, so it is how many end before that place. It is no
+// loop, as Mesa's llvmpipe never came out of one here.
+fn cascade_of(metres: f32, last: i32) -> i32 {
+    let past = select(vec3i(0), vec3i(1), vec3f(metres) >= frame.cascade_ends.xyz);
+    return min(past.x + past.y + past.z, last);
+}
+
 // How much of the sun arrives at a place whose surface looks along n: 0 to 1. Contact shadows are apart, in occlusion_at.
 fn sun_visible(world: vec3f, n: vec3f) -> f32 {
     lit_world = vec4f(world, 1.0);
@@ -33,12 +40,8 @@ fn sun_visible(world: vec3f, n: vec3f) -> f32 {
         return mix(lit, 1.0, smoothstep(0.0, 1.0, over));
     }
     let last = i32(frame.shadow.x + 0.5) - 1;
-    var i = 0;
-    var begin = 0.0;
-    while i < last && metres >= frame.cascade_ends[i] {
-        begin = frame.cascade_ends[i];
-        i++;
-    }
+    let i = cascade_of(metres, last);
+    let begin = select(0.0, frame.cascade_ends[max(i - 1, 0)], i > 0);
     let end = frame.cascade_ends[i];
     let lit = tile_visible(i, world, n);
     let over = 1.0 - (end - metres) / max((end - begin) * frame.shadow.y, 1e-4);
@@ -62,12 +65,8 @@ fn sun_visible_fast(world: vec3f, n: vec3f) -> f32 {
     let metres = dot(world - frame.eye.xyz, frame.ahead.xyz);
     if metres >= reach { return 1.0; }
     let last = i32(frame.shadow.x + 0.5) - 1;
-    var i = 0;
-    var begin = 0.0;
-    while i < last && metres >= frame.cascade_ends[i] {
-        begin = frame.cascade_ends[i];
-        i++;
-    }
+    let i = cascade_of(metres, last);
+    let begin = select(0.0, frame.cascade_ends[max(i - 1, 0)], i > 0);
     let lit = tile_visible_one(i, world, n);
     if i < last { return lit; }
     let over = 1.0 - (reach - metres) / max((reach - begin) * frame.shadow.y, 1e-4);

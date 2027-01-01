@@ -1,10 +1,10 @@
 // The scene with its blurred parts, at full size.
 #include "dof"
 
-@slot(0) var scene: texture_2d<f32>;
-@slot(2) var far_blur: texture_2d<f32>;
+@each_view @slot(0) var scene: texture_2d<f32>;
+@each_view @slot(2) var far_blur: texture_2d<f32>;
 @slot(2) var far_smp: sampler;
-@slot(3) var near_blur: texture_2d<f32>;
+@each_view @slot(3) var near_blur: texture_2d<f32>;
 @slot(3) var near_smp: sampler;
 
 // lens.c: the pane in the blurred ones

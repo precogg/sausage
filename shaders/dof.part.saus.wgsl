@@ -3,7 +3,7 @@
 // lens.b: x: near plane; y: far plane; z: focus begins; w: focus ends (m)
 #include "lens"
 
-@slot(1) var depth_map: texture_depth_2d;
+@each_view @slot(1) var depth_map: texture_depth_2d;
 
 fn metres_at(depth: f32) -> f32 { return lens.b.x * lens.b.y / (lens.b.x + depth * (lens.b.y - lens.b.x)); }
 
