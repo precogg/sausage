@@ -1,0 +1,375 @@
+/// A game's own effects over panes, and targets of numbers (ADR 0117), on a GPU that only counts.
+namespace render
+
+/// A cooked shader that says what it takes. The probe looks at no code, so `salt` is all that tells two apart.
+priv fn fx_file(use: gpu.FxUse, textures: u32, vectors: u32, salt: u32 = 1u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for x in [
+        gpu.SHADER_MAGIC_FX, 1u32, use.first_texture() + textures, 0u32, if vectors > 0u32 { 2u32 } else { 1u32 }, 2u32, 0u32, use.code(), textures, vectors * 16u32,
+        0u32, 64u32, 4u32, 3u32, 68u32, 4u32, salt, salt,
+    ] { out.push_u32_le(x) }
+    out.into_vec()
+}
+
+priv const FX_HALVES: [platform.Viewport; 2] = [
+    platform.Viewport { rect: core.Rect { x: 0.0f32, y: 0.0f32, w: 320.0f32, h: 360.0f32 } }, platform.Viewport { rect: core.Rect { x: 320.0f32, y: 0.0f32, w: 320.0f32, h: 360.0f32 } },
+]
+
+priv fn fx_frame(draws: [platform.PostFxDraw], post: [platform.PostProcess]) -> bool needs { platform.Render } {
+    platform.Render.set_frame_look(platform.Environment {}, post)
+    platform.Render.set_frame_post_fx(draws)
+    platform.Render.render_frame(FX_HALVES, [platform.DrawBox {}], [], [], [], [])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_fx(draws: [platform.PostFxDraw], post: [platform.PostProcess]) -> bool needs { platform.Render } { fx_frame(draws, post) }
+
+@budget(max_heap_allocs: 0)
+priv fn steady_data(target: platform.TextureId, shader: platform.DataFxId, textures: [platform.TextureId], params: [f32]) -> platform.DataDrawStatus needs { platform.Render } {
+    platform.Render.render_shader_to(target, shader, textures, params)
+}
+
+priv fn fx_code(s: Session) -> str { if s.last_error() is .Some(d) { assert !d.fix.is_empty() && !d.expected.is_empty() && !d.actual.is_empty(); d.code.clone() } else { "" } }
+
+/// Where the pass is in the last frame, and how many draws it has.
+priv fn pass_at(s: Session, name: str) -> Option<(u64, u32)> {
+    let passes = s.describe().passes
+    for i in 0..passes.len() { if passes[i].name == name { return .Some((i, passes[i].draws)) } }
+    .None
+}
+
+priv fn hdr_targets(s: Session) -> u64 { [t for t in s.describe().transients if t.format == .Rgba16Float && t.samples == 1u32 && t.width == 640u32].len() }
+
+test "a post effect runs after the scene and before the lens at every number of samples, and a frame without one has no pass and no texture for it" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let fx = platform.Render.add_post_fx(fx_file(.Post, 1u32, 2u32).view_of())
+            let lut = platform.Render.load_rgba([255u8; 4], 1u32, false)
+            assert fx.valid() && lut.valid() && s.last_error() is .None
+            let one = platform.PostFxDraw.new(1u32, fx, [lut], [0.5f32; 8])
+            let bare = platform.PostProcess { tonemap: .Off, dither: false }
+            for anti_aliasing in [platform.AntiAliasing.Off, .Msaa4] {
+                assert platform.Render.set_quality(platform.RenderQuality { anti_aliasing })
+                for post in [bare, platform.PostProcess { dof_blur: 10.0f32, bloom: 1.0f32, ..bare }] {
+                    assert fx_frame([], [post]) && pass_at(s, "post fx") is .None && s.stats().post_fx == 0u32
+                    let plain = hdr_targets(s)
+                    assert fx_frame([one], [post]) && s.last_error() is .None && s.stats().post_fx == 1u32 && s.stats().skipped_post_fx == 0u32
+                    // The copy of the scene, and the one pane.
+                    let .Some((at, draws)) = pass_at(s, "post fx") else { assert false; return }
+                    assert draws == 2u32 && hdr_targets(s) == plain + 1
+                    let passes = s.describe().passes
+                    assert passes[at - 1].name == "scene" || passes[at - 1].name == "scene overlay"
+                    let (first_lens, reader) = (at + 1, passes[at].color)
+                    for i in 0..at { assert !passes[i].name.starts_with("dof") && !passes[i].name.starts_with("bloom") }
+                    assert passes[first_lens..].any({ p => p.samples.contains(reader) })
+                    assert std.hot.with_box<gpu.ProbeState, bool>(probe) { p => p.draws.any({ d => d.clip == [320u32, 0u32, 320u32, 360u32] && d.bind_count == 3u32 && d.fragment_data[1].count == 8u32 }) }
+                    // It was for one frame.
+                    platform.Render.set_frame_look(platform.Environment {}, [post])
+                    assert platform.Render.render_frame(FX_HALVES, [platform.DrawBox {}], [], [], [], []) && pass_at(s, "post fx") is .None && hdr_targets(s) == plain
+                }
+            }
+            for _ in 0..4 { assert fx_frame([one, platform.PostFxDraw { pane: 0u32, ..one }], [bare]) }
+            assert pass_at(s, "post fx") is .Some((_, 3u32)) && steady_fx([one, platform.PostFxDraw { pane: 0u32, ..one }], [bare])
+            for _ in 0..4 { assert fx_frame([], [bare]) }
+            assert steady_fx([], [bare]) && s.last_error() is .None
+        }
+    }
+}
+
+test "post effects that do not fit are refused before anything is drawn, and those before them stay" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let data = platform.Render.add_data_fx(fx_file(.Data, 0u32, 0u32).view_of())
+            assert data.valid()
+            // Each call takes a shader over its own part.
+            for wrong in [fx_file(.Data, 0u32, 0u32).view_of(), UI_DRAW_FRAG, LIT_FRAG] { assert !platform.Render.add_post_fx(wrong).valid() && fx_code(s) == "shader.interface" }
+            for wrong in [fx_file(.Post, 0u32, 0u32).view_of(), UI_DRAW_FRAG] { assert !platform.Render.add_data_fx(wrong).valid() && fx_code(s) == "shader.interface" }
+            assert !platform.Render.add_post_fx([1u8, 2u8]).valid() && fx_code(s) == "shader.bad_format"
+
+            let fx = platform.Render.add_post_fx(fx_file(.Post, 1u32, 1u32).view_of())
+            let lut = platform.Render.load_rgba([255u8; 4], 1u32, false)
+            let good = platform.PostFxDraw.new(0u32, fx, [lut], [1.0f32; 4])
+            let many: Vec<platform.PostFxDraw> = [platform.PostFxDraw { pane: i.to_u32(), ..good } for i in 0..MOST_POST_FX + 1]
+            let bad: [([platform.PostFxDraw; 2], str); 9] = [
+                ([good, good], "fx.two_in_a_pane"),
+                ([good, platform.PostFxDraw { pane: 1u32, fx: 77u32, ..good }], "post_fx.unknown"),
+                ([good, platform.PostFxDraw.new(1u32, fx, [], [1.0f32; 4])], "fx.texture_count"),
+                ([good, platform.PostFxDraw.new(1u32, fx, [lut; 6], [1.0f32; 4])], "fx.texture_count"),
+                ([good, platform.PostFxDraw.new(1u32, fx, [lut], [])], "fx.param_count"),
+                ([good, platform.PostFxDraw.new(1u32, fx, [lut], [1.0f32; 5])], "fx.param_count"),
+                ([good, platform.PostFxDraw.new(1u32, fx, [lut], [1.0f32; 68])], "fx.param_count"),
+                ([good, platform.PostFxDraw.new(1u32, fx, [lut], [0.0f32, std.f32.NAN, 0.0f32, 0.0f32])], "fx.bad_param"),
+                ([good, platform.PostFxDraw.new(1u32, fx, [platform.TextureId { raw: 9999u32 }], [1.0f32; 4])], "texture.unknown"),
+            ]
+            for (draws, code) in bad {
+                platform.Render.set_frame_post_fx([good])
+                platform.Render.set_frame_post_fx(draws)
+                assert fx_code(s) == code
+                assert platform.Render.render_frame(FX_HALVES, [], [], [], [], []) && s.stats().post_fx == 1u32 && s.last_error() is .None
+            }
+            platform.Render.set_frame_post_fx(many)
+            assert fx_code(s) == "fx.too_many"
+
+            // What is only known when the frame is there: a pane that it has not, and a texture that went meanwhile.
+            assert fx_frame([good, platform.PostFxDraw { pane: 2u32, ..good }], []) && fx_code(s) == "fx.no_pane" && s.stats().post_fx == 1u32 && s.stats().skipped_post_fx == 1u32
+            platform.Render.set_frame_post_fx([good])
+            platform.Render.release_texture(lut)
+            assert platform.Render.render_frame(FX_HALVES, [], [], [], [], []) && fx_code(s) == "texture.unknown" && s.stats().post_fx == 0u32 && s.stats().skipped_post_fx == 1u32
+        }
+    }
+}
+
+test "post effects last one frame, and `render_to_keep` leaves them for the next" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let fx = platform.Render.add_post_fx(fx_file(.Post, 0u32, 0u32).view_of())
+            let target = platform.Render.add_target(640u32, 360u32)
+            platform.Render.set_frame_post_fx([platform.PostFxDraw.new(0u32, fx, [], [])])
+            assert platform.Render.render_to_keep(target, FX_HALVES, [], [], [], [], []) && s.stats().post_fx == 1u32
+            assert platform.Render.render_to(target, FX_HALVES, [], [], [], [], []) && s.stats().post_fx == 1u32
+            assert platform.Render.render_frame(FX_HALVES, [], [], [], [], []) && s.stats().post_fx == 0u32 && s.fx().panes.is_empty()
+            // A frame without a scene, and a view that shows something else than the scene's light.
+            platform.Render.set_frame_post_fx([platform.PostFxDraw.new(0u32, fx, [], [])])
+            assert platform.Render.render_frame([], [], [], [], [], []) && s.stats().post_fx == 0u32 && pass_at(s, "post fx") is .None && fx_code(s) == "fx.no_pane"
+            assert fx_frame([platform.PostFxDraw.new(0u32, fx, [], [])], [platform.PostProcess { view: .Batches }]) && s.stats().post_fx == 0u32 && s.last_error() is .None
+        }
+    }
+}
+
+test "what stands in for a shader that is missing marks a pane, writes no numbers, and goes when the shader comes" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let (post, data) = (platform.Render.add_post_fx(MISSING_FRAG), platform.Render.add_data_fx(MISSING_FRAG))
+            let target = platform.Render.add_data_target(8u32, 8u32, .R8, false)
+            assert post.valid() && data.valid() && target.valid() && s.last_error() is .None
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.post_fx(post)) == .Done && platform.Render.prepare_pipeline(platform.PipelineUse.data_fx(.R8, data)) == .Done
+            // Nobody knows what the real one would take, so anything will do.
+            let draw = platform.PostFxDraw.new(0u32, post, [target], [1.0f32; 4])
+            assert fx_frame([draw], [])
+            assert fx_code(s) == "shader.missing"
+            assert s.stats().post_fx == 1u32 && s.fx().panes[0].stand_in
+            // It is told once, and not in each frame.
+            assert fx_frame([draw], []) && s.last_error() is .None
+            let before = s.fx().data_draws
+            assert platform.Render.render_shader_to(target, data, [], []) == .Failed && fx_code(s) == "shader.missing" && s.fx().data_draws == before
+
+            assert platform.Render.reload_post_fx(post, fx_file(.Post, 1u32, 1u32).view_of()) && platform.Render.reload_data_fx(data, fx_file(.Data, 0u32, 0u32).view_of())
+            assert fx_frame([draw], []) && s.last_error() is .None && !s.fx().panes[0].stand_in && s.fx().panes[0].generation == 2u32
+            assert platform.Render.render_shader_to(target, data, [], []) == .Drawn && s.last_error() is .None
+
+            // A driver that refuses a shader: the mark too, told, and the driver is not asked in every frame.
+            std.hot.with_box_mut<gpu.ProbeState, ()>(probe) { mut p => p.refuses = true; p.slow = true }
+            let broken = platform.Render.add_post_fx(fx_file(.Post, 0u32, 0u32, 9u32).view_of())
+            assert broken.valid()
+            assert fx_frame([platform.PostFxDraw.new(0u32, broken, [], [])], [])
+            assert s.last_error() is .Some(_)
+            assert s.fx().panes[0].stand_in
+            refuse(probe, false)
+            slow_down(probe, false)
+            assert fx_frame([platform.PostFxDraw.new(0u32, broken, [], [])], []) && s.last_error() is .None && s.fx().post[1].refused == ["rgba16f"].to_vec()
+            assert platform.Render.reload_post_fx(broken, fx_file(.Post, 0u32, 0u32, 10u32).view_of()) && fx_frame([platform.PostFxDraw.new(0u32, broken, [], [])], []) && !s.fx().panes[0].stand_in
+        }
+    }
+}
+
+test "a reload draws the old shader until all of the new one is there, and a mistake, however late, keeps the old" {
+    for web in [false, true] {
+        let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState { web })
+        defer std.hot.box_drop<gpu.ProbeState>(probe)
+        provide { gpu.Probe(probe) } {
+            let s = Session.open(Look {})?
+            defer s.close()
+            provide { Live(s.handle) } {
+                let post = platform.Render.add_post_fx(fx_file(.Post, 0u32, 0u32).view_of())
+                let data = platform.Render.add_data_fx(fx_file(.Data, 0u32, 0u32).view_of())
+                let (a, b) = (platform.Render.add_data_target(9u32, 5u32, .R8, false), platform.Render.add_data_target(9u32, 5u32, .Rgba16Float, true))
+                let draw = platform.PostFxDraw.new(0u32, post, [], [])
+                assert fx_frame([draw], [])
+                for t in [a, b] { assert platform.Render.render_shader_to(t, data, [], []) == .Drawn }
+                let clean = alive_now(probe)
+                // One that does not fit, or is no shader at all.
+                for wrong in [fx_file(.Data, 0u32, 0u32).view_of(), [7u8]] { assert !platform.Render.reload_post_fx(post, wrong) && s.last_error() is .Some(_) }
+                assert s.fx().post[0].generation == 1u32 && alive_now(probe) == clean
+
+                let (next_post, next_data) = (fx_file(.Post, 0u32, 0u32, 2u32), fx_file(.Data, 0u32, 0u32, 2u32))
+                slow_down(probe, true)
+                if web {
+                    for _ in 0..3 {
+                        assert !platform.Render.reload_post_fx(post, next_post.view_of()) && fx_code(s) == "gpu.cannot_wait"
+                        assert !platform.Render.reload_data_fx(data, next_data.view_of()) && fx_code(s) == "gpu.cannot_wait"
+                        assert s.fx().post[0].changing && s.fx().post[0].generation == 1u32 && s.fx().data[0].changing
+                        assert fx_frame([draw], []) && s.fx().panes[0].generation == 1u32 && platform.Render.render_shader_to(a, data, [], []) == .Drawn && s.last_error() is .None
+                    }
+                    // Another one takes the place of the one that is being made.
+                    next_post = fx_file(.Post, 0u32, 0u32, 3u32)
+                    assert !platform.Render.reload_post_fx(post, next_post.view_of()) && s.fx().post[0].changing
+                    slow_down(probe, false)
+                }
+                assert platform.Render.reload_post_fx(post, next_post.view_of()) && platform.Render.reload_data_fx(data, next_data.view_of())
+                slow_down(probe, false)
+                // A pipeline for each format that the old one had.
+                assert s.fx().data[0].generation == 2u32 && s.fx().data[0].formats == ["r8", "rgba16f"].to_vec() && alive_now(probe) == clean
+                assert fx_frame([draw], []) && s.fx().panes[0].generation == 2u32
+
+                // The driver refuses it only after a while.
+                refuse(probe, true)
+                slow_down(probe, true)
+                let bad = fx_file(.Data, 0u32, 0u32, 4u32)
+                if web { assert !platform.Render.reload_data_fx(data, bad.view_of()); let _ = s.last_error(); slow_down(probe, false) }
+                assert !platform.Render.reload_data_fx(data, bad.view_of()) && s.last_error() is .Some(_)
+                refuse(probe, false)
+                slow_down(probe, false)
+                assert s.fx().data[0].generation == 2u32 && !s.fx().data[0].changing && alive_now(probe) == clean
+                for t in [a, b] { assert platform.Render.render_shader_to(t, data, [], []) == .Drawn }
+
+                // Released while a new one is made, nothing is left.
+                slow_down(probe, true)
+                if web { assert !platform.Render.reload_data_fx(data, bad.view_of()); let _ = s.last_error() }
+                platform.Render.release_data_fx(data)
+                platform.Render.release_post_fx(post)
+                slow_down(probe, false)
+                assert s.stats().loaded_post_fx == 0u32 && s.stats().loaded_data_fx == 0u32 && s.last_error() is .None
+                platform.Render.release_data_fx(data)
+                assert s.last_error() is .Some(_) && platform.Render.render_shader_to(a, data, [], []) == .Failed && fx_code(s) == "data_fx.unknown"
+            }
+        }
+    }
+}
+
+test "while its pipeline is made a data effect says Pending and writes nothing, and one that was prepared is there at once" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let data = platform.Render.add_data_fx(fx_file(.Data, 0u32, 1u32).view_of())
+            let (t, other) = (platform.Render.add_data_target(4u32, 4u32, .Rg16Float, false), platform.Render.add_data_target(4u32, 4u32, .Rg8, false))
+            slow_down(probe, true)
+            let had = (submitted(probe), s.fx().data_draws)
+            for _ in 0..3 { assert platform.Render.render_shader_to(t, data, [], [1.0f32; 4]) == .Pending && s.last_error() is .None }
+            assert (submitted(probe), s.fx().data_draws) == had
+            slow_down(probe, false)
+            assert platform.Render.render_shader_to(t, data, [], [1.0f32; 4]) == .Drawn && submitted(probe) == had.0 + 1u32
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.data_fx(.Rg8, data)) == .Done && s.fx().data[0].formats == ["rg8", "rg16f"].to_vec()
+            let made = s.pipelines().made
+            assert platform.Render.render_shader_to(other, data, [], [1.0f32; 4]) == .Drawn && s.pipelines().made == made
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.data_fx(.Rgba8, data)) == .Refused && fx_code(s) == "texture.bad_format"
+            // Of one that the driver refused, it is told, and another try is up to the game.
+            refuse(probe, true)
+            slow_down(probe, true)
+            let half = platform.Render.add_data_target(4u32, 4u32, .R8, false)
+            assert platform.Render.render_shader_to(half, data, [], [1.0f32; 4]) == .Pending
+            slow_down(probe, false)
+            assert platform.Render.render_shader_to(half, data, [], [1.0f32; 4]) == .Failed && s.last_error() is .Some(_)
+            assert platform.Render.render_shader_to(half, data, [], [1.0f32; 4]) == .Failed && fx_code(s) == "pipeline.failed"
+            refuse(probe, false)
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.data_fx(.R8, data)) == .Done && platform.Render.render_shader_to(half, data, [], [1.0f32; 4]) == .Drawn
+        }
+    }
+}
+
+test "a data target starts as 0, has only formats and sizes that fit, and is no target for a scene" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let clean = alive_now(probe)
+            for format in [platform.PixelFormat.R8, .Rg8, .Rg16Float, .Rgba16Float] { for mipmaps in [false, true] {
+                let had = submitted(probe)
+                let t = platform.Render.add_data_target(37u32, 23u32, format, mipmaps)
+                assert t.valid() && submitted(probe) == had + 1u32
+                assert std.hot.with_box<gpu.ProbeState, bool>(probe) { p => p.passes.len() == 1 && p.passes[0].color == t && p.passes[0].color_load == .Clear && p.passes[0].clear_color == [0.0f32; 4] }
+                assert s.stats().loaded_data_targets == 1u32 && s.stats().data_target_bytes == (platform.data_target_bytes(37u32, 23u32, format, mipmaps) ?? 0u64)
+                platform.Render.release_texture(t)
+                assert s.stats().loaded_data_targets == 0u32 && s.stats().data_target_bytes == 0u64 && alive_now(probe) == clean && s.last_error() is .None
+            } }
+            for format in [platform.PixelFormat.None, .Rgba8, .Rgba8Srgb, .Rg11b10Float, .Depth32, .DepthStencil, .Screen] { assert !platform.Render.add_data_target(4u32, 4u32, format, false).valid() && fx_code(s) == "texture.bad_format" }
+            for (w, h) in [(0u32, 4u32), (4u32, 0u32), (16385u32, 1u32), (0xffff_ffffu32, 0xffff_ffffu32)] { assert !platform.Render.add_data_target(w, h, .R8, true).valid() && fx_code(s) == "texture.bad_size" }
+            assert alive_now(probe) == clean
+            // Of two calls for targets, each takes its own kind.
+            let (t, scene) = (platform.Render.add_data_target(64u32, 64u32, .R8, false), platform.Render.add_target(64u32, 64u32))
+            let data = platform.Render.add_data_fx(fx_file(.Data, 0u32, 0u32).view_of())
+            assert !platform.Render.render_to(t, [], [], [], [], [], []) && fx_code(s) == "render.unknown_target"
+            assert !platform.Render.bake_target(t, false).valid() && fx_code(s) == "render.unknown_target"
+            assert platform.Render.render_shader_to(scene, data, [], []) == .Failed && fx_code(s) == "render.unknown_target"
+        }
+    }
+    assert platform.data_target_bytes(4096u32, 4096u32, .Rgba16Float, false) == .Some(134217728u64) && platform.mip_levels(37u32, 23u32, true) == 6u32
+    assert platform.data_target_bytes(4u32, 2u32, .Rg8, true) == .Some(22u64) && platform.data_target_bytes(4u32, 2u32, .Rgba8, true) is .None
+}
+
+test "a hundred draws between two targets leave the scene's textures and passes alone, and take no memory" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            let data = platform.Render.add_data_fx(fx_file(.Data, 1u32, 1u32).view_of())
+            let both = [platform.Render.add_data_target(37u32, 23u32, .Rg16Float, true), platform.Render.add_data_target(37u32, 23u32, .Rg16Float, true)]
+            for _ in 0..6 { assert fx_frame([], [platform.PostProcess { bloom: 1.0f32, dof_blur: 5.0f32 }]) }
+            assert platform.Render.prepare_pipeline(platform.PipelineUse.data_fx(.Rg16Float, data)) == .Done
+            let scene = std.hot.with_box<Renderer, str>(s.handle) { r => r.graph.pool_text() }
+            let (seen, alive) = (std.json.encode(s.describe().passes), alive_now(probe))
+            for i in 0u64..100u64 {
+                assert platform.Render.render_shader_to(both[i % 2], data, [both[(i + 1) % 2]], [0.1f32; 4]) == .Drawn
+                if i > 4 { assert steady_data(both[i % 2], data, [both[(i + 1) % 2]], [0.1f32; 4]) == .Drawn }
+            }
+            assert std.hot.with_box<Renderer, str>(s.handle) { r => r.graph.pool_text() } == scene && std.json.encode(s.describe().passes) == seen && alive_now(probe) == alive
+            assert fx_frame([], [platform.PostProcess { bloom: 1.0f32, dof_blur: 5.0f32 }]) && alive_now(probe) == alive && s.last_error() is .None
+            // The last of them can be looked at by itself.
+            let d = s.describe_data()
+            assert d.passes.len() == 1 && d.passes[0].name == "data fx" && d.passes[0].samples == [both[0].raw].to_vec() && d.transients.is_empty() && d.pooled == 0u64
+
+            let had = submitted(probe)
+            assert platform.Render.render_shader_to(both[0], data, [both[0]], [0.0f32; 4]) == .Failed && fx_code(s) == "gpu.feedback"
+            assert platform.Render.render_shader_to(both[0], data, [], [0.0f32; 4]) == .Failed && fx_code(s) == "fx.texture_count"
+            assert platform.Render.render_shader_to(both[0], data, [both[1]], [0.0f32; 3]) == .Failed && fx_code(s) == "fx.param_count"
+            assert platform.Render.render_shader_to(both[0], data, [both[1]], [0.0f32, 0.0f32, std.f32.INFINITY, 0.0f32]) == .Failed && fx_code(s) == "fx.bad_param"
+            assert platform.Render.render_shader_to(both[0], platform.DataFxId {}, [], []) == .Failed && fx_code(s) == "data_fx.unknown"
+            platform.Render.release_texture(both[1])
+            assert platform.Render.render_shader_to(both[0], data, [both[1]], [0.0f32; 4]) == .Failed && fx_code(s) == "texture.unknown"
+            assert platform.Render.render_shader_to(both[1], data, [both[0]], [0.0f32; 4]) == .Failed && fx_code(s) == "render.unknown_target"
+            assert submitted(probe) == had
+        }
+    }
+}
+
+test "the view tells what is loaded, what was drawn and what it takes, as text and as JSON" {
+    let probe = std.hot.box_new<gpu.ProbeState>(gpu.ProbeState {})
+    defer std.hot.box_drop<gpu.ProbeState>(probe)
+    provide { gpu.Probe(probe) } {
+        let s = Session.open(Look {})?
+        defer s.close()
+        provide { Live(s.handle) } {
+            assert s.fx().text() == ""
+            let fx = platform.Render.add_post_fx(fx_file(.Post, 0u32, 1u32).view_of())
+            let _ = platform.Render.add_data_fx(MISSING_FRAG)
+            let t = platform.Render.add_data_target(8u32, 4u32, .Rg16Float, true)
+            assert fx_frame([platform.PostFxDraw.new(1u32, fx, [], [0.0f32; 4])], [])
+            let text = s.fx().text()
+            for line in ["post fx 1: generation 1, 0 textures, 16 bytes of parameters, pipelines for rgba16f", "data fx 1: generation 1", "a stand-in", "pane 1: post fx 1, generation 1, 320x360 at 320, 0", "data target ${t.raw}: 8x4 rg16f, 4 levels, 172 bytes", "1 draws to them"] { assert text.contains(line) }
+            let json = std.json.encode(s.fx())
+            assert json.contains("\"target_bytes\":172") && json.contains("\"param_bytes\":16") && json.contains("\"format\":\"rg16f\"")
+        }
+    }
+}
