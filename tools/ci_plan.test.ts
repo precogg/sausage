@@ -48,6 +48,7 @@ test("Windows and macOS only for what they do differently", () => {
   expect(jolt.native).toMatchObject({ installers: false, tools: false });
   expect(plan(["packages/host/src/a.blood"]).native.packages).toContain("packages/runner");
   expect(plan(["packages/voice_native/csrc/opus_shim.c"]).native.voice).toBe(true);
+  expect(plan(["packages/openxr/csrc/openxr_shim.c"]).jobs).toEqual(["checks", "windows", "macos"]);
   expect(plan(["tools/install/install.ps1"]).native).toEqual({ packages: "", voice: false, installers: true, tools: false });
   expect(plan(["package.lock"]).native).toEqual({ packages: NATIVE.join(" "), voice: true, installers: true, tools: true });
   expect(plan(["tools/lib/verify.ts"])).toMatchObject({ shards: [], native: { packages: NATIVE.join(" ") } });

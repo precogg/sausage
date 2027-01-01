@@ -240,6 +240,35 @@ In work: all but the proof on NVIDIA is there.
 
 ### Slice 4
 
+2027-01-01. `packages/openxr` plays with Monado 25.1.0 and its simulated devices, on lavapipe alone. **No real headset was tried,** so the last sentence of the slice's proof is open, and nobody has seen a picture of it on a head. On NVIDIA views are still refused, so such a headset needs another GPU.
+
+**How it was proven.** `tools/openxr.test.ts` plays `examples/openxr_proof`, and `tools/monado.ts` builds Monado for it from pinned sources, in a folder outside of the repository, without root. A layer between the two writes each OpenXR call down. Vulkan's validation with synchronization, and OpenXR's own, look at every run and say nothing.
+
+- With 3 ticks in a frame each asks for the poses of its own moment, and the last one for those of when the frame is seen. With 0 ticks no pose is asked for, and a press in such a frame is heard once by the next tick.
+- `xrEndFrame` gets the eyes of `xrLocateViews` to the last digit, in each frame, while the play space turns by 3 degrees a frame and the game draws from there.
+- A hand that is lost stays where it was, without its flags. When the head is lost, is at `NaN`, or cannot be asked for, the frame ends without a layer and the next one is shown. So it does when a draw fails or is left out. Each image that was taken goes back.
+- Seven calls that find the session lost, one after the other, give a new session each. So does a `LOSS_PENDING` after which the headset is gone for two tries. In each of the nine there are as many images and views as in the first, and at the end there are none.
+- A grey of 16, 128 and 235 is that grey within 1 of 255 in the runtime's image, in both eyes: plain, with 4 samples and half the size, and through the post pass. Read back from the image, which the compositor is given; what it shows was not looked at, as it ran without a screen.
+- From the 21st frame on, hearing events, waiting, sampling, ticks, pulses and the eyes allocate nothing, by a `@budget` that would trap. The draw and `gpu_bgpu`'s submit are not under it.
+- All of it again with the address sanitizer in the C code.
+
+**What the layer played, and Monado did not:** `VISIBLE` alone, as Monado takes the focus and the sight away together; `STOPPING` with `READY` after it; the loss of a session or the instance; frames that nobody sees; a late image; a recenter; a head without tracking. Hands, buttons, sticks, new sessions, pulses and the end that a game asks for were Monado's own.
+
+**What is not as planned.**
+
+- **The rules of a host are in `packages/xr/src/host.blood`:** what each state means, what a tick may hear of a pose, and the pad that menus take. They need no runtime, so they have tests that run everywhere. `packages/openxr` has no `test` of its own, as Blood links a package for that, and its loader is optional.
+- **An app writes its loop itself,** in some 15 lines (`sausage guide headset`). Nothing in it can be in the wrong order: each call does nothing where nothing is to be done.
+- **The image goes back into the runtime's layout with a submit of its own,** one for each frame that took an image. A pass that leaves it so would save that.
+- **Only formats that take linear light are taken,** sRGB with 8 bits or floats with 16. Else the session is refused with `xr.no_format`. Dark steps or an encoding twice would be the other way.
+- **Poses are told from the stage,** or else from the floor below where the head began, or from 1.5 m below the head where a runtime has neither.
+- The loader is 1.1.67 and asks for version 1.0 of OpenXR, which every runtime has.
+- Before a session is destroyed the GPU is waited for, also for the runtime's own work on our queue. Validation found Monado still at it.
+- There is no window on the desktop that shows the eyes. Flat interfaces and the tools' overlay are not drawn. Panels are checked and not shown, which `xr.panels_not_shown` tells once, and `set_foveation` takes only `Off`: slices 8 and 7.
+- `sausage check` refuses `openxr` for Android and the web. Slice 6 lifts that for Android.
+- **Releases and the images of our CI now build every optional library** (`build_deps.ts --all`), as a release refuses to be packed without the library of a package. The loader was built on Linux only; Windows and macOS are for the first run of CI to show.
+- Whether occlusion, sharpening and outlines are tiring in two eyes is still open, as it takes a head.
+- `SAUSAGE_API_VERSION` and `BACKEND_ABI` did not change.
+
 ### Slice 5a
 
 ### Slice 5b

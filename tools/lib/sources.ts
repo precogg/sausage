@@ -16,6 +16,7 @@ export const PINS = {
   sodium: ["https://github.com/jedisct1/libsodium.git", "b31e16007ab367999aa20228e6e47bb069dd0693"], // 1.0.23
   stb: ["https://github.com/nothings/stb.git", "21866938dc8288aec83f31bb02e655a0d3847cd7"], // stb_vorbis 1.25, public domain or MIT
   opus: ["https://gitlab.xiph.org/xiph/opus.git", "22244de5a79bd1d6d623c32e72bf1954b56235be"], // v1.6.1
+  openxr: ["https://github.com/KhronosGroup/OpenXR-SDK.git", "955db1688a7e783c24a3a6bf48f9ebef203715b9"], // release-1.1.67
 } as const;
 export type Dependency = keyof typeof PINS;
 

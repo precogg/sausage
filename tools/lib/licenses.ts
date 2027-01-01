@@ -81,6 +81,7 @@ export const LICENSES: Record<Dependency, (src: string) => string> = {
   sodium: (src) => `libsodium (https://libsodium.org)\n\n${notice(read(src, "LICENSE"))}\n\nlibsodium has code of others in it, with these notices:\n\n${insideSodium(src)}\n`,
   stb: (src) => `stb_vorbis (https://github.com/nothings/stb)\n\n${read(src, "LICENSE")}\n`,
   opus: (src) => `Opus (https://opus-codec.org)\n\n${read(src, "COPYING")}\n`,
+  openxr: (src) => `OpenXR loader (https://github.com/KhronosGroup/OpenXR-SDK)\nCopyright (c) 2017-2026 The Khronos Group Inc. and others\n\n${read(src, "LICENSE")}\n\n${"-".repeat(78)}\nThe loader has JsonCpp (https://github.com/open-source-parsers/jsoncpp) in it, with this notice:\n\n${read(src, "src/external/jsoncpp/LICENSE")}\n`,
 };
 
 /** The C++ runtime that Linux games have in them is the compiler's own, so its text is in the repository. */

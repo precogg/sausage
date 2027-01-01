@@ -62,6 +62,7 @@ Add any engine package in `package.blood` via `Dep { name: "<pkg>", source: .Pat
 | Multi-seat input, keybindings, options, saves, awards | `input`, `options`, `save`, `awards` | [input](references/input.md), [options](references/options.md) |
 | Audio mixer, bus racks, synth cues, particles, haptics | `audio` (via `platform.Audio`), `sfx`, `vfx`, `fx` (`.fx.toml`) | [audio](references/audio.md) |
 | Networking, chaos lab, host-authoritative netcode, voice | `net`, `netcode`, `netlab`, `voice`, `voice_native`, `steam` | [net](references/net.md), [online](references/online.md), [voice](references/voice.md), [steam](references/steam.md) |
+| VR: both eyes, hands, pulses, a simulator at the desk, a headset on a PC | `xr` (via `platform.Render.render_stereo`), `openxr`, `xr_dev` (dev only) | [headset](references/headset.md) |
 | Asset cooking, `.patty` content packs, DLC, modding | `assets`, `cook`, `content`, `content_dev` | [assets](references/assets.md), [packs](references/packs.md), [mods](references/mods.md) |
 | Game Tape, filmstrips, turntables, diffs, video export | `observe` | [observe](references/observe.md), [dvr](references/dvr.md) |
 

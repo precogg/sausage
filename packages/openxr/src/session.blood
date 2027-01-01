@@ -1,0 +1,549 @@
+/// A game's frames in a headset. `packages/cli`'s guide `xr` has the whole loop of an app; in short:
+///
+///     let headset = openxr.Session.open("My Game")?
+///     let gpu = provide { openxr.Lend(headset.handle()) } { gpu_bgpu.Session.adopt(gpu_bgpu.Views { count: 2u32 })? }
+///     provide { gpu_bgpu.Live(gpu) } {
+///         let view = render.Session.open(look)?
+///         loop {
+///             let f = headset.begin(gpu, view)
+///             if f.step == .Leave { break }
+///             if f.step == .Idle { std.sys.Clock.sleep(std.time.Duration { ns: f.wait_ms.to_i64() * 1_000_000i64 }); continue }
+///             let n = clock.advance(f.dt)
+///             headset.sample(n, clock.dt)
+///             for i in 0u32..n { tick(state, headset.input(i, platform.InputFrame {})) }
+///             if headset.open_picture(view) { provide { openxr.Show(headset.handle()) } { draw(state) } }
+///             headset.end(gpu, view)
+///         }
+///         headset.detach(gpu, view)
+///         view.close()
+///     }
+///     gpu.close()
+///     headset.close()
+///
+/// The order is OpenXR's and not for an app to change: every call is right in every state, and does nothing where nothing is to be done.
+namespace openxr
+
+/// The connection to a headset. Close it exactly once, after the GPU's session, as the Vulkan device is its own.
+pub linear struct Session { priv state: u64 }
+
+/// What to do with this frame.
+@derive(Copy, Eq, std.Json, std.Show)
+pub enum Step {
+    /// There is a frame: run the ticks that are due, draw if `open_picture` says so, and call `end`.
+    Frame
+    /// There is none, as nobody wears the headset or it is gone for now. Sleep for `wait_ms`, and ask again.
+    Idle
+    /// The player has closed the game, or there is no way on: save, and leave. `Session.take_fault` says why.
+    Leave
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Frame {
+    pub step: Step = .Idle
+    /// Seconds for the ticks. 0 when the game stood still before, however long that was.
+    pub dt: f32 = 0.0f32
+    /// Whether ticks run.
+    pub plays: bool = false
+    /// Whether the runtime wants a picture.
+    pub draws: bool = false
+    pub wait_ms: u64 = 0u64
+}
+
+/// Milliseconds that each step of the last frame took. `wait` is the runtime's own pacing, and no work of ours.
+@derive(Copy, std.Json)
+pub struct StepTimes {
+    pub events: f32 = 0.0f32, pub wait: f32 = 0.0f32, pub begin: f32 = 0.0f32, pub sample: f32 = 0.0f32, pub image: f32 = 0.0f32, pub eyes: f32 = 0.0f32
+    /// From the eyes until the game had drawn.
+    pub draw: f32 = 0.0f32
+    pub give: f32 = 0.0f32, pub end: f32 = 0.0f32
+}
+
+@derive(Copy, std.Json)
+pub struct Counts {
+    pub frames: u64 = 0u64
+    /// Frames that showed the eyes, and those that ended with nothing.
+    pub shown: u64 = 0u64
+    pub empty: u64 = 0u64
+    /// Times that the display went on without a new picture of ours.
+    pub missed: u64 = 0u64
+    /// Images that the runtime did not let go of in time.
+    pub late_images: u64 = 0u64
+    /// Sessions that were made, and those of them that were lost.
+    pub sessions: u64 = 0u64
+    pub lost: u64 = 0u64
+    pub ticks: u64 = 0u64
+    pub pulses: u64 = 0u64
+}
+
+priv struct State {
+    raw: u64
+    runtime: str = ""
+    system: str = ""
+    made: RawMade = RawMade {}
+    /// The images as `gpu_bgpu` and `render` know them.
+    images: [platform.TextureId; 16] = [platform.TextureId {}; 16]
+    /// There is a session, with images.
+    there: bool = false
+    /// It has begun, so there are frames.
+    runs: bool = false
+    phase: xr.Phase = .None
+    /// What holds it up. Each of them ends a session, or everything.
+    renew: bool = false
+    leave: bool = false
+    tries: u32 = 0u32
+    retry_at: u64 = 0u64
+    frame: RawFrame = RawFrame {}
+    played: bool = false
+    begun: bool = false
+    /// A picture is open for the game to draw.
+    open: bool = false
+    /// The runtime's own eyes, before any rig, and whether they are of this frame and can be shown.
+    eyes: [platform.EyeView; 2] = [platform.EyeView {}; 2]
+    asked: bool = false
+    seen: bool = false
+    rig: platform.Pose = platform.Pose {}
+    eyes_at: u64 = 0u64
+    eyes_age_ms: f32 = 0.0f32
+    sampler: xr.Sampler = xr.Sampler {}
+    inputs: [platform.XrInput; 16] = [platform.XrInput {}; 16]
+    times: [i64; 16] = [0i64; 16]
+    sampled: u32 = 0u32
+    /// What was pressed in frames without a tick.
+    unheard: Option<xr.Controls> = .None
+    /// From when on the play space lies elsewhere, which no tick has heard yet.
+    recentered: Option<i64> = .None
+    show: xr.XrState = xr.XrState {}
+    panels: u32 = 0u32
+    told_panels: bool = false
+    steps: StepTimes = StepTimes {}
+    counts: Counts = Counts {}
+    fault: Option<core.Diagnostic> = .None
+}
+
+/// VkFormat: R8G8B8A8_SRGB, and R16G16B16A16_SFLOAT. Both take linear light. A format of 8 bits without sRGB is no choice, as the runtime
+/// takes what is in it for linear light too, and dark colors would come out in steps.
+priv const FORMATS: [i64; 2] = [43i64, 97i64]
+priv const PIXELS: [platform.PixelFormat; 2] = [.Rgba8Srgb, .Rgba16Float]
+
+priv fn ms_since(from: u64) -> f32 { ((std.perf.now_ns() - from).to_f64() / 1.0e6f64).to_f32() }
+
+priv fn said(raw: u64) -> str needs { Raw } {
+    let buf = [0u8; 256]
+    let n = std.num.min(Raw.fault(raw, mut buf).to_u64(), 256u64)
+    std.text.from_utf8_lossy(buf[0u64..n])
+}
+
+priv fn refused(raw: u64, status: u32, what: str) -> core.Diagnostic needs { Raw } {
+    let actual = said(raw)
+    match status {
+        NO_RUNTIME => core.Diagnostic {
+            code: "xr.no_runtime", path: "openxr", message: "no OpenXR runtime is installed or active", expected: "the software of a headset, such as SteamVR or Monado", actual,
+            fix: "start the headset's software and make it the active OpenXR runtime, or set XR_RUNTIME_JSON to its file",
+        },
+        NO_HEADSET => core.Diagnostic {
+            code: "xr.no_headset", path: "openxr", message: "the OpenXR runtime has no headset now", expected: "a headset that is connected and on", actual, fix: "connect the headset, wait until its software sees it, and start again",
+        },
+        INSTANCE_LOST => core.Diagnostic {
+            code: "xr.instance_lost", path: "openxr", message: "the headset's software has ended, and the GPU's device went with it", expected: "a runtime that goes on", actual, fix: "start the headset's software again, and then the game",
+        },
+        _ => core.Diagnostic { code: "xr.failed", path: "openxr", message: "the headset's runtime refused to ${what}", expected: "XR_SUCCESS", actual, fix: "start the headset's software and the game again; if it stays, report it with this message" },
+    }
+}
+
+/// Connects to the headset's software and finds the headset. `name` is the game's, as the headset shows it.
+pub fn Session.open(name: str) -> Session needs { Raw } fails { core.Diagnostic } {
+    if !same_layout() {
+        fail core.Diagnostic { code: "xr.layout", path: "openxr", message: "packages/openxr was built from parts of two versions", expected: "the same structs in C and Blood", actual: "others", fix: "build the game again from clean" }
+    }
+    let out = [RawRuntime {}]
+    let raw = Raw.open(name, mut out)
+    if raw == 0u64 || out[0].status != FINE {
+        let why = refused(raw, out[0].status, "connect")
+        Raw.close(raw)
+        fail why
+    }
+    let r = out[0]
+    let runtime = "${std.text.from_utf8_lossy(r.name[0u64..r.name_len.to_u64()])} ${r.version_major}.${r.version_minor}.${r.version_patch}"
+    Session { state: std.hot.box_new<State>(State { raw, runtime, system: std.text.from_utf8_lossy(r.system[0u64..r.system_len.to_u64()]) }) }
+}
+
+/// Destroys what is left, the Vulkan device and instance last.
+pub fn Session.close(move s: Session) needs { Raw } {
+    let Session { state } = move s
+    Raw.close(std.hot.with_box<State, u64>(state) { x => x.raw })
+    std.hot.box_drop<State>(state)
+}
+
+/// What `Lend`, `Show` and `Pulse` take.
+pub fn Session.handle(s: Session) -> u64 { s.state }
+
+/// Makes Vulkan's instance and device for `gpu_bgpu.Session.adopt`, with what the runtime needs besides.
+pub layer Lend(handle: u64): gpu_bgpu.Lender needs { Raw } {
+    fn instance(get_proc: u64, info: u64) -> u64 fails { core.Diagnostic } {
+        let raw = std.hot.with_box<State, u64>(handle) { x => x.raw }
+        let out = [0u64]
+        let status = Raw.vk_instance(raw, get_proc, info, mut out)
+        if status != FINE { fail refused(raw, status, "make a Vulkan instance") }
+        out[0]
+    }
+    fn physical(instance: u64) -> u64 fails { core.Diagnostic } {
+        let raw = std.hot.with_box<State, u64>(handle) { x => x.raw }
+        let out = [0u64]
+        let status = Raw.vk_physical(raw, instance, mut out)
+        if status != FINE { fail refused(raw, status, "name its GPU") }
+        out[0]
+    }
+    fn device(get_proc: u64, physical: u64, info: u64) -> u64 fails { core.Diagnostic } {
+        let raw = std.hot.with_box<State, u64>(handle) { x => x.raw }
+        let out = [0u64]
+        let status = Raw.vk_device(raw, get_proc, physical, info, mut out)
+        if status != FINE { fail refused(raw, status, "make a Vulkan device") }
+        out[0]
+    }
+}
+
+priv fn State.blame(mut x: State, d: core.Diagnostic) { if x.fault is .None { x.fault = .Some(d.clone()) } }
+
+/// What a call that failed means for the frames to come.
+priv fn State.took(mut x: State, status: u32, what: str) -> bool needs { Raw } {
+    if status == FINE { return true }
+    if status == SESSION_LOST { x.renew = true; return false }
+    if status == INSTANCE_LOST { x.leave = true }
+    x.blame(refused(x.raw, status, what))
+    false
+}
+
+// --- a session and its images ---
+
+priv fn State.attach(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log, std.Unsafe, platform.Gpu } fails { core.Diagnostic } {
+    let out = [RawMade {}]
+    let status = Raw.start(x.raw, gpu_bgpu.QUEUE_FAMILY, FORMATS, mut out)
+    if status != FINE {
+        if status == FAILED && out[0].offered_count > 0u32 && said(x.raw).is_empty() {
+            let has = ["${f}" for f in out[0].offered[0u64..out[0].offered_count.to_u64()]]
+            fail core.Diagnostic {
+                code: "xr.no_format", path: "openxr", message: "the headset's runtime has no images that take linear light", expected: "VkFormat 43 (R8G8B8A8_SRGB) or 97 (R16G16B16A16_SFLOAT)", actual: std.text.join(has, ", "),
+                fix: "update the headset's software",
+            }
+        }
+        if status == INSTANCE_LOST { x.leave = true }
+        fail refused(x.raw, status, "make a session")
+    }
+    x.made = out[0]
+    let m = x.made
+    let desc = platform.TextureDesc { width: m.width, height: m.height, layers: 2u32, format: PIXELS[m.format.to_u64()], usage: platform.TEX_TARGET }
+    let n = m.image_count.to_u64()
+    x.there = true
+    try {
+        for i in 0u64..n { x.images[i] = gpu.lend_image(m.images[i], desc)? }
+        view.add_headset_images(x.images[0u64..n], desc)?
+    } catch { e => { x.release(gpu, view); fail e } }
+    x.counts.sessions += 1u64
+    x.phase = .Idle
+    x.read_facts()
+}
+
+/// Gives back the images before what they belong to is destroyed.
+priv fn State.release(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log } {
+    if !x.there { return }
+    let n = x.made.image_count.to_u64()
+    view.forget_headset_images(x.images[0u64..n])
+    gpu.return_images(x.images[0u64..n])
+    Raw.stop(x.raw)
+    x.images = [platform.TextureId {}; 16]
+    x.made = RawMade {}
+    x.there = false
+    x.runs = false
+    x.begun = false
+    x.open = false
+    x.played = false
+    x.phase = .None
+    x.unheard = .None
+    x.recentered = .None
+    x.show = xr.XrState {}
+}
+
+priv fn State.read_facts(mut x: State) needs { Raw } {
+    let f = [RawFacts {}]
+    if Raw.facts(x.raw, mut f) != FINE { return }
+    x.show.rate = f[0].rate
+    x.show.rates = f[0].rates
+    x.show.rate_count = f[0].rate_count
+    x.show.boundary = core.V2 { x: f[0].bounds_x, y: f[0].bounds_z }
+}
+
+/// Gives back everything that belongs to the GPU. Call it before the renderer and the GPU's session are closed.
+pub fn Session.detach(s: Session, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log } {
+    std.hot.with_box_mut<State, ()>(s.state) { mut x => x.release(gpu, view) }
+}
+
+// --- frames ---
+
+/// How long a headset that is gone is looked for again, and how often a runtime that refuses is asked.
+priv const RETRY_NS: u64 = 500_000_000u64
+priv const MOST_TRIES: u32 = 10u32
+
+priv fn State.hear(mut x: State) needs { Raw } {
+    let events = [RawEvent {}; 32]
+    let status = [FINE]
+    loop {
+        let n = Raw.events(x.raw, mut events, mut status).to_u64()
+        for e in events[0u64..n] {
+            match e.kind {
+                EVENT_STATE => {
+                    x.phase = xr.Phase.of(e.state)
+                    match x.phase.order() {
+                        .Begin => x.runs = x.took(Raw.begin_session(x.raw), "begin the session"),
+                        .End => { x.runs = false; let _ = x.took(Raw.end_session(x.raw), "end the session") },
+                        .Renew => x.renew = true,
+                        .Leave => x.leave = true,
+                        .Nothing => (),
+                    }
+                },
+                EVENT_INSTANCE_LOSS => { x.leave = true; x.blame(refused(x.raw, INSTANCE_LOST, "go on")) },
+                EVENT_RECENTER => { x.recentered = .Some(e.time); x.read_facts() },
+                EVENT_RATE => x.read_facts(),
+                EVENT_LOST => x.blame(core.Diagnostic {
+                    code: "xr.events_lost", severity: "warning", path: "openxr", message: "the headset's runtime had more to tell than there was room for", expected: "a frame, or a call of begin, every moment", actual: "${e.state} events were lost",
+                    fix: "do not stop the loop for long, as with loading on the thread that draws",
+                }),
+                _ => (),
+            }
+        }
+        let _ = x.took(status[0], "tell what happens")
+        if n < 32u64 { break }
+    }
+}
+
+/// Hears what happened, makes or renews the session, and waits for the next frame. All that OpenXR's states ask for is done here.
+pub fn Session.begin(s: Session, gpu: gpu_bgpu.Session, view: render.Session) -> Frame needs { Raw, bgpu.Gpu, std.Log, std.Unsafe, platform.Gpu } {
+    let x = std.hot.box_take<State>(s.state)
+    defer std.hot.box_put<State>(s.state, move x)
+    // Whatever the last frame left open.
+    if x.begun { x.finish(gpu, view) }
+    let at = std.perf.now_ns()
+    x.hear()
+    x.steps = StepTimes { events: ms_since(at) }
+    if x.leave { x.played = false; return Frame { step: .Leave } }
+    if x.renew && x.there {
+        x.counts.lost += 1u64
+        x.release(gpu, view)
+        x.retry_at = 0u64
+    }
+    x.renew = false
+    if !x.there {
+        let now = std.perf.now_ns()
+        if now < x.retry_at { return Frame { wait_ms: 10u64 } }
+        try { x.attach(gpu, view)?; x.tries = 0u32 } catch { e => {
+            x.retry_at = now + RETRY_NS
+            // Nobody knows when a headset comes back, but what is refused again and again stays so.
+            if e.code != "xr.no_headset" { x.tries += 1u32 }
+            if x.leave || x.counts.sessions == 0u64 || x.tries >= MOST_TRIES { x.leave = true; x.blame(e); return Frame { step: .Leave } }
+        } }
+        return Frame { wait_ms: 1u64 }
+    }
+    if !x.runs { x.played = false; return Frame { wait_ms: 10u64 } }
+    x.next()
+}
+
+/// Waits for the frame and begins it. Allocates nothing.
+priv fn State.next(mut x: State) -> Frame needs { Raw } {
+    let before = x.frame
+    let out = [RawFrame {}]
+    let at = std.perf.now_ns()
+    if !x.took(Raw.frame_wait(x.raw, mut out), "wait for a frame") { return Frame { wait_ms: 1u64 } }
+    x.steps.wait = ms_since(at)
+    at = std.perf.now_ns()
+    if !x.took(Raw.frame_begin(x.raw), "begin a frame") { return Frame { wait_ms: 1u64 } }
+    x.steps.begin = ms_since(at)
+    x.frame = out[0]
+    x.begun = true
+    x.open = false
+    x.asked = false
+    x.seen = false
+    x.sampled = 0u32
+    x.counts.frames += 1u64
+    let plays = x.phase.plays()
+    let passed = x.frame.time - before.time
+    let dt = 0.0f32
+    if plays && x.played && passed > 0i64 {
+        dt = (passed.to_f64() / 1.0e9f64).to_f32()
+        if x.frame.period > 0i64 { x.counts.missed += std.num.max(0i64, (passed + x.frame.period / 2i64) / x.frame.period - 1i64).to_u64() }
+    }
+    x.played = plays
+    if !plays { x.unheard = .None }
+    Frame { step: .Frame, dt, plays, draws: plays && x.frame.should_render != 0u32 }
+}
+
+/// Reads the controllers once, and where the head and the hands are at each of the `n` ticks that are due, which are `dt` seconds apart. The
+/// last one is when the frame will be seen. Call it in each frame, also with 0: what is pressed then is for the next tick. Allocates nothing.
+pub fn Session.sample(s: Session, n: u32, dt: f32) needs { Raw } {
+    std.hot.with_box_mut<State, ()>(s.state) { mut x => x.sample(n, dt) }
+}
+priv fn State.sample(mut x: State, n: u32, dt: f32) needs { Raw } {
+    x.sampled = std.num.min(n, MOST_TICKS.to_u32())
+    if !x.begun { for i in 0u64..x.sampled.to_u64() { x.inputs[i] = x.sampler.last.at_rest() }; return }
+    let k = x.sampled.to_u64()
+    let apart = (std.num.clamp(if std.f32.is_finite(dt) { dt } else { 0.0f32 }, 0.0f32, 1.0f32).to_f64() * 1.0e9f64).to_i64()
+    for i in 0u64..k { x.times[i] = x.frame.time - apart * (k - 1u64 - i).to_i64() }
+    let at = std.perf.now_ns()
+    let seen = [xr.Seen {}; 16]
+    let now = [xr.Controls {}]
+    let fine = x.took(Raw.sample(x.raw, x.times[0u64..k], mut seen[0u64..k], mut now), "say where the hands are")
+    x.steps.sample = ms_since(at)
+    if !fine { seen = [xr.Seen {}; 16]; now[0] = xr.Controls {} }
+    let hears = x.phase.hears()
+    if k == 0u64 {
+        x.unheard = if !hears { .None } else if x.unheard is .Some(u) { .Some(u.joined(now[0])) } else { .Some(now[0]) }
+        return
+    }
+    for i in 0u64..k {
+        let c = if i == 0u64 && x.unheard is .Some(u) { u.joined(now[0]) } else { now[0] }
+        x.inputs[i] = x.sampler.take(seen[i], c, hears)
+        if x.recentered is .Some(t) && x.times[i] >= t {
+            x.inputs[i] = x.inputs[i].with_recentered(true)
+            x.recentered = .None
+        }
+    }
+    x.unheard = .None
+}
+
+/// What tick `i` of this frame gets: `base`, with the headset in `xr` and the controllers as the pad of the first seat. Allocates nothing.
+pub fn Session.input(s: Session, i: u32, base: platform.InputFrame) -> platform.InputFrame {
+    std.hot.with_box_mut<State, platform.InputFrame>(s.state) { mut x => {
+        x.counts.ticks += 1u64
+        let poses = if i < x.sampled { x.inputs[i.to_u64()] } else { x.sampler.last }
+        let out = base
+        out.xr = poses
+        out.seats[0] = xr.with_pad(base.seats[0], poses)
+        out.view_w = x.made.width
+        out.view_h = x.made.height
+        out
+    } }
+}
+
+/// The facts of the machine, for a layer of `platform.Host`: the system's menu is open, or the game sleeps.
+pub fn Session.facts(s: Session, base: platform.HostFacts) -> platform.HostFacts { std.hot.with_box<State, platform.HostFacts>(s.state) { x => x.phase.facts(base) } }
+
+/// Takes the image that the eyes are drawn to, and points `render_stereo` at it. False when this frame shows nothing: then do not draw.
+pub fn Session.open_picture(s: Session, view: render.Session) -> bool needs { Raw } {
+    std.hot.with_box_mut<State, bool>(s.state) { mut x =>
+        if !x.begun || x.open || !x.phase.plays() || x.frame.should_render == 0u32 { false } else {
+            let at = std.perf.now_ns()
+            let index = [0u32]
+            let status = Raw.image_take(x.raw, mut index)
+            x.steps.image = ms_since(at)
+            if status == TIMEOUT { x.counts.late_images += 1u64; false } else if !x.took(status, "give an image") { false } else {
+                x.open = true
+                view.set_headset_image(x.images[index[0].to_u64()])
+                true
+            }
+        }
+    }
+}
+
+/// Ends the frame: with both eyes when they were drawn and the head was seen, and with nothing when not.
+pub fn Session.end(s: Session, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log } {
+    std.hot.with_box_mut<State, ()>(s.state) { mut x => x.finish(gpu, view) }
+}
+
+priv fn State.finish(mut x: State, gpu: gpu_bgpu.Session, view: render.Session) needs { Raw, bgpu.Gpu, std.Log } {
+    if !x.begun { return }
+    let drawn = false
+    if x.open {
+        if x.asked { x.steps.draw = ms_since(x.eyes_at) }
+        let at = std.perf.now_ns()
+        let n = x.made.image_count.to_u64()
+        drawn = view.headset_drawn()
+        // In the layout that OpenXR wants, also when nothing was drawn.
+        for id in x.images[0u64..n] { if view.headset_image() == id && !gpu.finish_image(id) { drawn = false } }
+        view.set_headset_image(platform.TextureId {})
+        x.steps.give = ms_since(at)
+    }
+    x.close_frame(drawn)
+}
+
+/// Allocates nothing.
+priv fn State.close_frame(mut x: State, drawn: bool) needs { Raw } {
+    let shown = drawn && x.seen
+    if x.open {
+        let at = std.perf.now_ns()
+        if !x.took(Raw.image_give(x.raw), "take an image back") { shown = false }
+        x.steps.give += ms_since(at)
+    }
+    x.open = false
+    x.begun = false
+    if shown { x.eyes_age_ms = ms_since(x.eyes_at) }
+    let at = std.perf.now_ns()
+    if !x.took(Raw.frame_end(x.raw, if shown { 1u32 } else { 0u32 }), "end a frame") { shown = false }
+    x.steps.end = ms_since(at)
+    if shown { x.counts.shown += 1u64 } else { x.counts.empty += 1u64 }
+}
+
+/// Asks the runtime to end the game, as a "Quit" of the game's menu does. `begin` says `Leave` once the headset has let go of it.
+pub fn Session.request_exit(s: Session) needs { Raw } {
+    std.hot.with_box_mut<State, ()>(s.state) { mut x => if x.runs { let _ = x.took(Raw.request_exit(x.raw), "end the game") } else { x.leave = true } }
+}
+
+/// What went wrong first since the last call. Most of it does not end the game.
+pub fn Session.take_fault(s: Session) -> Option<core.Diagnostic> { std.hot.with_box_mut<State, Option<core.Diagnostic>>(s.state) { mut x => x.fault.take() } }
+
+// --- what the game asks for ---
+
+/// `xr.Show` for `draw`. The first `eyes` of a frame asks the runtime, and the others get the same ones.
+pub layer Show(handle: u64): xr.Show needs { Raw } {
+    fn eyes(rig: platform.Pose) -> platform.StereoCamera { std.hot.with_box_mut<State, platform.StereoCamera>(handle) { mut x => x.look(rig) } }
+    fn state() -> xr.XrState { std.hot.with_box<State, xr.XrState>(handle) { x => xr.XrState { session: x.phase.session(), ..x.show } } }
+    fn set_refresh_rate(hz: f32) -> bool {
+        std.hot.with_box_mut<State, bool>(handle) { mut x => x.there && x.show.has_rate(hz) && x.took(Raw.set_rate(x.raw, hz), "change the refresh rate") }
+    }
+    /// Comes with slice 7 of ADR 0121.
+    fn set_foveation(level: xr.Foveation) -> bool { level == .Off }
+    /// They are checked and counted. Showing them comes with slice 8 of ADR 0121.
+    fn set_panels(panels: [xr.XrPanel]) {
+        std.hot.with_box_mut<State, ()>(handle) { mut x =>
+            try {
+                xr.check_panels(panels)?
+                x.panels = panels.len().to_u32()
+                if !panels.is_empty() && !x.told_panels {
+                    x.told_panels = true
+                    x.blame(core.Diagnostic {
+                        code: "xr.panels_not_shown", severity: "warning", path: "Show.set_panels", message: "packages/openxr does not show panels yet", expected: "no panels", actual: "${panels.len()}",
+                        fix: "draw the interface to a target with render_to, and show that on a mesh in the world",
+                    })
+                }
+            } catch { e => x.blame(e) }
+        }
+    }
+}
+
+priv fn State.look(mut x: State, rig: platform.Pose) -> platform.StereoCamera needs { Raw } {
+    x.rig = rig
+    if x.begun && !x.asked {
+        x.asked = true
+        x.eyes_at = std.perf.now_ns()
+        let (out, flags) = ([platform.EyeView {}; 2], [0u32])
+        let fine = x.took(Raw.eyes(x.raw, mut out, mut flags), "say where the eyes are")
+        x.steps.eyes = ms_since(x.eyes_at)
+        // Eyes that are nowhere leave the last ones for the game, and the frame is not shown.
+        if fine && flags[0] & xr.SEEN_VALID != 0u32 && xr.eyes_are_fine(out) {
+            x.eyes = out
+            x.seen = true
+        }
+    }
+    xr.eyes_at(x.eyes, rig)
+}
+
+/// `xr.Pulse` for `tick`.
+pub layer Pulse(handle: u64): xr.Pulse needs { Raw } {
+    fn pulse(hand: xr.Hand, strength: f32, hz: f32, seconds: f32) {
+        std.hot.with_box_mut<State, ()>(handle) { mut x =>
+            if x.there && x.phase.hears() {
+                try {
+                    let p = xr.shake(hand, strength, hz, seconds)?
+                    if x.took(Raw.pulse(x.raw, hand.index().to_u32(), p.strength, p.hz, p.seconds), "shake a controller") { x.counts.pulses += 1u64 }
+                } catch { e => x.blame(e) }
+            }
+        }
+    }
+}

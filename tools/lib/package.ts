@@ -20,7 +20,7 @@ export const archiveName = (version: string, target: string): string => `sausage
 export const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
 const TEMPLATE = "packages/cli/templates/";
-const BUILD_DEPS = "Run `bun tools/build_deps.ts --with voice`";
+const BUILD_DEPS = "Run `bun tools/build_deps.ts --all`";
 
 /** Whether a file of the repository goes into a release: not what only tests the engine, but all that a new game starts with. */
 export function ships(path: string): boolean {
