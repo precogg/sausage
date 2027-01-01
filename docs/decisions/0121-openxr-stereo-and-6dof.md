@@ -151,7 +151,7 @@ Each level is `Off`, `Low`, `Medium` or `High`. `PassDesc` gets `density: Textur
 | Slice | Scope / files | Needs | Acceptance proof | State |
 | --- | --- | --- | --- | --- |
 | 1 | bgpu sets viewport and scissor inside of the pass and tracks every discarded layer; layers, view masks and true sample counts in `platform.Gpu`, `gpu.Graph`, `gpu_bgpu`; both ABI numbers, SDL's C copies | — | A test of the order of commands. The probe as a test that **fails** on a wrong pixel, an error or a lost device, with 1, 2 and 4 samples, on lavapipe **and NVIDIA**. 2 samples are 2 in the attachment and the pipeline. Both layers survive store, discard and load. Old game libraries and backends are refused, and a game on SDL runs as before. If NVIDIA still faults, the slice is not done | planned |
-| 2 | `Pose`, `XrInput`, `packages/xr`, its probe, `ticks.bin`, `DevModule` for `draw`, both ABI numbers | — | Hands that move while all buttons rest replay from disk, in a new process without a window, to the same state, also after a seek and beside a network session's piece. Takes of before load, broken pieces are refused. `recentered` is seen by one tick. `Show` in a `tick` does not compile | planned |
+| 2 | `Pose`, `XrInput`, `packages/xr`, its probe, `ticks.bin`, `DevModule` for `draw`, both ABI numbers | — | Hands that move while all buttons rest replay from disk, in a new process without a window, to the same state, also after a seek and beside a network session's piece. Takes of before load, broken pieces are refused. `recentered` is seen by one tick. `Show` in a `tick` does not compile | built |
 | 3 | Rays past the middle; `render_stereo`, shader variants, `keep_shared`, full path; `packages/xr_dev` with the simulator | 1, 2 | With eyes that differ in place and are strongly skewed, also up and down, known points in the world land where a projection of its own says, and back. Each layer matches one eye drawn alone **with the same choices** within 2/255, with a `post_fx`, particles and glass. One shader draws a flat picture and the eyes in one frame, also after a reload. Flat pictures do not change. The ocean game's own shaders cook. A shipped app with `xr_dev` is refused. CPU time of a frame is at most 1.15 times that of one eye | planned |
 | 4 | `packages/openxr` on the desktop | 1, 2, 3 | Against Monado with simulated devices, without validation errors, and with the calls recorded: 0 and 3 ticks in a frame, lost tracking, lost focus (buttons are 0), a failed draw, `STOPPING`, a new session, and the same number of images and views afterwards. `xrEndFrame` gets the runtime's own eyes while the `rig` is turned. A known grey comes out as that grey. Then a PC headset | planned |
 | 5a | Quest path, `post_fx` at half size | 3 | Each refused feature has a test. Depth is right on edges and where nothing was drawn, in both eyes, with 2 and 4 samples. Half size is right at the corners and with odd sizes | planned |
@@ -189,7 +189,24 @@ Slices 1, 2 and ADR 0120's slice 1 depend on nothing and can start together.
 
 ### Slice 1
 
+In work: all but the proof on NVIDIA is there.
+
+- Recorded Vulkan calls and SPIR-V are the same with and without `MULTISAMPLE_ARRAY`, and NVIDIA's own compiler (driver 580.178.04) still makes other vertex shaders of them. Those of the runs that faulted name layer and viewport as inputs, which fits "Shader Program Header 9". It probably reads memory that it did not set; that is a conclusion, and not proven. The good runs of before may have been luck.
+- So views are off unless a session asks for them with `gpu_bgpu.Views`, and are refused on NVIDIA unless it says `unproven: true`. `compat/checks.toml` has the way to prove it there, as `stereo-nvidia`.
+- 2 samples with two layers are not proven: lavapipe here has 1, 4 and 8.
+- Textures with layers have no mipmaps and no asynchronous reads.
+- After both slices `SAUSAGE_API_VERSION` is 50 and `BACKEND_ABI` is 5.
+
 ### Slice 2
+
+2026-12-31. As planned but for this:
+
+- **`InputFrame` grew by 240 bytes,** from 440 to 680: three numbers, the head, and 25 numbers for each hand. `XrInput` and `StereoCamera` have no JSON and cannot be in a game's state, as Blood derives neither for a struct with an array. A `Pose`, an `XrHand` and an `EyeView` can. `observe.PosesView` is the JSON of an `XrInput`.
+- **In memory the poses are in the input only.** The DVR, the tape and seeking keep whole inputs, so they have the poses already. Only `ticks.bin` has them as a piece of their own, which is taken out again when a take is read. Neither the game nor its session ever sees that piece, and a game may not keep bytes under its key (`keeper.engine_key`). A take in which no tick has a headset is byte for byte as before.
+- **More is refused than numbers that are not finite:** a rotation whose length is not 1, and a trigger or a stick out of reach. In a take that is a fault. In live input the runner keeps the last poses that were fine, at rest, and tells it once (`xr.bad_pose`). The hosts of slices 3 and 4 still have to do it themselves, for a shipped app has no runner.
+- **A recenter that did not happen is told again.** When the tick that heard of it trapped, or was cut away by playing on from the past, the next live tick hears it. So does the first one after a pause.
+- **`DevModule` also got `native`.** `xr` has nothing to keep over a reload yet, so it is in the glue alone, with `NullPulse` and `NullShow`, and the program around the game does not change. Slice 3 puts `xr_dev` there. That a bridged module's layers for `draw` compile is proven with a fixture in `glue_build_tests.blood`. The draws of `[targets] editor` and `inspect` do not get `Show`.
+- An engine from before this slice plays a take with poses without them, and does not say so: it does not know the key.
 
 ### Slice 3
 

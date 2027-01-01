@@ -33,6 +33,7 @@
  * whose lines it keeps ("cached", the cache_id of the last world that was published) and whether the last "draw" was for those.
  * In 3D there is a ball around the middle of the game's picture that moves a little, and a box behind it at even ticks. In the right pane
  * there is a post.
+ * Built with KEEPER and XR its state also follows the poses of a headset: see State.
  * Built with TABLE it takes a table of that version only, as packages/guest did when the version was that.
  */
 #include <stdlib.h>
@@ -47,13 +48,18 @@
 #endif
 
 typedef struct { uint32_t words[16]; } Seat;
-typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[256]; } Input;
-_Static_assert(offsetof(Input, view_w) == 260, "platform.InputFrame");
+/* platform.XrInput: head and hands begin after three numbers, and a hand has 25. */
+typedef struct { uint32_t flags, buttons, touches; float head[7]; struct { uint32_t flags; float grip[7], aim[7], velocity[3], spin[3], trigger, squeeze, stick_x, stick_y; } hands[2]; } Xr;
+typedef struct { Seat seats[4]; uint32_t quit, view_w, rest[44]; Xr xr; } Input;
+_Static_assert(offsetof(Input, view_w) == 260 && offsetof(Input, xr) == 440 && sizeof(Xr) == 240 && sizeof(Input) == 680, "platform.InputFrame");
 typedef struct { uint32_t device_id; uint64_t fingerprint; uint32_t family, connected; float move_x, move_y, look_x, look_y; uint32_t buttons, ui_buttons; } Pad;
 _Static_assert(sizeof(Pad) == 48, "platform.RawPadState");
 #ifdef SEATS
 /* calls: the ticks that seated pads; keys: the family on seat 0 of the frame as polled, before the game seats it */
 typedef struct { uint64_t x, ticks, body; uint64_t print[4]; uint32_t device[4], lost[4], calls, keys; } State;
+#elif defined(XR)
+/* and hands: all that the poses ever were; told: how often the play space was recentered; now: the y of the right hand, in mm */
+typedef struct { uint64_t x, ticks, body, heard, hands, told, now; } State;
 #elif defined(KEEPER)
 typedef struct { uint64_t x, ticks, body, heard; } State; /* heard: what the last tick was given */
 #else
@@ -253,6 +259,13 @@ EXPORT uint32_t sausage_game_tick(uint64_t inst) {
 #ifdef KEEPER
     hear(in.view_w);
 #endif
+#ifdef XR
+    uint32_t words[sizeof(Xr) / 4];
+    memcpy(words, &in.xr, sizeof words);
+    for (size_t i = 0; i < sizeof words / 4; ++i) g_state.hands = (g_state.hands * 31 + words[i]) % 1000003;
+    g_state.told += in.xr.flags >> 3 & 1;
+    g_state.now = (uint64_t)(in.xr.hands[1].grip[1] * 1000.0f + 0.5f);
+#endif
 #ifdef FRAME
     if (g_frames != 1 || g_frame_of != g_state.ticks) g_state.x += 500;
     g_frames = 0, g_width = in.view_w;
@@ -366,6 +379,8 @@ EXPORT uint64_t sausage_game_save(uint64_t inst, uint32_t what) {
 #ifdef SEATS
     else if (what == 1) g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"x\":%llu,\"ticks\":%llu,\"seats\":[%u,%u,%u,%u],\"lost\":[%u,%u,%u,%u],\"calls\":%u,\"keys\":%u}", (unsigned long long)g_state.x, (unsigned long long)g_state.ticks,
         (unsigned)(g_state.print[0] & 0xff), (unsigned)(g_state.print[1] & 0xff), (unsigned)(g_state.print[2] & 0xff), (unsigned)(g_state.print[3] & 0xff), g_state.lost[0], g_state.lost[1], g_state.lost[2], g_state.lost[3], g_state.calls, g_state.keys);
+#elif defined(XR)
+    else if (what == 1) g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"x\":%llu,\"ticks\":%llu,\"heard\":%llu,\"hands\":%llu,\"told\":%llu,\"now\":%llu}", (unsigned long long)g_state.x, (unsigned long long)g_state.ticks, (unsigned long long)g_state.heard, (unsigned long long)g_state.hands, (unsigned long long)g_state.told, (unsigned long long)g_state.now);
 #elif defined(KEEPER)
     else if (what == 1) g_len = (uint64_t)snprintf(g_out, sizeof g_out, "{\"x\":%llu,\"ticks\":%llu,\"heard\":%llu}", (unsigned long long)g_state.x, (unsigned long long)g_state.ticks, (unsigned long long)g_state.heard);
 #else

@@ -365,6 +365,8 @@ void sausage_sdl_poll_input(uint64_t ctx, SgInputFrame *out, size_t out_len) { s
 void sausage_sdl_poll_input_after(uint64_t ctx, uint32_t keys, uint32_t text, SgInputFrame *out, size_t out_len) {
     if (out_len == 0) return;
     memset(out, 0, sizeof(*out));
+    out->xr.head.rot[3] = 1.0f;
+    for (int i = 0; i < 2; ++i) out->xr.hands[i].grip.rot[3] = out->xr.hands[i].aim.rot[3] = 1.0f;
     SgSdl *s = sdl_of(ctx);
 
     // Explicitly: SDL_PollEvent skips it while older events wait, which would report the devices a frame late.
