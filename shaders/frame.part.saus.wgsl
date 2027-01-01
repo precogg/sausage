@@ -22,7 +22,7 @@ struct Frame {
     right: vec4f,     // xyz: at one metre ahead, from the middle of the pane to its right edge
     up: vec4f,        // the same, to its top edge
     time: vec4f,      // x: Environment.seconds
-    game: array<vec4f, 4>, // Environment.game_0..3
+    game: array<vec4f, 16>, // Environment.game_0..15
     // The sun's shadow map: a square of 1, 2x1 or 2x2 tiles, one for each cascade.
     cascades: array<mat4x4f, 4>, // from the world to uv and depth in the whole map
     cascade_ends: vec4f,         // metres ahead of the camera

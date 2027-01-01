@@ -3,9 +3,9 @@
 struct VertOut {
     // As Surface in mesh_io.part.saus.wgsl, which cannot be a field here.
     @location(0) @interpolate(perspective, centroid) world: vec3f,
-    @location(1) normal: vec3f,
-    @location(2) uv: vec2f,
-    @location(3) uv2: vec2f,
+    @location(1) @interpolate(perspective, centroid) normal: vec3f,
+    @location(2) @interpolate(perspective, centroid) uv: vec2f,
+    @location(3) @interpolate(perspective, centroid) uv2: vec2f,
     @location(4) @interpolate(flat) inst: vec4u,
     @location(5) @interpolate(flat) param: vec4f,
     @location(6) extra_0: vec4f,

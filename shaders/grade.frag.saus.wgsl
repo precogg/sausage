@@ -20,6 +20,7 @@ struct Grade {
     vignette: vec4f,  // w: how much
     shape: vec4f,     // xy: the vignette's inner and outer edge; z: aberration, as a part of the pane's width
     flash: vec4f,     // w: how much
+    pre_gain: vec4f,  // rgb: a filter before the lens, along with the exposure
 }
 
 @slot(0) var<uniform> stage: Stage;
@@ -75,7 +76,7 @@ fn from_table(c: vec3f, n: f32) -> vec3f {
 }
 
 fn lit(c: vec3f) -> vec3f {
-    let light = c * grade.tone.x;
+    let light = c * grade.tone.x * grade.pre_gain.rgb;
     let balanced = max(vec3f(dot(grade.balance_r.xyz, light), dot(grade.balance_g.xyz, light), dot(grade.balance_b.xyz, light)), vec3f(0.0));
     return curve(grade.tone.z, grade.tone.y, balanced);
 }
