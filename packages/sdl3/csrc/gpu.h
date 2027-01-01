@@ -27,7 +27,7 @@ enum { SG_BUFFER, SG_TEXTURE, SG_SAMPLER, SG_SHADER, SG_PIPELINE, SG_KIND_COUNT 
 
 typedef struct SgTextureDesc { uint32_t width, height, format, samples, mipmaps, usage; } SgTextureDesc;
 typedef struct SgBufferDesc { uint32_t bytes, usage; } SgBufferDesc;
-typedef struct SgSamplerDesc { uint32_t linear, repeat, compare, anisotropy; } SgSamplerDesc;
+typedef struct SgSamplerDesc { uint32_t linear, repeat, compare, anisotropy; float max_lod; } SgSamplerDesc;
 // `format` is platform.ShaderFormat's: SPIR-V, DXIL, MSL.
 enum { SG_SHADER_SPIRV, SG_SHADER_DXIL, SG_SHADER_MSL, SG_SHADER_FORMAT_COUNT };
 typedef struct SgShaderDesc { uint32_t stage, samplers, storage_buffers, uniform_buffers, format; } SgShaderDesc;

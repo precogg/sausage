@@ -1,5 +1,6 @@
 #include "gpu.h"
 
+#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1134,6 +1135,7 @@ uint32_t sg_gpu_texture_from_png(SgGpu *g, const uint8_t *png, size_t len, bool 
 }
 
 uint32_t sg_gpu_sampler(SgGpu *g, const SgSamplerDesc *d) {
+    if (!(d->max_lod >= 0.0f && d->max_lod <= FLT_MAX)) return sg_fail("gpu.bad_sampler", "max_lod must be finite and non-negative");
     const SDL_GPUSamplerAddressMode wrap = d->repeat ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT : SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     const SDL_GPUFilter filter = d->linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
     SDL_GPUSampler *s = SDL_CreateGPUSampler(g->dev, &(SDL_GPUSamplerCreateInfo){
@@ -1141,7 +1143,7 @@ uint32_t sg_gpu_sampler(SgGpu *g, const SgSamplerDesc *d) {
         .mipmap_mode = d->linear ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
         .address_mode_u = wrap, .address_mode_v = wrap, .address_mode_w = wrap,
         .enable_compare = d->compare != 0, .compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
-        .max_lod = d->linear ? 16.0f : 0.0f,
+        .max_lod = d->linear ? d->max_lod : 0.0f,
         .enable_anisotropy = d->linear && d->anisotropy > 1, .max_anisotropy = (float)SDL_min(d->anisotropy, 16u),
     });
     return s ? add_slot(g, SG_SAMPLER, (Slot){ .as.sampler = s }) : gpu_fail("gpu.out_of_memory");
