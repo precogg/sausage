@@ -33,17 +33,37 @@ cpSync(join(bin, "sysroot/usr/include/android"), join(inc, "android"), { recursi
 cpSync(join(bin, "sysroot/usr/include/jni.h"), join(inc, "jni.h"));
 writeFileSync(join(inc, "sys/system_properties.h"), "#pragma once\n#define PROP_VALUE_MAX 92\nint __system_property_get(const char *, char *);\n");
 writeFileSync(join(out, "activity_here.c"), readFileSync(join(host, "csrc/activity.c"), "utf8").replace(/dlopen\("lib\w+\.so", RTLD_NOW\)/g, "dlopen(NULL, RTLD_NOW)"));
-const words = ["__ANDROID__", "__ANDROID_API__=35", "__INTRODUCED_IN(x)=", "__BEGIN_DECLS=", "__END_DECLS=", "__NDK_FPABI__=", "__RENAME_IF_FILE_OFFSET64(x)="].map((x) => `-D${x}`);
+const words = ["_GNU_SOURCE", "__ANDROID__", "__ANDROID_API__=35", "__INTRODUCED_IN(x)=", "__BEGIN_DECLS=", "__END_DECLS=", "__NDK_FPABI__=", "__RENAME_IF_FILE_OFFSET64(x)="].map((x) => `-D${x}`);
+const java = new Set<string>();
 for (const sanitizer of ["", "thread", "address,undefined"]) {
   const exe = join(out, `activity_${sanitizer.split(",")[0] || "plain"}`);
-  const files = [join(host, "tests/activity.c"), join(out, "activity_here.c"), join(host, "csrc/queue.c"), join(host, "csrc/log.c")];
+  const files = [join(host, "tests/activity.c"), join(out, "activity_here.c"), join(host, "csrc/queue.c"), join(host, "csrc/log.c"), join(host, "csrc/input.c"), join(host, "csrc/system.c")];
   run(["clang", "-g", "-w", "-rdynamic", ...words, `-I${inc}`, `-I${join(host, "csrc")}`, ...(sanitizer ? [`-fsanitize=${sanitizer}`] : []), "-o", exe, ...files, "-lpthread", "-ldl"]);
   const said = run([exe]);
   need(said, "30 windows went, none was used after that");
+  for (const m of said.matchAll(/^java (\S+) (\S+) (\S+)$/gm)) java.add(m.slice(1).join(" "));
   if (/Sanitizer|runtime error/.test(said)) fail(said);
   if (!sanitizer) need(run([exe, "fault"], { ok: false }), "7 sausage: the game stopped with a fault: made on purpose");
 }
 console.log("activity: 30 windows went and came in 3 activities, also under the thread and address sanitizers, and a fault is in the log");
+
+// The system's classes have no source here, but the SDK has their signatures: a wrong letter in one would only show on a device.
+const platforms = join(sdk, "platforms");
+for (const level of ["android-32", "android-34", "android-36"]) {
+  const jar = join(platforms, level, "android.jar");
+  if (!existsSync(jar)) { console.log(`no ${level} here to look up what is asked of Java`); continue; }
+  const asked = [...java].map((x) => x.split(" ").map((w) => w.replace("android/app/NativeActivity", "android/content/Context")));
+  const classes = [...new Set(asked.map((a) => a[0].replaceAll("/", ".")))];
+  const sections = run(["javap", "-s", "-cp", jar, ...classes]).split("Compiled from ");
+  for (const [owner, name, type] of asked) {
+    const dotted = owner.replaceAll("/", ".");
+    const section = sections.find((x) => x.includes(`class ${dotted.replaceAll("$", ".")} `) || x.includes(`class ${dotted} `)) ?? fail(`${level} has no ${dotted}`);
+    const ok = name === "<init>" ? section.includes(`descriptor: ${type}`) : new RegExp(`[ .]${name}\\([^\n]*\n +descriptor: ${type.replace(/[()[$/]/g, "\\$&")}(\n|$)`).test(section);
+    if (!ok) fail(`${level}: ${dotted} has no ${name}${type}`);
+  }
+}
+if (java.size < 15) fail(`only ${java.size} methods were asked for`);
+console.log(`java: ${java.size} methods are in the SDK as they are called, and a throw in any call is got over`);
 
 // 2. The APKs of the example, looked at by the SDK's own tools and not by the command that made them.
 const cli = join(ROOT, process.platform === "win32" ? "build/sausage.exe" : "build/sausage");

@@ -6,12 +6,10 @@
 /* A desktop has no activity. `Session.open` says so. */
 uint64_t sausage_android_queue(void) { return 0; }
 void sausage_android_create(uint64_t activity) { (void)activity; }
-void sausage_android_idle(void) {}
 void sausage_android_system(uint64_t *out, size_t room) { for (size_t i = 0; i < room; i++) out[i] = 0; }
 void sausage_android_java(uint64_t *out, size_t room) { for (size_t i = 0; i < room; i++) out[i] = 0; }
 uint32_t sausage_android_property(const char *name, char *out, size_t room) { (void)name, (void)out, (void)room; return 0; }
 #else
-#include <android/input.h>
 #include <android/log.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
@@ -36,14 +34,14 @@ __attribute__((visibility("hidden"))) int statx(int dir, const char *path, int f
 
 /* Blood links only what a package names for all systems, and a desktop has neither library. They are in every app's reach. */
 #define IN_ANDROID(X) \
-    X(ANativeActivity_finish) X(ANativeWindow_getWidth) X(ANativeWindow_getHeight) X(AInputQueue_getEvent) X(AInputQueue_preDispatchEvent) X(AInputQueue_finishEvent)
+    X(ANativeActivity_finish) X(ANativeWindow_getWidth) X(ANativeWindow_getHeight)
 #define FIELD(name) __typeof__(name) *name;
 static struct { IN_ANDROID(FIELD) __typeof__(__android_log_write) *log_write; void *android; } sys;
 
 static const char TAG[] = "sausage";
 static void tell(const char *line) { if (sys.log_write) sys.log_write(ANDROID_LOG_INFO, TAG, line); }
 /* The message ends up in the log and in the system's report of the crash. */
-__attribute__((noreturn)) static void stop(const char *why, const char *more) {
+__attribute__((noreturn)) void sausage_android_stop(const char *why, const char *more) {
     char line[1024];
     snprintf(line, sizeof line, "%s%s", why, more);
     if (sys.log_write) sys.log_write(ANDROID_LOG_FATAL, TAG, line);
@@ -51,6 +49,9 @@ __attribute__((noreturn)) static void stop(const char *why, const char *more) {
     if (note) note(line);
     abort();
 }
+
+#define stop sausage_android_stop
+void *sausage_android_library(void) { return sys.android; }
 
 static void find_functions(void) {
     void *log = dlopen("liblog.so", RTLD_NOW), *android = dlopen("libandroid.so", RTLD_NOW);
@@ -73,9 +74,7 @@ static struct {
     uint64_t queue;
     pthread_t thread;
     int running;
-    pthread_mutex_t input_lock;
-    AInputQueue *input;
-} g = { .input_lock = PTHREAD_MUTEX_INITIALIZER };
+} g;
 
 /* ---- The log */
 
@@ -150,13 +149,8 @@ static void on_resized(ANativeActivity *a, ANativeWindow *w) { (void)a; put_wind
 /* The window is gone once this returns, so it waits for as long as the game draws there. */
 static void on_window_gone(ANativeActivity *a, ANativeWindow *w) { (void)a; put_window(EV_WINDOW_GONE, w, SAUSAGE_ANDROID_FOREVER); }
 
-static void set_input(AInputQueue *q) {
-    pthread_mutex_lock(&g.input_lock);
-    g.input = q;
-    pthread_mutex_unlock(&g.input_lock);
-}
-static void on_input(ANativeActivity *a, AInputQueue *q) { (void)a; set_input(q); }
-static void on_input_gone(ANativeActivity *a, AInputQueue *q) { (void)a, (void)q; set_input(NULL); }
+static void on_input(ANativeActivity *a, AInputQueue *q) { (void)a; sausage_android_set_input(q); }
+static void on_input_gone(ANativeActivity *a, AInputQueue *q) { (void)a, (void)q; sausage_android_set_input(NULL); }
 
 static void on_destroy(ANativeActivity *a) {
     put(EV_DESTROY, 0, 0);
@@ -203,17 +197,7 @@ void sausage_android_create(uint64_t activity) {
 
 uint64_t sausage_android_queue(void) { return g.queue; }
 
-/* Nobody reads input yet. An event that stays in the queue for 5 seconds makes the system end the app, and one that is not handled does
- * what it does anyway, such as leaving with Back. */
-void sausage_android_idle(void) {
-    AInputEvent *e = NULL;
-    pthread_mutex_lock(&g.input_lock);
-    while (g.input && sys.AInputQueue_getEvent(g.input, &e) >= 0) {
-        if (sys.AInputQueue_preDispatchEvent(g.input, e)) continue;
-        sys.AInputQueue_finishEvent(g.input, e, 0);
-    }
-    pthread_mutex_unlock(&g.input_lock);
-}
+ANativeActivity *sausage_android_activity(void) { return g.activity; }
 
 /* Bytes of memory in use, the thermal status and 1 when it is known, and lines in the log. */
 void sausage_android_system(uint64_t *out, size_t room) {

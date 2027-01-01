@@ -1,0 +1,134 @@
+/// The pump's part for input and sound: events to pads and back to the system, pads that come and go, and whose turn it is to sound.
+namespace android_host
+
+/// What only Java knows, and the queue of keys and motions. In csrc/input.c and csrc/system.c.
+pub shareable extern service Device {
+    /// Up to 32 events. Unless it gave 0, `input_done` has to follow: until then Android may not take the queue away.
+    fn input_take(mut out: [InputEvent]) -> u32 = "sausage_android_input_take"
+    /// For each of them 1 when it was of use, and 0 to hand it back.
+    fn input_done(used: [u32]) = "sausage_android_input_done"
+    fn devices(mut out: [i32]) -> u32 = "sausage_android_devices"
+    fn pad(id: i32, mut out: [PadInfo]) = "sausage_android_pad"
+    fn focus(want: u32) -> u32 = "sausage_android_focus"
+    fn facts(mut out: [u32]) = "sausage_android_facts"
+}
+
+/// How often it looks for pads that came or went, in nanoseconds, and asks again for the sound that another app has.
+priv const LOOK_EVERY: u64 = 500000000
+priv const ASK_EVERY: u64 = 1000000000
+
+@derive(Copy, Eq, std.Json)
+pub struct InputStats {
+    pub pads: u32 = 0u32
+    pub pads_came: u32 = 0u32
+    /// Keys and motions that moved a pad, and those that went back to the system.
+    pub used: u64 = 0
+    pub handed_back: u64 = 0
+}
+
+struct Inputs {
+    pads: Pads = Pads {}
+    /// All devices of the last look, pads or not, so that each is asked once what it is.
+    known: [i32; 32] = [0i32; 32]
+    looked: Option<u64> = .None
+    stats: InputStats = InputStats {}
+}
+
+fn Inputs.ask(mut s: Inputs, id: i32) -> bool needs { Device } {
+    let info = [PadInfo {}]
+    Device.pad(id, mut info)
+    let fresh = info[0].id != 0i32 && s.pads.slot(id) is .None
+    let has = s.pads.plug(info[0])
+    if fresh && has { s.stats.pads_came += 1u32 }
+    has
+}
+
+fn Inputs.look(mut s: Inputs, now: u64) needs { Device } {
+    if s.looked is .Some(at) && now - at < LOOK_EVERY { return }
+    s.looked = .Some(now)
+    let ids = [0i32; 32]
+    let n = Device.devices(mut ids).to_u64()
+    s.pads.keep(ids[0..n])
+    for i in 0..n { if !s.known.any({ k => k == ids[i] }) { let _ = s.ask(ids[i]) } }
+    s.known = ids
+}
+
+/// All that waits. A pad that speaks before a look has found it is asked for at once.
+fn Inputs.read(mut s: Inputs, now: u64) needs { Device } {
+    s.pads.begin()
+    s.look(now)
+    let events = [InputEvent {}; 32]
+    while true {
+        let n = Device.input_take(mut events).to_u64()
+        if n == 0 { break }
+        let used = [0u32; 32]
+        for i in 0..n {
+            let e = events[i]
+            if from_pad(e.source) && s.pads.slot(e.device) is .None { let _ = s.ask(e.device) }
+            if s.pads.take(e) { used[i] = 1u32; s.stats.used += 1 } else { s.stats.handed_back += 1 }
+        }
+        Device.input_done(used[0..n])
+    }
+}
+
+/// Whether the game may sound. Android has one app at a time that it listens to.
+@derive(Copy, Eq, std.Json, std.Show)
+pub enum Focus {
+    /// The game has not asked, with `Session.use_sound`, or Android does not say: then it may.
+    Open
+    Granted
+    /// Somebody else has it, as during a call. It is asked for again each second.
+    Refused
+    /// Given back, as the game sleeps.
+    Released
+}
+
+struct Sound { on: bool = false, focus: Focus = .Open, asked: u64 = 0, again: bool = false }
+
+fn Sound.follow(mut s: Sound, now: u64, running: bool) needs { Device } {
+    let want = s.on && running
+    if !want {
+        if s.focus is .Granted { let _ = Device.focus(0u32) }
+        s.focus = if s.on { .Released } else { .Open }
+        return
+    }
+    let due = match s.focus { .Open => s.asked == 0, .Released => true, .Refused => now - s.asked >= ASK_EVERY, .Granted => false }
+    // Nobody tells when another app takes it while this one is in front. When the window is ours again, the sound has to be too.
+    if !due && !s.again { return }
+    s.again = false
+    s.asked = now
+    s.focus = match Device.focus(1u32) { 0u32 => .Refused, 1u32 => .Granted, _ => .Open }
+}
+
+/// For a game with sound: from now on the host asks Android for the audio focus while the game runs, so that music of other apps stops, and
+/// gives it back when the game sleeps.
+pub fn Session.use_sound(s: Session, on: bool = true) needs { Device, Android } {
+    let o = std.hot.box_take<State>(s.handle)
+    defer std.hot.box_put(s.handle, move o)
+    o.sound.on = on
+    o.sound.asked = 0
+    o.sound.follow(Android.now(), o.life.phase is .Running)
+}
+/// False while the game sleeps, and while Android gives the sound to somebody else. After each pump:
+/// `output.set_active(host.may_sound())`, with the `audio_baudio_native.Output`.
+pub fn Session.may_sound(s: Session) -> bool { std.hot.with_box<State, bool>(s.handle) { o => o.life.phase is .Running && !(o.sound.focus is .Refused | .Released) } }
+
+/// Up to 8 pads, each in its slot until it is unplugged, as `sdl3.Session.poll_raw_pads`. Returns how many there are. They are as the last pump
+/// has found them.
+pub fn Session.poll_raw_pads(s: Session, mut out: [platform.RawPadState; 8]) -> u32 {
+    out = std.hot.with_box<State, [platform.RawPadState; 8]>(s.handle) { o => o.inputs.pads.raw() }
+    std.hot.with_box<State, u32>(s.handle) { o => o.inputs.pads.count() }
+}
+/// Off when the game gives the pads their seats (ADR 0072). Then `Input.poll` has none.
+pub fn Session.set_auto_seats(s: Session, on: bool) { std.hot.with_box_mut<State, ()>(s.handle) { mut o => o.inputs.pads.own_seats = !on } }
+
+/// Pads in their seats. There is no keyboard: its keys go back to the system.
+pub layer Input(handle: u64): platform.Input {
+    fn poll() -> platform.InputFrame {
+        std.hot.with_box<State, platform.InputFrame>(handle) { o =>
+            platform.InputFrame { seats: o.inputs.pads.seated(), view_w: o.window.pixel_w, view_h: o.window.pixel_h, quit: if o.quit { 1u32 } else { 0u32 } }
+        }
+    }
+    fn bind_keys(bindings: [platform.KeyBinding]) fails { core.Diagnostic } { platform.check_key_bindings(bindings)? }
+    fn key_label(scancode: u16, mut out: [u8]) -> u32 { 0u32 }
+}
