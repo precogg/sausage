@@ -25,7 +25,7 @@ enum { SG_ADAPTER_UNKNOWN, SG_ADAPTER_INTEGRATED, SG_ADAPTER_DISCRETE, SG_ADAPTE
 enum { SG_LOAD_CLEAR, SG_LOAD_LOAD, SG_LOAD_DISCARD };
 enum { SG_BUFFER, SG_TEXTURE, SG_SAMPLER, SG_SHADER, SG_PIPELINE, SG_KIND_COUNT };
 
-typedef struct SgTextureDesc { uint32_t width, height, format, samples, mipmaps, usage; } SgTextureDesc;
+typedef struct SgTextureDesc { uint32_t width, height, format, samples, mipmaps, usage, layers; } SgTextureDesc;
 typedef struct SgBufferDesc { uint32_t bytes, usage; } SgBufferDesc;
 typedef struct SgSamplerDesc { uint32_t linear, repeat, compare, anisotropy; float max_lod; } SgSamplerDesc;
 // `format` is platform.ShaderFormat's: SPIR-V, DXIL, MSL.
@@ -42,6 +42,7 @@ typedef struct SgPipelineDesc {
     uint32_t stencil;
     uint32_t depth_compare;
     float depth_bias;
+    uint32_t view_mask; // SDL_GPU has no views, so anything but 0 is refused
 } SgPipelineDesc;
 // How a pipeline is: in `ms`, what the driver took once it is known.
 enum { SG_PIPELINE_REFUSED, SG_PIPELINE_PENDING, SG_PIPELINE_MADE };
@@ -58,6 +59,7 @@ typedef struct SgPassDesc {
     float view[4];
     uint32_t first_draw, draw_count;
     uint8_t label[24];
+    uint32_t view_mask;
 } SgPassDesc;
 typedef struct SgDrawCall {
     uint32_t pipeline;
@@ -73,7 +75,7 @@ typedef struct SgDrawCall {
 } SgDrawCall;
 // `driver` is platform.GpuDriver's.
 enum { SG_DRIVER_NONE, SG_DRIVER_VULKAN, SG_DRIVER_D3D12, SG_DRIVER_METAL };
-typedef struct SgGpuCaps { uint32_t samples, sample_mask, driver, shader_format, packed_sample_mask; } SgGpuCaps;
+typedef struct SgGpuCaps { uint32_t samples, sample_mask, driver, shader_format, packed_sample_mask, max_views, layered_sample_mask; } SgGpuCaps;
 typedef struct SgScreenSize { uint32_t width, height, ready, failed; } SgScreenSize;
 
 typedef struct SgGpuStats {

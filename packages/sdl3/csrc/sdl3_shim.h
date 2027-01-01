@@ -40,6 +40,21 @@ typedef struct SgKeyBinding {
     uint32_t buttons, ui_buttons, sticks;
 } SgKeyBinding;
 
+// platform.Pose, platform.XrHand and platform.XrInput. SDL knows no headset, so a frame from here always has none: all 0, and
+// the rotations 1 in their last number.
+typedef struct SgPose { float pos[3], rot[4]; } SgPose;
+typedef struct SgXrHand {
+    uint32_t flags;
+    SgPose grip, aim;
+    float velocity[3], spin[3];
+    float trigger, squeeze, stick_x, stick_y;
+} SgXrHand;
+typedef struct SgXrInput {
+    uint32_t flags, buttons, touches;
+    SgPose head;
+    SgXrHand hands[2];
+} SgXrInput;
+
 typedef struct SgInputFrame {
     SgSeatInput seats[SG_SEATS];
     uint32_t quit;
@@ -50,6 +65,7 @@ typedef struct SgInputFrame {
     uint8_t text[SG_TEXT];
     uint32_t text_len;
     uint32_t dropped;
+    SgXrInput xr;
 } SgInputFrame;
 
 typedef struct SgRawPad {

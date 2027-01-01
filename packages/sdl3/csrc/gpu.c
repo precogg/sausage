@@ -510,7 +510,7 @@ bool sg_gpu_resize_headless(SgGpu *g, uint32_t width, uint32_t height) {
 
 // --- device ---
 
-SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask, g->driver, g->shader_format, g->packed_sample_mask }; }
+SgGpuCaps sg_gpu_caps(const SgGpu *g) { return (SgGpuCaps){ g->samples, g->sample_mask, g->driver, g->shader_format, g->packed_sample_mask, .max_views = 1 }; }
 
 uint64_t sg_gpu_passed(const SgGpu *g, uint8_t *out, size_t len) {
     const size_t n = SDL_min(SDL_strlen(g->passed), len);
@@ -628,7 +628,7 @@ SgGpu *sg_gpu_create(SDL_Window *window, uint32_t width, uint32_t height, uint32
     static const SDL_GPUTextureFormat STENCILS[] = { SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT };
     for (size_t i = 0; i < SDL_arraysize(STENCILS) && g->stencil_format == SDL_GPU_TEXTUREFORMAT_INVALID; ++i)
         if (SDL_GPUTextureSupportsFormat(g->dev, STENCILS[i], SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) g->stencil_format = STENCILS[i];
-    g->screen.desc = (SgTextureDesc){ .width = width, .height = height, .format = SG_FMT_SCREEN, .samples = 1, .usage = SG_TEX_TARGET };
+    g->screen.desc = (SgTextureDesc){ .width = width, .height = height, .format = SG_FMT_SCREEN, .samples = 1, .usage = SG_TEX_TARGET, .layers = 1 };
     if (window) {
         if (!can_ask_about_window(g)) {
             const char *name = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(g->dev), SDL_PROP_GPU_DEVICE_NAME_STRING, "this GPU");
@@ -899,6 +899,8 @@ uint32_t sg_gpu_texture(SgGpu *g, const SgTextureDesc *d, const uint8_t *data, s
     const bool depth = is_depth(d->format), multisampled = d->samples > 1;
     if (!d->width || !d->height || d->width > 16384 || d->height > 16384)
         return sg_fail("texture.bad_size", "%ux%u is not a texture size", d->width, d->height);
+    if (!d->layers) return sg_fail("texture.bad_layers", "a texture has one layer or more");
+    if (d->layers > 1) return sg_fail("gpu.no_views", "SDL_GPU cannot draw to %u layers in one pass", d->layers);
     if (d->format == SG_FMT_NONE || d->format == SG_FMT_SCREEN || d->format >= SG_FMT_COUNT) return sg_fail("texture.bad_format", "a texture cannot be %s", format_name(d->format));
     if (!has_samples(g, d->samples)) return sg_fail("texture.bad_format", "%u samples are not supported here", d->samples);
     if (d->format == SG_FMT_RG11B10F && (d->usage & SG_TEX_TARGET) && !(g->packed_sample_mask & d->samples))
@@ -1138,7 +1140,7 @@ uint32_t sg_gpu_texture_from_png(SgGpu *g, const uint8_t *png, size_t len, bool 
     if (!loaded) loaded = SDL_LoadPNG_IO(SDL_IOFromConstMem(png, len), true);
     if (!loaded) return sg_fail("texture.bad_png", "%s", SDL_GetError());
     const SgTextureDesc d = {
-        (uint32_t)loaded->w, (uint32_t)loaded->h, srgb ? SG_FMT_RGBA8_SRGB : SG_FMT_RGBA8, 1, mipmaps, SG_TEX_SAMPLED,
+        (uint32_t)loaded->w, (uint32_t)loaded->h, srgb ? SG_FMT_RGBA8_SRGB : SG_FMT_RGBA8, 1, mipmaps, SG_TEX_SAMPLED, 1,
     };
     if (loaded->format == SDL_PIXELFORMAT_RGBA32 && loaded->pitch == loaded->w * 4) {
         const uint32_t id = sg_gpu_texture(g, &d, loaded->pixels, (size_t)loaded->pitch * d.height);
@@ -1213,6 +1215,7 @@ uint32_t sg_gpu_shader(SgGpu *g, const SgShaderDesc *d, const uint8_t *code, siz
 }
 
 uint32_t sg_gpu_pipeline(SgGpu *g, const SgPipelineDesc *d, const SgVertexAttr *attrs, size_t attr_count) {
+    if (d->view_mask) return sg_fail("gpu.no_views", "SDL_GPU has no views, and the pipeline is for a view mask of %u", d->view_mask);
     static const struct { SDL_GPUVertexElementFormat format; uint32_t bytes; } FORMATS[] = {
         { SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 4 }, { SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 8 },
         { SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 12 }, { SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16 },
@@ -1541,6 +1544,7 @@ static bool drawable(const Texture *t, bool depth) {
 static const char *pass_fault(SgGpu *g, const SgFrame *f, const SgPassDesc *p) {
     const Texture *color = texture_of(g, p->color), *depth = texture_of(g, p->depth), *resolve = texture_of(g, p->resolve);
     if (!p->color && !p->depth) return "it draws to nothing";
+    if (p->view_mask) return "SDL_GPU has no views, and it has a view mask";
     if ((p->color && !drawable(color, false)) || (p->depth && !drawable(depth, true))) return "a target is missing or cannot be drawn to";
     if (color && depth && (color->desc.width != depth->desc.width || color->desc.height != depth->desc.height || color->desc.samples != depth->desc.samples))
         return "color and depth differ in size or samples";

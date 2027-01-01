@@ -117,7 +117,7 @@ static void fill(uint32_t *out, uint32_t bytes, uint32_t seed) {
 }
 
 static SgTextureDesc picture_of(uint32_t w, uint32_t h, bool mipmaps) {
-    return (SgTextureDesc){ .width = w, .height = h, .format = SG_FMT_RGBA8, .samples = 1, .mipmaps = mipmaps, .usage = SG_TEX_SAMPLED };
+    return (SgTextureDesc){ .width = w, .height = h, .format = SG_FMT_RGBA8, .samples = 1, .mipmaps = mipmaps, .usage = SG_TEX_SAMPLED, .layers = 1 };
 }
 static Sent send_picture(SgGpu *g, uint32_t w, uint32_t h, bool mipmaps, uint32_t seed) {
     Sent s = { .bytes = w * h * 4, .seed = seed, .picture = true };
@@ -417,9 +417,9 @@ static void frame_without_memory(SgGpu *g) {
 static void reuse_targets(SgGpu *g) {
     doing = "resolve and discard into graph-owned targets";
     if (g->samples == 1) return;
-    const SgTextureDesc many = { 64, 64, SG_FMT_RGBA8, g->samples, 0, SG_TEX_TARGET };
-    const SgTextureDesc depth = { 64, 64, SG_FMT_DEPTH32, g->samples, 0, SG_TEX_TARGET };
-    const SgTextureDesc flat = { 64, 64, SG_FMT_RGBA8, 1, 0, SG_TEX_TARGET | SG_TEX_SAMPLED | SG_TEX_TRANSIENT };
+    const SgTextureDesc many = { 64, 64, SG_FMT_RGBA8, g->samples, 0, SG_TEX_TARGET, 1 };
+    const SgTextureDesc depth = { 64, 64, SG_FMT_DEPTH32, g->samples, 0, SG_TEX_TARGET, 1 };
+    const SgTextureDesc flat = { 64, 64, SG_FMT_RGBA8, 1, 0, SG_TEX_TARGET | SG_TEX_SAMPLED | SG_TEX_TRANSIENT, 1 };
     SgPassDesc pass = { .color = sg_gpu_texture(g, &many, NULL, 0), .depth = sg_gpu_texture(g, &depth, NULL, 0),
                         .resolve = sg_gpu_texture(g, &flat, NULL, 0), .clear_depth = 1.0f };
     CHECK(pass.color && pass.depth && pass.resolve);
