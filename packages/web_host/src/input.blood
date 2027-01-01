@@ -15,6 +15,12 @@ priv struct State {
     x: f32 = -1000.0f32
     y: f32 = -1000.0f32
     dropped: u64 = 0
+    touches: platform.HostTouches = platform.HostTouches.new()
+    /// Pixels in one CSS pixel, or 0 without a touch screen, and the insets in pixels.
+    points: f32 = 0.0f32
+    safe: platform.SafeInsets = platform.SafeInsets {}
+    /// How many records the last poll read.
+    used: u32 = 0u32
 }
 
 priv fn notify(mut s: State, e: platform.WindowEvent) {
@@ -32,18 +38,49 @@ priv fn resize(mut s: State) needs { Browser } {
     s.window = platform.WindowState { pixel_w: w, pixel_h: h, logical_w: size[2], logical_h: size[3], pixel_density: density, content_scale: density, minimized: w == 0u32 || h == 0u32, ..s.window }
 }
 
+/// What `Browser.touch_screen` says, in pixels of the view.
+priv fn look_at_screen(mut s: State, facts: [u32]) {
+    let d = s.window.pixel_density
+    s.points = if facts[0] != 0u32 { d } else { 0.0f32 }
+    let px = [0.0f32; 4]
+    for i in 0..4u64 { px[i] = std.f32.from_bits(facts[i + 1]) * d }
+    s.safe = platform.SafeInsets { left: px[0], top: px[1], right: px[2], bottom: px[3] }
+}
+
+/// Whether a tick that has `waiting` and `f` already has room for one more key, and for that much text.
+priv fn has_room(waiting: platform.InputFrame, f: platform.InputFrame, keys: u64, text: u64) -> bool {
+    waiting.key_events().len() + f.key_events().len() + keys <= 8 && waiting.text().len() + f.text().len() + text <= 64
+}
+
 // Six words per record. Coordinates and deltas are IEEE floats. Text records hold one UTF-8 scalar.
-priv fn decode(mut s: State, records: [u32], lost: u32) -> platform.InputFrame {
+priv fn decode(mut s: State, records: [u32], lost: u32, waiting: platform.InputFrame = platform.InputFrame {}, ticked: bool = true) -> platform.InputFrame {
     let f = platform.InputFrame { view_w: s.window.pixel_w, view_h: s.window.pixel_h, dropped: lost, quit: if s.quit { 1u32 } else { 0u32 } }
     let tap = 0u32
     let seat = platform.SeatInput {}
+    s.used = 0u32
     for i in 0..records.len()/6 {
         let e = records[6*i..6*i+6]
         let a = e[1].to_u64()
+        // What a tick has no room for waits for the next, and so does all that came after it.
+        if s.window.focused && (e[0] == 2u32 && !has_room(waiting, f, 1, 0) || e[0] == 3u32 && s.text && !has_room(waiting, f, 0, a)) { break }
+        s.used += 1u32
         if e[0] == 1u32 {
             s.window.focused = a != 0
-            if a == 0 { s.held = [0u16; 256]; s.playing = [0u16; 256]; s.mouse = 0u32; tap = 0u32 }
+            if a == 0 { s.touches.cancel_all(); s.held = [0u16; 256]; s.playing = [0u16; 256]; s.mouse = 0u32; tap = 0u32 }
             notify(mut s, .FocusChanged { focused: a != 0 })
+            continue
+        }
+        // A page in a page gets fingers before it gets the focus.
+        if e[0] >= 7u32 && e[0] <= 9u32 {
+            let (x, y) = (std.f32.from_bits(e[2]), std.f32.from_bits(e[3]))
+            match (e[0], e[4]) {
+                (7u32, 0u32) => s.touches.moved(a, x, y),
+                (7u32, 1u32) => s.touches.down(a, x, y),
+                (7u32, 2u32) => s.touches.up(a, .Some(core.V2.new(x, y))),
+                (7u32, _) => s.touches.up(a, .None, true),
+                (8u32, _) => s.touches.screen(e[1], e[2], s.points, s.safe),
+                _ => if !s.touches.taken() && s.window.focused { s.x = std.f32.from_bits(e[1]); s.y = x },
+            }
             continue
         }
         if !s.window.focused { continue }
@@ -74,34 +111,57 @@ priv fn decode(mut s: State, records: [u32], lost: u32) -> platform.InputFrame {
             _ => f.dropped += 1u32,
         }
     }
+    // After what came before it turned.
+    s.touches.screen(s.window.pixel_w, s.window.pixel_h, s.points, s.safe)
+    let fingers = s.touches.poll(waiting.touch.ended_count(), ticked)
+    f.touch = fingers.touch
+    f.dropped += s.touches.take_dropped()
+    let (x, y) = (s.x, s.y)
+    if fingers.mouse is .Some(m) { x = m.x; y = m.y; if m.down { tap |= platform.MOUSE_LEFT } }
     let keys = platform.press_keys(s.bindings, s.playing, s.mouse | tap)
-    f.seats[0] = platform.SeatInput { mouse_x: s.x, mouse_y: s.y, mouse_dx: seat.mouse_dx, mouse_dy: seat.mouse_dy, scroll_x: seat.scroll_x, scroll_y: seat.scroll_y, ..keys }
+    f.seats[0] = platform.SeatInput { mouse_x: x, mouse_y: y, mouse_dx: seat.mouse_dx, mouse_dy: seat.mouse_dy, scroll_x: seat.scroll_x, scroll_y: seat.scroll_y, ..keys }
     s.dropped += f.dropped.to_u64()
     f
 }
 
 pub fn Session.pads(s: Session) -> [platform.RawPadState; 8] { std.hot.with_box<State, [platform.RawPadState; 8]>(s.handle) { state => state.pads } }
 
+priv fn poll_frame(handle: u64, waiting: platform.InputFrame, ticked: bool) -> platform.InputFrame needs { Browser } {
+    let s = std.hot.box_take<State>(handle)
+    defer std.hot.box_put(handle, move s)
+    resize(mut s)
+    s.window.effective_cursor = if Browser.pointer_lock(2u32) != 0u32 { .LockedRelative } else { .Normal }
+    let screen = [0u32; 5]
+    Browser.touch_screen(mut screen)
+    look_at_screen(mut s, screen)
+    let words = [0u32; 1537]
+    let n = Browser.input(mut words)
+    let f = decode(mut s, words[1..1+n.to_u64()*6], words[0], waiting, ticked)
+    Browser.input_done(s.used)
+    if s.touches.take_problem() is .Some(d) { Browser.log(std.bytes.of_str(std.json.encode(d))) }
+    let pads = [0u32; 56]
+    Browser.gamepads(mut pads)
+    fold_pads(mut s, mut f, pads)
+    f
+}
+
+/// `platform.Input.poll` for a game that polls more often than it ticks, as `window_bgpu.Session.poll_after`:
+/// `input = input.followed_by(session.poll_after(input, ticked))`. What a tick has no room for beside `waiting`, which is that input, stays in
+/// the page for the next poll: keys, text and fingers. `ticked` says whether a tick ran since the last poll. A mouse that stands for a
+/// finger, for a game that takes no touches, goes up only after a tick has seen it down.
+pub fn Session.poll_after(s: Session, waiting: platform.InputFrame, ticked: bool) -> platform.InputFrame needs { Browser } { poll_frame(s.handle, waiting, ticked) }
+
+/// The fingers as they wait between the page and the ticks.
+pub fn Session.touches(s: Session) -> platform.HostTouchesView { std.hot.with_box<State, platform.HostTouchesView>(s.handle) { state => state.touches.view() } }
+
 pub layer Input(handle: u64): platform.Input needs { Browser } {
-    fn poll() -> platform.InputFrame {
-        let s = std.hot.box_take<State>(handle)
-        defer std.hot.box_put(handle, move s)
-        resize(mut s)
-        s.window.effective_cursor = if Browser.pointer_lock(2u32) != 0u32 { .LockedRelative } else { .Normal }
-        let words = [0u32; 1537]
-        let n = Browser.input(mut words)
-        let f = decode(mut s, words[1..1+n.to_u64()*6], words[0])
-        let pads = [0u32; 56]
-        Browser.gamepads(mut pads)
-        fold_pads(mut s, mut f, pads)
-        f
-    }
+    fn poll() -> platform.InputFrame { poll_frame(handle, platform.InputFrame {}, true) }
     fn bind_keys(bindings: [platform.KeyBinding]) fails { core.Diagnostic } {
         platform.check_key_bindings(bindings)?
         std.hot.with_box_mut<State, ()>(handle) { mut s => s.bindings = bindings.to_vec() }
     }
-    /// The page does not give its fingers yet.
-    fn take_touches(on: bool) {}
+    /// Fingers, and pens that touch. Without it the first of them is the left mouse button.
+    fn take_touches(on: bool) { std.hot.with_box_mut<State, ()>(handle) { mut s => s.touches.take(on) } }
     fn key_label(scancode: u16, mut out: [u8]) -> u32 { 0u32 }
 }
 

@@ -151,7 +151,7 @@ export async function start(
     const memory = () => program.memory;
     Object.assign(
       env,
-      inputs(canvas, signal, words),
+      inputs(canvas, signal, words, size),
       storage.imports(host),
       optionalPacks(base, game.optional ?? [], signal, host),
       audio.imports(memory),

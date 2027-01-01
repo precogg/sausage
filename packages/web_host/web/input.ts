@@ -30,7 +30,19 @@ const encoder = new TextEncoder();
 const shifted = '!@#$%^&*()_+{}|:"~<>?';
 const plain = "1234567890-=[]\\;'\x60,./";
 
-export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (at: number, n: number) => Uint32Array) {
+// What happened to a finger, as the last word of a record of type 7.
+const MOVED = 0,
+  DOWN = 1,
+  UP = 2,
+  CANCELLED = 3;
+
+/** `size` is that of the view in pixels, as `InputFrame.view_w` and `view_h` have it. */
+export function inputs(
+  canvas: HTMLCanvasElement,
+  signal: AbortSignal,
+  words: (at: number, n: number) => Uint32Array,
+  size: () => number[],
+) {
   const queue = new Uint32Array(256 * 6);
   const float = new Float32Array(1),
     bits = new Uint32Array(float.buffer);
@@ -93,7 +105,62 @@ export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (a
     { signal },
   );
   window.addEventListener("focus", () => push(1, 1), { signal });
+  // Fingers, and pens that touch (ADR 0122). The game numbers them anew and says whether it wants them or a mouse.
+  const fingers = new Set<number>();
+  let touchable = navigator.maxTouchPoints > 0,
+    view = [0, 0];
+  function finger(id: number, what: number, x = 0, y = 0) {
+    // Only the last place of each counts, so a game that stands still for a moment loses none.
+    for (let i = count - 1; i >= 0 && queue[i * 6] === 7; i--) {
+      if (queue[i * 6 + 1] !== id >>> 0) continue;
+      if (what !== MOVED || queue[i * 6 + 4] !== MOVED) break;
+      queue.set([number(x), number(y)], i * 6 + 2);
+      return;
+    }
+    push(7, id, number(x), number(y), what);
+  }
+  function lose(id: number) {
+    if (fingers.delete(id)) finger(id, CANCELLED);
+  }
+  const loseAll = () => [...fingers].forEach(lose);
+  function touch(e: PointerEvent) {
+    const id = e.pointerId;
+    const r = canvas.getBoundingClientRect(),
+      [w, h] = size();
+    const x = ((e.clientX - r.left) * w) / r.width,
+      y = ((e.clientY - r.top) * h) / r.height;
+    if (e.type === "pointerdown") {
+      touchable = true;
+      // The screen may have turned since the last poll, which cancels those that were down before this one.
+      if (w !== view[0] || h !== view[1]) push(8, w, h);
+      view = [w, h];
+      fingers.add(id);
+      finger(id, DOWN, x, y);
+      if (e.isTrusted) canvas.setPointerCapture(id);
+    } else if (!fingers.has(id)) {
+      // A pen over the glass is the mouse for a game that takes no touches, and nothing for any other.
+      if (e.pointerType === "pen" && e.type === "pointermove") push(9, number(x), number(y));
+    } else if (e.type === "pointermove") finger(id, MOVED, x, y);
+    else if (e.type === "pointerup") {
+      fingers.delete(id);
+      finger(id, UP, x, y);
+    } else lose(id);
+  }
+  // After `pointerup` and `pointercancel` it is no finger of ours any more, so only a capture that is lost early counts.
+  canvas.addEventListener("lostpointercapture", (e) => lose(e.pointerId), { signal });
+  window.addEventListener("blur", loseAll, { signal });
+  document.addEventListener("visibilitychange", () => document.hidden && loseAll(), { signal });
+  // Only CSS knows what to keep clear of, in a page whose viewport has `viewport-fit=cover`.
+  const edges = document.createElement("div");
+  edges.style.cssText =
+    "position:fixed;visibility:hidden;pointer-events:none;padding:" +
+    ["top", "right", "bottom", "left"].map((edge) => "env(safe-area-inset-" + edge + ",0px)").join(" ");
+  document.body.append(edges);
+  signal.addEventListener("abort", () => edges.remove());
+  const edge = getComputedStyle(edges);
+
   function pointer(e: PointerEvent) {
+    if (e.pointerType === "touch" || e.pointerType === "pen") return touch(e);
     if (!e.isPrimary) return;
     const r = canvas.getBoundingClientRect();
     const x = canvas.width / r.width,
@@ -139,9 +206,24 @@ export function inputs(canvas: HTMLCanvasElement, signal: AbortSignal, words: (a
       const out = words(at, n);
       out[0] = lost;
       out.set(queue.subarray(0, count * 6), 1);
-      const used = count;
-      lost = count = 0;
-      return used;
+      lost = 0;
+      return count;
+    },
+    /** The first `n` records were read. The others stay for the next poll. */
+    sausage_web_input_done(n: number) {
+      queue.copyWithin(0, n * 6, count * 6);
+      count -= n;
+    },
+    /** Whether there is a touch screen, and how far to stay from the left, top, right and bottom of the canvas, in CSS pixels. */
+    sausage_web_touch_screen(at: number, n: number) {
+      const r = canvas.getBoundingClientRect();
+      const safe = [
+        parseFloat(edge.paddingLeft) - r.left,
+        parseFloat(edge.paddingTop) - r.top,
+        parseFloat(edge.paddingRight) - (innerWidth - r.right),
+        parseFloat(edge.paddingBottom) - (innerHeight - r.bottom),
+      ];
+      words(at, n).set([+touchable, ...safe.map((x) => number(Math.max(0, x)))]);
     },
     sausage_web_pointer_lock(mode: number) {
       if (mode !== 2) wantLock = !!mode;
