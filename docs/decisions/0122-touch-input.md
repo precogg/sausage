@@ -220,3 +220,27 @@ Players can set the size of the pad and have a fixed stick; `TouchOptions` has t
 - A new start drops both lists, so the next tick with poses makes them again. A cut of the DVR leaves the places, which nobody can read until a tick is written there. A list of the DVR stays after the headset is gone, until a new start.
 - **Poses are whatever is not `XrInput {}` to the bit,** and that has rotations of (0, 0, 0, 1). A host that fills `xr` with zeros would have the lists made without a headset. None does.
 - Files of takes are compared with those that the code before wrote, in `take_bytes_tests.blood`.
+
+### Slice 2
+
+2027-01-01. `SAUSAGE_API_VERSION` is 53 and `BACKEND_ABI` is 8. The contract is in [touch.blood](../../packages/platform/src/touch.blood), who owns a finger in [fingers.blood](../../packages/platform/src/fingers.blood), and fingers without a screen in [touch_script.blood](../../packages/platform/src/touch_script.blood). `InputFrame` went from 680 bytes to 896.
+
+**Other than written above:**
+
+- **`poll_after(input, ticked)`** instead of an argument with the fingers. `ticked` says whether a tick ran since the last poll, which the mouse that stands for a finger needs, and `waiting` has the fingers already. Every loop in this repository says it. **Games outside it have to add it** when they raise the engine.
+- **`HostTouches` in `platform`** is what slices 6, 7 and 11 give the system's events to. It numbers fingers, holds back what has no room, and makes the mouse. Until then `take_touches` of SDL, the browser and Android is accepted and does nothing, and only a test or a take has fingers.
+- **What is refused is a little more:** the id 0, `CANCELLED` without `ENDED`, and fingers or insets without `points`. So a take has a piece exactly where there is a touch screen.
+- **The view's number is at most 63.** A bit of a word says which were shown in a tick.
+- **The made mouse keeps one tap waiting** while it is on its way up from the one before. A third within that time is lost.
+- **Key bindings refuse `UI_BACK`,** as no key should stand for the system's Back.
+- **The trial tick of a build shifts the rows of section 2** that are played with a reload after every tick: what ended is over one tick earlier, and nothing is told twice.
+
+**In the recorder:**
+
+- **The piece** is a version, `points`, the insets and 24 bytes a finger, 24 to 216 bytes in all, under `ENGINE_KEYS + 3`. What is not a touch screen's is `tape.bad_touches`, in the runner and in `take_diff`.
+- **The version of a take has to agree with its pieces:** 3 without a piece is refused, and so is 2 with one.
+- **A take that does not fit is not saved** (`loop.take_too_long`). A crash then keeps all but its take, and says so.
+- **Pausing also lets go of the fingers on the glass,** and so do saving a part of the past and reading a state of it, as all of them go back and forth in time. Steps have the fingers of the tick before, at rest.
+- **A take with fingers is drawn in the size of each tick,** then fitted into the middle of the window or video. The inspector and the editor draw in the size of the window.
+
+**What proves it:** `fingers_tests` and `touch_tests` in `platform` for the table and the press that stands for a finger, `touch_piece_tests` in `observe`, and `touches_tests` in `runner_core` with a game in C: a take in a new process, also from the middle of a drag and as a Steam Deck, builds that come, are refused or take none, jumps, broken input, steps, and that a game which does not ask has the same bytes as before.
