@@ -42,7 +42,7 @@ FROM base AS natives
 WORKDIR /src
 COPY tools tools
 COPY packages/jolt/csrc packages/jolt/csrc
-RUN bun tools/build_deps.ts --with voice
+RUN bun tools/build_deps.ts --all
 
 FROM base AS packages
 WORKDIR /src

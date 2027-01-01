@@ -58,7 +58,7 @@ const nativeNames = [
   "runner_sdl_bgpu", "runner_jolt", "runner_box3d", "runner_audio", "runner_baudio", "runner_blood", "box3d_dev",
 ];
 export const NATIVE = nativeNames.map((name) => `packages/${name}`);
-const RING2 = new RegExp(`^packages/(${nativeNames.join("|")}|voice_native|host|guest|voice_dev|xr_dev)/`);
+const RING2 = new RegExp(`^packages/(${nativeNames.join("|")}|voice_native|openxr|host|guest|voice_dev|xr_dev)/`);
 /** What every platform is built, packed or installed with. */
 const SHARED = /^(workspace\.blood|package\.lock|tools\/(build_deps|mac|release)\.ts|tools\/lib\/.*|tools\/licenses\/gcc-runtime\.txt|\.github\/actions\/(windows|mac)-setup\/.*|\.github\/workflows\/ci\.yml)$/;
 const INSTALL = /^tools\/install\//;

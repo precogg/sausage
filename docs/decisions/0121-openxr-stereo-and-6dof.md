@@ -240,7 +240,71 @@ In work: all but the proof on NVIDIA is there.
 
 ### Slice 4
 
+2027-01-01. `packages/openxr` plays with Monado 25.1.0 and its simulated devices, on lavapipe alone. **No real headset was tried,** so the last sentence of the slice's proof is open, and nobody has seen a picture of it on a head. On NVIDIA views are still refused, so such a headset needs another GPU.
+
+**How it was proven.** `tools/openxr.test.ts` plays `examples/openxr_proof`, and `tools/monado.ts` builds Monado for it from pinned sources, in a folder outside of the repository, without root. A layer between the two writes each OpenXR call down. Vulkan's validation with synchronization, and OpenXR's own, look at every run and say nothing.
+
+- With 3 ticks in a frame each asks for the poses of its own moment, and the last one for those of when the frame is seen. With 0 ticks no pose is asked for, and a press in such a frame is heard once by the next tick.
+- `xrEndFrame` gets the eyes of `xrLocateViews` to the last digit, in each frame, while the play space turns by 3 degrees a frame and the game draws from there.
+- A hand that is lost stays where it was, without its flags. When the head is lost, is at `NaN`, or cannot be asked for, the frame ends without a layer and the next one is shown. So it does when a draw fails or is left out. Each image that was taken goes back.
+- Seven calls that find the session lost, one after the other, give a new session each. So does a `LOSS_PENDING` after which the headset is gone for two tries. In each of the nine there are as many images and views as in the first, and at the end there are none.
+- A grey of 16, 128 and 235 is that grey within 1 of 255 in the runtime's image, in both eyes: plain, with 4 samples and half the size, and through the post pass. Read back from the image, which the compositor is given; what it shows was not looked at, as it ran without a screen.
+- From the 21st frame on, hearing events, waiting, sampling, ticks, pulses and the eyes allocate nothing, by a `@budget` that would trap. The draw and `gpu_bgpu`'s submit are not under it.
+- A headset gets the Quest path of slice 5a when the game asks for it, with the same greys, also at half the size and through the post pass. Which path drew is read from its passes, and the test fails when the headset is given the full path instead.
+- All of it again with the address sanitizer in the C code.
+- Flat pictures are byte for byte those of the commit before: the 20 of `eyes_proof --flat`, on lavapipe.
+
+**What the layer played, and Monado did not:** `VISIBLE` alone, as Monado takes the focus and the sight away together; `STOPPING` with `READY` after it; the loss of a session or the instance; frames that nobody sees; a late image; a recenter; a head without tracking. Hands, buttons, sticks, new sessions, pulses and the end that a game asks for were Monado's own.
+
+**What is not as planned.**
+
+- **The rules of a host are in `packages/xr/src/host.blood`:** what each state means, what a tick may hear of a pose, and the pad that menus take. They need no runtime, so they have tests that run everywhere. `packages/openxr` has no `test` of its own, as Blood links a package for that, and its loader is optional.
+- **An app writes its loop itself,** in some 15 lines (`sausage guide headset`). Nothing in it can be in the wrong order: each call does nothing where nothing is to be done.
+- **The image goes back into the runtime's layout with a submit of its own,** one for each frame that took an image. A pass that leaves it so would save that.
+- **Only formats that take linear light are taken,** sRGB with 8 bits or floats with 16. Else the session is refused with `xr.no_format`. Dark steps or an encoding twice would be the other way.
+- **Poses are told from the stage,** or else from the floor below where the head began, or from 1.5 m below the head where a runtime has neither.
+- The loader is 1.1.67 and asks for version 1.0 of OpenXR, which every runtime has.
+- Before a session is destroyed the GPU is waited for, also for the runtime's own work on our queue. Validation found Monado still at it.
+- There is no window on the desktop that shows the eyes. Flat interfaces and the tools' overlay are not drawn. Panels are checked and not shown, which `xr.panels_not_shown` tells once, and `set_foveation` takes only `Off`: slices 8 and 7.
+- `sausage check` refuses `openxr` for Android and the web. Slice 6 lifts that for Android.
+- **Releases and the images of our CI now build every optional library** (`build_deps.ts --all`), as a release refuses to be packed without the library of a package. The loader was built on Linux only; Windows and macOS are for the first run of CI to show.
+- Whether occlusion, sharpening and outlines are tiring in two eyes is still open, as it takes a head.
+- `SAUSAGE_API_VERSION` and `BACKEND_ABI` did not change.
+
 ### Slice 5a
+
+2027-01-01. All of the proof is there but one part: **2 samples in two layers**. Nothing ran on a headset, and no time was measured; that is slice 5b.
+
+**How it was proven.** `tools/quest.test.ts` plays `examples/eyes_proof`. What has two layers ran on lavapipe alone.
+
+- **Depth:** for two pairs of eyes and two sizes, the depth that an effect gets is at every pixel the nearest of the samples that the proof works out by itself, on edges and where nothing was drawn. Two faults put in on purpose were found: the last sample in place of the nearest (2346 wrong pixels), and putting back without depth (all 1044 pixels beside edges mixed).
+- **Half size:** `pane_uv` is within 0.52 pixels of where it belongs in all corners, with even and odd sizes, and no pixel beside an edge has the effect of what lies on the other side.
+- **2 and 4 samples:**
+
+| Samples | Both eyes, two layers | One eye, one layer |
+|---|---|---|
+| 4 | lavapipe | lavapipe and NVIDIA |
+| 2 | **not proven**: lavapipe has none, and NVIDIA may not draw views | NVIDIA |
+
+  With 2 samples and two layers only the list of passes is tested, without a GPU. The shader takes the number of samples from the texture, so it is the same one for 2 and 4.
+- **Each layer is byte for byte that eye alone,** in 32 comparisons. Fog in the surfaces is within 6 of 255 of fog in a pass for all but 99 of 90300 pixels.
+- **Each refused feature has a test** in `quest_tests.blood`, for the quality and for a frame.
+- Flat pictures (20 on NVIDIA, 20 on lavapipe) and 20 of both eyes on the full path are byte for byte those of 51aa6860.
+
+**What a game writes.** `RenderQuality.quest()` is a quality with `path: .Quest` to begin with, and `PostFxDraw.at` is `.Full` or `.Half`.
+
+**What is not as planned.**
+
+- **What a frame asks for in vain does not stop the picture.** As with a flat interface in slice 3, it is left out, and `render.quest_path` names it. A quality that asks for it is refused, and the one before stays.
+- **Soft particles are what a particle is by default,** so a game sets `flags` to 0 for the eyes or is told of it.
+- **More is refused:** contact shadows, sun shafts, creases, sharpening, a `render_scale` above 100 and `Fsr1` below it. Each would take depth during the scene or one more pass.
+- **The path is for `render_stereo` only.** A flat picture takes the full path whatever `path` says, and `.Half` is drawn in full there. The quality is one for all pictures, so a picture on the back of a camera that wants bloom or occlusion needs another quality set before it.
+- **A surface shader of a game has to end with `fogged_solid`** to have fog here. One that does not compiles and stands without fog, and nothing tells it. Ink of a mesh with a vertex shader of its own has one fog value for a triangle.
+- **Both layers of the samples are two textures for the shader,** as WGSL has no multisampled texture with layers. The cooker writes the choice between them.
+- **Half size gives the effect's own picture back,** and not a difference to the scene, as an effect says only what color a pixel has. So detail of less than two pixels is lost under it, and putting back is a pass of full size. Whether that is faster than `.Full` is for slice 5b.
+- **Depth leaves the tiles only when something reads it.** The cooker notes in a shader that it reads none. An effect cooked before this slice counts as one that does, and `.Half` always does.
+- SDL is refused with `gpu.no_views`. Bgpu without views can draw one eye by itself.
+- `SAUSAGE_API_VERSION` is 53, as `RenderQuality` and `PostFxDraw` grew. `BACKEND_ABI` stays at 7.
 
 ### Slice 5b
 

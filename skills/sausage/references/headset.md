@@ -4,7 +4,7 @@ Both eyes are drawn in one pass, the head and the hands are in the input, and th
 
   Dep { name: "xr", source: .Path { path: "../.sausage/packages/xr" } }
 
-In this version nothing opens a real headset yet: app/ provides `xr.NullPulse` and `xr.NullShow`, and the simulator below stands in for one.
+An app for a screen provides `xr.NullPulse` and `xr.NullShow`. An app for a headset on a PC has `openxr`, as below. Headsets that are a computer of their own, such as Quest, are not there yet, and `openxr` itself was so far played with simulated devices only, and with no real headset.
 
 ## The smallest wiring
 
@@ -30,6 +30,62 @@ In this version nothing opens a real headset yet: app/ provides `xr.NullPulse` a
 ## Your own shaders
 
 Nothing to do. Of a game that names `xr`, each shader in assets/ is compiled once more for both eyes, and takes the camera and the scene's color and depth of the eye it draws. Do not write view_index. When something of your own is another for each eye, put @each_view before that member of a uniform's struct, or before that texture.
+
+## An app for a headset on a PC: openxr
+
+It talks to whatever OpenXR runtime the player has: SteamVR, Monado, or the one of the headset's maker. In a checkout build its library once, in the engine's folder:
+
+  bun tools/build_deps.ts --with xr
+
+In app/package.blood, with gpu_bgpu and render, and with bgpu, which comes with the toolchain:
+
+  Dep { name: "openxr", source: .Path { path: "../.sausage/packages/openxr" }, caps: [.Env], allow_ffi: true }
+  Dep { name: "bgpu", caps: [.Env], allow_ffi: true }
+
+There is no window. The runtime makes the GPU's device, has the images, and says when a frame begins:
+
+  let headset = openxr.Session.open("My Game")?
+  let gpu = provide { openxr.Lend(headset.handle()) } { gpu_bgpu.Session.adopt(gpu_bgpu.Views { count: 2u32 })? }
+  provide { gpu_bgpu.Live(gpu) } {
+      let view = render.Session.open(render.Look {})?
+      provide { render.Live(view.handle), openxr.Show(headset.handle()), openxr.Pulse(headset.handle()) } {
+          let clock = core.FixedStep.hz(60u32)
+          loop {
+              let f = headset.begin(gpu, view)
+              if f.step == .Leave { break }
+              if f.step == .Idle { std.sys.Clock.sleep(std.time.Duration { ns: f.wait_ms.to_i64() * 1_000_000i64 }); continue }
+              let n = if f.plays { clock.advance(f.dt) } else { 0u32 }
+              headset.sample(n, clock.dt)
+              for i in 0u32..n { game.tick(mut state, headset.input(i, platform.InputFrame {})) }
+              if headset.open_picture(view) { game.draw(state) }
+              headset.end(gpu, view)
+          }
+      }
+      headset.detach(gpu, view)
+      view.close()
+  }
+  gpu.close()
+  headset.close()
+
+- Each tick of a frame gets the poses of its own moment, and the last tick those of when the frame is seen. Call `sample` also with 0 ticks: a press in such a frame is heard by the next tick.
+- `input` also fills the pad of the first seat from the controllers, so menus for a pad work.
+- While the system's menu is open `facts().overlay_open` is true, the game goes on, and no button is pressed. With the headset off `facts().suspended` is true and there are no frames.
+- A session that is lost is made again by itself. `.Leave` means to save and go: the player has closed the game, or the runtime has ended. `take_fault` says what went wrong, and `request_exit` is for a Quit of your own.
+- Draw nothing else in that loop: a flat interface and panels are not shown in the headset yet, and there is no window that shows the eyes.
+- `describe()` is all of it as text and JSON, with the milliseconds of each step. `lines` are the hands and the boundary, for the last argument of render_stereo.
+- On an NVIDIA GPU it is refused with gpu.unproven_views, as the driver was seen to lose the device. xr.no_runtime and xr.no_headset say what to start or connect.
+
+## For the chip of a headset: RenderPath.Quest
+
+  let _ = platform.Render.set_quality(platform.RenderQuality.quest())
+
+render_stereo then draws the shadow maps, one pass for the scene and one for the finished picture, as each further pass is dear on such a chip. Without it, both eyes are drawn as a flat picture is. Flat pictures never change.
+
+- anti_aliasing is .Msaa4, or .Msaa2. A GPU without it refuses the quality, and the one before stays.
+- Not there: occlusion, contact shadows, bloom, depth of field, sun shafts, sharpening, a render_scale above 100, or below it with .Fsr1. set_quality refuses them with render.quest_path and the name of the field.
+- What a frame asks for and cannot have is left out, and render.quest_path names it: creases, decals, and soft particles and ribbons. Soft is the default, so give them flags: 0u32.
+- Fog works. A solid surface shader of your own has to end with fogged_solid(color, s.world) for it, as shaders/surface.part.saus.wgsl in the engine tells.
+- A post_fx costs one pass more, and one more if it reads depth. at: .Half in its PostFxDraw works it out for a quarter of the pixels and puts it back along the edges of things. It is for what is smooth, such as fog or glow: detail finer than two pixels is lost.
 
 ## At a desk: SAUSAGE_XR=sim
 

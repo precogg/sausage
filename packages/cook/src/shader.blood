@@ -222,6 +222,9 @@ pub struct ShaderCode {
     pub views: str = ""
     /// It was asked for, and the other codes do for both eyes too.
     pub same_for_views: bool = false
+    /// `gpu.FLAG_READS_SAMPLES` and `gpu.FLAG_NO_DEPTH`.
+    pub reads_samples: bool = false
+    pub no_depth: bool = false
     /// Empty unless asked for. HLSL is what DXC makes DXIL of.
     pub hlsl: str = ""
     pub msl: str = ""
@@ -236,20 +239,20 @@ pub fn ShaderCode.encode(c: ShaderCode, dxil: [u8]) -> Vec<u8> {
     for w in c.spirv { spirv.push_u32_le(w) }
     let codes: Vec<(platform.ShaderFormat, Vec<u8>)> = []
     let words = spirv.into_vec()
-    let discards = gpu.spirv_discards(words.view_of())
+    let flags = (if gpu.spirv_discards(words.view_of()) { gpu.FLAG_DISCARDS } else { 0u32 }) | (if c.reads_samples { gpu.FLAG_READS_SAMPLES } else { 0u32 }) | (if c.no_depth { gpu.FLAG_NO_DEPTH } else { 0u32 })
     if c.emit_spirv { codes.push((.Spirv, words)) }
     if !c.wgsl.is_empty() { codes.push((.Wgsl, std.bytes.of_str(c.wgsl))) }
     let views = if c.same_for_views { ForViews.Same } else if c.views.is_empty() { ForViews.None } else { ForViews.Code(std.bytes.of_str(c.views)) }
     if !c.msl.is_empty() { codes.push((.Msl, std.bytes.of_str(c.msl))) }
     if !dxil.is_empty() { codes.push((.Dxil, dxil.to_vec())) }
-    encode_codes([c.stage, c.samplers, c.buffers, c.uniforms], codes.view_of(), views, discards, c.fx)
+    encode_codes([c.stage, c.samplers, c.buffers, c.uniforms], codes.view_of(), views, flags, c.fx)
 }
 
 /// What a cooked file has for a pass that draws both eyes: nothing, the word that its other codes do for that too, or a code of its own.
 priv enum ForViews { None, Same, Code(Vec<u8>) }
 
-/// A cooked file of `codes`, SPIR-V first. `about` is its stage and how many samplers, storage buffers and uniform buffers it has.
-priv fn encode_codes(about: [u32; 4], codes: [(platform.ShaderFormat, Vec<u8>)], views: ForViews, discards: bool, fx: gpu.FxInterface) -> Vec<u8> {
+/// A cooked file of `codes`, SPIR-V first. `flags` has all but what `views` says. `about` is its stage and how many samplers, storage buffers and uniform buffers it has.
+priv fn encode_codes(about: [u32; 4], codes: [(platform.ShaderFormat, Vec<u8>)], views: ForViews, flags: u32, fx: gpu.FxInterface) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let told = fx.use != .None
     let legacy = !told && codes.len() == 1 && codes[0].0 == .Spirv && views is .None
@@ -263,7 +266,7 @@ priv fn encode_codes(about: [u32; 4], codes: [(platform.ShaderFormat, Vec<u8>)],
     if views is .Code(bytes) { all.push((gpu.CODE_FOR_VIEWS, bytes.view_of())) }
     out.push_u32_le(all.len().to_u32())
     // Each code starts at a multiple of 4, as Vulkan reads words.
-    out.push_u32_le((if discards { gpu.FLAG_DISCARDS } else { 0u32 }) | (if views is .Same { gpu.FLAG_SAME_FOR_VIEWS } else { 0u32 }))
+    out.push_u32_le(flags | (if views is .Same { gpu.FLAG_SAME_FOR_VIEWS } else { 0u32 }))
     if told { for x in [fx.use.code(), fx.textures, fx.param_bytes] { out.push_u32_le(x) } }
     let at = (if told { 40u64 } else { 28u64 }) + 12u64 * all.len()
     for (raw, bytes) in all {
@@ -289,8 +292,11 @@ pub fn keep_codes(cooked: [u8], keep: Formats) -> Option<Vec<u8>> {
     let views = match has { _ if !keep.views => ForViews.None, .None => ForViews.None, .Same => ForViews.Same, .Code(from, to) => ForViews.Code(cooked[from..to].to_vec()) }
     if codes.is_empty() || codes.len() == all.len() && (keep.views || has is .None) { return .None }
     let about = [std.bytes.load_u32_le(cooked, 4), std.bytes.load_u32_le(cooked, 8), std.bytes.load_u32_le(cooked, 12), std.bytes.load_u32_le(cooked, 16)]
-    .Some(encode_codes(about, codes.view_of(), views, gpu.shader_discards(cooked), gpu.shader_fx(cooked)))
+    .Some(encode_codes(about, codes.view_of(), views, kept_flags(cooked), gpu.shader_fx(cooked)))
 }
+
+/// Those that stay whatever codes go. An older file tells only by its SPIR-V whether it discards.
+priv fn kept_flags(cooked: [u8]) -> u32 { (gpu.shader_flags(cooked) & (gpu.FLAG_READS_SAMPLES | gpu.FLAG_NO_DEPTH)) | (if gpu.shader_discards(cooked) { gpu.FLAG_DISCARDS } else { 0u32 }) }
 
 /// The resources of one shader: what WGSL calls each, its kind and its slot.
 @derive(Copy)
@@ -331,6 +337,8 @@ priv fn translate(sources: [Source], surface: bool, formats: Formats) -> ShaderC
     let bindings: Vec<bnaga.spv.Remapping> = []
     let taken: Vec<(Resource, u32)> = []
     let used: Vec<Used> = []
+    let many: Vec<u32> = []
+    let reads_depth = false
     for i in 0..m.globals.len() {
         let v = m.globals[i].clone()
         let .Some(from) = v.binding else { continue }
@@ -362,6 +370,10 @@ priv fn translate(sources: [Source], surface: bool, formats: Formats) -> ShaderC
         if taken.contains(key) {
             fail u.refusal("shader.slot_taken", bnaga.wgsl.Error { message: "slot ${slot} already has another of this kind", labels: [place] }, "give it the next free number; only a texture and its sampler share one")
         }
+        if m.types.inner(v.ty) is .Image { class: .Depth { multi }, .. } {
+            reads_depth = true
+            if multi { many.push(slot) }
+        }
         taken.push(key)
         used.push(Used { from, kind: key.0, slot })
         match key.0 {
@@ -376,12 +388,16 @@ priv fn translate(sources: [Source], surface: bool, formats: Formats) -> ShaderC
     for i in 0..taken.len() {
         if taken[i].0 == .Storage { bindings[i].to.binding += samplers }
     }
+    // For both eyes the other one's samples take the place of the sampler (views.blood), and no function takes the two together anyway.
+    for x in many { if taken.contains((.Sampler, x)) {
+        fail core.Diagnostic { code: "shader.slot_taken", path: path.clone(), message: "slot ${x} has a texture that is read sample by sample, and a sampler", expected: "the texture alone in its slot", actual: "a sampler too", fix: "give the sampler the number of a texture that it reads" }
+    } }
     let options = bnaga.spv.Options { flags: 0u32, fake_missing_bindings: false, bindings, force_loop_bounding: false }
     let entry = bnaga.EntryPointName { stage: m.entry_points[0].stage, name: "main" }
     let words = try { bnaga.spv.write(m, info, move options, .Some(entry))? } catch {
         e => fail core.Diagnostic { code: "shader.does_not_compile", path: path.clone(), message: "SPIR-V cannot say this: ${e.text()}", fix: "write it another way" }
     }
-    let code = ShaderCode { stage: if is_vertex { 0u32 } else { 1u32 }, samplers, buffers, uniforms, spirv: words, emit_spirv: formats.spirv, fx }
+    let code = ShaderCode { stage: if is_vertex { 0u32 } else { 1u32 }, samplers, buffers, uniforms, spirv: words, emit_spirv: formats.spirv, fx, reads_samples: !many.is_empty(), no_depth: use == .PostFx && !reads_depth }
     if !formats.only_spirv() { within_limits(code, path)? }
     if formats.dxil { code.hlsl = hlsl_of(m, info, used.view_of(), code, path)? }
     if formats.msl { code.msl = msl_of(m, info, used.view_of(), code, path)? }
@@ -405,7 +421,7 @@ priv fn wgsl_of(mut m: bnaga.Module, info: bnaga.ModuleInfo, u: Script, is_verte
         let base = if is_vertex { 0u32 } else { 2u32 }
         let (group, binding) = match resource_of(m, m.globals[i]) {
             .Some(.Uniform) => (base + 1u32, slot),
-            .Some(.Texture) => (base, slot * 2u32),
+            .Some(.Texture) => (base, if slot >= OTHER_EYE { (slot - OTHER_EYE) * 2u32 + 1u32 } else { slot * 2u32 }),
             .Some(.Sampler) => (base, slot * 2u32 + 1u32),
             _ => (base, samplers * 2u32 + slot),
         }

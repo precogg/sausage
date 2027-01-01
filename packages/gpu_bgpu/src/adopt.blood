@@ -1,0 +1,154 @@
+/// A device that somebody else makes, and pictures that somebody else shows: how a headset's runtime and bgpu share one GPU (ADR 0121).
+///
+/// OpenXR makes Vulkan's instance and device itself, from what bgpu asks for, and owns the images that the eyes are drawn to. So a session
+/// over them destroys neither, and never presents.
+namespace gpu_bgpu
+
+/// Whoever makes Vulkan's objects, and destroys them after the session was closed. Each address is that of a Vulkan object or struct, which
+/// stays where it is for the call.
+pub service Lender {
+    /// A `VkInstance` from `info`, a `VkInstanceCreateInfo`. More extensions may be added to it. `get_proc` is `vkGetInstanceProcAddr`.
+    fn instance(get_proc: u64, info: u64) -> u64 fails { core.Diagnostic }
+    /// The `VkPhysicalDevice` to use.
+    fn physical(instance: u64) -> u64 fails { core.Diagnostic }
+    /// A `VkDevice` from `info`, a `VkDeviceCreateInfo` that asks for one queue, number 0 of family `queue_family`.
+    fn device(get_proc: u64, physical: u64, info: u64) -> u64 fails { core.Diagnostic }
+}
+
+/// The family of the queue, which bgpu always takes as it has graphics and compute on every GPU.
+pub const QUEUE_FAMILY: u32 = 0u32
+
+priv fn no_device(code: str, message: str, fix: str) -> core.Diagnostic { core.Diagnostic { code: code.clone(), message: message.clone(), fix: fix.clone(), expected: "a Vulkan device that bgpu can share" } }
+priv fn of_bgpu(message: str) -> core.Diagnostic {
+    // `gpu.no_views: what` has its code in front.
+    for code in ["gpu.no_views", "gpu.unproven_views"] {
+        if message.starts_with("${code}: ") { return no_device(code, message[code.len() + 2..message.len()].clone(), "use a GPU whose driver draws both eyes in one pass") }
+    }
+    no_device("gpu.no_shared_device", message, "update the graphics driver and the headset's software")
+}
+
+/// Opens a session without a window on a device of the lender's, for pictures of `lend_image`. `validation` is as in `Session.window`.
+///
+/// Close the session before the lender destroys the device and the instance. Vulkan's library stays loaded, as they are still of it.
+pub fn Session.adopt(views: Views = Views {}, validation: bool = false) -> Session needs { Lender, bgpu.Gpu, std.Log, std.Unsafe } fails { core.Diagnostic } {
+    let flags = if validation { bgpu_types.InstanceFlags.debugging() } else { bgpu_types.InstanceFlags.default() }
+    let instance = bgpu.Instance.from_hal(lent_instance(flags, validation)?)
+    errdefer instance.close()
+    let raw = instance.with_hal(|mut s: bgpu_core.InstanceState| -> Option<bgpu_hal.vulkan.RawInstance> { bgpu_hal.vulkan.raw_instance(s.backends[0]) }) ?? fail of_bgpu("no instance of Vulkan")
+    let physical = bgpu_vk.PhysicalDevice { raw: Lender.physical(raw.raw.handle.raw)? }
+    let exposed = instance.with_hal(|mut s: bgpu_core.InstanceState| -> Option<bgpu_hal.ExposedAdapter> { bgpu_hal.vulkan.expose_adapter(s.backends[0], physical) })
+    let .Some(found) = move exposed else { fail of_bgpu("the headset's GPU has no Vulkan that bgpu can use") }
+    let adapter = instance.create_adapter_from_hal(move found)
+    errdefer adapter.close()
+    let (wanted, abilities) = try { plan_device(adapter, views)? } catch { e => fail of_bgpu(e.message) }
+    let open = lent_device(adapter.as_hal(), raw.entry.get_instance_proc_addr, physical, wanted)?
+    let device = try { adapter.create_device_from_hal(move open, wanted)? } catch { e => fail of_bgpu(e.message) }
+    errdefer device.close()
+    device.keep_errors()
+    let uniforms = device.create_buffer(size: 16777216, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.UNIFORM)
+    let errors = device.take_errors()
+    if !errors.is_empty() { fail of_bgpu(errors[0].message) }
+    // Without a surface it has no screen, as a window that is gone for now.
+    Session { device: move device, surface: .None, roots: Roots { adapter: move adapter, instance: move instance }.keep(), state: std.hot.box_new(State { windowed: true, uniforms, width: 0u32, height: 0u32, views: abilities }) }
+}
+
+priv fn lent_instance(flags: u32, validation: bool) -> bgpu_hal.Instance needs { Lender, bgpu.Gpu, std.Log } fails { core.Diagnostic } {
+    let entry = try { bgpu_vk.Entry.load()? } catch {
+        bgpu_vk.LoadError.MissingLibrary => fail of_bgpu("there is no Vulkan library"),
+        bgpu_vk.LoadError.MissingFunction { name } => fail of_bgpu("the Vulkan library has no ${name}"),
+    }
+    let version = try { entry.instance_version()? } catch { e => fail of_bgpu("vkEnumerateInstanceVersion: ${e.result.name()}") }
+    let extensions = try { bgpu_hal.vulkan.desired_extensions(entry, flags)? } catch { e => fail of_bgpu(e.message) }
+    let layers = try { entry.enumerate_instance_layer_properties()? } catch { e => fail of_bgpu("vkEnumerateInstanceLayerProperties: ${e.result.name()}") }
+    let names = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(names)
+    for e in extensions { names.push(e) }
+    let checks = [bgpu_vk.CStrPtr.of(c"VK_LAYER_KHRONOS_validation")]
+    let app = bgpu_vk.ApplicationInfo {
+        p_application_name: bgpu_vk.CStrPtr.of(c"sausage"), p_engine_name: bgpu_vk.CStrPtr.of(c"bgpu-hal"), application_version: 1, engine_version: 2,
+        api_version: if version < bgpu_vk.API_VERSION_1_1 { bgpu_vk.API_VERSION_1_0 } else { bgpu_vk.API_VERSION_1_3 },
+    }
+    let info = bgpu_vk.InstanceCreateInfo {
+        p_application_info: bgpu_vk.At.application_info(app),
+        enabled_layer_count: if validation && layers.any({ l => bgpu_vk.text_is(l.layer_name, "VK_LAYER_KHRONOS_validation") }) { 1u32 } else { 0u32 },
+        pp_enabled_layer_names: bgpu_vk.At.c_str_ptr_slice(checks),
+        enabled_extension_count: extensions.len().to_u32(), pp_enabled_extension_names: names.list(),
+    }
+    if extensions.contains(bgpu_vk.KHR_PORTABILITY_ENUMERATION_NAME) { info.flags = bgpu_vk.InstanceCreateFlags.ENUMERATE_PORTABILITY_KHR }
+    let handle = bgpu_vk.InstanceHandle { raw: Lender.instance(entry.get_instance_proc_addr, bgpu_vk.At.instance_create_info(info).addr)? }
+    let raw = bgpu_vk.Instance.load_partial(entry, handle, std.num.min(version, bgpu_vk.API_VERSION_1_3))
+    let options = bgpu_types.BackendOptions {}
+    let desc = bgpu_hal.InstanceDescriptor { name: "sausage", flags, memory_budget_thresholds: bgpu_types.MemoryBudgetThresholds {}, backend_options: options }
+    try { bgpu_hal.vulkan.instance_from_raw(desc, bgpu_hal.vulkan.RawInstance { entry: move entry, raw: move raw, api_version: version, extensions: move extensions })? } catch { e => fail of_bgpu(e.message) }
+}
+
+priv fn lent_device(a: bgpu_hal.Adapter, get_proc: u64, physical: bgpu_vk.PhysicalDevice, wanted: bgpu_types.DeviceDescriptor) -> bgpu_hal.OpenDevice needs { Lender, bgpu.Gpu, std.Log } fails { core.Diagnostic } {
+    let extensions = bgpu_hal.vulkan.required_device_extensions(a, wanted.required_features)
+    let features = bgpu_hal.vulkan.physical_device_features(a, extensions, wanted.required_features) ?? fail of_bgpu("no adapter of Vulkan")
+    let priorities: [f32; 1] = [1.0]
+    let queues = bgpu_vk.DeviceQueueCreateInfo { queue_family_index: QUEUE_FAMILY, queue_count: 1, p_queue_priorities: bgpu_vk.At.f32_slice(priorities) }
+    let names = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(names)
+    for e in extensions { names.push(e) }
+    let info = bgpu_vk.DeviceCreateInfo {
+        p_next: features.chain(), queue_create_info_count: 1, p_queue_create_infos: bgpu_vk.At.device_queue_create_info(queues),
+        enabled_extension_count: extensions.len().to_u32(), pp_enabled_extension_names: names.list(), p_enabled_features: bgpu_vk.At.physical_device_features(features.core),
+    }
+    let raw = bgpu_vk.DeviceHandle { raw: Lender.device(get_proc, physical.raw, bgpu_vk.At.device_create_info(info).addr)? }
+    let adopted = bgpu_hal.vulkan.DeviceToAdopt { raw, take: false, extensions, queue_family: QUEUE_FAMILY }
+    try { bgpu_hal.vulkan.device_from_raw(a, adopted, wanted.required_features, wanted.required_limits, wanted.memory_hints)? } catch { e => fail of_bgpu(e.text()) }
+}
+
+/// Lets passes draw to a `VkImage` of the lender's under an id like any other. It has one sample and one mipmap, was made to be drawn to and
+/// copied from, and is as a pass leaves what it drew: in COLOR_ATTACHMENT_OPTIMAL. Give it back with `return_images`.
+pub fn Session.lend_image(session: Session, image: u64, desc: platform.TextureDesc) -> platform.TextureId needs { bgpu.Gpu, std.Log, std.Unsafe } fails { core.Diagnostic } {
+    let s = std.hot.box_take<State>(session.state)
+    defer std.hot.box_put(session.state, move s)
+    if image == 0 || desc.width == 0u32 || desc.height == 0u32 || desc.layers == 0u32 || desc.layers > s.views.count || !(desc.format is .Rgba8 | .Rgba8Srgb | .Rgba16Float) {
+        fail core.Diagnostic {
+            code: "gpu.bad_image", message: "this is no picture to draw to", expected: "an image of Rgba8, Rgba8Srgb or Rgba16Float with 1 to ${s.views.count} layers", actual: std.json.encode(desc),
+            fix: "open the session with as many views as the image has layers",
+        }
+    }
+    let size = bgpu_types.Extent3d { width: desc.width, height: desc.height, depth_or_array_layers: desc.layers }
+    let format = pixel(desc.format, s.format)
+    let none: [bgpu_types.TextureFormat; 0] = []
+    let raw = session.device.with_hal(|mut l: bgpu_core.Locked| -> bgpu_hal.Texture {
+        bgpu_hal.vulkan.texture_from_raw(l.gear[0].hal, bgpu_vk.Image { raw: image },
+            bgpu_hal.TextureDescriptor { size, format, usage: bgpu_types.TextureUses.COLOR_TARGET | bgpu_types.TextureUses.COPY_SRC, view_formats: none }, .Caller)
+    })
+    let texture = session.device.create_texture_from_hal(raw, .{ size, format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC }, bgpu_types.TextureUses.COLOR_TARGET, true)
+    let view = whole_view(session.device, texture)
+    if !State.checked(mut s, session.device) {
+        session.device.drop(view)
+        session.device.drop(texture)
+        fail core.Diagnostic { code: "gpu.bad_image", message: std.mem.take(mut s.error), fix: "give the image as it was made" }
+    }
+    platform.TextureId { raw: Table.add(mut s.images, Image { texture, view, desc: platform.TextureDesc { usage: platform.TEX_TARGET, samples: 1u32, mipmaps: 0u32, ..desc }, initialized: true }) }
+}
+
+/// Puts a lent image back in COLOR_ATTACHMENT_OPTIMAL, which a pass leaves it in and a copy out of it does not. Call it after the last work
+/// of a frame, and before the image goes back to its owner for a while.
+pub fn Session.finish_image(session: Session, id: platform.TextureId) -> bool needs { bgpu.Gpu, std.Log } {
+    let s = std.hot.box_take<State>(session.state)
+    defer std.hot.box_put(session.state, move s)
+    let image = Table.get(s.images, id.raw) ?? return false
+    let encoder = session.device.create_command_encoder()
+    encoder.transition_resources([], [bgpu_types.TextureTransition { texture: image.texture, state: bgpu_types.TextureUses.COLOR_TARGET }])
+    let _ = session.device.submit([encoder.finish()])
+    State.checked(mut s, session.device)
+}
+
+/// Forgets lent images and all views of them, once the GPU is done with all that was given to it. Then their owner may destroy them.
+pub fn Session.return_images(session: Session, ids: [platform.TextureId]) needs { bgpu.Gpu, std.Log } {
+    let s = std.hot.box_take<State>(session.state)
+    defer std.hot.box_put(session.state, move s)
+    forget_groups(mut s, session.device)
+    for id in ids { if Table.remove(mut s.images, id.raw) is .Some(image) { State.drop_image(mut s, image, session.device) } }
+    try { let _ = session.device.poll()? } catch { e => s.error = "gpu.device_lost\n${e.text()}" }
+}
+
+/// How many textures the session has, lent ones and those of the passes too, for a check that none is left behind.
+pub fn Session.texture_count(session: Session) -> u64 {
+    std.hot.with_box<State, u64>(session.state) { s => s.images.ids.len() - s.images.free.len() }
+}

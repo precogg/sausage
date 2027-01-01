@@ -1,3 +1,5 @@
+#include "fog"
+
 const DEFAULT_LENS: f32 = 0.4877; // half the height of what platform.Camera sees a metre ahead, unless its fov_deg is set
 
 fn hull_clip(position: vec4f, normal: vec3f) -> vec4f {
@@ -14,6 +16,13 @@ fn hull_clip(position: vec4f, normal: vec3f) -> vec4f {
         clip = vec4f(clip.xy + dir / len * width * 2.0 / frame.viewport.xy * clip.w, clip.zw);
     }
     return clip;
+}
+
+// The fog over the ink where solid things do their own: what it adds, and how much of the ink it takes.
+fn hull_fog(world: vec3f) -> vec4f {
+    if frame.fog_sun.w == 0.0 { return vec4f(0.0); }
+    let fog = fog_to(world);
+    return vec4f(fog.rgb * fog.a, fog.a);
 }
 
 fn hull_light() -> f32 {

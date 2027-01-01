@@ -4,6 +4,7 @@
  *
  *     bun tools/build_deps.ts                 SDL3, JoltPhysics, ENet, libsodium, stb_vorbis and the Jolt shim
  *     bun tools/build_deps.ts --with voice    those, and libopus for packages/voice_native; --all is with every such library
+ *     bun tools/build_deps.ts --with xr       those, and the loader of OpenXR for packages/openxr
  *     bun tools/build_deps.ts --shim-only     only the Jolt shim, after editing packages/jolt/csrc
  *     bun tools/build_deps.ts --shim-asan     only a second Jolt shim, with the address sanitizer, for packages/jolt/tests/asan.ts.
  *                                             It stays in vendor/build/jolt_shim_asan, where nothing else looks for it. On Linux
@@ -84,6 +85,17 @@ const OPUS_FLAGS = [
   "-DOPUS_OSCE=OFF",
   "-DOPUS_ENABLE_FLOAT_API=ON",
   "-DOPUS_HARDENING=ON",
+];
+const OPENXR_FLAGS = [
+  "-DDYNAMIC_LOADER=OFF",
+  "-DBUILD_LOADER=ON",
+  "-DBUILD_TESTS=OFF",
+  "-DBUILD_SDK_TESTS=OFF",
+  "-DBUILD_API_LAYERS=OFF",
+  "-DBUILD_CONFORMANCE_TESTS=OFF",
+  // The one in its source: what a machine has installed would make another library of it.
+  "-DBUILD_WITH_SYSTEM_JSONCPP=OFF",
+  "-DCMAKE_INSTALL_LIBDIR=lib",
 ];
 const ENET_FLAGS = WINDOWS
   ? ["/O2", "/MD"] // enet's win32.c needs no HAS_* answers
@@ -396,8 +408,26 @@ function voice(): void {
   copyTree(join(INSTALL, "include/opus"), join(PACKAGES, "voice_native/vendor/include/opus"));
 }
 
+/** The loader of OpenXR, for packages/openxr (ADR 0121). It finds the runtime of the player's headset and has none itself. */
+function xr(): void {
+  const flags = [...CMAKE_COMMON, ...OPENXR_FLAGS];
+  step("openxr", installed(libName("openxr_loader")), [...flags, "names of files without the path"], () => {
+    const source = verifiedSource("openxr");
+    const map = `-fmacro-prefix-map=${source}=openxr`;
+    const cxx = WINDOWS ? `/DWIN32 /D_WINDOWS /EHsc /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH "/clang:${map}"` : `"${map}"`;
+    build(["cmake", "--install", cmake(source, "openxr", [...flags, `-DCMAKE_CXX_FLAGS=${cxx}`])]);
+  });
+  const libs = [installed(libName("openxr_loader"))];
+  const licenses: Record<string, string> = { openxr_loader: license("openxr") };
+  if (process.platform === "linux") {
+    libs.push(gccArchive("libstdc++.a"), gccArchive("libgcc_eh.a"));
+    licenses["stdc++"] = licenses.gcc_eh = GCC_LICENSE;
+  }
+  stage("openxr", libs, licenses, "openxr");
+}
+
 /** What `--with` can name, and what builds and stages it. Another optional library is another line here. */
-const OPTIONAL: Record<string, () => void> = { voice };
+const OPTIONAL: Record<string, () => void> = { voice, xr };
 
 const NAMES = Object.keys(OPTIONAL);
 const { values } = (() => {

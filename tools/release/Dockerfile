@@ -61,7 +61,7 @@ FROM maker-tools AS natives
 WORKDIR /src
 COPY tools tools
 COPY packages/jolt/csrc packages/jolt/csrc
-RUN bun tools/build_deps.ts --with voice
+RUN bun tools/build_deps.ts --all
 
 FROM maker-tools AS maker
 COPY --from=natives /src/vendor/install /opt/sausage-vendor/install

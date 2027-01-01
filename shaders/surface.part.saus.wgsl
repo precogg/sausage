@@ -4,8 +4,11 @@
 //
 // The result is linear, before the display curve. Its alpha counts only with MAT_TRANSPARENT and MAT_ADDITIVE: return the
 // color as it is, not times alpha, and keep alpha from 0 to 1. A material that adds light fades by its alpha, or toward
-// black. What is seen through also does its own fog: fogged(color, s.world), or fogged_light(color, s.world) with MAT_ADDITIVE. A file x.saus.wgsl in a game's assets/ is cooked by itself; hand what
-// platform.Assets.read gives to platform.Render.add_surface. The declarations below are the whole interface, with `frame`
+// black. What is seen through also does its own fog: fogged(color, s.world), or fogged_light(color, s.world) with MAT_ADDITIVE.
+// What is solid ends with fogged_solid(color, s.world). That changes nothing but on the Quest path of a headset
+// (platform.RenderPath), where a surface without it stands in the fog as if there were none.
+//
+// A file x.saus.wgsl in a game's assets/ is cooked by itself; hand what platform.Assets.read gives to platform.Render.add_surface. The declarations below are the whole interface, with `frame`
 // from frame.part.saus.wgsl: add no resources of your own. `s.color` is the color of the
 // vertices times the `tint` of the thing (ADR 0055): a surface that does not multiply by it shows neither, and nothing tells.
 // `s.glow` is how much of its color a vertex gives off as light (ADR 0065); the built-in surface adds that color, times 1 + p1, after the light.

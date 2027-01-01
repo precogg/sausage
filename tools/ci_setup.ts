@@ -14,7 +14,7 @@ import { ROOT, fail, run } from "./lib/run";
 const PACKAGES = "/opt/sausage-pkgs";
 const TOOLS = ["clang", "lld", "g++", "cmake", "ninja", "git", "curl", "openssl", "pwsh", "bsdtar", "ffmpeg", "bun", "blood"];
 
-if (!existsSync(PACKAGES)) fail("this is for the image sausage-ci: elsewhere run `blood pkg fetch` and `bun tools/build_deps.ts --with voice`", 2);
+if (!existsSync(PACKAGES)) fail("this is for the image sausage-ci: elsewhere run `blood pkg fetch` and `bun tools/build_deps.ts --all`", 2);
 const missing = TOOLS.filter((tool) => !Bun.which(tool));
 if (missing.length) fail(`the image has no ${missing.join(", ")}`);
 if (process.getuid!() === 0) fail("run the container with --user 1001:1001: as root, the tests of what a file's rights forbid test nothing");
@@ -30,5 +30,5 @@ process.umask(0o022);
 if (process.env.GITHUB_ENV) appendFileSync(process.env.GITHUB_ENV, Object.entries(env).map(([k, v]) => `${k}=${v}\n`).join(""));
 
 run(["blood", "pkg", "fetch"], { cwd: ROOT, env, echo: true });
-run(["bun", "tools/build_deps.ts", "--with", "voice"], { cwd: ROOT, env: { ...env, SAUSAGE_VENDOR_SEED: "/opt/sausage-vendor/install" }, echo: true });
+run(["bun", "tools/build_deps.ts", "--all"], { cwd: ROOT, env: { ...env, SAUSAGE_VENDOR_SEED: "/opt/sausage-vendor/install" }, echo: true });
 for (const command of process.argv.slice(2)) run(["bash", "-c", command], { cwd: ROOT, env, echo: true });

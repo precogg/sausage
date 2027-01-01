@@ -50,7 +50,7 @@ export function inContainer(root: string, out: string, { only, pull = false }: {
       // Blood refuses a cache that others could write to.
       mkdirSync(home, { recursive: true });
       chmodSync(home, 0o700);
-      inside(maker, home, "bun", "tools/build_deps.ts", "--with", "voice");
+      inside(maker, home, "bun", "tools/build_deps.ts", "--all");
       inside(maker, home, "bun", "tools/release.ts", "package", "--out", "/out");
     }
     if (only === "make") return;

@@ -1,5 +1,5 @@
-// A Vulkan layer for tools/stereo.test.ts. It writes down what render passes, pipelines, vertex shaders and images are made of and the order of the commands
-// of each pass, one line each, to the file that PASSES_OUT names, and changes nothing. With PASSES_VENDOR, a hexadecimal number, the
+// A Vulkan layer for tools/stereo.test.ts and tools/openxr.test.ts. It writes down what render passes, pipelines, vertex shaders and images are made of and the order of the commands
+// of each pass, and how many images and views there are after each change, one line each, to the file that PASSES_OUT names, and changes nothing. With PASSES_VENDOR, a hexadecimal number, the
 // device says that it is of that maker, so that the refusal of a maker's driver is tested without that driver.
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,10 +17,26 @@ static FILE *out;
 #define PASS_ON(name, device) ((PFN_##name)next_device(device, #name))
 
 static VkDevice the_device;
+static int images, views;
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice d, const VkImageCreateInfo *c, const VkAllocationCallbacks *a, VkImage *i) {
     SAY("image samples %d layers %u\n", c->samples, c->arrayLayers);
-    return PASS_ON(vkCreateImage, d)(d, c, a, i);
+    const VkResult r = PASS_ON(vkCreateImage, d)(d, c, a, i);
+    if (r == VK_SUCCESS) SAY("there are %d images %d views\n", ++images, views);
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice d, VkImage i, const VkAllocationCallbacks *a) {
+    PASS_ON(vkDestroyImage, d)(d, i, a);
+    if (i) SAY("there are %d images %d views\n", --images, views);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL create_view(VkDevice d, const VkImageViewCreateInfo *c, const VkAllocationCallbacks *a, VkImageView *v) {
+    const VkResult r = PASS_ON(vkCreateImageView, d)(d, c, a, v);
+    if (r == VK_SUCCESS) SAY("there are %d images %d views\n", images, ++views);
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {
+    PASS_ON(vkDestroyImageView, d)(d, v, a);
+    if (v) SAY("there are %d images %d views\n", images, --views);
 }
 
 // Which of two builtins a vertex shader has, as its SPIR-V decorates them.
@@ -93,6 +109,9 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice d, const ch
 #define OURS(n, f) if (!strcmp(name, n)) return (PFN_vkVoidFunction)f
     OURS("vkGetDeviceProcAddr", device_proc);
     OURS("vkCreateImage", create_image);
+    OURS("vkDestroyImage", destroy_image);
+    OURS("vkCreateImageView", create_view);
+    OURS("vkDestroyImageView", destroy_view);
     OURS("vkCreateRenderPass", create_render_pass);
     OURS("vkCreateGraphicsPipelines", create_pipelines);
     OURS("vkCmdBeginRenderPass", begin);

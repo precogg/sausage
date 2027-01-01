@@ -79,6 +79,11 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 - **Used by:** `packages/voice_native` (optional)
 - **License:** BSD-3-Clause. `bun tools/build_deps.ts --with voice` copies the pinned upstream `COPYING` file, including its patent license references, into `packages/voice_native/vendor/licenses/opus.txt`.
 
+### OpenXR Loader
+- **Source:** https://github.com/KhronosGroup/OpenXR-SDK (pinned in `tools/lib/sources.ts`)
+- **Used by:** `packages/openxr` (optional)
+- **License:** Apache-2.0. It contains JsonCpp, which is in the public domain or under the MIT License. `bun tools/build_deps.ts --with xr` writes the texts of both into `packages/openxr/vendor/licenses/openxr_loader.txt`.
+
 ### Blood Standard Library and Packages
 - **Source:** https://github.com/anomalyco/blood (version in `workspace.blood`, packages pinned in `package.lock`)
 - **Used by:** the engine and its tools. `packages/assets` uses Blood's `lz4` and `semver` packages. `packages/cook` uses `semver` and other Blood packages, including `color`, `image`, `svg`, `toml`, and `xml`.
@@ -156,7 +161,7 @@ THE SOFTWARE.
 - **License:** MIT. See [packages/render/licenses/tonemap.txt](packages/render/licenses/tonemap.txt).
 
 ### GCC Runtime Libraries (`libstdc++`, `libgcc_eh`) — Linux builds
-- **Used by:** `packages/jolt` (statically linked on Linux by `tools/build_deps.ts`)
+- **Used by:** `packages/jolt` and `packages/openxr` (statically linked on Linux by `tools/build_deps.ts`)
 - **License:** GPL-3.0-or-later WITH GCC-exception-3.1
 
 When built with GCC on Linux, `libstdc++.a` and `libgcc_eh.a` are covered by the [GCC Runtime Library Exception 3.1](https://www.gnu.org/licenses/gcc-exception-3.1.en.html), which permits static linking into software under any license (including permissive and proprietary licenses) without imposing copyleft obligations on the combined binary.

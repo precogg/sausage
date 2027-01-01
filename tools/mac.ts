@@ -99,7 +99,7 @@ type Part = { name: string; about: string; minutes: number; steps: Step[]; needs
 const proof = (...args: string[]): Step => ({ cmd: ["blood", "run", "examples/render_proof", ...(args.length ? ["--", ...args] : [])], env: METAL });
 const PARTS: Part[] = [
   { name: "gpu", about: "What the Mac says about its GPU", minutes: 2, steps: [{ cmd: ["system_profiler", "SPDisplaysDataType"] }] },
-  { name: "deps", about: "The native libraries build, and Blood's packages are there", minutes: 25, all: true, steps: [{ cmd: ["bun", "tools/build_deps.ts", "--with", "voice"] }, { cmd: ["blood", "pkg", "fetch"] }] },
+  { name: "deps", about: "The native libraries build, and Blood's packages are there", minutes: 25, all: true, steps: [{ cmd: ["bun", "tools/build_deps.ts", "--all"] }, { cmd: ["blood", "pkg", "fetch"] }] },
   { name: "check", about: "`blood check`", minutes: 10, steps: [{ cmd: ["blood", "check"] }] },
   { name: "cli", about: "The `sausage` command builds", minutes: 10, needs: ["deps"], steps: [{ cmd: ["blood", "build", "packages/cli", "-o", "build/sausage"] }] },
   { name: "native", about: `Tests of ${NATIVE.join(", ")}`, minutes: 25, needs: ["deps"], steps: [{ cmd: ["blood", "test", ...NATIVE] }] },

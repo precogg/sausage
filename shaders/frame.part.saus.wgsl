@@ -23,7 +23,7 @@ struct Frame {
     @each_view right: vec4f,     // xyz: at one metre ahead, from the middle of the pane to its right edge; w: how far the middle is from
                                  // where the camera looks, in these: 0 but for an eye of a headset
     @each_view up: vec4f,        // the same, to its top edge
-    time: vec4f,      // x: Environment.seconds
+    time: vec4f,      // x: Environment.seconds; yz: in a post effect at half size, how large the scene is that it reads, px; else 0
     game: array<vec4f, 16>, // Environment.game_0..15
     // The sun's shadow map: a square of 1, 2x1 or 2x2 tiles, one for each cascade.
     cascades: array<mat4x4f, 4>, // from the world to uv and depth in the whole map
@@ -39,7 +39,7 @@ struct Frame {
     fog_color: vec4f,   // rgb; w: Fog.amount
     fog_range: vec4f,   // x: platform.FogMode; y: begin; z: end; w: curve
     fog_height: vec4f,  // x: density; y: base; z: falloff; w: Fog.over_sky
-    fog_sun: vec4f,     // rgb: times Fog.sun_glow_amount
+    fog_sun: vec4f,     // rgb: times Fog.sun_glow_amount; w: 1 where solid things do their own fog, as on the Quest path
     outline: vec4f,     // x: width in px of this pane; y: full_width_to; z: thinnest
     crease: vec4f,      // x: Outlines.crease; y: width in px of this pane; z: crease_to
     lamp_count: vec4u,  // x: how many; y: how many of them have a shadow, which are the first ones

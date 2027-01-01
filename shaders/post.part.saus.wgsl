@@ -6,7 +6,7 @@ struct Stage {
     area: vec4f,   // the middles of the first and the last texel that the pane has in what is read
     step: vec4f,   // xy: texels of it for one pixel of the target; z: how sharp; w: keep coverage
     finish: vec4f, // x: grain; y: its size in px; z: dither is on; w: this is the picture
-    seed: vec4u,   // x: another one for each moment
+    seed: vec4u,   // x: another one for each moment; y: the target makes sRGB of linear light by itself, so this is undone here
 }
 
 fn luma_of(c: vec3f) -> f32 {
@@ -47,6 +47,7 @@ fn finished(s: Stage, color: vec3f, px: vec2f, alpha: f32) -> vec4f {
         // Half a step each way: the mean stays as it is, and black and white stay black and white.
         c += (vec3f(weave(px), weave(px + 47.0), weave(px + 113.0)) - 0.5) * 0.98 / 255.0;
     }
+    if s.seed.y != 0u { return vec4f(to_linear(saturate(c)), 1.0); }
     if s.step.w > 0.0 { return vec4f(min(c, vec3f(alpha)), alpha); }
     return vec4f(c, select(luma_of(c), 1.0, s.finish.w > 0.0));
 }
